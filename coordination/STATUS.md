@@ -28,3 +28,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 05:29 — T-011 round 3: CHANGES_REQUESTED (cancellation must not become timeout/conflict). Fix round 3 → qwen.
 - 05:40 — T-011 round 4: one more cancellation edge case (buffered events after cancel). Fix round 4 → qwen.
 - 05:50 — T-011 round 5: another cancellation edge (queued failure). Fix round 5 → qwen with instruction to audit all cancel paths.
+- 05:58 — T-011 architect round 6: APPROVE → merged into integration/mac (goes to main together with T-002/T-010 after Maxim's GUI check). T-012 Mac lookup view → qwen on integration/mac.
