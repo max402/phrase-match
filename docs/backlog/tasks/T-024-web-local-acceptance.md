@@ -29,7 +29,7 @@ Hosting, remote testers, model evaluation and automation of the manual browser p
 ```bash
 npm ci --prefix contract
 node --test web/*.test.mjs
-(cd backend && ./gradlew test --tests '*LookupServiceTest' --tests '*LookupControllerTest')
+(cd backend && ./gradlew test --tests '*LookupServiceTest' --tests '*LookupControllerTest' --tests '*LookupModeConfigTest')
 ```
 
 Follow the recorded commands and checklist in `docs/plan/web-acceptance.md` on Maxim's Mac.

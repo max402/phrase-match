@@ -28,7 +28,7 @@ Review queues, promotion of drafts, new seed content, migrations, live adapters,
 ## How to test
 
 ```bash
-(cd backend && ./gradlew test --tests '*LookupServiceTest' --tests '*LookupControllerTest')
+(cd backend && ./gradlew test --tests '*LookupServiceTest' --tests '*LookupControllerTest' --tests '*LookupModeConfigTest')
 ```
 
 ## Branch name

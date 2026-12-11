@@ -35,7 +35,7 @@ Run from the worktree root on Maxim's Mac.
 
 ## Branch name
 
-`feat/T-008`, stacked on PR 24's `feat/batch-backend-web` (T-007) until that merges, then rebased onto `main`. The original work was on `task/T-008-lookup-sse`, which also carries a private eval-data commit and must never be pushed. The coordinator rebuilds `feat/T-008` by cherry-picking only the T-008 commits and checks every commit on the branch (not just the final diff) for `coordination/eval/` files before pushing.
+`feat/T-008`, stacked on PR 24's `feat/batch-backend-web` (T-007) until that merges, then rebased onto `main`. The original work was on `task/T-008-lookup-sse`, which also carries a private eval-data commit and must never be pushed. The coordinator rebuilds `feat/T-008` by cherry-picking only the T-008 commits and runs `coordination/bin/check-public-branch.sh feat/T-008` (tip and every commit) before pushing. If PR 24 has not yet absorbed `main` after PR 26, its tip still carries the eval data files, so stack T-008 only on the updated #24 branch (see `coordination/eval/README.md`).
 
 ## Definition of done
 

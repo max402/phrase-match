@@ -65,6 +65,17 @@ O="$T/other"; git init -q -b main "$O" && git -C "$O" commit -q --allow-empty -m
 printf '#!/bin/bash\nprintf "%%s\\n" "HEAD=$(git symbolic-ref --short HEAD)" "GIT_DIR=${GIT_DIR:-}" > "%s/genv.txt"\n' "$T" > "$T/bin/work-qwen"
 env -u DRY_RUN PATH="$T/bin:$PATH" GIT_DIR="$O/.git" GIT_INDEX_FILE="$O/.git/index" BRANCH=task/zz-br BASE=main bash "$RW" qwen zz "$T/bullet.md" >/dev/null 2>&1
 grep -qxF "HEAD=task/zz-br" "$T/genv.txt" && grep -qxF "GIT_DIR=" "$T/genv.txt" && echo "ok: inherited GIT_DIR/GIT_INDEX_FILE cleared for launcher and worker" || { echo "FAIL: git env leaked: $(cat "$T/genv.txt" 2>&1)"; fail=1; }
+# a second launch on a busy worktree is rejected; each run gets its own log
+printf '#!/bin/bash\nhead -1 "$4" > "%s/ticket-seen.txt"; sleep 3\n' "$T" > "$T/bin/work-qwen"
+env -u DRY_RUN PATH="$T/bin:$PATH" BRANCH=task/zz-br BASE=main bash "$RW" qwen zz "$T/bullet.md" >/dev/null 2>&1 &
+sleep 1
+expect fail "a worker is already running" env -u DRY_RUN PATH="$T/bin:$PATH" BRANCH=task/zz-br BASE=main bash "$RW" qwen zz "$T/bullet.md"
+wait
+expect ok "log: $T/logs/qwen-zz-" env -u DRY_RUN PATH="$T/bin:$PATH" BRANCH=task/zz-br BASE=main bash "$RW" qwen zz "$T/bullet.md"
+[ "$(ls "$T/logs" | grep -c '^qwen-zz-')" -ge 2 ] && echo "ok: separate log per run" || { echo "FAIL: logs reused: $(ls "$T/logs")"; fail=1; }
+# relative overrides still work after the launcher moves into the worktree
+( cd "$T" && env -u DRY_RUN PATH="$T/bin:$PATH" PM_MAIN=repo PM_ROOT=repo PM_LOGS=rel-logs BRANCH=task/zz-br BASE=main bash "$RW" qwen zz "$T/bullet.md" >/dev/null 2>&1 )
+grep -qxF "# zz" "$T/ticket-seen.txt" && ls "$T/rel-logs" | grep -q '^qwen-zz-' && echo "ok: relative PM_MAIN/PM_LOGS resolved before cd" || { echo "FAIL: relative overrides"; fail=1; }
 # paths containing spaces
 git -C "$R" worktree add -q "$T/with space/held" feat/zz 2>/dev/null || { rm -rf "$WTR/feat-zz"; git -C "$R" worktree add -q "$T/with space/held" feat/zz; }
 expect fail "checked out elsewhere: $T/with space/held" bash "$RW" qwen zz "$P"

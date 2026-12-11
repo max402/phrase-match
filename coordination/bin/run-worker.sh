@@ -18,6 +18,9 @@ MAIN="${PM_MAIN:-/Users/max/IdeaProjects/phrase-match.worktrees/main}"
 ROOT="${PM_ROOT:-/Users/max/IdeaProjects/phrase-match}"
 WTROOT="${PM_WTROOT:-/Users/max/IdeaProjects/phrase-match.worktrees}"
 LOGS="${PM_LOGS:-$WTROOT/logs}"
+# Resolve overrides against the invocation directory now: the worker later runs inside the feature worktree.
+abs(){ case "$1" in /*) printf '%s' "$1";; *) printf '%s/%s' "$PWD" "$1";; esac; }
+MAIN="$(abs "$MAIN")"; ROOT="$(abs "$ROOT")"; WTROOT="$(abs "$WTROOT")"; LOGS="$(abs "$LOGS")"
 git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 || { echo "not a git repository: $ROOT" >&2; exit 2; }
 case "$W" in flash|qwen) ;; *) echo "unknown worker: $W" >&2; exit 2;; esac
 [[ "$ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "bad ticket ID: $ID" >&2; exit 2; }
@@ -90,9 +93,19 @@ fi
 [ "$(cd "$(git -C "$WT" rev-parse --path-format=absolute --git-common-dir)" && pwd -P)" = "$(cd "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)" && pwd -P)" ] || { echo "worktree $WT belongs to another repository" >&2; exit 2; }
 cd "$WT" || { echo "cannot cd to $WT" >&2; exit 2; }
 TOOLS="Read,Edit,Write,Glob,Grep,Bash(swift:*),Bash(git add:*),Bash(git commit:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git rm:*),Bash(git mv:*),Bash(./gradlew:*),Bash(./gradlew *),Bash(cd:*),Bash(java:*),Bash(chmod:*),Bash(mkdir:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(grep:*),Bash(find:*),Bash(plutil:*),Bash(./macos/scripts/*),Bash(bash:*),Bash(cp:*),Bash(mv:*),Bash(rm -rf ./*),Bash(codesign:*),Bash(curl:*),Bash(unzip:*),Bash(shasum:*),Bash(node:*),Bash(npm:*),Bash(npx:*),Bash(python3:*),Bash(psql:*),Bash(docker:*),Bash(echo:*),Bash(sed:*),Bash(wc:*),Bash(diff:*),Bash(touch:*),Bash(jq:*)"
-mkdir -p "$LOGS"
+mkdir -p "$LOGS" || { echo "cannot create log dir $LOGS" >&2; exit 2; }
+# One worker per worktree: hold a lock (atomic mkdir) until the worker exits; a stale lock names its pid.
+LOCK="$(git -C "$WT" rev-parse --path-format=absolute --git-dir)/run-worker.lock"
+if ! mkdir "$LOCK" 2>/dev/null; then
+  OLD="$(cat "$LOCK/pid" 2>/dev/null)"
+  if [ -n "$OLD" ] && kill -0 "$OLD" 2>/dev/null; then echo "a worker is already running in $WT (pid $OLD)" >&2; exit 2; fi
+  rm -rf "$LOCK"; mkdir "$LOCK" || { echo "cannot lock $WT" >&2; exit 2; }
+fi
+echo $$ > "$LOCK/pid"; trap 'rm -rf "$LOCK"' EXIT
+LOG="$(mktemp "$LOGS/$W-$ID-$(date +%m%d-%H%M)-XXXXXX")" && mv "$LOG" "$LOG.log" && LOG="$LOG.log" || { echo "cannot create a log file in $LOGS" >&2; exit 2; }
+echo "log: $LOG"
 if [ -n "$PROMPT_ADD" ]; then
-  exec "work-$W" -t "$ID" -f "$TICKET" "$PROMPT_ADD" --allowedTools "$TOOLS" --max-turns 200 > "$LOGS/$W-$ID-$(date +%m%d-%H%M).log" 2>&1
+  "work-$W" -t "$ID" -f "$TICKET" "$PROMPT_ADD" --allowedTools "$TOOLS" --max-turns 200 > "$LOG" 2>&1
 else
-  exec "work-$W" -t "$ID" -f "$TICKET" --allowedTools "$TOOLS" --max-turns 200 > "$LOGS/$W-$ID-$(date +%m%d-%H%M).log" 2>&1
+  "work-$W" -t "$ID" -f "$TICKET" --allowedTools "$TOOLS" --max-turns 200 > "$LOG" 2>&1
 fi
