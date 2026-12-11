@@ -54,3 +54,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 14:43 — T-009 APPROVE (round 3) → merged to main, pushed. T-013 Mac history → qwen.
 - 15:06 — T-013 done by qwen (88 tests). Architect round 1: CHANGES_REQUESTED (history footer layout, selection reset, lookup/history isolation, layout tests). Fix round 1 → qwen.
 - 15:38 — T-013 round 2: CHANGES_REQUESTED (error label width constraints, layout tests). Fix round 2 → qwen.
+- 16:04 — T-013 APPROVE (round 3) → merged to main, pushed. One PhraseMatchClientTests failure seen once under heavy machine load (eval running); 9 reruns clean — watching for a flake. T-014 Mac corrections → qwen.
