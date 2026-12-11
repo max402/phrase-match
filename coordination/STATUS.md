@@ -39,3 +39,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 10:29 — T-006 done by qwen (35 backend tests). Architect round 1: CHANGES_REQUESTED (no preview callback after deadline/interrupt). Fix round 1 → qwen. Note added to T-007.
 - 10:32 — T-006 architect round 2: APPROVE; merges right after T-004. Qwen idle (T-009 waits on T-005).
 - 11:37 — T-004 round 3: one exact-decimal parsing fix. Fix round 3 → flash.
+- 11:38 — Added follow-up T-011b (Swift timestamp precision, from T-004 review) → qwen on integration/mac.
