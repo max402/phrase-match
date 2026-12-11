@@ -17,9 +17,14 @@ final class LookupPanel: NSPanel {
 /// `show()`; open/dismiss bookkeeping lives in `PanelVisibilityPolicy`
 /// (`PhraseMatchCore`) so it is covered by `PanelVisibilityTests` without a
 /// GUI. Showing activates the app and focuses the phrase field; Escape and
-/// the panel's close button both route through `dismiss()`, which hides the
-/// panel and hands keyboard focus back to the application that invoked the
-/// panel through AppKit's cooperative activation API.
+/// the panel's close button both route through `dismiss()`, which cancels
+/// any in-flight lookup, hides the panel, and hands keyboard focus back to
+/// the application that invoked the panel through AppKit's cooperative
+/// activation API.
+///
+/// Lookups run through `LookupViewModel` (`PhraseMatchCore`), which is
+/// covered by `LookupViewModelTests` without a GUI; the panel's views only
+/// mirror its state.
 ///
 /// See [Passing control from one app to another with cooperative
 /// activation](https://developer.apple.com/documentation/appkit/passing-control-from-one-app-to-another-with-cooperative-activation).
@@ -29,6 +34,14 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var panel: LookupPanel?
     private var rootView: RootView?
     private var escapeMonitor: Any?
+
+    /// Drives the lookup behind the panel's result surface. The client may
+    /// fail to construct when `PHRASEMATCH_BASE_URL` is not a valid
+    /// loopback URL; the view model then fails every submit with a
+    /// configuration error instead of the panel crashing at launch.
+    private let viewModel: LookupViewModel = {
+        LookupViewModel(client: try? PhraseMatchClient())
+    }()
 
     /// The application to restore keyboard focus to on dismiss. Refreshed on
     /// every show, so a repeat invocation coming from a *different* editor
@@ -58,10 +71,13 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     /// Hide the panel and give keyboard focus back to the application that
     /// invoked the panel. The single dismissal path shared by the Escape
-    /// key and the panel's close button. No-op when the panel is hidden.
+    /// key and the panel's close button: it also cancels any in-flight
+    /// lookup, so a dismissed lookup stops delivering and cannot consume a
+    /// backend slot (plan §4). No-op when the panel is hidden.
     func dismiss() {
         guard policy.dismiss() else { return }
         stopEscapeMonitor()
+        viewModel.cancel()
 
         let previous = previousApplication
         previousApplication = nil
@@ -97,7 +113,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     private func ensurePanel() -> LookupPanel {
         if let panel { return panel }
 
-        let rootView = RootView()
+        let rootView = RootView(viewModel: viewModel)
         let panel = LookupPanel(
             contentRect: NSRect(x: 0, y: 0, width: 360, height: 120),
             styleMask: [.titled, .closable],
@@ -110,11 +126,19 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.isReleasedWhenClosed = false
         panel.title = AppDefaults.displayName
         panel.contentView = rootView
-        panel.setContentSize(rootView.fittingSize)
         panel.delegate = self
-        panel.center()
         self.rootView = rootView
         self.panel = panel
+
+        // The result surface grows with the card content: re-fit the panel
+        // to the view's current fitting size after every render.
+        rootView.onResize = { [weak panel, weak rootView] in
+            guard let panel, let rootView else { return }
+            rootView.layoutSubtreeIfNeeded()
+            panel.setContentSize(rootView.fittingSize)
+        }
+        panel.setContentSize(rootView.fittingSize)
+        panel.center()
         return panel
     }
 

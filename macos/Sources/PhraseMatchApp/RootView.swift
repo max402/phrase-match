@@ -1,15 +1,20 @@
 import AppKit
 import PhraseMatchCore
 
-/// Placeholder content of the lookup panel: a phrase field that takes focus
-/// as soon as the panel appears, so a Cyrillic phrase can be typed
-/// immediately after the hotkey. Keystroke monitoring, results, and the
-/// backend arrive in later tasks.
+/// The lookup panel's content: a focused phrase field with an explicit
+/// submit (Return or the "Look up" button), a Cancel control while a
+/// lookup is in flight, and the result surface below.
+///
+/// Submission is explicit only — the app never submits while typing (plan
+/// §2). The result surface is driven by `LookupViewModel` state changes;
+/// dismissal (Escape, the close button) and cancellation are routed by
+/// `PanelController`.
 ///
 /// Built with AppKit rather than SwiftUI so the app target compiles with
 /// Command Line Tools alone (CLT ships no SwiftUI macro plugin). The field
 /// is kept for the controller to focus on every show; its text survives
 /// repeat invocations because the view is created once per panel.
+@MainActor
 final class RootView: NSView {
     /// Minimum width of the phrase field. The panel is created at 360 points
     /// wide and sized from `fittingSize`; without a floor, the empty field's
@@ -26,7 +31,54 @@ final class RootView: NSView {
         return field
     }()
 
-    init() {
+    /// The explicit submit control. Its Return key equivalent makes
+    /// pressing Return in the focused field submit as well.
+    private let submitButton: NSButton = {
+        let button = NSButton(title: "Look up", target: nil, action: nil)
+        button.bezelStyle = .rounded
+        button.keyEquivalent = "\r"
+        button.translatesAutoresizingMaskIntoConstraints = false
+        return button
+    }()
+
+    /// Visible only while a lookup is in flight; cancels it without
+    /// dismissing the panel.
+    private let cancelButton: NSButton = {
+        let button = NSButton(title: "Cancel", target: nil, action: nil)
+        button.bezelStyle = .rounded
+        button.translatesAutoresizingMaskIntoConstraints = false
+        return button
+    }()
+
+    /// "Looking up…" progress affordance for the submitting state.
+    private let progressIndicator: NSProgressIndicator = {
+        let indicator = NSProgressIndicator()
+        indicator.style = .spinning
+        indicator.isIndeterminate = true
+        indicator.controlSize = .small
+        indicator.translatesAutoresizingMaskIntoConstraints = false
+        return indicator
+    }()
+
+    private let progressLabel: NSTextField = {
+        let label = NSTextField(labelWithString: "Looking up…")
+        label.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        label.textColor = .secondaryLabelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+        return label
+    }()
+
+    /// The result surface: provisional preview, completed card, failures.
+    let resultCardView = ResultCardView()
+
+    private let viewModel: LookupViewModel
+
+    /// Called after every render so the controller can re-fit the panel.
+    /// Invoked on the main actor from `render(with:)`.
+    var onResize: (@MainActor () -> Void)?
+
+    init(viewModel: LookupViewModel) {
+        self.viewModel = viewModel
         super.init(frame: NSRect(x: 0, y: 0, width: 360, height: 120))
 
         let titleLabel = NSTextField(labelWithString: AppDefaults.displayName)
@@ -35,21 +87,121 @@ final class RootView: NSView {
 
         addSubview(titleLabel)
         addSubview(phraseField)
+        addSubview(submitButton)
+        addSubview(cancelButton)
+        addSubview(progressIndicator)
+        addSubview(progressLabel)
+        addSubview(resultCardView)
+
+        submitButton.target = self
+        submitButton.action = #selector(submitTapped)
+        cancelButton.target = self
+        cancelButton.action = #selector(cancelTapped)
+        // Return in the focused field submits explicitly, like the button.
+        phraseField.target = self
+        phraseField.action = #selector(submitTapped)
 
         NSLayoutConstraint.activate([
             titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 16),
             phraseField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             phraseField.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 8),
-            phraseField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            phraseField.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16),
             phraseField.widthAnchor.constraint(
                 greaterThanOrEqualToConstant: Self.minimumPhraseFieldWidth
             ),
+
+            submitButton.leadingAnchor.constraint(equalTo: phraseField.leadingAnchor),
+            submitButton.topAnchor.constraint(equalTo: phraseField.bottomAnchor, constant: 8),
+            submitButton.widthAnchor.constraint(lessThanOrEqualToConstant: 120),
+
+            cancelButton.leadingAnchor.constraint(
+                equalTo: submitButton.trailingAnchor, constant: 8
+            ),
+            cancelButton.centerYAnchor.constraint(equalTo: submitButton.centerYAnchor),
+            cancelButton.widthAnchor.constraint(lessThanOrEqualToConstant: 100),
+
+            progressIndicator.leadingAnchor.constraint(
+                equalTo: cancelButton.trailingAnchor, constant: 12
+            ),
+            progressIndicator.centerYAnchor.constraint(equalTo: submitButton.centerYAnchor),
+            progressIndicator.widthAnchor.constraint(equalToConstant: 16),
+            progressIndicator.heightAnchor.constraint(equalToConstant: 16),
+
+            progressLabel.leadingAnchor.constraint(
+                equalTo: progressIndicator.trailingAnchor, constant: 6
+            ),
+            progressLabel.centerYAnchor.constraint(equalTo: submitButton.centerYAnchor),
+            progressLabel.trailingAnchor.constraint(
+                lessThanOrEqualTo: trailingAnchor, constant: -16
+            ),
+
+            resultCardView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            resultCardView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            resultCardView.topAnchor.constraint(
+                equalTo: submitButton.bottomAnchor, constant: 10
+            ),
+            resultCardView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16),
         ])
+
+        viewModel.onStateChange = { [weak self] state in
+            // The view model calls this synchronously on the main actor.
+            MainActor.assumeIsolated {
+                self?.render(with: state)
+            }
+        }
+        render(with: viewModel.state)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    // MARK: - Actions
+
+    @objc private func submitTapped() {
+        viewModel.submit(phrase: phraseField.stringValue)
+    }
+
+    @objc private func cancelTapped() {
+        viewModel.cancel()
+    }
+
+    // MARK: - Rendering
+
+    /// Mirror the current lookup state onto the panel: the submitting
+    /// state shows progress and Cancel and disables editing; the useful
+    /// states render into the result surface; failure replaces any
+    /// provisional display.
+    private func render(with state: LookupState) {
+        resultCardView.clear()
+        let isSubmitting: Bool
+        switch state {
+        case .idle:
+            isSubmitting = false
+        case .submitting:
+            isSubmitting = true
+        case .provisional(let preview):
+            resultCardView.renderPreview(preview)
+            isSubmitting = false
+        case .complete(let complete):
+            resultCardView.renderCard(complete.card)
+            isSubmitting = false
+        case .failed(let failure):
+            resultCardView.renderFailure(failure)
+            isSubmitting = false
+        }
+
+        cancelButton.isHidden = !isSubmitting
+        progressIndicator.isHidden = !isSubmitting
+        progressLabel.isHidden = !isSubmitting
+        if isSubmitting {
+            progressIndicator.startAnimation(nil)
+        } else {
+            progressIndicator.stopAnimation(nil)
+        }
+        phraseField.isEnabled = !isSubmitting
+        submitButton.isEnabled = !isSubmitting
+
+        onResize?()
     }
 }

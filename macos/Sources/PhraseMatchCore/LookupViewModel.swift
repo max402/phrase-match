@@ -1,0 +1,302 @@
+import Foundation
+import os
+
+/// The slice of the typed client (T-011) the view model consumes.
+///
+/// `PhraseMatchClient` conforms; tests supply a gated fake so event
+/// delivery, supersession, and cancellation are controlled frame by frame.
+public protocol LookupClient: Sendable {
+    /// Stream the semantic events for one lookup (plan §4).
+    func lookup(phrase: String) -> LookupStream
+}
+
+extension PhraseMatchClient: LookupClient {}
+
+/// A user-presentable lookup failure: the typed contract's
+/// `{code, message, retryable}` envelope for stream and pre-stream errors,
+/// and a mapped description for transport-level failures.
+public struct LookupFailure: Equatable, Sendable {
+    public var code: String
+    public var message: String
+    public var retryable: Bool
+
+    public init(code: String, message: String, retryable: Bool) {
+        self.code = code
+        self.message = message
+        self.retryable = retryable
+    }
+}
+
+/// The lookup states of the panel's result surface.
+///
+/// - `submitting`: a lookup is in flight; `accepted` keeps this state
+///   (plan §6: it is not useful content).
+/// - `provisional`: a `preview` arrived — interpreted meaning plus one
+///   ranked target variant with its example. Visibly provisional until
+///   `complete` replaces it.
+/// - `complete`: the persisted card arrived; terminal for this lookup.
+/// - `failed`: a `lookup_error` event or a transport failure. Replaces any
+///   provisional display.
+public enum LookupState: Equatable, Sendable {
+    case idle
+    case submitting
+    case provisional(PreviewEvent)
+    case complete(CompleteEvent)
+    case failed(LookupFailure)
+}
+
+/// Drives one lookup at a time through the panel's result surface.
+///
+/// Semantics required by T-012 and plan §4/§6:
+/// - An explicit `submit` starts exactly one lookup; a new submit cancels
+///   the previous task and its events can no longer repaint state
+///   (the active lookup identity guards every update, including the error
+///   path — architect notes from the T-011 review).
+/// - `cancel()` (panel dismissal or the panel's Cancel control) cancels
+///   the in-flight lookup and resets an in-progress or provisional
+///   display; a completed card or a failure survives until the next
+///   submit or cancel-then-submit cycle.
+/// - The first *useful* display state — a parsed preview with meaning,
+///   variant and example, or a complete card — is timed from the explicit
+///   submit with a monotonic clock. Header arrival and `accepted` are
+///   ignored for the metric (plan §6). Exactly one duration per lookup is
+///   logged, without the phrase text.
+@MainActor
+public final class LookupViewModel {
+    /// The current state, mirrored by `onStateChange` for the view layer.
+    public private(set) var state: LookupState = .idle
+
+    /// Called synchronously on the main actor after every state change.
+    public var onStateChange: ((LookupState) -> Void)?
+
+    /// Monotonic nanoseconds from the explicit submit to the first visible
+    /// useful state of the current lookup (plan §6), or nil when the
+    /// current lookup has not shown useful content yet.
+    public private(set) var timeToFirstUsefulNanos: UInt64?
+
+    private let client: (any LookupClient)?
+    private let clockNanos: @Sendable () -> UInt64
+    private let emitLog: @Sendable (String) -> Void
+
+    private var activeTask: Task<Void, Never>?
+    /// The identity of the lookup whose events may still repaint state.
+    /// Bumped on every submit and cleared on cancel, so a superseded or
+    /// dismissed lookup — including its failure path — is ignored.
+    private var activeLookupID: Int?
+    private var nextLookupID = 0
+    private var submitStartedAtNanos: UInt64 = 0
+    private var recordedFirstUseful = false
+
+    /// Test seam: the in-flight consumer task, so tests can await its exit
+    /// instead of guessing when a cancelled lookup has finished.
+    var lookupTask: Task<Void, Never>? { activeTask }
+
+    /// Create the view model.
+    ///
+    /// - Parameters:
+    ///   - client: the lookup client; nil (an invalid `PHRASEMATCH_BASE_URL`
+    ///     override) makes every submit fail with a configuration error.
+    ///   - clockNanos: a monotonic clock in nanoseconds. Defaults to
+    ///     `DispatchTime` uptime, which is monotonic and immune to wall
+    ///     clock adjustments.
+    ///   - emitLog: receives the one duration line per lookup. Defaults to
+    ///     an `os.Logger` line; the phrase text is never logged (plan §10:
+    ///     private writing stays out of logs).
+    public init(
+        client: (any LookupClient)? = nil,
+        clockNanos: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        emitLog: @escaping @Sendable (String) -> Void = { line in
+            Logger(subsystem: AppDefaults.bundleIdentifier, category: "lookup")
+                .debug("\(line, privacy: .public)")
+        }
+    ) {
+        self.client = client
+        self.clockNanos = clockNanos
+        self.emitLog = emitLog
+    }
+
+    /// Submit a phrase: cancels any in-flight lookup, resets the display to
+    /// `submitting`, and starts the stream. Whitespace-only text fails
+    /// before a request is made (plan §3 rejects it server-side anyway).
+    public func submit(phrase: String) {
+        let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            setState(.failed(LookupFailure(
+                code: "invalid_request",
+                message: "Type a phrase to look up.",
+                retryable: false
+            )))
+            return
+        }
+        activeTask?.cancel()
+        nextLookupID += 1
+        let id = nextLookupID
+        activeLookupID = id
+        submitStartedAtNanos = clockNanos()
+        recordedFirstUseful = false
+        timeToFirstUsefulNanos = nil
+        setState(.submitting)
+        activeTask = Task { [weak self] in
+            await self?.runLookup(id: id, phrase: trimmed)
+        }
+    }
+
+    /// Cancel the in-flight lookup (panel dismissal or the Cancel control).
+    /// An in-progress or provisional display resets to `idle`; a completed
+    /// card or a failure is kept until the next submit. Late events from
+    /// the cancelled lookup cannot repaint anything: its identity is
+    /// retired along with the task.
+    public func cancel() {
+        activeTask?.cancel()
+        activeLookupID = nil
+        switch state {
+        case .submitting, .provisional:
+            setState(.idle)
+        case .idle, .complete, .failed:
+            break
+        }
+    }
+
+    // MARK: - Stream consumption
+
+    private func runLookup(id: Int, phrase: String) async {
+        guard let client else {
+            apply(id, .failed(LookupFailure(
+                code: "not_configured",
+                message: "The PhraseMatch backend URL is not a valid loopback URL. "
+                    + "Check PHRASEMATCH_BASE_URL.",
+                retryable: false
+            )))
+            return
+        }
+        do {
+            for try await event in client.lookup(phrase: phrase) {
+                // The active lookup identity guards every UI update: a
+                // superseded or dismissed lookup's events are dropped even
+                // if the stream still delivers them.
+                guard activeLookupID == id else { return }
+                switch event {
+                case .accepted:
+                    // "Show lookup in progress": already represented by
+                    // `.submitting`, and not useful content (plan §6).
+                    break
+                case .preview(let preview):
+                    apply(id, .provisional(preview))
+                case .complete(let complete):
+                    apply(id, .complete(complete))
+                case .lookupError(let envelope):
+                    apply(id, .failed(LookupFailure(
+                        code: envelope.code,
+                        message: envelope.message,
+                        retryable: envelope.retryable
+                    )))
+                case .unknown:
+                    // Forward compatibility: unknown names never reach the
+                    // view layer (the client already filters them).
+                    break
+                }
+            }
+            // The stream ended. A typed client throws instead of ending
+            // quietly short of a terminal event, but a quiet end while the
+            // display still says "submitting" would otherwise hang the
+            // panel: treat it as an interrupted lookup.
+            guard activeLookupID == id else { return }
+            if case .submitting = state {
+                apply(id, .failed(LookupFailure(
+                    code: "interrupted",
+                    message: "The lookup stream ended before its result. Try again.",
+                    retryable: true
+                )))
+            }
+        } catch {
+            // The identity guard applies to the error path as well: a
+            // superseded lookup's failure must not paint over the newer
+            // request's state (architect note, T-011 review).
+            guard activeLookupID == id else { return }
+            apply(id, .failed(Self.failure(from: error)))
+        }
+    }
+
+    // MARK: - State plumbing
+
+    /// Apply a state on behalf of a lookup, guarded by its identity.
+    private func apply(_ id: Int, _ newState: LookupState) {
+        guard activeLookupID == id else { return }
+        setState(newState)
+    }
+
+    private func setState(_ newState: LookupState) {
+        state = newState
+        recordFirstUsefulIfNeeded(newState)
+        onStateChange?(newState)
+    }
+
+    /// Time the first *useful* display state — a provisional preview or a
+    /// complete card — from the explicit submit, and log that one duration
+    /// without the phrase text. `accepted` and header arrival do not count
+    /// (plan §6).
+    private func recordFirstUsefulIfNeeded(_ newState: LookupState) {
+        guard !recordedFirstUseful else { return }
+        switch newState {
+        case .provisional, .complete:
+            recordedFirstUseful = true
+            let now = clockNanos()
+            let elapsed = now > submitStartedAtNanos ? now - submitStartedAtNanos : 0
+            timeToFirstUsefulNanos = elapsed
+            let milliseconds = Double(elapsed) / 1_000_000
+            emitLog(String(format: "first useful content after %.1f ms", milliseconds))
+        case .idle, .submitting, .failed:
+            break
+        }
+    }
+
+    /// Map a thrown error onto a user-presentable failure. Stream and
+    /// pre-stream contract errors keep their envelope; transport-level
+    /// failures get an understandable, retryable description (plan §4).
+    static func failure(from error: any Error) -> LookupFailure {
+        guard let clientError = error as? PhraseMatchClientError else {
+            return LookupFailure(
+                code: "lookup_failed",
+                message: "The lookup failed. Try again.",
+                retryable: true
+            )
+        }
+        switch clientError {
+        case .http(_, .some(let envelope)):
+            return LookupFailure(
+                code: envelope.code, message: envelope.message, retryable: envelope.retryable
+            )
+        case .timeout:
+            return LookupFailure(
+                code: "timeout",
+                message: "The lookup took too long. Try again.",
+                retryable: true
+            )
+        case .interruptedStream:
+            return LookupFailure(
+                code: "interrupted",
+                message: "The connection dropped before the result arrived. Try again.",
+                retryable: true
+            )
+        case .transport:
+            return LookupFailure(
+                code: "transport",
+                message: "Could not reach the PhraseMatch backend. "
+                    + "Check that it is running, then try again.",
+                retryable: true
+            )
+        case .malformedEvent:
+            return LookupFailure(
+                code: "malformed_event",
+                message: "The backend sent an unreadable result.",
+                retryable: false
+            )
+        default:
+            return LookupFailure(
+                code: "lookup_failed",
+                message: "The lookup failed. Try again.",
+                retryable: true
+            )
+        }
+    }
+}
