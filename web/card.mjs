@@ -118,18 +118,16 @@ export function renderCard(container, card) {
     const warnings = target.warnings ?? [];
     if (warnings.length > 0) {
       section.appendChild(element(doc, "h4", "Warnings"));
-      section.appendChild(
-        list(
-          doc,
-          "ul",
-          warnings.map((warning) => {
-            const item = doc.createElement("li");
-            item.appendChild(element(doc, "strong", warning.phrase, lang));
-            item.appendChild(doc.createTextNode(` ${warning.note}`));
-            return item;
-          })
-        )
-      );
+      // Each warning is one <li> directly under the <ul> (the generic list()
+      // helper would wrap these pre-built items in a second, invalid <li>).
+      const ul = doc.createElement("ul");
+      for (const warning of warnings) {
+        const item = doc.createElement("li");
+        item.appendChild(element(doc, "strong", warning.phrase, lang));
+        item.appendChild(doc.createTextNode(` ${warning.note}`));
+        ul.appendChild(item);
+      }
+      section.appendChild(ul);
     }
   }
 

@@ -81,9 +81,16 @@ function makeDocument() {
   return doc;
 }
 
+// The container sits inside an English-language ancestor (the page's own
+// language) so that untranslated UI labels resolve to "en" through
+// effectiveLang, matching how the renderer is used on a real page.
 function makeContainer() {
   const doc = makeDocument();
-  return doc.createElement("div");
+  const page = doc.createElement("html");
+  page.lang = "en";
+  const container = doc.createElement("div");
+  page.appendChild(container);
+  return container;
 }
 
 // --- Tree helpers -------------------------------------------------------------
@@ -209,18 +216,18 @@ describe("renderPreview on the generated.sse preview event", () => {
 
     const headings = headingsWithText(container, "H3", LANGUAGE_HEADINGS[preview.language]);
     assert.equal(headings.length, 1, "the language heading is shown");
-    assert.notEqual(
+    assert.equal(
       effectiveLang(headings[0]),
-      preview.language,
-      "the heading label is not pronounced as German"
+      "en",
+      "the heading label resolves to English"
     );
 
     const labels = textNodes(container, (node) => node.textContent.startsWith("Example:"));
     assert.equal(labels.length, 1, "the Example label is shown once");
-    assert.notEqual(
+    assert.equal(
       effectiveLang(labels[0]),
-      preview.language,
-      "the Example label is not pronounced as German"
+      "en",
+      "the Example label resolves to English"
     );
 
     const examples = textNodes(container, (node) => node.textContent === preview.variant.example);
@@ -318,10 +325,10 @@ for (const rel of ["seed/dirty-laundry.json", "seed/tighten-screws.json"]) {
       for (const target of content.targets) {
         const headings = headingsWithText(container, "H3", LANGUAGE_HEADINGS[target.language]);
         assert.equal(headings.length, 1, "the language heading is shown");
-        assert.notEqual(
+        assert.equal(
           effectiveLang(headings[0]),
-          target.language,
-          "the heading label is not pronounced in the target language"
+          "en",
+          "the heading label resolves to English"
         );
 
         for (const variant of target.variants) {
@@ -340,10 +347,10 @@ for (const rel of ["seed/dirty-laundry.json", "seed/tighten-screws.json"]) {
             node.textContent.startsWith("Example:")
           );
           assert.equal(labels.length, 1, "the Example label precedes the example");
-          assert.notEqual(
+          assert.equal(
             effectiveLang(labels[0]),
-            target.language,
-            "the Example label is not pronounced in the target language"
+            "en",
+            "the Example label resolves to English"
           );
         }
       }
@@ -363,6 +370,41 @@ describe("renderCard on seed/dirty-laundry.json warnings", () => {
       for (const warning of target.warnings) {
         assert.ok(text.includes(warning.phrase), `warning phrase ${warning.phrase} is shown`);
         assert.ok(text.includes(warning.note), `warning note is shown`);
+      }
+    }
+  });
+
+  it("renders each warning as one direct list item, not a nested list", () => {
+    const content = readJson("seed/dirty-laundry.json");
+    const container = makeContainer();
+    renderCard(container, wrapSeedContent(content));
+
+    for (const target of content.targets) {
+      for (const warning of target.warnings) {
+        // Exactly one <li> carries this warning.
+        const items = elementsWithTag(container, "LI").filter((node) =>
+          node.textContent.startsWith(warning.phrase)
+        );
+        assert.equal(items.length, 1, `warning ${warning.phrase} is a single list item`);
+
+        // It sits directly under a <ul> and is not wrapped in another <li>.
+        const ul = items[0].parentNode;
+        assert.equal(ul.tagName, "UL", "the warning list item's parent is a <ul>");
+        assert.equal(
+          findAll(items[0], (n) => n.nodeType === 1 && n.tagName === "LI").length,
+          1,
+          "the warning list item is not nested inside another list item"
+        );
+
+        // That <ul> holds exactly one direct <li> per warning for this target.
+        const directItems = ul.childNodes.filter(
+          (n) => n.nodeType === 1 && n.tagName === "LI"
+        );
+        assert.equal(
+          directItems.length,
+          target.warnings.length,
+          "one direct list item per warning"
+        );
       }
     }
   });
