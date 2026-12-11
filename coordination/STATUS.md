@@ -45,3 +45,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 12:02 — T-011b APPROVE → merged into integration/mac (also fixes panel width with always-visible scrollbars). App rebuilt for Maxim's GUI check. Qwen idle until T-004 merges (then T-009 after T-005).
 - 12:43 — T-004 architect round 5: APPROVE → merged to main, then T-006 merged; backend + contract tests green on main. T-005 Postgres card store → flash.
 - 12:44 — Started Rancher Desktop (Docker) for T-005 integration tests.
+- 14:01 — T-005 done by flash (49 backend tests incl. 11 Testcontainers). Architect round 1: CHANGES_REQUESTED (pg_isready over TCP, real startup-seed assertion). Fix round 1 → flash. Notes to T-009, T-016.

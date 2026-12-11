@@ -48,3 +48,7 @@ Return the last item ID as the exclusive cursor when another page exists; keep I
 ## Architect note (from T-004 review)
 
 Use `DomainJson` at the HTTP boundary so strict wire rules apply to requests and responses.
+
+## Architect note (from T-005 review)
+
+Reuse the card row mapping and microsecond storage precision for edits and history.

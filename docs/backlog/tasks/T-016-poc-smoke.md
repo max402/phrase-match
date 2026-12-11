@@ -50,3 +50,5 @@ npm --prefix contract test
 ## Architect note (from T-001 review)
 
 Select the executable Boot JAR explicitly; `backend/build/libs` may also contain a `-plain.jar`.
+
+Exercise the packaged backend against a fresh Compose volume (T-005 note).
