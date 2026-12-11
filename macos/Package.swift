@@ -62,6 +62,33 @@ func testingPluginSearchPath() -> [SwiftSetting] {
     return []
 }
 
+// The same Swift Build flake also hits the SwiftUI property-wrapper macros
+// (`@State` and friends): Command Line Tools ship no `libSwiftUIMacros.dylib`,
+// so building the AppKit/SwiftUI app target fails with "plugin for module
+// 'SwiftUIMacros' not found". When an Xcode installation is present, its
+// macOS platform directory carries the plugin; pass that directory as an
+// additional `-plugin-path`. No-op when the plugin cannot be found.
+func swiftUIPluginSearchPath() -> [SwiftSetting] {
+    var candidates: [String] = []
+    if let developerDir = selectedDeveloperDirectory() {
+        candidates.append(contentsOf: [
+            developerDir + "/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins",
+            developerDir + "/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins",
+            developerDir + "/usr/lib/swift/host/plugins",
+        ])
+    }
+    // Command Line Tools never ship the SwiftUI macro plugin; fall back to a
+    // co-installed Xcode application, which carries it under its macOS
+    // platform directory.
+    candidates.append(
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
+    )
+    for path in candidates where FileManager.default.fileExists(atPath: path + "/libSwiftUIMacros.dylib") {
+        return [.unsafeFlags(["-plugin-path", path])]
+    }
+    return []
+}
+
 let package = Package(
     name: "PhraseMatch",
     platforms: [
@@ -75,7 +102,8 @@ let package = Package(
         .target(name: "PhraseMatchCore"),
         .executableTarget(
             name: "PhraseMatchApp",
-            dependencies: ["PhraseMatchCore"]
+            dependencies: ["PhraseMatchCore"],
+            swiftSettings: swiftUIPluginSearchPath()
         ),
         .testTarget(
             name: "PhraseMatchCoreTests",
