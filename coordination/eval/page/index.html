@@ -80,13 +80,13 @@ footer{color:var(--mute);font-size:14px;padding:24px 0 40px}
 <li><b>Use Mac Studio Flash Next (no reasoning) as a drafting engine</b>, not as a live answer source. 27 of 50 cards were good or excellent, and every answer was valid.</li>
 <li><b>Serve only stored, reviewed cards</b> to the Mac app, and queue unknown phrases for a draft and a quick review. That matches the store-before-generate design already in the plan.</li>
 <li><b>Drop M4 Qwen4 without reasoning.</b> It is fastest, but 36 of 50 answers presented an invented idiom as real.</li>
-<li>Qwen4 with reasoning is the most accurate when it finishes, but it takes about a minute per phrase.</li>
+<li>Qwen4 with reasoning matches Flash on good cards (27 of 50) and invents fewer idioms, but 15 phrases still got no answer and each takes about a minute.</li>
 </ul>
 </div>
 <div class="note" id="caveats">
 <p><b>How to read the timings.</b> The first words of an answer arrive in under a second when reasoning is off, but a full card takes 12–30 seconds on these machines. The workers were using the same servers during the test, so treat the times as upper bounds.</p>
 <p><b>Flash Next with reasoning</b> thought for 2–3 minutes per phrase and usually ran out of budget, so I stopped it after 8 phrases.</p>
-<p id="retrynote"></p>
+<p id="retrynote"><b>Qwen4 with reasoning</b> ran out of its answer budget on half the phrases. I re-ran those 25 with four times the budget, and 10 more finished. The scores above include the re-runs, at about 75 seconds per phrase.</p>
 </div>
 </section>
 <h2 style="font-size:24px;margin:0 0 10px">Every phrase, side by side</h2>
@@ -140,7 +140,7 @@ function tiles(){
 <div class="bar"><span>Invented idiom</span><span class="track"><i class="r" style="width:${s.flags*2}%"></i></span><b>${s.flags}/50</b></div>
 <div class="bar"><span>Valid answer</span><span class="track"><i style="width:${s.valid*2}%"></i></span><b>${s.valid}/50</b></div>
 <div class="bar"><span>Median full card</span><span class="track"><i style="width:${Math.min(100,(s.median_total_s||0)/0.6)}%"></i></span><b>${esc(s.median_total_s)} s</b></div></div></div>`}).join('');
-  if(D.retry)document.getElementById('retrynote').innerHTML=`<b>Qwen4 with reasoning</b> ${esc(D.retry)}`;
+  
 }
 function setF(f,id){filter=f;for(const b of ['fAll','fSplit','fBad'])document.getElementById(b).setAttribute('aria-pressed',b===id);rows()}
 document.getElementById('q').addEventListener('input',rows);

@@ -34,3 +34,9 @@ For tied scores, best lists favor unflagged answers and worst lists favor flagge
 - **Flash without reasoning** returned all 50 cards and produced 27 scores of 4 or 5. It sometimes promoted literal images to idioms (P8, P50) and misread cultural references outright (P14, P24, P25).
 - **Qwen without reasoning** invented German sayings even when a direct equivalent exists, as in P35. It also replaced familiar meanings with elaborate wrong ones, as in the purported card game (P10) and the coconut story (P46).
 - **Qwen with reasoning** averaged 4.00/5 on its 25 valid cards, with 22 scoring at least 4. Missing JSON on half the set makes this configuration unsuitable for handling live cache misses. Several valid cards still contain fabricated expressions (P1, P7, P26, P47).
+
+## Qwen4 with reasoning after retry
+
+The mean rose from 2.00 to **2.66/5** across all 50 phrases. **27/50** scored at least 4, with **9 hallucination flags** (5 new). Of the 25 retries, 10 yielded valid answers and 15 scored 0 under the original rubric. The 25 phrases without a retry retain their original grades.
+
+The verdict stands. Use `flash-nothink` to draft cards for a curated cache. It averaged 3.42/5 and returned valid JSON for all 50 phrases. Standalone generation remains unsuitable.

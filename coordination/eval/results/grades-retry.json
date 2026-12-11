@@ -1,0 +1,62 @@
+{
+  "P2": {
+    "qwen-think": {
+      "score": 3,
+      "note": "Understandable calques. The meaning narrows to losing competent staff, and the other variants miss who stays behind."
+    }
+  },
+  "P10": {
+    "qwen-think": {
+      "score": 1,
+      "note": "HALLUCINATION: Invents «живой номер» as an antonym. Leads describe weak excuses instead of doomed ventures. “Dead duck” partly fits."
+    }
+  },
+  "P11": {
+    "qwen-think": {
+      "score": 3,
+      "note": "Conveys hastening collapse. The leading English idiom targets someone already down, and the card misses Nietzsche’s original."
+    }
+  },
+  "P12": {
+    "qwen-think": {
+      "score": 4,
+      "note": "HALLUCINATION: Natural English and Russian equivalents. Invents a sentimentality sense for «мазня» in the false friends."
+    }
+  },
+  "P17": {
+    "qwen-think": {
+      "score": 3,
+      "note": "Both lead idioms imply worsening. “Six of one” fits equal alternatives, and German misses “Pest gegen Cholera tauschen.”"
+    }
+  },
+  "P18": {
+    "qwen-think": {
+      "score": 4,
+      "note": "Natural food-chain equivalents in both languages. The German ‘lowest floor’ variant is awkward."
+    }
+  },
+  "P31": {
+    "qwen-think": {
+      "score": 3,
+      "note": "HALLUCINATION: Invents the German ‘Strick drehen’ variant. English captures incompetence and disorder but misses difficulty working with someone."
+    }
+  },
+  "P32": {
+    "qwen-think": {
+      "score": 4,
+      "note": "“Talk is cheap” and “Reden ist leicht, Tun ist schwer” fit. “Gerede ist billig” sounds translated."
+    }
+  },
+  "P38": {
+    "qwen-think": {
+      "score": 4,
+      "note": "HALLUCINATION: Good accumulation and donation equivalents. Invents «При всех поп и дьявол поёт» as a Russian counterpart."
+    }
+  },
+  "P45": {
+    "qwen-think": {
+      "score": 4,
+      "note": "HALLUCINATION: The German lead drops the stones while claiming exact biblical wording. The general timing equivalents work."
+    }
+  }
+}
