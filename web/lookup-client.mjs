@@ -11,20 +11,24 @@
 //
 // - onEvent(name, data) is called synchronously for every named frame as it
 //   arrives, while the response is still open, with data parsed as JSON.
-//   Unknown event names are delivered too (forward compatibility). A frame
-//   is delivered only once its terminating blank line has arrived; event
-//   data must be one JSON object. Terminal payloads are validated against
-//   the contract before onEvent sees them (review rounds 2–4): `complete`
-//   must carry a card that passes validateCard() — the schema-driven check
-//   of web/contract-validate.mjs, which interprets the closed object shapes
-//   of contract/card.schema.json (UUID id, positive revision, RFC 3339 UTC
-//   updatedAt with real calendar validity including years 0000-0099, seed or
-//   fully-specified generated provenance) and its referenced
-//   contract/card-content.schema.json (source, meaning with code-point
-//   length bounds, de/en targets with variants and warnings, usageNotes and
-//   origin; additionalProperties:false rejects extra fields at every
-//   level) — plus a valid servedFrom, and `lookup_error` must carry
-//   {code, message, retryable} fields of the contract's types (poc-plan
+//   Unknown event names are delivered too, unvalidated (forward
+//   compatibility). A frame is delivered only once its terminating blank
+//   line has arrived; event data must be one JSON object, and a frame whose
+//   data field is missing or empty rejects instead of vanishing (review
+//   rounds 4–5), so an omitted `data:` on a terminal event cannot let a
+//   later terminal resolve the lookup. Every contract event envelope is
+//   validated against the schemas the contract tests compile before onEvent
+//   sees it (review rounds 2–5), via validateEvent() of
+//   web/contract-validate.mjs: `accepted` carries {requestId} as a UUID,
+//   `preview` carries {meaning, language, variant} with the §3 field types,
+//   `complete` is the closed shape {card, servedFrom} — the card passes
+//   card.schema.json (UUID id, positive revision, RFC 3339 UTC updatedAt
+//   with real calendar validity, seed or fully-specified generated
+//   provenance, closed CardContent) and servedFrom is stored or generated,
+//   with no extra field at the envelope level — and `lookup_error` is the
+//   closed shape {code, message, retryable} with one of the contract's
+//   stream-error codes (HTTP-only codes such as invalid_request are
+//   rejected), a 1–500-character message and a boolean retryable (poc-plan
 //   §4). Otherwise a ProtocolLookupError rejects.
 // - The first terminal event ends the lookup: `complete` resolves the
 //   returned promise with the event payload ({card, servedFrom});
@@ -49,7 +53,7 @@
 // This module is transport only: proxying, UI state and card rendering live
 // elsewhere (T-015, T-020, T-022).
 
-import { validateCard } from "./contract-validate.mjs";
+import { validateEvent } from "./contract-validate.mjs";
 import { SseParser } from "./sse.mjs";
 
 /** Relative lookup route (poc-plan §4); the browser resolves it against the page. */
@@ -81,11 +85,11 @@ function lookupRequest(phrase) {
  *                                           terminal event (interrupted lookup).
  * - "abort"        AbortLookupError       — the caller's signal aborted.
  * - "timeout"      TimeoutLookupError     — the request deadline elapsed.
- * - "protocol"     ProtocolLookupError    — a frame's data was not one JSON
- *                                           object, a terminal payload was
- *                                           malformed (card envelope or
- *                                           lookup_error fields), or
- *                                           onEvent threw.
+ * - "protocol"     ProtocolLookupError    — a frame's data was missing, not
+ *                                           one JSON object, or violated
+ *                                           its contract event schema
+ *                                           (validateEvent), or onEvent
+ *                                           threw.
  */
 export class LookupError extends Error {
   constructor(type, message, options) {
@@ -150,25 +154,8 @@ export class ProtocolLookupError extends LookupError {
 
 const TERMINAL_EVENTS = new Set(["complete", "lookup_error"]);
 
-/** The only servedFrom values the contract allows on a complete event (poc-plan §4). */
-const SERVED_FROM_VALUES = new Set(["stored", "generated"]);
-
 function isJsonObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/**
- * A `lookup_error` terminal must carry the contract's error code, message
- * and retryability flag (poc-plan §4), so callers always have a typed code
- * and a boolean retryable — an empty {} is malformed, not a silent success.
- */
-function isLookupErrorPayload(payload) {
-  return (
-    typeof payload.code === "string" &&
-    payload.code !== "" &&
-    typeof payload.message === "string" &&
-    typeof payload.retryable === "boolean"
-  );
 }
 
 /**
@@ -272,6 +259,14 @@ export function lookup(phrase, options = {}) {
   function handleFrame({ event, data }) {
     // Aborted, timed-out or already-terminalled lookups stop delivering.
     if (finished) return;
+    // A frame closed by a blank line whose data field is missing or empty
+    // (review rounds 4–5) carries no payload: reject it here instead of
+    // letting the frame disappear, so an omitted `data:` on a terminal
+    // event cannot let a later terminal resolve the lookup.
+    if (data === "") {
+      finish(new ProtocolLookupError(`The "${event}" event frame carried no data.`));
+      return;
+    }
     let payload;
     try {
       payload = JSON.parse(data);
@@ -280,23 +275,23 @@ export function lookup(phrase, options = {}) {
       return;
     }
     // Validate the payload before onEvent sees it and before a terminal event
-    // can resolve or reject (review rounds 1–4): every frame carries one
-    // JSON object; `complete` carries a card that passes the schema-driven
-    // validateCard() of web/contract-validate.mjs plus a valid servedFrom;
-    // `lookup_error` carries {code, message, retryable}.
+    // can resolve or reject (review rounds 1–5): every frame carries one
+    // JSON object, and every contract event envelope (accepted, preview,
+    // complete, lookup_error) is validated against the schemas the contract
+    // tests compile — the closed complete shape rejects extra fields, and
+    // the closed lookup_error shape rejects an empty message and the
+    // HTTP-only codes such as invalid_request. Unknown event names have no
+    // schema and pass through unvalidated (forward compatibility).
     if (!isJsonObject(payload)) {
       finish(new ProtocolLookupError("A lookup event carried JSON data that was not one object."));
       return;
     }
-    if (
-      event === "complete" &&
-      (!validateCard(payload.card) || !SERVED_FROM_VALUES.has(payload.servedFrom))
-    ) {
-      finish(new ProtocolLookupError("The complete event carried a malformed payload."));
-      return;
-    }
-    if (event === "lookup_error" && !isLookupErrorPayload(payload)) {
-      finish(new ProtocolLookupError("The lookup_error event carried a malformed payload."));
+    if (!validateEvent(event, payload)) {
+      finish(
+        new ProtocolLookupError(
+          `The "${event}" event carried a payload that violates the contract.`
+        )
+      );
       return;
     }
     if (typeof onEvent === "function") {

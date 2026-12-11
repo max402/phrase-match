@@ -1,23 +1,34 @@
-// Differential test for web/contract-validate.mjs (T-021, review round 4).
+// Differential test for web/contract-validate.mjs (T-021, review rounds 4–5).
 // Runs offline on Node 24 after `npm --prefix contract ci`:
 //   node --test web/contract-validate.test.mjs
 //
 // Ajv (contract/node_modules, test-only) is the reference implementation of
-// the two checked-in schemas; the browser client's schema-driven validator
-// must agree with it on every input. This test:
-// 1. asserts the embedded copy in web/schemas.gen.mjs still matches the
-//    source schema files, so the differential result transfers to the copy
-//    the client actually loads;
+// the checked-in schemas; the browser client's schema-driven validator must
+// agree with it on every input. This test:
+// 1. asserts the embedded copies in web/schemas.gen.mjs still match the
+//    sources — the two schema files, and the inline wireSchemas/EVENT_SCHEMAS
+//    of contract/tests/contract.test.mjs (extracted the same way
+//    web/generate-schemas.mjs embeds them) — so the differential result
+//    transfers to the copies the client actually loads;
 // 2. runs every JSON fixture in contract/fixtures through both validators at
-//    both roots (card and card content), and the cards carried by the wire
-//    SSE fixtures through the card root;
-// 3. runs a systematic mutation suite — the round-4 probes among them: a
+//    both roots (card and card content), the cards carried by the wire SSE
+//    fixtures through the card root, and — review round 5 — every wire
+//    payload of the three SSE fixtures (accepted, preview, complete,
+//    lookup_error) and the one-shot wire payloads (lookup request, error
+//    envelope, history page) through the wire-schema roots of both
+//    implementations;
+// 3. runs systematic mutation suites — the round-4 probes among them: a
 //    seed card with an extra provider field, supplementary characters at and
 //    above the 400-code-point note bound, and years 0000-0099 with real and
-//    non-existent leap days — through both and asserts identical
-//    accept/reject for every case;
-// 4. pins the expected outcome of the round-4 probes explicitly, so the two
-//    implementations cannot agree on a wrong answer unnoticed.
+//    non-existent leap days; the round-5 probes among them: a complete
+//    envelope with an extra field, a lookup_error with an empty message or
+//    an HTTP-only code, and a non-UUID accepted requestId — through both and
+//    asserts identical accept/reject for every case;
+// 4. pins the expected outcome of the round-4 and round-5 probes explicitly,
+//    so the two implementations cannot agree on a wrong answer unnoticed;
+// 5. pins that unsupported keyword forms (review round 5 nice-to-have: a
+//    schema-valued additionalProperties, an unknown format, a non-array
+//    required, ...) throw instead of being silently ignored.
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -28,8 +39,19 @@ import assert from "node:assert/strict";
 import AjvModule from "../contract/node_modules/ajv/dist/2020.js";
 import addFormatsModule from "../contract/node_modules/ajv-formats/dist/index.js";
 
-import { CARD_SCHEMA, CARD_CONTENT_SCHEMA } from "./schemas.gen.mjs";
-import { validateCard, validateCardContent } from "./contract-validate.mjs";
+import { extractWireSchemas } from "./generate-schemas.mjs";
+import {
+  CARD_SCHEMA,
+  CARD_CONTENT_SCHEMA,
+  EVENT_SCHEMAS,
+  WIRE_SCHEMAS,
+} from "./schemas.gen.mjs";
+import {
+  validateCard,
+  validateCardContent,
+  validateEvent,
+  validateSchema,
+} from "./contract-validate.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const contractDir = path.resolve(here, "..", "contract");
@@ -439,5 +461,374 @@ describe("round-4 probe outcomes are pinned explicitly", () => {
     assert.equal(validateCard({ ...card, updatedAt: "0100-02-29T00:00:00Z" }), false);
     assert.equal(ajvCard(rt({ ...card, updatedAt: "0096-02-29T00:00:00Z" })), true);
     assert.equal(ajvCard(rt({ ...card, updatedAt: "0099-02-29T00:00:00Z" })), false);
+  });
+});
+
+// --- Wire event schemas (review round 5) ----------------------------------------------
+
+// The authoritative source of the event envelopes is the inline wireSchemas
+// object of contract/tests/contract.test.mjs — the schemas the contract
+// tests compile with Ajv. web/generate-schemas.mjs extracts them with
+// extractWireSchemas() and embeds them; the tests below assert the embedded
+// copies still equal the source, then run the differential against Ajv
+// compiled from the source.
+const contractTestSource = readFileSync(
+  path.join(contractDir, "tests", "contract.test.mjs"),
+  "utf8"
+);
+const { wireSchemas: sourceWireSchemas, EVENT_SCHEMAS: sourceEventSchemas } =
+  extractWireSchemas(contractTestSource);
+
+// Ajv validators for the extracted wire schemas, on the same instance that
+// already has card.schema.json and card-content.schema.json registered by
+// $id, so the $refs inside the wire schemas resolve offline.
+const ajvWire = Object.fromEntries(
+  Object.entries(sourceWireSchemas).map(([name, schema]) => [name, ajv.compile(schema)])
+);
+
+// The wire roots the client validates SSE event payloads through.
+const wireRootFor = (name) => (value) => validateSchema(WIRE_SCHEMAS[name], value);
+const eventRootFor = (name) => (value) => validateEvent(name, value);
+
+// Every frame of one wire SSE fixture as {event, dataJson}. The fixtures
+// carry exactly one data: line per frame (contract.test.mjs pins that).
+function framesFromSse(rel) {
+  const text = readFileSync(path.join(fixturesDir, rel), "utf8");
+  const frames = [];
+  let event = "";
+  for (const line of text.split("\n")) {
+    if (line.startsWith("event:")) event = line.slice("event:".length).trim();
+    else if (line.startsWith("data:") && event !== "") {
+      frames.push({ event, dataJson: JSON.parse(line.slice("data:".length)) });
+    }
+  }
+  assert.ok(frames.length > 0, `${rel} carries at least one frame`);
+  return frames;
+}
+
+const generatedFrames = framesFromSse("wire/generated.sse");
+const storedFrames = framesFromSse("wire/stored.sse");
+const errorFrames = framesFromSse("wire/error.sse");
+const frameOf = (frames, event) => {
+  const frame = frames.find((f) => f.event === event);
+  assert.ok(frame !== undefined, `the fixture carries a ${event} frame`);
+  return frame.dataJson;
+};
+
+const previewFixture = frameOf(generatedFrames, "preview");
+const completeFixture = frameOf(generatedFrames, "complete");
+const storedCompleteFixture = frameOf(storedFrames, "complete");
+const lookupErrorFixture = frameOf(errorFrames, "lookup_error");
+const envelopeErrorFixture = readJson(fixturesDir, "wire", "error.json");
+const lookupRequestFixture = readJson(fixturesDir, "wire", "lookup-request.json");
+const historyPageFixture = readJson(fixturesDir, "wire", "history-page.json");
+
+// Mutations of every wire schema root, including the round-5 probes: the
+// closed complete envelope with an extra field, the lookup_error with an
+// empty message or an HTTP-only code, and a non-UUID accepted requestId.
+function wireMutations() {
+  const cases = [];
+  const add = (root, label, value) => cases.push([root, label, value]);
+
+  // accepted: {requestId} UUID, closed.
+  const acceptedBase = { requestId: "0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f" };
+  add("accepted", "requestId missing", {});
+  add("accepted", "requestId empty", { requestId: "" });
+  add("accepted", "requestId is the placeholder r", { requestId: "r" });
+  add("accepted", "requestId one hex digit short", { requestId: "0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6" });
+  add("accepted", "requestId is a number", { requestId: 42 });
+  add("accepted", "requestId null", { requestId: null });
+  add("accepted", "extra field", { ...acceptedBase, extra: 1 });
+
+  // preview: {meaning, language, variant}, closed, §3 field types.
+  add("preview", "meaning missing", { language: "de", variant: previewFixture.variant });
+  add("preview", "language missing", { meaning: previewFixture.meaning, variant: previewFixture.variant });
+  add("preview", "variant missing", { meaning: previewFixture.meaning, language: "de" });
+  add("preview", "language fr", { ...previewFixture, language: "fr" });
+  add("preview", "language is a number", { ...previewFixture, language: 42 });
+  add("preview", "extra field", { ...previewFixture, extra: 1 });
+  add("preview", "meaning empty", { ...previewFixture, meaning: "" });
+  add("preview", "meaning above 400 code points", { ...previewFixture, meaning: "x".repeat(401) });
+  add("preview", "variant without example", {
+    ...previewFixture,
+    variant: { ...previewFixture.variant, example: undefined },
+  });
+  add("preview", "variant extra field", {
+    ...previewFixture,
+    variant: { ...previewFixture.variant, extra: 1 },
+  });
+  add("preview", "variant phrase empty", {
+    ...previewFixture,
+    variant: { ...previewFixture.variant, phrase: "" },
+  });
+
+  // complete: closed {card, servedFrom}; the round-5 probe is the extra field.
+  add("complete", "card missing", { servedFrom: "stored" });
+  add("complete", "servedFrom missing", { card: completeFixture.card });
+  add("complete", "extra field (round-5 probe)", { ...completeFixture, extra: true });
+  add("complete", "second envelope field", { ...completeFixture, requestId: acceptedBase.requestId });
+  add("complete", "servedFrom cached", { ...completeFixture, servedFrom: "cached" });
+  add("complete", "servedFrom null", { ...completeFixture, servedFrom: null });
+  add("complete", "card empty object", { card: {}, servedFrom: "stored" });
+  add("complete", "card is an array", { card: [1, 2], servedFrom: "stored" });
+  add("complete", "card seed with provider", {
+    card: { ...completeFixture.card, provenance: { origin: "seed", provider: "p" } },
+    servedFrom: "stored",
+  });
+  add("complete", "card extra field", {
+    card: { ...completeFixture.card, extra: 1 },
+    servedFrom: "generated",
+  });
+  add("complete", "card updatedAt numeric offset", {
+    card: { ...completeFixture.card, updatedAt: "2026-12-11T10:05:00+00:00" },
+    servedFrom: "stored",
+  });
+  add("complete", "stored hit shape", { card: storedCompleteFixture.card, servedFrom: "stored" });
+
+  // lookupError: closed {code, message, retryable}; the round-5 probes are
+  // the empty message, the HTTP-only codes and the extra field.
+  const errorBase = { code: "busy", message: "Slow down.", retryable: true };
+  add("lookupError", "bare object", {});
+  add("lookupError", "code missing", { message: "Slow down.", retryable: true });
+  add("lookupError", "message missing", { code: "busy", retryable: true });
+  add("lookupError", "retryable missing", { code: "busy", message: "Slow down." });
+  add("lookupError", "empty message (round-5 probe)", { ...errorBase, message: "" });
+  add("lookupError", "message at the 500-char bound", { ...errorBase, message: "x".repeat(500) });
+  add("lookupError", "message above the 500-char bound", { ...errorBase, message: "x".repeat(501) });
+  for (const code of [
+    "invalid_request",
+    "forbidden_origin",
+    "not_found",
+    "stale_revision",
+    "payload_too_large",
+    "unsupported_media_type",
+    "precondition_required",
+    "internal_error",
+  ]) {
+    add("lookupError", `HTTP-only code ${code} (round-5 probe)`, { ...errorBase, code });
+  }
+  for (const code of [
+    "unsupported_phrase",
+    "invalid_provider_output",
+    "lookup_in_progress",
+    "busy",
+    "provider_timeout",
+    "provider_unavailable",
+    "storage_failure",
+  ]) {
+    add("lookupError", `stream code ${code}`, { ...errorBase, code });
+  }
+  add("lookupError", "extra field (round-5 probe)", { ...errorBase, status: 503 });
+  add("lookupError", "retryable is a string", { ...errorBase, retryable: "yes" });
+  add("lookupError", "code is a number", { ...errorBase, code: 503 });
+  add("lookupError", "message is a number", { ...errorBase, message: 503 });
+  add("lookupError", "fixture shape", { ...lookupErrorFixture });
+
+  // envelopeError: the pre-stream codes; the stream-only codes are the probe.
+  add("envelopeError", "stream-only code unsupported_phrase", { ...envelopeErrorFixture, code: "unsupported_phrase" });
+  add("envelopeError", "stream-only code provider_timeout", { ...envelopeErrorFixture, code: "provider_timeout" });
+  add("envelopeError", "empty message", { ...envelopeErrorFixture, message: "" });
+  add("envelopeError", "retryable missing", (({ retryable, ...rest }) => rest)(envelopeErrorFixture));
+  add("envelopeError", "extra field", { ...envelopeErrorFixture, extra: 1 });
+
+  // lookupRequest: the fixed POST body.
+  add("lookupRequest", "phrase empty", { ...lookupRequestFixture, phrase: "" });
+  add("lookupRequest", "phrase 161 code points", { ...lookupRequestFixture, phrase: "x".repeat(161) });
+  add("lookupRequest", "phrase missing", (({ phrase, ...rest }) => rest)(lookupRequestFixture));
+  add("lookupRequest", "sourceLanguage de", { ...lookupRequestFixture, sourceLanguage: "de" });
+  add("lookupRequest", "target order swapped", { ...lookupRequestFixture, targetLanguages: ["en", "de"] });
+  add("lookupRequest", "three targets", { ...lookupRequestFixture, targetLanguages: ["de", "en", "fr"] });
+  add("lookupRequest", "extra field", { ...lookupRequestFixture, sense: "literal" });
+
+  // historyPage: decimal-string ids and the shared UTC def.
+  const withItem = (mutate) => {
+    const page = rt(historyPageFixture);
+    mutate(page);
+    return page;
+  };
+  add("historyPage", "items missing", { nextBefore: "1" });
+  add("historyPage", "nextBefore missing", { items: historyPageFixture.items });
+  add("historyPage", "numeric id", withItem((p) => (p.items[0].id = 42)));
+  add("historyPage", "non-decimal id", withItem((p) => (p.items[0].id = "abc")));
+  add("historyPage", "item extra field", withItem((p) => (p.items[0].extra = 1)));
+  add("historyPage", "extra top-level field", { ...historyPageFixture, extra: 1 });
+  add("historyPage", "lookedUpAt numeric offset", withItem((p) => (p.items[0].lookedUpAt = "2026-12-11T10:06:12+00:00")));
+  add("historyPage", "lookedUpAt lowercase z", withItem((p) => (p.items[0].lookedUpAt = "2026-12-11t10:06:12.089154z")));
+  add("historyPage", "nextBefore is a number", { ...historyPageFixture, nextBefore: 7 });
+  add("historyPage", "empty items with a null cursor", { items: [], nextBefore: null });
+
+  return cases;
+}
+
+describe("embedded wire schemas match the contract test source", () => {
+  it("WIRE_SCHEMAS equals the wireSchemas extracted from contract.test.mjs", () => {
+    assert.deepEqual(WIRE_SCHEMAS, sourceWireSchemas);
+  });
+
+  it("EVENT_SCHEMAS equals the EVENT_SCHEMAS extracted from contract.test.mjs", () => {
+    assert.deepEqual(EVENT_SCHEMAS, sourceEventSchemas);
+  });
+
+  it("the extraction covers every contract event name", () => {
+    assert.deepEqual(Object.keys(sourceEventSchemas).sort(), [
+      "accepted",
+      "complete",
+      "lookup_error",
+      "preview",
+    ]);
+    for (const key of Object.values(sourceEventSchemas)) {
+      assert.ok(sourceWireSchemas[key] !== undefined, `${key} has a wire schema`);
+    }
+  });
+});
+
+describe("differential validation of the wire schemas against Ajv", () => {
+  it("the one-shot wire fixtures agree at their roots", () => {
+    agree("lookupRequest", wireRootFor("lookupRequest"), (v) => ajvWire.lookupRequest(v), "lookup-request.json", lookupRequestFixture);
+    agree("envelopeError", wireRootFor("envelopeError"), (v) => ajvWire.envelopeError(v), "error.json", envelopeErrorFixture);
+    agree("historyPage", wireRootFor("historyPage"), (v) => ajvWire.historyPage(v), "history-page.json", historyPageFixture);
+  });
+
+  it("every SSE fixture frame agrees with Ajv at its event root", () => {
+    for (const [rel, frames] of [
+      ["wire/generated.sse", generatedFrames],
+      ["wire/stored.sse", storedFrames],
+      ["wire/error.sse", errorFrames],
+    ]) {
+      for (const frame of frames) {
+        const key = sourceEventSchemas[frame.event];
+        assert.ok(key !== undefined, `${rel} frame ${frame.event} has a contract schema`);
+        // validateEvent (what the client calls) and the raw wire root must
+        // both agree with Ajv compiled from the contract test source.
+        agree(`${rel} ${frame.event} via validateEvent`, eventRootFor(frame.event), (v) => ajvWire[key](v), `${rel} ${frame.event}`, frame.dataJson);
+        agree(`${rel} ${frame.event} via validateSchema`, wireRootFor(key), (v) => ajvWire[key](v), `${rel} ${frame.event}`, frame.dataJson);
+      }
+    }
+  });
+
+  it("wire-schema mutations agree with Ajv", () => {
+    // The four event roots go through validateEvent — the exact entry point
+    // the client calls — and the remaining roots through validateSchema.
+    const eventForRoot = new Map(
+      Object.entries(EVENT_SCHEMAS).map(([name, key]) => [key, name])
+    );
+    for (const [root, label, value] of wireMutations()) {
+      const eventName = eventForRoot.get(root);
+      const mine = eventName === undefined ? wireRootFor(root) : eventRootFor(eventName);
+      agree(root, mine, (v) => ajvWire[root](v), label, value);
+    }
+  });
+
+  it("non-object inputs agree at every wire root", () => {
+    for (const root of Object.keys(sourceWireSchemas)) {
+      for (const [label, value] of nonObjectValues) {
+        agree(root, wireRootFor(root), (v) => ajvWire[root](v), `non-object ${label}`, value);
+      }
+    }
+  });
+});
+
+describe("round-5 probe outcomes are pinned explicitly", () => {
+  // Agreement with Ajv proves the interpreter is faithful; these assertions
+  // prove the expected side of each round-5 probe is the one both take.
+  const completeProbeRoot = wireRootFor("complete");
+  const lookupErrorProbeRoot = wireRootFor("lookupError");
+
+  it("the fixture event payloads are valid as shipped", () => {
+    assert.equal(eventRootFor("accepted")(frameOf(generatedFrames, "accepted")), true);
+    assert.equal(eventRootFor("preview")(previewFixture), true);
+    assert.equal(eventRootFor("complete")(completeFixture), true);
+    assert.equal(eventRootFor("complete")(storedCompleteFixture), true);
+    assert.equal(eventRootFor("lookup_error")(lookupErrorFixture), true);
+    assert.equal(ajvWire.accepted(rt(frameOf(generatedFrames, "accepted"))), true);
+    assert.equal(ajvWire.preview(rt(previewFixture)), true);
+    assert.equal(ajvWire.complete(rt(completeFixture)), true);
+    assert.equal(ajvWire.complete(rt(storedCompleteFixture)), true);
+    assert.equal(ajvWire.lookupError(rt(lookupErrorFixture)), true);
+  });
+
+  it("a complete envelope with an extra field is rejected", () => {
+    const probe = { ...completeFixture, extra: true };
+    assert.equal(completeProbeRoot(probe), false);
+    assert.equal(ajvWire.complete(rt(probe)), false);
+  });
+
+  it("a lookup_error with an empty message is rejected", () => {
+    const probe = { code: "busy", message: "", retryable: true };
+    assert.equal(lookupErrorProbeRoot(probe), false);
+    assert.equal(ajvWire.lookupError(rt(probe)), false);
+  });
+
+  it("a lookup_error with the HTTP-only code invalid_request is rejected", () => {
+    const probe = { code: "invalid_request", message: "Slow down.", retryable: true };
+    assert.equal(lookupErrorProbeRoot(probe), false);
+    assert.equal(ajvWire.lookupError(rt(probe)), false);
+    // The shared code busy is a stream code and stays valid.
+    assert.equal(lookupErrorProbeRoot({ code: "busy", message: "Slow down.", retryable: true }), true);
+  });
+
+  it("an accepted requestId that is not a UUID is rejected", () => {
+    const probe = { requestId: "r" };
+    assert.equal(eventRootFor("accepted")(probe), false);
+    assert.equal(ajvWire.accepted(rt(probe)), false);
+  });
+
+  it("a preview with a language outside the contract is rejected", () => {
+    const probe = { ...previewFixture, language: "fr" };
+    assert.equal(eventRootFor("preview")(probe), false);
+    assert.equal(ajvWire.preview(rt(probe)), false);
+  });
+});
+
+// --- Keyword forms (review round 5 nice-to-have) ---------------------------------------
+
+describe("unsupported keyword forms fail loudly", () => {
+  const expectThrow = (schema, label) => {
+    assert.throws(() => validateSchema(schema, {}), /contract-validate/, label);
+  };
+
+  it("a schema-valued additionalProperties throws", () => {
+    expectThrow({ type: "object", additionalProperties: { type: "string" } }, "schema-valued additionalProperties");
+    expectThrow({ type: "object", properties: { a: { type: "string" } }, additionalProperties: {} }, "empty schema additionalProperties");
+  });
+
+  it("an unknown format throws", () => {
+    expectThrow({ type: "string", format: "email" }, "format email");
+    expectThrow({ type: "string", format: 42 }, "non-string format");
+  });
+
+  it("container-shaped keywords in the wrong shape throw", () => {
+    expectThrow({ type: "object", required: "id" }, "non-array required");
+    expectThrow({ enum: "de" }, "non-array enum");
+    expectThrow({ type: "array", items: "x" }, "non-boolean non-object items");
+    expectThrow({ type: "array", prefixItems: {} }, "non-array prefixItems");
+    expectThrow({ allOf: {} }, "non-array allOf");
+    expectThrow({ oneOf: 5 }, "non-array oneOf");
+    expectThrow({ properties: [] }, "non-object properties");
+    expectThrow({ $defs: [] }, "non-object $defs");
+  });
+
+  it("scalar keywords in the wrong shape throw", () => {
+    expectThrow({ $ref: 5 }, "non-string $ref");
+    expectThrow({ type: 5 }, "non-string type");
+    expectThrow({ type: [5] }, "non-string type entry");
+    expectThrow({ type: "string", minLength: "1" }, "non-number minLength");
+    expectThrow({ type: "string", maxLength: null }, "non-number maxLength");
+    expectThrow({ type: "number", minimum: "0" }, "non-number minimum");
+    expectThrow({ type: "string", pattern: 5 }, "non-string pattern");
+    expectThrow({ type: "array", minItems: "2" }, "non-number minItems");
+  });
+
+  it("the supported forms do not throw", () => {
+    assert.equal(validateSchema({ type: "object", additionalProperties: true }, { a: 1 }), true);
+    assert.equal(validateSchema({ type: "object", additionalProperties: false }, { a: 1 }), false);
+    assert.equal(validateSchema({ type: "object", additionalProperties: false }, {}), true);
+    assert.equal(validateSchema({ type: "array", items: true }, [1, "x"]), true);
+    assert.equal(validateSchema({ type: "array", items: false }, [1]), false);
+    assert.equal(validateSchema({ type: "array", items: { type: "string" } }, ["a", 2]), false);
+    assert.equal(validateSchema({ type: ["string", "null"] }, null), true);
+    assert.equal(validateSchema({ type: "string", format: "date-time" }, "2026-12-11T09:00:00Z"), true);
+    assert.equal(validateSchema({ const: { a: 1 } }, { a: 1 }), true);
+    assert.equal(validateSchema({ enum: ["de", "en"] }, "de"), true);
   });
 });

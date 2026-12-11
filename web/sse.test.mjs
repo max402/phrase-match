@@ -28,7 +28,8 @@ const readText = (rel) => readFileSync(path.join(fixturesDir, rel), "utf8");
 // rule (one "event:" line, one "data:" line, blank line; ":" lines are
 // comments). Data stays a string here; callers parse it. A frame dispatches
 // when it carries at least one data field, even an empty one (review round
-// 4); a frame with no data field at all does not dispatch.
+// 4), or an event name even with no data field at all (review round 5); a
+// blank line with neither pending dispatches nothing.
 function referenceParse(text) {
   const frames = [];
   let event = "";
@@ -36,8 +37,9 @@ function referenceParse(text) {
   const dispatch = () => {
     const data = dataLines.join("\n");
     const hasData = dataLines.length > 0;
+    const hasEvent = event !== "";
     dataLines = [];
-    if (hasData) frames.push({ event: event === "" ? "message" : event, data });
+    if (hasData || hasEvent) frames.push({ event: event === "" ? "message" : event, data });
     event = "";
   };
   for (const line of text.split(/\r\n|\n|\r/)) {
@@ -306,15 +308,32 @@ describe("SseParser comments, unknown events and field rules", () => {
     assert.deepEqual(frames, [{ event: "message", data: "first\n second" }]);
   });
 
-  it("does not dispatch a frame without a data field and resets its event name", () => {
-    // A frame carrying no data field at all is not dispatched, and its event
-    // name is reset (the following data-only frame is therefore named
-    // "message", not "named").
+  it("dispatches a blank-line-terminated frame that omits the data field", () => {
+    // Review round 5: "event: complete\n\n" used to disappear entirely, and
+    // a later complete frame silently resolved the lookup. A frame closed by
+    // a blank line whose event name is set but whose data field is omitted
+    // must dispatch with data "" so the client can reject it as a protocol
+    // error instead of the frame vanishing.
     const { parser, frames } = makeParser();
     parser.push(utf8("event: named\n\n"));
+    parser.end();
+    assert.deepEqual(frames, [{ event: "named", data: "" }]);
+  });
+
+  it("resets the event name after a data-less frame dispatches", () => {
+    // The data-less frame dispatches (round 5) and its event name is reset:
+    // the following data-only frame is therefore named "message", not
+    // "named". A blank line with neither an event name nor a data field
+    // pending still dispatches nothing.
+    const { parser, frames } = makeParser();
+    parser.push(utf8("event: named\n\n"));
+    parser.push(utf8("\n")); // bare blank line: nothing pending, dispatches nothing
     parser.push(utf8("data: x\n\n"));
     parser.end();
-    assert.deepEqual(frames, [{ event: "message", data: "x" }]);
+    assert.deepEqual(frames, [
+      { event: "named", data: "" },
+      { event: "message", data: "x" },
+    ]);
   });
 
   it("dispatches a frame with an explicit empty data: field", () => {

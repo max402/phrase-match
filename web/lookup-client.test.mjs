@@ -22,6 +22,13 @@
 // shapes of the shared schemas (a seed card with an extra provider field
 // must reject), and the empty-"data:" frame regression that must reject with
 // ProtocolLookupError instead of vanishing behind a later complete.
+// Round 5 adds: every contract event envelope (accepted, preview, complete,
+// lookup_error) is validated against the schemas the contract tests compile
+// — a complete with an extra field, a lookup_error with an empty message or
+// the HTTP-only code invalid_request, an accepted requestId that is not a
+// UUID and a malformed preview all reject before onEvent — and a
+// blank-line-terminated terminal frame that omits its data: field rejects
+// with ProtocolLookupError instead of letting a later complete resolve.
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -510,7 +517,7 @@ describe("lookup failure typing", () => {
     const { stream, push, error: failStream } = ctl;
     const { fetchImpl } = fetchStub(() => sseResponse(stream));
     const done = lookup(PHRASE, { fetchImpl });
-    push(utf8("event: accepted\ndata: {\"requestId\":\"r\"}\n\n"));
+    push(utf8("event: accepted\ndata: {\"requestId\":\"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f\"}\n\n"));
     await settleRead();
     failStream(new TypeError("connection reset"));
     await assert.rejects(done, (error) => {
@@ -638,7 +645,7 @@ describe("lookup payload validation", () => {
   it("rejects event data that is valid JSON but not one object", async () => {
     for (const data of ["null", "42", '"just a string"', "[1,2]", "true"]) {
       const { done, events, calls } = await runWith(
-        frame("accepted", '{"requestId":"r"}') + frame("preview", data)
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') + frame("preview", data)
       );
       await assert.rejects(done, (error) => {
         assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
@@ -655,7 +662,7 @@ describe("lookup payload validation", () => {
 
   it("rejects event: complete with data: null instead of resolving", async () => {
     const { done, events, calls } = await runWith(
-      frame("accepted", '{"requestId":"r"}') + frame("complete", "null")
+      frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') + frame("complete", "null")
     );
     await assert.rejects(done, (error) => {
       assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
@@ -683,7 +690,7 @@ describe("lookup payload validation", () => {
     for (const payload of badPayloads) {
       const data = JSON.stringify(payload);
       const { done, events } = await runWith(
-        frame("accepted", '{"requestId":"r"}') + frame("complete", data)
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') + frame("complete", data)
       );
       await assert.rejects(done, (error) => {
         assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
@@ -700,7 +707,7 @@ describe("lookup payload validation", () => {
   it("accepts a well-formed complete payload", async () => {
     const card = cardEnvelope();
     const { done, events } = await runWith(
-      frame("accepted", '{"requestId":"r"}') +
+      frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
         frame("complete", JSON.stringify({ card, servedFrom: "generated" }))
     );
     assert.deepEqual(await done, { card, servedFrom: "generated" });
@@ -730,7 +737,7 @@ describe("lookup payload validation", () => {
     ];
     for (const card of malformedCards) {
       const { done, events, calls } = await runWith(
-        frame("accepted", '{"requestId":"r"}') +
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
           frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
       );
       await assert.rejects(done, (error) => {
@@ -783,7 +790,7 @@ describe("lookup payload validation", () => {
     ];
     for (const card of malformedCards) {
       const { done, events, calls } = await runWith(
-        frame("accepted", '{"requestId":"r"}') +
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
           frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
       );
       await assert.rejects(done, (error) => {
@@ -867,7 +874,7 @@ describe("lookup payload validation", () => {
     ];
     for (const card of malformedCards) {
       const { done, events, calls } = await runWith(
-        frame("accepted", '{"requestId":"r"}') +
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
           frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
       );
       await assert.rejects(done, (error) => {
@@ -902,7 +909,7 @@ describe("lookup payload validation", () => {
     ];
     for (const card of validCards) {
       const { done, events } = await runWith(
-        frame("accepted", '{"requestId":"r"}') +
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
           frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
       );
       assert.deepEqual(await done, { card, servedFrom: "stored" }, JSON.stringify(card.updatedAt));
@@ -926,13 +933,13 @@ describe("lookup payload validation", () => {
 
     const valid = { ...base, content: { ...content, meaning: atLimit } };
     const { done } = await runWith(
-      frame("accepted", '{"requestId":"r"}') +
+      frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
         frame("complete", JSON.stringify({ card: valid, servedFrom: "stored" }))
     );
     assert.deepEqual(await done, { card: valid, servedFrom: "stored" });
 
     const { done: badDone, events } = await runWith(
-      frame("accepted", '{"requestId":"r"}') +
+      frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
         frame(
           "complete",
           JSON.stringify({
@@ -961,7 +968,7 @@ describe("lookup payload validation", () => {
     ];
     for (const card of malformedCards) {
       const { done, events, calls } = await runWith(
-        frame("accepted", '{"requestId":"r"}') +
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
           frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
       );
       await assert.rejects(done, (error) => {
@@ -1019,7 +1026,7 @@ describe("lookup payload validation", () => {
     ];
     for (const card of malformedCards) {
       const { done, events, calls } = await runWith(
-        frame("accepted", '{"requestId":"r"}') +
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
           frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
       );
       await assert.rejects(done, (error) => {
@@ -1038,12 +1045,13 @@ describe("lookup payload validation", () => {
   it("rejects a lookup_error frame whose data field is explicitly empty", async () => {
     // Review round 4: "event: lookup_error\ndata:\n\n" used to disappear —
     // the parser dispatched nothing for empty data — and the later complete
-    // frame resolved the lookup. The frame must now reach the client with
-    // data "", whose unparseable JSON rejects with ProtocolLookupError
-    // before any terminal callback is delivered.
+    // frame resolved the lookup. The frame reaches the client with data "",
+    // which rejects with ProtocolLookupError before any terminal callback
+    // is delivered; since review round 5 an omitted data: field takes the
+    // same path (see the regression below).
     const card = cardEnvelope();
     const { done, events, calls } = await runWith(
-      frame("accepted", '{"requestId":"r"}') +
+      frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
         "event: lookup_error\ndata:\n\n" +
         frame("complete", JSON.stringify({ card, servedFrom: "generated" }))
     );
@@ -1067,10 +1075,13 @@ describe("lookup payload validation", () => {
       { code: 503, message: "Slow down.", retryable: true }, // code is not a string
       { code: "busy", message: "Slow down.", retryable: "yes" }, // retryable is not a boolean
       { code: "busy", message: null, retryable: true }, // message is not a string
+      { code: "busy", message: "", retryable: true }, // empty message (round 5: minLength 1)
+      { code: "invalid_request", message: "Slow down.", retryable: true }, // HTTP-only code (round 5)
+      { code: "busy", message: "Slow down.", retryable: true, status: 503 }, // extra field (round 5)
     ];
     for (const payload of malformedErrors) {
       const { done, events, calls } = await runWith(
-        frame("accepted", '{"requestId":"r"}') + frame("lookup_error", JSON.stringify(payload))
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') + frame("lookup_error", JSON.stringify(payload))
       );
       await assert.rejects(done, (error) => {
         assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
@@ -1092,7 +1103,7 @@ describe("lookup payload validation", () => {
       retryable: true,
     };
     const { done, events } = await runWith(
-      frame("accepted", '{"requestId":"r"}') + frame("lookup_error", JSON.stringify(payload))
+      frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') + frame("lookup_error", JSON.stringify(payload))
     );
     await assert.rejects(done, (error) => {
       assertTyped(error, "stream_error", (e) => {
@@ -1105,6 +1116,168 @@ describe("lookup payload validation", () => {
     });
     assert.deepEqual(events.map(([name]) => name), ["accepted", "lookup_error"]);
     assert.deepEqual(events[1][1], payload);
+  });
+
+  // --- Review round 5: full event-envelope validation ---------------------------
+
+  const ACCEPTED = '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}';
+
+  it("rejects a complete payload with an extra field", async () => {
+    // The complete envelope is a closed shape. The hand-written check
+    // validated card and servedFrom but still resolved an envelope carrying
+    // a third field; the contract's complete schema (additionalProperties:
+    // false) rejects it.
+    const card = cardEnvelope();
+    const payloads = [
+      { card, servedFrom: "stored", extra: true },
+      { card, servedFrom: "stored", requestId: "0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f" },
+    ];
+    for (const payload of payloads) {
+      const { done, events, calls } = await runWith(
+        frame("accepted", ACCEPTED) + frame("complete", JSON.stringify(payload))
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `complete with an extra field is not delivered (${JSON.stringify(Object.keys(payload))})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("rejects a blank-line-terminated terminal frame that omits the data field", async () => {
+    // Review round 5: the round-4 fix handled an explicit empty "data:"
+    // field, but an omitted field disappeared entirely and a later
+    // well-formed terminal resolved the lookup. Both terminals must surface
+    // as ProtocolLookupError with no terminal callback, even when a valid
+    // terminal frame follows in the same stream.
+    const card = cardEnvelope();
+    const goodComplete = frame("complete", JSON.stringify({ card, servedFrom: "generated" }));
+    const cases = [
+      ["complete", "event: complete\n\n"],
+      ["lookup_error", "event: lookup_error\n\n"],
+    ];
+    for (const [label, dataless] of cases) {
+      const { done, events, calls } = await runWith(frame("accepted", ACCEPTED) + dataless + goodComplete);
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `no terminal callback is delivered for a data-less ${label}`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("rejects an accepted frame whose requestId is not a UUID", async () => {
+    // Review round 5: every contract event envelope is validated, so the
+    // accepted frame's requestId must be a UUID (poc-plan §4).
+    const badPayloads = [
+      { requestId: "r" },
+      { requestId: "" },
+      { requestId: 42 },
+      { requestId: null },
+      { requestId: "0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6" }, // one hex digit short
+      {}, // requestId missing
+      { requestId: "0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f", extra: 1 },
+    ];
+    for (const payload of badPayloads) {
+      const { done, events, calls } = await runWith(frame("accepted", JSON.stringify(payload)));
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events,
+        [],
+        `malformed accepted is not delivered (${JSON.stringify(payload)})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("rejects a preview frame that violates the preview shape", async () => {
+    // Review round 5: preview carries {meaning, language, variant} with the
+    // §3 field types — the envelope and the variant are closed shapes and
+    // the meaning is a 1–400-code-point note.
+    const content = readJson("fake/make-mountain.json");
+    const validVariant = content.targets[0].variants[0];
+    const base = { meaning: content.meaning, language: "de", variant: validVariant };
+    const badPayloads = [
+      { meaning: content.meaning }, // language and variant missing
+      { ...base, language: "fr" }, // not one of the contract's targets
+      { ...base, extra: 1 }, // closed envelope
+      { ...base, meaning: "" }, // note minLength 1
+      { ...base, variant: { phrase: validVariant.phrase, register: "neutral" } }, // variant missing closenessNote and example
+      { ...base, variant: { ...validVariant, extra: 1 } }, // closed variant
+    ];
+    for (const payload of badPayloads) {
+      const { done, events, calls } = await runWith(
+        frame("accepted", ACCEPTED) + frame("preview", JSON.stringify(payload))
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `malformed preview is not delivered (${JSON.stringify(payload).slice(0, 90)})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("rejects a lookup_error message above the contract bound and delivers it at the bound", async () => {
+    // The lookup_error schema bounds message at 1–500 characters; the
+    // hand-written check only required "a string".
+    const overBound = { code: "busy", message: "x".repeat(501), retryable: true };
+    const atBound = { code: "busy", message: "x".repeat(500), retryable: true };
+
+    const { done, events } = await runWith(
+      frame("accepted", ACCEPTED) + frame("lookup_error", JSON.stringify(overBound))
+    );
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+      return true;
+    });
+    assert.deepEqual(events.map(([name]) => name), ["accepted"]);
+
+    const { done: okDone, events: okEvents } = await runWith(
+      frame("accepted", ACCEPTED) + frame("lookup_error", JSON.stringify(atBound))
+    );
+    await assert.rejects(okDone, (error) => {
+      assertTyped(error, "stream_error", (e) => {
+        assert.ok(e instanceof StreamLookupError);
+        assert.equal(e.code, "busy");
+        assert.equal(e.message, atBound.message);
+      });
+      return true;
+    });
+    assert.deepEqual(okEvents.map(([name]) => name), ["accepted", "lookup_error"]);
+  });
+
+  it("delivers an unknown event name unvalidated and keeps looking up", async () => {
+    // Forward compatibility (poc-plan §4): a name outside the contract has
+    // no schema. Its JSON-object payload is delivered as-is — even one that
+    // would violate a contract envelope shape — and the lookup continues to
+    // its terminal event.
+    const { done, events } = await runWith(
+      frame("accepted", ACCEPTED) +
+        "event: heartbeat\ndata: {\"anything\":[1,2]}\n\n" +
+        frame("complete", JSON.stringify({ card: cardEnvelope(), servedFrom: "stored" }))
+    );
+    const result = await done;
+    assert.equal(result.servedFrom, "stored");
+    assert.deepEqual(events.map(([name]) => name), ["accepted", "heartbeat", "complete"]);
+    assert.deepEqual(events[1][1], { anything: [1, 2] });
   });
 });
 
@@ -1119,7 +1292,7 @@ describe("lookup cancellation and timeout", () => {
     const { events, onEvent } = recordedEvents();
 
     const done = lookup(PHRASE, { signal: ac.signal, onEvent, fetchImpl });
-    push(utf8("event: accepted\ndata: {\"requestId\":\"r\"}\n\n"));
+    push(utf8("event: accepted\ndata: {\"requestId\":\"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f\"}\n\n"));
     await settleRead();
     assert.deepEqual(events.map(([name]) => name), ["accepted"]);
 
@@ -1163,7 +1336,7 @@ describe("lookup cancellation and timeout", () => {
 
     const done = lookup(PHRASE, { onEvent, fetchImpl });
     await settleRead();
-    push(utf8("event: accepted\ndata: {\"requestId\":\"r\"}\n\n"));
+    push(utf8("event: accepted\ndata: {\"requestId\":\"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f\"}\n\n"));
     await settleRead();
     assert.deepEqual(events.map(([name]) => name), ["accepted"]);
 
@@ -1208,7 +1381,7 @@ describe("lookup cancellation and timeout", () => {
     const { fetchImpl } = fetchStub(() => sseResponse(stream));
     const done = lookup(PHRASE, { fetchImpl, deadlineMs: 30 });
     await settleRead();
-    push(utf8("event: accepted\ndata: {\"requestId\":\"r\"}\n\n"));
+    push(utf8("event: accepted\ndata: {\"requestId\":\"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f\"}\n\n"));
     await settleRead();
     t.mock.timers.tick(30);
     await assert.rejects(done, (error) => {
@@ -1235,7 +1408,7 @@ describe("lookup terminal events", () => {
     const secondComplete = frame("complete", { card: secondCard, servedFrom: "generated" });
 
     const done = lookup(PHRASE, { onEvent, fetchImpl });
-    push(utf8(frame("accepted", { requestId: "r" }) + firstComplete + secondComplete));
+    push(utf8(frame("accepted", { requestId: "0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f" }) + firstComplete + secondComplete));
     close();
 
     const result = await done;
@@ -1251,7 +1424,7 @@ describe("lookup terminal events", () => {
     const done = lookup(PHRASE, { fetchImpl });
     push(
       utf8(
-        "event: accepted\ndata: {\"requestId\":\"r\"}\n\n" +
+        "event: accepted\ndata: {\"requestId\":\"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f\"}\n\n" +
           "event: complete\ndata: " +
           JSON.stringify({ card, servedFrom: "generated" }) +
           "\n\n"

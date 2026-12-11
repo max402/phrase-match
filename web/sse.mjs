@@ -15,12 +15,16 @@
 // - Field lines follow the SSE wire format: "field: value" with one optional
 //   leading space stripped; a bare field name means an empty value.
 // - A blank line dispatches the accumulated frame as {event, data}, where
-//   data joins multiple "data:" lines with "\n". A frame that carries no
-//   "data:" field at all is not dispatched; a frame with an explicit empty
-//   "data:" field IS dispatched with data "" (review round 4), so a client
-//   can see the frame and reject its malformed (unparseable) payload instead
-//   of the frame silently disappearing. Unknown field names and unknown
-//   event names pass through untouched (forward compatibility, poc-plan §4).
+//   data joins multiple "data:" lines with "\n". A frame is dispatched
+//   whenever it carries a "data:" field — even one with an empty value
+//   (review round 4) — or an "event:" line, even with no "data:" field at
+//   all (review round 5); in the latter case data is "". The frame must not
+//   silently disappear: a terminal `complete` or `lookup_error` that omits
+//   its data field has to reach the client so it can reject the malformed
+//   frame instead of letting a later terminal resolve the lookup. A blank
+//   line with neither an event name nor a data field pending dispatches
+//   nothing. Unknown field names and unknown event names pass through
+//   untouched (forward compatibility, poc-plan §4).
 // - A frame is dispatched only once its terminating blank line has arrived:
 //   end() flushes a pending decoder tail and processes an unterminated final
 //   line, but a frame accumulated without a trailing blank line is dropped,
@@ -153,14 +157,17 @@ export class SseParser {
     const data = this.#dataLines.join("\n");
     const event = this.#eventName;
     // A frame is dispatched when it carries at least one "data:" field, even
-    // when every value is empty (review round 4): "data:" with an empty value
-    // is a real field, and the client must be able to reject the frame whose
-    // data does not parse as JSON instead of the frame vanishing. A frame
-    // with no data field at all is not dispatched.
+    // when every value is empty (review round 4), or when it carries an
+    // "event:" line even with no data field at all (review round 5): the
+    // frame must reach the client so it can reject the malformed payload —
+    // or the missing field — instead of the frame vanishing and a later
+    // terminal event silently resolving the lookup. A blank line with
+    // neither pending dispatches nothing.
     const hasData = this.#dataLines.length > 0;
+    const hasEvent = this.#eventName !== "";
     this.#dataLines = [];
     this.#eventName = "";
-    if (!hasData) return;
+    if (!hasData && !hasEvent) return;
     this.#onFrame({ event: event === "" ? "message" : event, data });
   }
 }
