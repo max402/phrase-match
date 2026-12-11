@@ -1,26 +1,46 @@
+import AppKit
 import PhraseMatchCore
-import SwiftUI
 
 /// Placeholder content of the lookup panel: a phrase field that takes focus
 /// as soon as the panel appears, so a Cyrillic phrase can be typed
 /// immediately after the hotkey. Keystroke monitoring, results, and the
 /// backend arrive in later tasks.
-struct RootView: View {
-    @State private var phrase = ""
-    @FocusState private var isPhraseFieldFocused: Bool
+///
+/// Built with AppKit rather than SwiftUI so the app target compiles with
+/// Command Line Tools alone (CLT ships no SwiftUI macro plugin). The field
+/// is kept for the controller to focus on every show; its text survives
+/// repeat invocations because the view is created once per panel.
+final class RootView: NSView {
+    /// The phrase input. Focused by `PanelController` on each show.
+    let phraseField: NSTextField = {
+        let field = NSTextField(string: "")
+        field.placeholderString = "Phrase"
+        field.bezelStyle = .roundedBezel
+        field.translatesAutoresizingMaskIntoConstraints = false
+        return field
+    }()
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(AppDefaults.displayName)
-                .font(.headline)
-            TextField("Phrase", text: $phrase)
-                .textFieldStyle(.roundedBorder)
-                .focused($isPhraseFieldFocused)
-                .frame(width: 320)
-        }
-        .padding(16)
-        .onAppear {
-            isPhraseFieldFocused = true
-        }
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 360, height: 120))
+
+        let titleLabel = NSTextField(labelWithString: AppDefaults.displayName)
+        titleLabel.font = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .bold)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(titleLabel)
+        addSubview(phraseField)
+
+        NSLayoutConstraint.activate([
+            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 16),
+            phraseField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            phraseField.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 8),
+            phraseField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            phraseField.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
 }

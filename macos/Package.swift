@@ -62,32 +62,12 @@ func testingPluginSearchPath() -> [SwiftSetting] {
     return []
 }
 
-// The same Swift Build flake also hits the SwiftUI property-wrapper macros
-// (`@State` and friends): Command Line Tools ship no `libSwiftUIMacros.dylib`,
-// so building the AppKit/SwiftUI app target fails with "plugin for module
-// 'SwiftUIMacros' not found". When an Xcode installation is present, its
-// macOS platform directory carries the plugin; pass that directory as an
-// additional `-plugin-path`. No-op when the plugin cannot be found.
-func swiftUIPluginSearchPath() -> [SwiftSetting] {
-    var candidates: [String] = []
-    if let developerDir = selectedDeveloperDirectory() {
-        candidates.append(contentsOf: [
-            developerDir + "/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins",
-            developerDir + "/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins",
-            developerDir + "/usr/lib/swift/host/plugins",
-        ])
-    }
-    // Command Line Tools never ship the SwiftUI macro plugin; fall back to a
-    // co-installed Xcode application, which carries it under its macOS
-    // platform directory.
-    candidates.append(
-        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
-    )
-    for path in candidates where FileManager.default.fileExists(atPath: path + "/libSwiftUIMacros.dylib") {
-        return [.unsafeFlags(["-plugin-path", path])]
-    }
-    return []
-}
+// The app target's placeholder panel uses AppKit (`NSTextField`) instead of
+// SwiftUI so the package builds with Command Line Tools alone: CLT ships no
+// `libSwiftUIMacros.dylib`, so SwiftUI property-wrapper macros (`@State` and
+// friends) need a full Xcode toolchain. SwiftUI stays importable for later
+// views; if a macro-needing view lands, the plan must record the full-Xcode
+// prerequisite (Maxim's approval) before restoring a plugin-path flag.
 
 let package = Package(
     name: "PhraseMatch",
@@ -102,12 +82,13 @@ let package = Package(
         .target(name: "PhraseMatchCore"),
         .executableTarget(
             name: "PhraseMatchApp",
-            dependencies: ["PhraseMatchCore"],
-            swiftSettings: swiftUIPluginSearchPath()
+            dependencies: ["PhraseMatchCore"]
         ),
         .testTarget(
             name: "PhraseMatchCoreTests",
-            dependencies: ["PhraseMatchCore"],
+            // PhraseMatchApp carries the hotkey registration whose failure
+            // path the tests exercise.
+            dependencies: ["PhraseMatchCore", "PhraseMatchApp"],
             swiftSettings: testingPluginSearchPath()
         ),
     ]

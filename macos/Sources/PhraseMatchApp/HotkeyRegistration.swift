@@ -13,11 +13,13 @@ enum HotkeyRegistrationError: Error, CustomStringConvertible {
     case hotKey(OSStatus)
 
     var description: String {
+        // Name the shortcut so the user can identify the unavailable
+        // combination, and point at the menu-bar fallback (plan §10).
         switch self {
         case .eventHandler(let status):
-            return "Hotkey handler failed (OSStatus \(status)). Use Look up in the menu."
+            return "Hotkey \(HotkeyRegistration.defaultShortcutDescription) failed (OSStatus \(status)). Use Look up in the menu."
         case .hotKey(let status):
-            return "Shortcut unavailable (OSStatus \(status)). Use Look up in the menu."
+            return "Shortcut \(HotkeyRegistration.defaultShortcutDescription) unavailable (OSStatus \(status)). Use Look up in the menu."
         }
     }
 }
@@ -84,7 +86,8 @@ final class HotkeyRegistration {
         UInt32(controlKey) | UInt32(optionKey) | UInt32(shiftKey)
 
     /// Human-readable form of the default shortcut for the status menu.
-    static let defaultShortcutDescription = "⌃⌥⇧P"
+    /// Non-isolated so `HotkeyRegistrationError.description` can name it.
+    nonisolated static let defaultShortcutDescription = "⌃⌥⇧P"
 
     private let keyCode: UInt32
     private let modifiers: UInt32
