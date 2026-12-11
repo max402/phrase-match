@@ -123,7 +123,10 @@ class CardController(private val cards: CardLibrary) {
      * Content-Type is as unsupported as a wrong one, and so is a wildcard:
      * only a concrete JSON media type — `application/json` or a structured
      * `application/<subtype>+json` — is accepted, with any parameters (a
-     * charset, say) ignored.
+     * charset, say) ignored. Concreteness is [MediaType.isConcrete], which
+     * also rejects a wildcard subtype wearing the `+json` suffix: the
+     * wildcard `*+json` merely *might* be JSON, and a media type that might
+     * be anything is not a concrete JSON type (review round 2).
      */
     private fun requireJsonContentType(contentType: String?) {
         val parsed = try {
@@ -134,8 +137,9 @@ class CardController(private val cards: CardLibrary) {
         val subtype = parsed?.subtype?.lowercase()
         val concreteJson =
             parsed != null &&
+                parsed.isConcrete &&
                 parsed.type.equals("application", ignoreCase = true) &&
-                (subtype == "json" || subtype?.endsWith("+json") == true)
+                (subtype == "json" || (subtype?.endsWith("+json") == true && !subtype.contains('*')))
         if (!concreteJson) {
             throw ApiException(
                 ApiErrorCode.UNSUPPORTED_MEDIA_TYPE,

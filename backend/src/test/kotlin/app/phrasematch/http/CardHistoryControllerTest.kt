@@ -358,8 +358,9 @@ class CardHistoryControllerTest {
         val body = DomainJson.mapper.writeValueAsString(contentOf(SEED_FIXTURE))
         // Only a concrete JSON media type is accepted: a foreign type, and a
         // wildcard that merely *might* be JSON, are both unsupported
-        // (review round 1).
-        for (type in listOf("text/plain", "*/*", "application/*")) {
+        // (review round 1) — including a wildcard inside the structured
+        // `+json` suffix, `application/*+json` (review round 2).
+        for (type in listOf("text/plain", "*/*", "application/*", "application/*+json")) {
             val response = mockMvc.perform(
                 put("/api/v1/cards/${card.id}")
                     .header("If-Match", "\"1\"")
@@ -545,6 +546,11 @@ class CardHistoryControllerTest {
                 .andExpect(status().isOk)
                 .andReturn().response.contentAsString,
         )
+        // The successful PUT's own response body is exactly the card that
+        // history resolves to, not merely an equivalent one (review round 2).
+        assertEquals(resolved, DomainJson.readDocument(winners.single().contentAsString)) {
+            "the winner's PUT response body is the card history resolves to"
+        }
         val stored = checkNotNull(cards.findCardById(card.id))
         assertTrue(
             stored.content.meaning == "The winning writer's corrected meaning." ||
