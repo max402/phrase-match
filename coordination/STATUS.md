@@ -32,3 +32,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 06:13 — T-012 done by qwen (62 tests). Architect round 1: CHANGES_REQUESTED (scrollable result viewport, blank-submit supersession, keep phrase as typed, cancel/interruption from preview, timing after render). Fix round 1 → qwen. Plan note: AppKit UI for CLT build.
 - 06:24 — T-012 round 2: CHANGES_REQUESTED (panel width bounds, scroll to top). Fix round 2 → qwen. Flash still on T-004 (started ~04:50).
 - 06:36 — T-012 architect round 3: APPROVE → merged into integration/mac. App for Maxim's GUI check prebuilt at phrase-match.worktrees/integration-mac/macos/.build/PhraseMatch.app. Qwen idle: its next tasks (T-006, T-009, T-013) wait on T-004 (flash).
+- 07:58 — Daily report posted (coordination/reports/2026-12-11.md). Waiting on Maxim: GUI check, Xcode license, D0–D3, push, review-round cap. Flash still on T-004.
