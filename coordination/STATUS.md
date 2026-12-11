@@ -78,3 +78,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 19:27 — T-021 round 3: CHANGES_REQUESTED (full card validation on complete). Fix round 3 → qwen.
 - 19:33 — T-021 round 4: CHANGES_REQUESTED (code-point lengths, early-year dates, closed shapes, empty data frames). Directed qwen to a schema-driven validator with an Ajv differential test instead of more hand checks.
 - 19:48 — T-021 round 5: CHANGES_REQUESTED (validate full terminal envelopes, omitted data: field). Fix round 5 → qwen.
+- 20:02 — T-021 round 6: CHANGES_REQUESTED (own-property event schema lookup). Fix round 6 → qwen. Follow-up: move wire schemas into a shared data module in contract/.
