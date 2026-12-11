@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import Foundation
 import Testing
 
@@ -45,7 +46,27 @@ import Testing
         let holder = try ShortcutConflictHolder.start()
         defer { holder.stop() }
 
+        // Only attempt the second registration once the helper demonstrably
+        // holds the shortcut and is still alive; a `FAILED` status would mean
+        // some third party holds the combination, not the helper, and the
+        // conflict below would not be the cross-process one under test.
+        try #require(
+            holder.statusLine == "READY",
+            """
+            helper should hold \(HotkeyRegistration.defaultShortcutDescription) \
+            before the test proceeds (status: \(holder.statusLine))
+            """
+        )
+        try #require(
+            holder.isRunning,
+            "helper process should stay alive while holding the shortcut"
+        )
+
         let registration = HotkeyRegistration { }
+        // Clean up the attempted registration even if it unexpectedly
+        // succeeds, so nothing leaks into the next test.
+        defer { registration.unregister() }
+
         var failure: HotkeyRegistrationError?
         do {
             try registration.register()
@@ -56,14 +77,19 @@ import Testing
             failure,
             """
             registration should fail while a separate process holds \
-            \(HotkeyRegistration.defaultShortcutDescription) \
-            (holder status: \(holder.statusLine))
+            \(HotkeyRegistration.defaultShortcutDescription)
             """
         )
-        guard case .hotKey = reported else {
+        guard case .hotKey(let status) = reported else {
             Issue.record("expected a hot-key conflict failure, got \(reported)")
             return
         }
+        // The cross-process conflict must be exactly "that combination
+        // already exists" — not some other registration failure.
+        #expect(
+            status == eventHotKeyExistsErr,
+            "expected eventHotKeyExistsErr (\(eventHotKeyExistsErr)), got \(status)"
+        )
         // A failed registration must not leak the event handler or hotkey.
         #expect(registration.isRegistered == false)
 
@@ -174,11 +200,14 @@ private struct ShortcutConflictHolder {
     /// The helper's reported status: `READY` when it holds the shortcut,
     /// `REGISTER-FAILED <status>` or `INSTALL-FAILED <status>` otherwise. A
     /// `FAILED` status means something *else* already holds the combination;
-    /// the conflict assertion in the test still applies in that case.
+    /// the test requires `READY` before it attempts its own registration.
     let statusLine: String
 
     private let process: Process
     private let directory: URL
+
+    /// Whether the helper process is still alive (holding the shortcut).
+    var isRunning: Bool { process.isRunning }
 
     static func start(timeout: TimeInterval = 60) throws -> ShortcutConflictHolder {
         let directory = FileManager.default.temporaryDirectory
@@ -187,32 +216,44 @@ private struct ShortcutConflictHolder {
                 isDirectory: true
             )
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        do {
+            return try launch(in: directory, timeout: timeout)
+        } catch {
+            // Never leave a half-started helper's directory behind.
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
+    }
 
+    private static func launch(in directory: URL, timeout: TimeInterval) throws -> ShortcutConflictHolder {
         let sourceURL = directory.appendingPathComponent("ShortcutHolder.swift")
         try shortcutHolderSource.write(to: sourceURL, atomically: true, encoding: .utf8)
         let binaryURL = directory.appendingPathComponent("shortcut-holder")
         let statusURL = directory.appendingPathComponent("status.txt")
         let stderrURL = directory.appendingPathComponent("stderr.log")
+        let compileStderrURL = directory.appendingPathComponent("compile-stderr.log")
 
         // Compile the helper with the selected toolchain (CLT in this
-        // project's setup).
+        // project's setup). Compiler output goes to a *file*, not a pipe:
+        // a full pipe buffer blocks the child's writes and `waitUntilExit()`
+        // never returns while the parent reads only after it exits.
+        FileManager.default.createFile(atPath: compileStderrURL.path, contents: nil)
         let compile = Process()
         compile.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
         compile.arguments = ["swiftc", sourceURL.path, "-o", binaryURL.path]
-        let compileStderr = Pipe()
-        compile.standardError = compileStderr
+        compile.standardError =
+            FileHandle(forWritingAtPath: compileStderrURL.path) ?? FileHandle.nullDevice
         try compile.run()
         compile.waitUntilExit()
         guard compile.terminationStatus == 0 else {
-            let diagnostics = String(
-                data: compileStderr.fileHandleForReading.readDataToEndOfFile(),
-                encoding: .utf8
-            ) ?? "<no compiler output>"
+            let diagnostics = (try? String(contentsOf: compileStderrURL, encoding: .utf8))
+                ?? "<no compiler output>"
             throw HolderError.compilationFailed(compile.terminationStatus, diagnostics)
         }
 
         // Run the helper; it writes its status file before entering its run
         // loop and then keeps the shortcut until stopped.
+        FileManager.default.createFile(atPath: stderrURL.path, contents: nil)
         let process = Process()
         process.executableURL = binaryURL
         process.arguments = [statusURL.path]
