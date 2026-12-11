@@ -44,3 +44,7 @@ Run from the worktree root on Maxim's Mac.
 ## Architect note (from T-003 round 2)
 
 Return the last item ID as the exclusive cursor when another page exists; keep IDs and cursors as decimal strings.
+
+## Architect note (from T-004 review)
+
+Use `DomainJson` at the HTTP boundary so strict wire rules apply to requests and responses.

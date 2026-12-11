@@ -44,3 +44,7 @@ Run from the worktree root on Maxim's Mac.
 ## Architect note (from T-001 review)
 
 Use `kotlin("plugin.spring")` at the pinned Kotlin version where Spring needs subclass proxies (configuration, `@Transactional` services).
+
+## Architect note (from T-004 review)
+
+Use `DomainJson` at the HTTP boundary so strict wire rules apply to requests and responses.
