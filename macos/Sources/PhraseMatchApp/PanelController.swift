@@ -1,0 +1,165 @@
+import AppKit
+import PhraseMatchCore
+
+/// Virtual key code for the Escape key (`kVK_Escape`).
+private let escapeKeyCode: UInt16 = 53
+
+/// An `NSPanel` that can always become key so the phrase field inside
+/// accepts keyboard focus even while another application is frontmost.
+final class LookupPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+/// Owns the single reusable lookup `NSPanel`.
+///
+/// Both the global hot key and the menu-bar "Look up" item route through
+/// `show()`; open/dismiss bookkeeping lives in `PanelVisibilityPolicy`
+/// (`PhraseMatchCore`) so it is covered by `PanelVisibilityTests` without a
+/// GUI. Showing activates the app and focuses the phrase field; Escape and
+/// the panel's close button both route through `dismiss()`, which hides the
+/// panel and hands keyboard focus back to the application that invoked the
+/// panel through AppKit's cooperative activation API.
+///
+/// See [Passing control from one app to another with cooperative
+/// activation](https://developer.apple.com/documentation/appkit/passing-control-from-one-app-to-another-with-cooperative-activation).
+@MainActor
+final class PanelController: NSObject, NSWindowDelegate {
+    private var policy = PanelVisibilityPolicy()
+    private var panel: LookupPanel?
+    private var rootView: RootView?
+    private var escapeMonitor: Any?
+
+    /// The application to restore keyboard focus to on dismiss. Refreshed on
+    /// every show, so a repeat invocation coming from a *different* editor
+    /// retargets the handoff; a repeat while PhraseMatch itself is frontmost
+    /// keeps the recorded editor.
+    private var previousApplication: NSRunningApplication?
+
+    /// Whether the panel is currently visible (mirrors the policy).
+    var isShowing: Bool { policy.isShowing }
+
+    /// Show the panel, activate this app, and focus the phrase field.
+    /// Showing an already-visible panel keeps its content (the typed phrase
+    /// survives) and re-focuses the field instead of rebuilding the view.
+    func show() {
+        updateHandoffTarget()
+        NSApp.activate()
+
+        // The controller owns a single panel (see `ensurePanel`), so a fresh
+        // open and a refocus of the already-visible panel take the same
+        // path; only the visibility bookkeeping differs.
+        _ = policy.show()
+        let panel = ensurePanel()
+        panel.makeKeyAndOrderFront(nil)
+        focusPhraseField()
+        startEscapeMonitor()
+    }
+
+    /// Hide the panel and give keyboard focus back to the application that
+    /// invoked the panel. The single dismissal path shared by the Escape
+    /// key and the panel's close button. No-op when the panel is hidden.
+    func dismiss() {
+        guard policy.dismiss() else { return }
+        stopEscapeMonitor()
+
+        let previous = previousApplication
+        previousApplication = nil
+        panel?.orderOut(nil)
+
+        // Cooperative activation: hand control back to the invoking editor
+        // so it regains keyboard focus without stealing it unconditionally.
+        // Per Apple's cooperative-activation contract, when PhraseMatch is
+        // still the active app it must first explicitly yield activation to
+        // the editor; only then does the editor's activation request get
+        // granted by the system.
+        if let previous, !previous.isTerminated {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+                NSApp.yieldActivation(to: previous)
+            }
+            previous.activate(from: .current)
+        }
+    }
+
+    /// The panel's close button routes through `dismiss()` like Escape, so
+    /// the visibility policy, Escape monitor, and handoff reference are all
+    /// cleaned up on the same path. Returning `false` keeps the window alive
+    /// for reuse; `dismiss()` orders it out.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        dismiss()
+        return false
+    }
+
+    // MARK: - Panel management
+
+    /// Create the panel and its content view on first use. Later shows reuse
+    /// both, so the typed phrase survives a repeat invocation.
+    private func ensurePanel() -> LookupPanel {
+        if let panel { return panel }
+
+        let rootView = RootView()
+        let panel = LookupPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 360, height: 120),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.title = AppDefaults.displayName
+        panel.contentView = rootView
+        panel.setContentSize(rootView.fittingSize)
+        panel.delegate = self
+        panel.center()
+        self.rootView = rootView
+        self.panel = panel
+        return panel
+    }
+
+    /// Focus the phrase field so a phrase can be typed immediately. Repeat
+    /// invocations keep the existing text and select it, so the user can
+    /// replace or continue it.
+    private func focusPhraseField() {
+        guard let panel, let field = rootView?.phraseField else { return }
+        panel.makeFirstResponder(field)
+        field.currentEditor()?.selectAll(nil)
+    }
+
+    /// Remember the application to restore focus to on dismiss. Called on
+    /// every show: while another editor is frontmost it becomes (or stays)
+    /// the handoff target, so invoking the hotkey from a second editor
+    /// retargets the return path. While PhraseMatch itself is frontmost the
+    /// recorded editor is kept, so repeated presses cannot overwrite it with
+    /// PhraseMatch itself.
+    private func updateHandoffTarget() {
+        guard
+            let frontmost = NSWorkspace.shared.frontmostApplication,
+            frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier
+        else { return }
+        previousApplication = frontmost
+    }
+
+    // MARK: - Escape handling
+
+    /// Watch for Escape, scoped to this panel: keys delivered while some
+    /// other window or application is active are left untouched.
+    private func startEscapeMonitor() {
+        guard escapeMonitor == nil, let panel else { return }
+        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == escapeKeyCode, event.window === panel else { return event }
+            MainActor.assumeIsolated {
+                self?.dismiss()
+            }
+            return nil
+        }
+    }
+
+    private func stopEscapeMonitor() {
+        if let escapeMonitor {
+            NSEvent.removeMonitor(escapeMonitor)
+            self.escapeMonitor = nil
+        }
+    }
+}
