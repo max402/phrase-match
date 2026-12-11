@@ -112,6 +112,12 @@ final class RootView: NSView {
     /// **History** entry and swapped back by its **Back** control.
     let historyView: HistoryView
 
+    /// Drives the card-correction editor (T-014): opens the current card
+    /// (card and ETag together), submits corrections at the current
+    /// revision, and survives conflicts and failures without losing the
+    /// draft. Created with the real client unless a test injects one.
+    let cardEditViewModel: CardEditViewModel
+
     /// The app title. Hidden while the history page shows.
     private let titleLabel: NSTextField = {
         let label = NSTextField(labelWithString: AppDefaults.displayName)
@@ -135,18 +141,39 @@ final class RootView: NSView {
     /// Invoked on the main actor from `render(with:)`.
     var onResize: (@MainActor () -> Void)?
 
-    init(viewModel: LookupViewModel, historyViewModel: HistoryViewModel? = nil) {
+    init(viewModel: LookupViewModel,
+         historyViewModel: HistoryViewModel? = nil,
+         cardEditViewModel: CardEditViewModel? = nil) {
         self.viewModel = viewModel
         let historyVM = historyViewModel
             ?? HistoryViewModel(client: try? PhraseMatchClient())
         self.historyViewModel = historyVM
         self.historyView = HistoryView(historyViewModel: historyVM)
+        let cardEditVM = cardEditViewModel
+            ?? CardEditViewModel(client: try? PhraseMatchClient())
+        self.cardEditViewModel = cardEditVM
         super.init(frame: NSRect(x: 0, y: 0, width: 360, height: 120))
 
         // The return path from the history page: a closure capturing
         // `self` can only be formed after `super.init`.
         historyView.onReturnToLookup = { [weak self] in
             self?.showLookupPage()
+        }
+
+        // The correction entry (T-014): completed cards carry an Edit
+        // control that opens the editor; previews never do. Both result
+        // surfaces show completed cards — the lookup result and the
+        // history card page (T-013 reuses `ResultCardView`) — so both get
+        // the control. The editor re-fetches the card and its ETag by ID
+        // on open, so an entry corrected elsewhere opens at the newest
+        // revision (T-013 architect note).
+        resultCardView.editEnabled = true
+        resultCardView.onEditTapped = { [weak self] card in
+            self?.openCardEditor(for: card)
+        }
+        historyView.resultCardView.editEnabled = true
+        historyView.resultCardView.onEditTapped = { [weak self] card in
+            self?.openCardEditor(for: card)
         }
 
         addSubview(titleLabel)
@@ -364,6 +391,112 @@ final class RootView: NSView {
         render(with: viewModel.state)
     }
 
+    // MARK: - Card editor (T-014)
+
+    private var cardEditorView: CardEditorView?
+    private var cardEditorWindow: NSWindow?
+
+    /// The window the editor is currently presented over as a sheet, so
+    /// dismissal pairs `beginSheet` with `endSheet` and releases the
+    /// parent (T-014 review round 1 MUST_FIX 2: an `orderOut` alone left
+    /// the parent holding the sheet, and the editor could not reopen).
+    /// Nil while the editor is shown as a standalone window.
+    private var cardEditorSheetParent: NSWindow?
+
+    private let cardEditorWindowDelegate = CardEditorWindowDelegate()
+
+    /// Open the correction editor for a completed card (T-014). The
+    /// editor fetches the card *and its ETag together* before editing
+    /// (T-013 architect note), so an entry that has been open for a while
+    /// still edits against the newest persisted revision — and a card
+    /// corrected elsewhere shows the newly saved revision.
+    ///
+    /// Internal so the navigation tests can drive it offscreen.
+    func openCardEditor(for card: CardEnvelope) {
+        let view = ensureCardEditorView()
+        guard let window = view.window else { return }
+        cardEditViewModel.open(cardID: card.id)
+        if let parent = self.window {
+            // Modal sheet over the lookup panel while it is on screen.
+            // The parent reference is kept so dismissal pairs with
+            // `endSheet` and the editor can be reopened (MUST_FIX 2).
+            parent.beginSheet(window)
+            cardEditorSheetParent = parent
+        } else {
+            window.center()
+            window.makeKeyAndOrderFront(nil)
+            cardEditorSheetParent = nil
+        }
+    }
+
+    /// Close the editor: cancel the view model (an in-flight save stops
+    /// being awaited and its late result cannot repaint), pair `beginSheet`
+    /// with `endSheet` so the parent window is released and the editor can
+    /// reopen (T-014 review round 1 MUST_FIX 2), and hide the window. The
+    /// persisted card is untouched unless a save already succeeded
+    /// (T-014 acceptance: "Cancel leaves the persisted card alone").
+    ///
+    /// A PUT in flight owns the sheet (MUST_FIX 2): dismissal is blocked
+    /// until it commits or fails, so Cancel can never race a commit the
+    /// user believes they rejected — and typing during a save cannot lose
+    /// later edits when the success rebuilds the form.
+    func dismissCardEditor() {
+        guard cardEditViewModel.state.phase != .saving else { return }
+        cardEditViewModel.cancel()
+        if let parent = cardEditorSheetParent, let window = cardEditorWindow {
+            cardEditorSheetParent = nil
+            parent.endSheet(window)
+        }
+        cardEditorWindow?.orderOut(nil)
+    }
+
+    /// Apply a successful correction after a save (T-014 acceptance: the
+    /// current view shows the saved text; a later lookup of the same key
+    /// shows it too, because the stored card now carries the correction).
+    ///
+    /// The save is applied to the *state* that holds the corrected card
+    /// (T-014 review round 1 MUST_FIX 1), not blindly repainted over
+    /// whatever the lookup surface shows:
+    /// - the lookup result surface, when it currently shows that card —
+    ///   its state is updated, so the view repaints and a return from
+    ///   History restores the saved revision instead of the pre-save one;
+    /// - the open history card page, when it shows that card.
+    ///
+    /// A surface holding a different card (or no completed card) is left
+    /// alone: saving from History must not replace an unrelated lookup
+    /// result.
+    func applySavedCard(_ card: CardEnvelope) {
+        viewModel.applyCorrection(card)
+        historyViewModel.applyCorrection(card)
+    }
+
+    private func ensureCardEditorView() -> CardEditorView {
+        if let view = cardEditorView { return view }
+        let view = CardEditorView(viewModel: cardEditViewModel)
+        view.onSaved = { [weak self] saved in
+            self?.applySavedCard(saved.card)
+        }
+        view.onCancel = { [weak self] in
+            self?.dismissCardEditor()
+        }
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 560),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Correct card — \(AppDefaults.displayName)"
+        window.contentView = view
+        window.isReleasedWhenClosed = false
+        window.delegate = cardEditorWindowDelegate
+        cardEditorWindowDelegate.onClose = { [weak self] in
+            self?.dismissCardEditor()
+        }
+        cardEditorView = view
+        cardEditorWindow = window
+        return view
+    }
+
     // MARK: - Rendering
 
     /// Mirror the current lookup state onto the panel: the submitting
@@ -450,5 +583,21 @@ final class RootView: NSView {
         submitButton.isEnabled = !isSubmitting
 
         onResize?()
+    }
+}
+
+/// Routes the card editor window's close button through `RootView`'s
+/// dismiss path (cancel the view model, end the sheet, order the window
+/// out), the same contract `PanelController` applies to the lookup
+/// panel: returning `false` keeps the window alive for reuse. While a PUT
+/// is in flight the dismiss path declines (T-014 review round 1
+/// MUST_FIX 2), so `false` here keeps the sheet attached.
+@MainActor
+private final class CardEditorWindowDelegate: NSObject, NSWindowDelegate {
+    var onClose: (@MainActor () -> Void)?
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        onClose?()
+        return false
     }
 }
