@@ -11,7 +11,11 @@
 // reader released on every exit. Review round 2 adds regressions for HTTP
 // error body cleanup (locked after a normal rejection, open and uncancelled
 // after a timeout, late-arriving bodies) and for malformed terminal payloads
-// (a card {} and a lookup_error {} must reject before onEvent).
+// (a card {} and a lookup_error {} must reject before onEvent). Review
+// round 3 adds regressions for the full card envelope: a non-UUID id, an
+// invalid updatedAt, generated provenance without its provider fields, and
+// empty or renderer-incomplete content must all reject before onEvent,
+// while the servedFrom cases carry a valid card so each isolates its field.
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -144,11 +148,12 @@ function assertTyped(error, type, ExtraCheck) {
   if (ExtraCheck) ExtraCheck(error);
 }
 
-// A minimal wire-valid Card envelope (poc-plan §3: {id, revision,
-// updatedAt, provenance, content}). Review round 2 requires the client to
-// reject terminals whose card lacks required envelope fields, so the
-// well-formed tests carry the full envelope and malformed variants
-// override individual fields.
+// A wire-valid Card envelope (contract/card.schema.json: {id, revision,
+// updatedAt, provenance, content} with a UUID id, a valid RFC 3339 UTC
+// updatedAt, fully-specified generated provenance and the full fixture
+// content). Review round 3 requires the client to reject terminals whose
+// card breaks any part of the contract, so the well-formed tests carry the
+// full envelope and malformed variants override individual fields.
 function cardEnvelope(overrides = {}) {
   return {
     id: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45",
@@ -655,17 +660,24 @@ describe("lookup payload validation", () => {
   });
 
   it("rejects a complete payload without a card or with an invalid servedFrom", async () => {
+    // Review round 3 (nice-to-have): the servedFrom cases carry the full
+    // valid card, so each rejection can only come from the field the case
+    // isolates — the old minimal {"id":"c"} cards failed the card checks
+    // first and proved nothing about servedFrom.
+    const card = cardEnvelope();
     const badPayloads = [
-      '{"servedFrom":"stored"}', // no card
-      '{"card":{"id":"c"}}', // no servedFrom
-      '{"card":{"id":"c"},"servedFrom":null}',
-      '{"card":{"id":"c"},"servedFrom":"cached"}', // servedFrom outside the contract
-      '{"card":null,"servedFrom":"generated"}',
-      '{"card":[1,2],"servedFrom":"stored"}', // card is not a JSON object
+      { servedFrom: "stored" }, // no card at all
+      { card }, // no servedFrom
+      { card, servedFrom: null },
+      { card, servedFrom: "cached" }, // servedFrom outside the contract
+      { card, servedFrom: "Stored" }, // servedFrom is case-sensitive
+      { card: null, servedFrom: "generated" },
+      { card: [1, 2], servedFrom: "stored" }, // card is not a JSON object
     ];
     for (const payload of badPayloads) {
+      const data = JSON.stringify(payload);
       const { done, events } = await runWith(
-        frame("accepted", '{"requestId":"r"}') + frame("complete", payload)
+        frame("accepted", '{"requestId":"r"}') + frame("complete", data)
       );
       await assert.rejects(done, (error) => {
         assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
@@ -674,7 +686,7 @@ describe("lookup payload validation", () => {
       assert.deepEqual(
         events.map(([name]) => name),
         ["accepted"],
-        `malformed complete is not delivered (${payload})`
+        `malformed complete is not delivered (${data})`
       );
     }
   });
@@ -725,6 +737,164 @@ describe("lookup payload validation", () => {
         `malformed card envelope is not delivered (${JSON.stringify(card)})`
       );
       assert.equal(calls.length, 1);
+    }
+  });
+
+  it("rejects a complete whose card breaks contract details (review round 3)", async () => {
+    // The round-3 fixture probe: the client accepted a non-UUID id, an
+    // invalid updatedAt and generated provenance without provider, model or
+    // promptVersion. Each case below must reject with ProtocolLookupError
+    // and deliver no complete callback.
+    const base = cardEnvelope();
+    const malformedCards = [
+      // id must be a UUID string (card.schema.json pattern)
+      { ...base, id: "not-a-uuid" },
+      { ...base, id: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c4" }, // one hex digit short
+      { ...base, id: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45g" }, // non-hex character
+      { ...base, id: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45 " }, // trailing space
+      // updatedAt must be an RFC 3339 UTC instant (utcDateTime definition)
+      { ...base, updatedAt: "2026-12-11" }, // date only, no time or zone
+      { ...base, updatedAt: "2026-12-11T10:05:00" }, // no literal Z offset
+      { ...base, updatedAt: "2026-12-11T10:05:00+00:00" }, // numeric offset rejected even for UTC
+      { ...base, updatedAt: "2026-12-11t10:05:00z" }, // lowercase t and z rejected
+      { ...base, updatedAt: "2026-02-30T00:00:00Z" }, // shape-valid but not a real calendar date
+      { ...base, updatedAt: "2026-13-01T00:00:00Z" }, // month 13
+      { ...base, updatedAt: "2026-12-11T25:05:00Z" }, // hour 25
+      // generated provenance carries provider, model and promptVersion
+      { ...base, provenance: { origin: "generated" } }, // all three provider fields missing
+      {
+        ...base,
+        provenance: { origin: "generated", provider: "fake", model: "fake-deterministic" },
+      }, // promptVersion missing
+      {
+        ...base,
+        provenance: { origin: "generated", provider: "", model: "m", promptVersion: "p" },
+      }, // empty provider
+      {
+        ...base,
+        provenance: { origin: "generated", provider: "p".repeat(121), model: "m", promptVersion: "p" },
+      }, // provider above the contract's maxLength
+    ];
+    for (const card of malformedCards) {
+      const { done, events, calls } = await runWith(
+        frame("accepted", '{"requestId":"r"}') +
+          frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `malformed card detail is not delivered (${JSON.stringify(card)})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("rejects a complete whose card content lacks the fields the renderer reads", async () => {
+    // Review round 3: content: {} used to resolve and render a blank card.
+    // validateCard() checks the CardContent fields renderCard() reads
+    // (card-content.schema.json): ru source, meaning, exactly two targets
+    // (de then en) with 1–3 variants and ≤3 warnings each, ≤4 usage notes
+    // and the origin block.
+    const base = cardEnvelope();
+    const content = base.content;
+    const [deTarget, enTarget] = content.targets;
+    const malformedCards = [
+      { ...base, content: {} }, // the round-3 probe: empty content renders blank
+      { ...base, content: { ...content, meaning: undefined } }, // meaning missing
+      { ...base, content: { ...content, meaning: "" } }, // meaning empty
+      { ...base, content: { ...content, meaning: "x".repeat(401) } }, // meaning above maxLength
+      { ...base, content: { ...content, source: undefined } }, // source missing
+      { ...base, content: { ...content, source: { phrase: "делать", language: "en" } } }, // source language not ru
+      { ...base, content: { ...content, source: { phrase: "", language: "ru" } } }, // source phrase empty
+      { ...base, content: { ...content, targets: [deTarget] } }, // only one target
+      { ...base, content: { ...content, targets: [deTarget, deTarget] } }, // second target is not en
+      { ...base, content: { ...content, targets: [enTarget, deTarget] } }, // targets reversed
+      {
+        ...base,
+        content: { ...content, targets: [{ ...deTarget, variants: undefined }, enTarget] },
+      }, // target variants missing
+      {
+        ...base,
+        content: { ...content, targets: [{ ...deTarget, variants: [] }, enTarget] },
+      }, // no ranked variant
+      {
+        ...base,
+        content: {
+          ...content,
+          targets: [{ ...deTarget, variants: [{ ...deTarget.variants[0], example: undefined }] }, enTarget],
+        },
+      }, // variant missing example
+      {
+        ...base,
+        content: {
+          ...content,
+          targets: [{ ...deTarget, variants: [{ ...deTarget.variants[0], register: "" }] }, enTarget],
+        },
+      }, // variant register empty
+      {
+        ...base,
+        content: { ...content, targets: [{ ...deTarget, warnings: undefined }, enTarget] },
+      }, // target warnings missing (absence is explicit in the contract)
+      {
+        ...base,
+        content: {
+          ...content,
+          targets: [
+            {
+              ...deTarget,
+              warnings: [1, 2, 3, 4].map((i) => ({ phrase: `w${i}`, note: "literal transfer" })),
+            },
+            enTarget,
+          ],
+        },
+      }, // four warnings, above maxItems 3
+      { ...base, content: { ...content, usageNotes: "none" } }, // usageNotes not an array
+      { ...base, content: { ...content, usageNotes: ["a", "b", "c", "d", "e"] } }, // five usage notes
+      { ...base, content: { ...content, usageNotes: [""] } }, // empty usage note
+      { ...base, content: { ...content, origin: undefined } }, // origin missing
+      { ...base, content: { ...content, origin: { status: "legend", note: "shared imagery" } } }, // status outside the enum
+      { ...base, content: { ...content, origin: { status: "imagery" } } }, // origin note missing
+    ];
+    for (const card of malformedCards) {
+      const { done, events, calls } = await runWith(
+        frame("accepted", '{"requestId":"r"}') +
+          frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `malformed card content is not delivered (${JSON.stringify(card.content)})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("accepts contract-valid card variants the pattern checks would miss", async () => {
+    // The valid side of the round-3 checks: a seed card carries only its
+    // origin, an uppercase UUID is hex-valid, a whole-second updatedAt has
+    // no fraction, and a nine-digit fraction is the contract's ceiling.
+    const validCards = [
+      cardEnvelope({ provenance: { origin: "seed" } }),
+      cardEnvelope({ id: "3F9B1C7D-2A64-4E5F-9C8B-7A0D1E2F3C45" }),
+      cardEnvelope({ updatedAt: "2026-12-11T10:05:00Z" }), // no fraction at all
+      cardEnvelope({ updatedAt: "2026-12-11T10:05:00.123456789Z" }), // nine-digit fraction
+      cardEnvelope({ updatedAt: "2024-02-29T00:00:00Z" }), // a real leap day
+    ];
+    for (const card of validCards) {
+      const { done, events } = await runWith(
+        frame("accepted", '{"requestId":"r"}') +
+          frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
+      );
+      assert.deepEqual(await done, { card, servedFrom: "stored" }, JSON.stringify(card.updatedAt));
+      assert.deepEqual(events.map(([name]) => name), ["accepted", "complete"]);
     }
   });
 
