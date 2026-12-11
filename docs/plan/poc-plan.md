@@ -234,3 +234,11 @@ The July baseline comes from the read-only architecture, product, knowledge, del
 > **Coordinator note (2026-12-11, from T-010/T-012 reviews):** the PoC macOS UI uses AppKit views (panel, `RootView`, `ResultCardView`) so the app builds with Command Line Tools alone. SwiftUI property-wrapper macros need full Xcode and require Maxim's approval plus a plan update. T-013/T-014 build on the same AppKit result view.
 
 > **Coordinator note (2026-12-11, from T-004 review):** canonical lookup-key normalization is NFC → collapse Unicode White_Space → trim → lowercase(ROOT) → NFC (the final NFC makes it idempotent). Timestamps are UTC with uppercase `Z` and 0–9 fractional digits. T-008/T-009 use `DomainJson` at the HTTP boundary.
+
+## 11. Web phase
+
+Maxim confirmed macOS PoC → web lookup → Android. T-015 remains the browser check in the offline PoC. T-020 and T-021 build the reusable renderer and SSE client against the shared fixtures while T-008 is in progress. T-015 connects them to the same-origin loopback proxy and real PoC backend.
+
+The first web slice serves Russian → German and English lookup on Maxim's Mac. It starts with the two authored reference cards in a separate web database. The reviewed-only mode uses the same lookup route and SSE frames with a stored completion or a typed coverage miss. It skips preview, model calls and history writes. The PoC's fake-miss path remains available for streaming tests.
+
+Local web acceptance follows the macOS offline gates. History, corrections, sync and Android are later product work. Framework selection and any expansion to a hosted pilot are recorded in [Decisions for Maxim](decisions-for-maxim.md#d4-web-framework). Flash Next as a drafting tool for a reviewed cache remains a separate [pending decision](decisions-for-maxim.md#d1-live-model-input-privacy-and-spend).

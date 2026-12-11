@@ -69,3 +69,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 18:11 — T-014 round 3: CHANGES_REQUESTED (validate submitted draft's list counts, warning condition, order-independent AppKit button test). Fix round 3 → qwen.
 - 18:24 — T-014 APPROVE (round 4) → merged to local main (107+17 pass, 3 runs). New T-011d (test hardening follow-ups) → qwen while T-015 waits for T-008.
 - 18:34 — T-011d APPROVE → merged to local main. All remaining PoC tasks wait on T-008 (flash). Asked architect to refine backlog for the web phase (D0: macOS → web → Android) so qwen has parallel work.
+- 18:39 — Architect added web-phase tasks T-020..T-025 and decisions D4–D6. T-020 web card renderer → qwen (ready now; T-021 next).
