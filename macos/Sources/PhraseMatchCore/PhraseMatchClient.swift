@@ -1,0 +1,393 @@
+import Foundation
+
+/// Typed failures of the PhraseMatch HTTP and SSE contract.
+///
+/// The contract distinguishes errors that happen before a stream starts
+/// (HTTP statuses with the `{code,message,retryable}` envelope), conflicts
+/// during a card save, and streams that die before their terminal event.
+/// Each is exposed as a distinct case so views can react without inspecting
+/// strings.
+public enum PhraseMatchClientError: Error, Equatable, Sendable {
+    /// The configured base URL is not a loopback http(s) URL.
+    case invalidBaseURL(String)
+    /// A history `limit` outside the contract range 1...100.
+    case invalidLimit(Int)
+    /// A non-success HTTP status. `error` is the decoded `{code,message,
+    /// retryable}` envelope when the body carried one.
+    case http(status: Int, error: ErrorEnvelope?)
+    /// A card PUT hit a stale revision (412). `current` is the card
+    /// re-read after the conflict so the user's draft can be reconciled
+    /// against the stored revision.
+    case conflict(current: CardEnvelope)
+    /// A card response carried no `ETag` header.
+    case missingETag
+    /// The lookup stream ended (EOF or broken transport) before its
+    /// terminal event: an interrupted lookup.
+    case interruptedStream
+    /// An SSE frame for a known event could not be decoded.
+    case malformedEvent(ServerEventError)
+    /// A `200` response whose content type is not `text/event-stream`.
+    case unexpectedContentType(String)
+    /// A success body could not be decoded into the contract type.
+    case invalidResponse(String)
+    /// A transport-level failure; carries the underlying description.
+    case transport(String)
+    /// The twelve-second resource deadline elapsed.
+    case timeout
+}
+
+/// Captures the data task behind `URLSession.bytes(for:delegate:)` so the
+/// stream can be cancelled as soon as a terminal event arrives or the
+/// consumer goes away.
+final class LookupStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionTask?
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        lock.lock()
+        task = dataTask
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    /// Cancel the underlying network task, if the response has arrived.
+    func cancelTask() {
+        lock.lock()
+        let task = self.task
+        self.task = nil
+        lock.unlock()
+        task?.cancel()
+    }
+}
+
+/// The typed client for the PhraseMatch loopback API (plan §4).
+///
+/// - Base URL defaults to `http://127.0.0.1:8080` and accepts a validated
+///   loopback `PHRASEMATCH_BASE_URL` override.
+/// - Every request carries a twelve-second resource deadline.
+/// - `lookup(phrase:)` streams semantic events as they arrive using
+///   `URLSession.bytes(for:delegate:)`; cancelling the stream cancels the
+///   network task, and a terminal event ends delivery.
+public struct PhraseMatchClient: Sendable {
+    /// Default loopback base URL.
+    public static let defaultBaseURLString = "http://127.0.0.1:8080"
+
+    /// Per-request deadline for every resource (plan §6: twelve seconds
+    /// for the client, against a ten-second server stream budget).
+    public static let resourceDeadline: TimeInterval = 12
+
+    /// Environment override for the backend base URL. Must resolve to a
+    /// loopback http(s) URL.
+    public static let baseURLEnvironmentKey = "PHRASEMATCH_BASE_URL"
+
+    /// The validated backend base URL.
+    public let baseURL: URL
+
+    private let session: URLSession
+
+    /// Create a client.
+    ///
+    /// - Parameters:
+    ///   - baseURLString: explicit base URL; when nil, the validated
+    ///     `PHRASEMATCH_BASE_URL` environment override is used, falling back
+    ///     to `http://127.0.0.1:8080`.
+    ///   - session: an injected session (tests register mock protocols);
+    ///     a fresh session with the resource deadline is built otherwise.
+    public init(baseURLString: String? = nil, session: URLSession? = nil) throws {
+        let raw = baseURLString
+            ?? ProcessInfo.processInfo.environment[Self.baseURLEnvironmentKey]
+            ?? Self.defaultBaseURLString
+        self.baseURL = try Self.validatedBaseURL(raw)
+        if let session {
+            self.session = session
+        } else {
+            let configuration = URLSessionConfiguration.default
+            configuration.timeoutIntervalForRequest = Self.resourceDeadline
+            configuration.timeoutIntervalForResource = Self.resourceDeadline
+            self.session = URLSession(configuration: configuration)
+        }
+    }
+
+    /// Validate a base URL: absolute, http(s), and loopback only. The
+    /// service binds to `127.0.0.1` and there is no cross-origin access
+    /// (plan §2), so a non-loopback override is a configuration error.
+    public static func validatedBaseURL(_ raw: String) throws -> URL {
+        guard let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme),
+              let host = url.host.map({ $0.lowercased() }),
+              ["127.0.0.1", "::1", "[::1]", "localhost"].contains(host)
+        else {
+            throw PhraseMatchClientError.invalidBaseURL(raw)
+        }
+        return url
+    }
+
+    // MARK: - Card GET
+
+    /// `GET /cards/{id}`: returns the card with its strong ETag.
+    public func fetchCard(id: UUID) async throws -> FetchedCard {
+        var request = URLRequest(url: cardURL(id))
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, http) = try await send(request)
+        guard (200..<300).contains(http.statusCode) else {
+            throw httpError(status: http.statusCode, body: data)
+        }
+        return try FetchedCard(
+            card: decode(CardEnvelope.self, from: data),
+            etag: try requireETag(http)
+        )
+    }
+
+    // MARK: - History GET
+
+    /// `GET /history?limit=<n>&before=<id>`: one page of lookup history.
+    ///
+    /// `before` is an exclusive cursor and stays a decimal string (the
+    /// contract keeps bigint precision for JavaScript); `limit` defaults to
+    /// 20 and must sit in 1...100.
+    public func fetchHistory(limit: Int? = nil, before: String? = nil) async throws -> HistoryPage {
+        let effectiveLimit = limit ?? 20
+        guard (1...100).contains(effectiveLimit) else {
+            throw PhraseMatchClientError.invalidLimit(effectiveLimit)
+        }
+        var query = [URLQueryItem(name: "limit", value: String(effectiveLimit))]
+        if let before, !before.isEmpty {
+            query.append(URLQueryItem(name: "before", value: before))
+        }
+        var request = URLRequest(url: historyURL(query: query))
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, http) = try await send(request)
+        guard (200..<300).contains(http.statusCode) else {
+            throw httpError(status: http.statusCode, body: data)
+        }
+        return try decode(HistoryPage.self, from: data)
+    }
+
+    // MARK: - Card PUT
+
+    /// `PUT /cards/{id}` with the complete content and the exact strong
+    /// `If-Match: "<revision>"` precondition.
+    ///
+    /// On a stale revision (412) the current card is re-read and surfaced as
+    /// `.conflict(current:)` so the caller can preserve the user's draft and
+    /// retry deliberately (plan §5.5).
+    public func saveCard(id: UUID, revision: Int, content: CardContent) async throws -> FetchedCard {
+        var request = URLRequest(url: cardURL(id))
+        request.httpMethod = "PUT"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        // Strong ETag: quoted revision, never a weak `W/` validator.
+        request.setValue("\"\(revision)\"", forHTTPHeaderField: "If-Match")
+        request.httpBody = try WireCoding.makeEncoder().encode(content)
+        let (data, http) = try await send(request)
+        guard (200..<300).contains(http.statusCode) else {
+            if http.statusCode == 412 {
+                // Re-read the current card on conflict (plan §4).
+                let current = try await fetchCard(id: id)
+                throw PhraseMatchClientError.conflict(current: current.card)
+            }
+            throw httpError(status: http.statusCode, body: data)
+        }
+        return try FetchedCard(
+            card: decode(CardEnvelope.self, from: data),
+            etag: try requireETag(http)
+        )
+    }
+
+    // MARK: - Lookup stream
+
+    /// `POST /lookups`: run a lookup and stream its semantic events as they
+    /// arrive, without waiting for the response to finish.
+    ///
+    /// Delivery rules from the contract (plan §4):
+    /// - Events are yielded as frames complete: `accepted`, at most one
+    ///   provisional `preview`, then exactly one terminal `complete` or
+    ///   `lookup_error`. Unknown event names are ignored for forward
+    ///   compatibility.
+    /// - A stream that ends before its terminal event throws
+    ///   `.interruptedStream`.
+    /// - Cancelling the consumer (or the stream) cancels the network task;
+    ///   reaching the terminal event also cancels it, so superseded or
+    ///   dismissed lookups stop delivering and stop consuming a slot.
+    public func lookup(phrase: String) -> AsyncThrowingStream<ServerEvent, any Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    try await runLookup(phrase: phrase, continuation: continuation)
+                } catch is CancellationError {
+                    // The consumer went away: cancellation is not a failure.
+                    continuation.finish()
+                } catch let error as URLError where error.code == .cancelled {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            // Forward cancellation to the network task, whatever ends the
+            // stream first.
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    private func runLookup(
+        phrase: String,
+        continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation
+    ) async throws {
+        var request = URLRequest(url: url(path: "/api/v1/lookups"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.httpBody = try WireCoding.makeEncoder().encode(LookupRequest(phrase: phrase))
+
+        let streamDelegate = LookupStreamDelegate()
+        let (bytes, response) = try await session.bytes(for: request, delegate: streamDelegate)
+        // Release the connection on every exit path: terminal event, typed
+        // error, cancellation, or broken transport.
+        defer { streamDelegate.cancelTask() }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw PhraseMatchClientError.transport("lookup response has no HTTP header block")
+        }
+
+        guard http.statusCode == 200 else {
+            // Errors before the stream start carry the JSON envelope (plan
+            // §4). Drain the body, capped, and surface it typed.
+            var body = Data()
+            for try await byte in bytes {
+                body.append(byte)
+                if body.count > 64 * 1024 { break }
+            }
+            throw httpError(status: http.statusCode, body: body)
+        }
+        guard let contentType = http.value(forHTTPHeaderField: "Content-Type"),
+              contentType.contains("text/event-stream") else {
+            throw PhraseMatchClientError.unexpectedContentType(
+                http.value(forHTTPHeaderField: "Content-Type") ?? "none"
+            )
+        }
+
+        var parser = SSEParser()
+        var sawTerminal = false
+        frameLoop: for try await byte in bytes {
+            for frame in parser.feed([byte]) {
+                guard case .decoded(let event) = try decodeFrame(frame) else { continue }
+                continuation.yield(event)
+                if event.isTerminal {
+                    sawTerminal = true
+                    continuation.finish()
+                    break frameLoop
+                }
+            }
+        }
+        if !sawTerminal {
+            // A frame cut off by EOF without its blank line still counts as
+            // delivery; anything short of a terminal event interrupts.
+            for frame in parser.finish() {
+                guard case .decoded(let event) = try decodeFrame(frame) else { continue }
+                continuation.yield(event)
+                sawTerminal = event.isTerminal
+                if sawTerminal { break }
+            }
+        }
+        if !sawTerminal {
+            throw PhraseMatchClientError.interruptedStream
+        }
+    }
+
+    private enum FrameDelivery {
+        case decoded(ServerEvent)
+        case ignored
+    }
+
+    /// Decode one frame. Unknown event names are ignored for forward
+    /// compatibility; undecodable data for a known event is a typed error.
+    private func decodeFrame(_ frame: SSEFrame) throws -> FrameDelivery {
+        do {
+            let event = try ServerEvent(frame: frame)
+            // Plan §4: unknown event names may be ignored for forward
+            // compatibility, so they never reach the view layer.
+            if case .unknown = event { return .ignored }
+            return .decoded(event)
+        } catch let error as ServerEventError {
+            // A keep-alive style blank frame ("message" with no data) is
+            // ignored rather than fatal.
+            if error.eventName == "message" && frame.data.isEmpty { return .ignored }
+            throw PhraseMatchClientError.malformedEvent(error)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func url(path: String, query: [URLQueryItem] = []) -> URL {
+        var base = baseURL.absoluteString
+        while base.hasSuffix("/") { base.removeLast() }
+        var components = URLComponents(string: base + path)
+        if !query.isEmpty { components?.queryItems = query }
+        guard let url = components?.url else {
+            // `path` and the base are static contract constants; a failure
+            // here is a programming error.
+            return URL(fileURLWithPath: base + path)
+        }
+        return url
+    }
+
+    private func cardURL(_ id: UUID) -> URL {
+        url(path: "/api/v1/cards/\(id.uuidString.lowercased())")
+    }
+
+    private func historyURL(query: [URLQueryItem]) -> URL {
+        url(path: "/api/v1/history", query: query)
+    }
+
+    private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw PhraseMatchClientError.transport("response has no HTTP header block")
+            }
+            return (data, http)
+        } catch let error as PhraseMatchClientError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch let error as URLError {
+            throw transportError(error)
+        } catch {
+            throw PhraseMatchClientError.transport(String(describing: error))
+        }
+    }
+
+    private func transportError(_ error: URLError) -> PhraseMatchClientError {
+        if error.code == .timedOut { return .timeout }
+        return .transport(error.localizedDescription)
+    }
+
+    private func httpError(status: Int, body: Data) -> PhraseMatchClientError {
+        let envelope = try? WireCoding.makeDecoder().decode(ErrorEnvelope.self, from: body)
+        return .http(status: status, error: envelope)
+    }
+
+    private func decode<T: Decodable & Sendable>(_ type: T.Type, from data: Data) throws -> T {
+        do {
+            return try WireCoding.makeDecoder().decode(type, from: data)
+        } catch {
+            throw PhraseMatchClientError.invalidResponse("undecodable \(type): \(error)")
+        }
+    }
+
+    private func requireETag(_ http: HTTPURLResponse) throws -> String {
+        guard let etag = http.value(forHTTPHeaderField: "ETag"), !etag.isEmpty else {
+            throw PhraseMatchClientError.missingETag
+        }
+        return etag
+    }
+}
