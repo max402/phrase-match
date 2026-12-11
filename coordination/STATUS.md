@@ -75,3 +75,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 18:51 — T-020 APPROVE (round 3) → merged to local main. T-021 browser SSE lookup client → qwen.
 - 19:08 — T-021 done by qwen (42 tests). Architect round 1: CHANGES_REQUESTED (frame dispatch on blank line, reader lock release, CR handling, no redirects, payload validation). Fix round 1 → qwen.
 - 19:18 — T-021 round 2: CHANGES_REQUESTED (cancel/release error bodies, validate terminal payloads). Fix round 2 → qwen.
+- 19:27 — T-021 round 3: CHANGES_REQUESTED (full card validation on complete). Fix round 3 → qwen.
