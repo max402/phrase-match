@@ -25,6 +25,8 @@ Hosting, web history and editing, user accounts, CORS wildcard access, and bundl
 - [ ] A user can explicitly submit and see the useful preview before completion. Local browser smoke shows both targets, meaning, examples, notes, warnings, origin and failure state.
 - [ ] The browser aborts a superseded request, late events cannot repaint the page, and the proxy terminates its upstream stream on disconnect. The tests reject unexpected routes, Host or Origin.
 - [ ] The mock upstream tests prove the first frame arrives while the upstream remains open.
+- [ ] Supersession: with a controlled upstream that holds request A open, starting request B makes the proxy close A's upstream connection, and A's late events never repaint B's result (automated in `web/server.test.mjs`, repeated in the browser smoke).
+- [ ] Redirects: when the controlled upstream answers `307` or `308`, native browser fetch shows a useful error message (not a blank state for the `opaqueredirect`, status 0 response), and no second POST reaches the redirect target.
 
 ## How to test
 
@@ -37,6 +39,8 @@ node web/server.mjs
 ```
 
 With the fake-provider backend and browser server running, open `http://127.0.0.1:4173` and submit both reference phrases. Check visible variants and the dirty-laundry warning. Submit `делать из мухи слона` against a fresh disposable database to see a provisional result followed by the complete card. Submit an unknown phrase to exercise the typed error.
+
+Then point the browser server at the controlled upstream from `web/server.test.mjs` (run it standalone with `node web/server.test.mjs --serve-mock`, which the task adds) to repeat the two checks in a real browser: submit A, then B while A is held open, and confirm only B renders and A's upstream closed; then switch the mock to `307`/`308` and confirm the error text and that the redirect target logged no POST.
 
 ## Branch name
 

@@ -34,4 +34,9 @@ want 1 "contains private eval files" env GIT_LITERAL_PATHSPECS=0 GIT_GLOB_PATHSP
 want 1 "merge with data adds or changes private eval files" env GIT_LITERAL_PATHSPECS=1 "$CK" viamerge main
 mkdir -p docs && git config diff.relative true && (cd docs && want 1 "merge with data adds or changes private eval files" "$CK" viamerge main) && git config --unset diff.relative
 want 0 "ok:" "$CK" main main
+# stale base: a cleanup branch passes against the old published base, but fails against a rewritten clean base
+git checkout -q --orphan clean main && git rm -q -r --cached . >/dev/null 2>&1 || true
+git commit -q --allow-empty -m "rewritten clean main"
+want 0 "ok:" "$CK" cleanup base-with-leak
+want 1 "leak adds or changes private eval files" "$CK" cleanup clean
 exit $fail
