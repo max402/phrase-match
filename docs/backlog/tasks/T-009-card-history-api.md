@@ -40,3 +40,7 @@ Run from the worktree root on Maxim's Mac.
 
 - [ ] The listed tests and acceptance checks pass.
 - [ ] Commit the task on its branch with message `T-009: serve history and revisioned card corrections`.
+
+## Architect note (from T-003 round 2)
+
+Return the last item ID as the exclusive cursor when another page exists; keep IDs and cursors as decimal strings.
