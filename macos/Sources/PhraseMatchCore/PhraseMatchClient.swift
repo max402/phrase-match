@@ -162,6 +162,15 @@ public struct PhraseMatchClient: Sendable {
     /// loopback http(s) URL.
     public static let baseURLEnvironmentKey = "PHRASEMATCH_BASE_URL"
 
+    /// The cache policy every *current card* read carries (T-014 review
+    /// round 2 MUST_FIX 1): the editor open, the explicit conflict reload,
+    /// the history selection, and the automatic post-conflict re-read all
+    /// fetch `GET /cards/{id}`, and a locally cached response could serve a
+    /// revision that is no longer stored — the editor would edit, and the
+    /// conflict review would show, a stale card.
+    static let currentCardCachePolicy: URLRequest.CachePolicy =
+        .reloadIgnoringLocalCacheData
+
     /// The validated backend base URL.
     public let baseURL: URL
 
@@ -239,10 +248,17 @@ public struct PhraseMatchClient: Sendable {
     // MARK: - Card GET
 
     /// `GET /cards/{id}`: returns the card with its strong ETag.
+    ///
+    /// The read bypasses the local HTTP cache
+    /// (`currentCardCachePolicy`, T-014 review round 2 MUST_FIX 1): the
+    /// editor open, the explicit conflict reload, and the history
+    /// selection all go through this fetch, and a cached response could
+    /// hand the editor a revision that is no longer stored.
     public func fetchCard(id: UUID) async throws -> FetchedCard {
         var request = URLRequest(url: cardURL(id))
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.cachePolicy = Self.currentCardCachePolicy
         let (data, http) = try await send(request)
         guard (200..<300).contains(http.statusCode) else {
             throw httpError(status: http.statusCode, body: data)
@@ -324,7 +340,7 @@ public struct PhraseMatchClient: Sendable {
         var request = URLRequest(url: cardURL(id))
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.cachePolicy = Self.currentCardCachePolicy
         do {
             let (data, http) = try await send(request)
             guard (200..<300).contains(http.statusCode) else { return nil }

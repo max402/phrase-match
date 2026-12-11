@@ -174,6 +174,21 @@ public final class LookupViewModel {
         }
     }
 
+    /// Apply a saved correction to the retained result (T-014 review
+    /// round 1 MUST_FIX 1): when the result surface currently shows the
+    /// corrected card, replace it with the saved revision, so the current
+    /// view shows the saved text and the state restored on a return from
+    /// History carries the correction instead of the pre-save revision.
+    ///
+    /// A state holding a *different* card — or no completed card at all —
+    /// is left untouched: saving from History must not replace an
+    /// unrelated lookup result with the edited one.
+    public func applyCorrection(_ card: CardEnvelope) {
+        guard case .complete(let complete) = state,
+              complete.card.id == card.id else { return }
+        setState(.complete(CompleteEvent(card: card, servedFrom: .stored)))
+    }
+
     // MARK: - Stream consumption
 
     private func runLookup(id: Int, phrase: String) async {
