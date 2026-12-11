@@ -37,3 +37,13 @@ The local macOS PoC can start now with SwiftPM, loopback services and the determ
 **Recommendation.** Keep macOS as the first PoC client and the local browser companion as the contract proof. Follow it with web lookup in the same languages, then decide on multi-device history, corrections, and additional languages based on pilot feedback.
 
 **Blocked until decided.** Scoping the first full web release, expanding the language corpus, and designing cross-device sharing. T-015's local browser companion can proceed once the Mac flow is integrated.
+
+## Maxim's answers (2026-12-11)
+
+- **D0 client direction:** confirmed — macOS PoC → web → Android app later.
+- **D1 live model:** try the local models first (Mac Studio `flash-next` / Qwen3.8 Flash Next, M4 `qwen4`). The coordinator runs the example phrases through both and Maxim decides from the results whether they are good enough.
+- **D2 pilot:** Maxim's Mac only.
+- **D3 web slice:** agreed — web lookup in the same languages first, then decide sync from usage.
+- **P1:** push `main` to GitHub.
+- **P2 review rounds:** unlimited; quality over number of iterations.
+- **GUI check** for T-002/T-010/T-011/T-012: OK.

@@ -47,3 +47,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 12:44 — Started Rancher Desktop (Docker) for T-005 integration tests.
 - 14:01 — T-005 done by flash (49 backend tests incl. 11 Testcontainers). Architect round 1: CHANGES_REQUESTED (pg_isready over TCP, real startup-seed assertion). Fix round 1 → flash. Notes to T-009, T-016.
 - 14:01 — T-009 card/history/edit API → qwen, stacked on task/T-005.
+- 14:13 — Maxim: GUI ok; D0 macOS→web→Android; D1 evaluate local models on example phrases; D2 Mac only; D3 agreed; P1 push main; P2 unlimited rounds. Merged integration/mac into main (all suites green). Pushing main.
