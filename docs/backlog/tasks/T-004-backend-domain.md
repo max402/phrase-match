@@ -44,3 +44,7 @@ Run from the worktree root on Maxim's Mac.
 ## Architect note (from T-003 review)
 
 Test normalized source equality for provider results and verbatim source equality for edits; use Unicode code-point length for JSON limits.
+
+## Architect note (from T-003 round 2)
+
+Match Unicode `White_Space` normalization and separately reject control characters in single-line fields. Emit uppercase UTC `Z` timestamps.

@@ -44,3 +44,5 @@ swift test --package-path macos --filter 'SSEParserTests|PhraseMatchClientTests'
 ## Architect note (from T-003 review)
 
 Exercise a seed-provenance card through GET and decode UTC timestamps with and without fractional seconds (both SSE completion fixtures carry generated provenance).
+
+Accept UTC timestamps with whole and fractional seconds; preserve history IDs and cursors as decimal strings.
