@@ -1,0 +1,9 @@
+: error.sse — miss the fake provider cannot serve. Event order: accepted -> lookup_error. Terminal event: lookup_error. Exactly one terminal event. The provisional display must be cleared when lookup_error arrives.
+: Frame rule: each frame is one "event:" line and one "data:" line (a single UTF-8 JSON object on one line), followed by a blank line. ": " lines are SSE comments; a client must ignore them anywhere.
+: lookup_error codes: unsupported_phrase, invalid_provider_output (non-retryable); lookup_in_progress, busy, provider_timeout, provider_unavailable, storage_failure (retryable). Unknown event names may be ignored for forward compatibility.
+event: accepted
+data: {"requestId":"c9a5e1f4-2b78-4c39-a6d1-8e5b0f2c7a94"}
+
+event: lookup_error
+data: {"code":"unsupported_phrase","message":"Phrase is not in the seed data — no provider output was available for it.","retryable":false}
+

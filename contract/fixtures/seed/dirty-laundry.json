@@ -1,0 +1,76 @@
+{
+  "source": {
+    "phrase": "копаться в грязном белье",
+    "language": "ru"
+  },
+  "meaning": "Prying into private embarrassments or scandals: nosily digging through somebody's hidden, unpleasant affairs.",
+  "targets": [
+    {
+      "language": "de",
+      "variants": [
+        {
+          "phrase": "in fremder schmutziger Wäsche wühlen",
+          "register": "idiomatic",
+          "closenessNote": "Closest German idiom: fremder (someone else's) names the meddling direction the Russian already implies.",
+          "example": "Die Boulevardpresse wühlt täglich in fremder schmutziger Wäsche."
+        },
+        {
+          "phrase": "im Dreck wühlen",
+          "register": "idiomatic, milder",
+          "closenessNote": "Looser match: Dreck is general dirt or mess, so the privacy angle can be lost without context.",
+          "example": "In der Affäre wühlten die Reporter tagelang im Dreck."
+        },
+        {
+          "phrase": "in privaten Angelegenheiten schnüffeln",
+          "register": "descriptive",
+          "closenessNote": "Plain prying description with no laundry imagery; useful when the audience may not know the idiom.",
+          "example": "Der Biograf schnüffelte in privaten Angelegenheiten der Familie."
+        }
+      ],
+      "warnings": [
+        {
+          "phrase": "seine schmutzige Wäsche waschen",
+          "note": "Different idiom: openly washing one's own dirty laundry in public — self-exposure, not prying into others' affairs."
+        }
+      ]
+    },
+    {
+      "language": "en",
+      "variants": [
+        {
+          "phrase": "dig into someone's dirty laundry",
+          "register": "idiomatic",
+          "closenessNote": "Matches both halves of the Russian idiom: the digging and the shameful private material.",
+          "example": "The documentary dug into the family's dirty laundry."
+        },
+        {
+          "phrase": "to air grievances",
+          "register": "neutral",
+          "closenessNote": "Different angle: complaints brought into the open by their owners, not pried out by others.",
+          "example": "Union members aired grievances at the meeting."
+        },
+        {
+          "phrase": "to pry into private affairs",
+          "register": "descriptive",
+          "closenessNote": "Plain wording for nosy investigation; the verb pry makes the disapproval explicit.",
+          "example": "Reporters pried into the senator's private affairs."
+        }
+      ],
+      "warnings": [
+        {
+          "phrase": "to air one's dirty laundry",
+          "note": "Means discussing one's own problems openly — confession or damage control. It fits a different situation: outward prying, as in this idiom, needs dig into someone's dirty laundry."
+        }
+      ]
+    }
+  ],
+  "usageNotes": [
+    "Russian «копаться» stresses repeated, fiddling, nosy digging; the German and English idioms carry the same disapproval, aimed at the meddler.",
+    "Airing one's own dirty laundry is self-exposure — the speaker reveals their own business; копаться в грязном белье always points at somebody else's.",
+    "Opposite direction, minding one's own business: «не лезть в чужие дела», \"sich nicht einmischen\", \"to mind one's own business\"."
+  ],
+  "origin": {
+    "status": "unknown",
+    "note": "Dirty-laundry imagery recurs across European languages; possible borrowing between the Russian and English wording is left unasserted here."
+  }
+}
