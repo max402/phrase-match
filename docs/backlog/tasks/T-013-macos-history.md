@@ -40,3 +40,7 @@ swift test --package-path macos --filter HistoryViewModelTests
 
 - [ ] The listed tests and acceptance checks pass.
 - [ ] Commit the task on its branch with message `T-013: browse completed lookups on macOS`.
+
+## Architect notes (from T-011 review)
+
+Preserve server order and paginate with the decimal-string `nextBefore` cursor.
