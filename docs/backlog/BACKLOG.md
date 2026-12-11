@@ -39,7 +39,7 @@ The first web slice is Russian → German and English on Maxim's Mac. T-015 stay
 
 | ID | Title | Worker | Depends on | Status | Description |
 |---|---|---|---|---|---|
-| [T-020](tasks/T-020-web-card-renderer.md) | Browser card renderer | qwen | T-003 | ready | Render provisional and complete cards from checked-in fixtures. 2–3 h. |
+| [T-020](tasks/T-020-web-card-renderer.md) | Browser card renderer | qwen | T-003 | done | Render provisional and complete cards from checked-in fixtures. 2–3 h. |
 | [T-021](tasks/T-021-web-lookup-client.md) | Browser lookup client | qwen | T-003 | ready | Consume semantic SSE over fetch with fixture-driven tests. 3–4 h. |
 | [T-022](tasks/T-022-web-lookup-page.md) | Web lookup page | qwen | T-015, [D4](../plan/decisions-for-maxim.md#d4-web-framework) | blocked | Make the lookup page responsive and add examples and copying for writers. 2–4 h. |
 | [T-023](tasks/T-023-web-reviewed-lookup.md) | Reviewed-card lookup mode | flash | T-008 | blocked | Serve the authored reference cards in an isolated web profile with generation and history writes disabled. 2–4 h. |
