@@ -3,6 +3,7 @@ package app.phrasematch.lookup
 import app.phrasematch.domain.LookupComplete
 import app.phrasematch.domain.LookupPreview
 import app.phrasematch.domain.LookupStreamError
+import java.io.IOException
 import java.util.UUID
 
 /**
@@ -49,7 +50,18 @@ sealed interface LookupEvent {
  * commit leaves the completed lookup persisted). A sink must not throw after
  * it has already delivered an event the client acted on and then pretend
  * nothing happened.
+ *
+ * The failure may arrive checked: a sink backed by a socket or a servlet
+ * response reports a client that went away as [IOException] (`Broken pipe`),
+ * and [emit] declares it so such a sink can surface its own transport failure
+ * instead of inventing a wrapper. A transport sink is therefore expected to
+ * let its write failures through, checked or not, and [LookupService] treats
+ * every one of them as this stream being broken — no event it raises is
+ * swallowed into a success, and none escapes a lookup that already decided what
+ * its data does.
  */
 fun interface LookupEventSink {
+    /** Deliver [event]; a failure — [IOException] or any unchecked failure — ends the stream. */
+    @Throws(IOException::class)
     fun emit(event: LookupEvent)
 }

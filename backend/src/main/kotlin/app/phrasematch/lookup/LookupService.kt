@@ -17,6 +17,7 @@ import app.phrasematch.provider.ProviderRequest
 import app.phrasematch.provider.ProviderResult
 import app.phrasematch.storage.CardStore
 import app.phrasematch.storage.GeneratedCard
+import java.io.IOException
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
@@ -48,10 +49,13 @@ import org.springframework.stereotype.Component
  *    if a card appeared in the meantime; the card [CardStore] returns is the
  *    canonical winner (architect note on T-005).
  * 3. The provider runs under one monotonic deadline — [providerTimeout] from
- *    the moment the lookup starts, §6's six-second budget — passed to the
- *    port unchanged. Its preview is validated against the §3 field rules
- *    before it reaches the sink, because a preview is the client's first
- *    useful content and a malformed one is not content.
+ *    the moment the lookup starts, §6's six-second budget, tracked as elapsed
+ *    time by [MonotonicDeadline] — passed to the port unchanged. Its preview
+ *    is validated against the §3 field rules before it reaches the sink,
+ *    because a preview is the client's first useful content and a malformed
+ *    one is not content. What that validation and the send decide is
+ *    *recorded* before the callback unwinds the adapter's stack, so an adapter
+ *    that wraps the exception it was handed cannot change the lookup's answer.
  * 4. A `Generated` result is validated with
  *    [CardContentValidator.validateGeneratedContent] before the store sees
  *    it, and the *same* monotonic deadline is rechecked before persisting —
@@ -60,8 +64,9 @@ import org.springframework.stereotype.Component
  *    database (architect note on T-006; interruption, which the port surfaces
  *    as [app.phrasematch.provider.ProviderFailure.Timeout], is the same
  *    cancellation here). Persistence is one
- *    [CardStore.insertGeneratedCard] call: card and history together, with
- *    the store's key-conflict winner returned as the completed card.
+ *    [CardStore.insertGeneratedCard] call: card and history together, stamped
+ *    by [writeStamp] at that write boundary, with the store's key-conflict
+ *    winner returned as the completed card.
  *
  * The reservation is released on every exit from the generation path —
  * success, contention of nothing (it is the contention *answer*), failure,
@@ -71,7 +76,12 @@ import org.springframework.stereotype.Component
  * Failures answer with the §4 stream codes and never persist a trace:
  * nothing invalid or failed reaches the store, so there is no partial card
  * or history to clean up. Messages are fixed, user-safe strings — no SQL,
- * stack trace, or provider response (§4).
+ * stack trace, or provider response (§4). A failure at the two boundaries this
+ * service calls across reaches it in two shapes, and both are answered rather
+ * than allowed to escape an open stream: the unchecked failure a store or a
+ * sink raises, and the checked [IOException] a store's JSON decoder or a
+ * transport write raises, which Kotlin never obliged the caller to declare
+ * (see [storageFailure] and [tryEmit]).
  */
 @Component
 class LookupService internal constructor(
@@ -104,13 +114,14 @@ class LookupService internal constructor(
      * key does the matching. Events go to [sink] in §4 order:
      * accepted, then at most one validated preview (miss only), then exactly
      * one terminal event — unless the sink itself breaks, which ends the
-     * lookup where it stands.
+     * lookup where it stands. A write that fails is a break whatever shape it
+     * arrives in, checked or not, and no failure of this method escapes to the
+     * caller: every outcome is a [LookupResult].
      */
     fun lookup(validated: RequestValidator.Result.Valid, sink: LookupEventSink): LookupResult {
         val request = validated.request
         val key = validated.key
-        val lookedUpAt = clock.instant()
-        val deadlineNanos = nanoTime() + providerTimeout.toNanos()
+        val deadline = MonotonicDeadline(nanoTime(), providerTimeout.toNanos())
 
         if (!tryEmit(sink, LookupEvent.Accepted(UUID.randomUUID()))) {
             return LookupResult.Interrupted
@@ -120,13 +131,17 @@ class LookupService internal constructor(
         val probe = try {
             store.findCard(key)
         } catch (e: RuntimeException) {
-            return rejected(sink, LookupStreamErrorCode.STORAGE_FAILURE)
+            return storageFailure(sink)
+        } catch (e: IOException) {
+            return storageFailure(sink)
         }
         if (probe != null) {
             val recorded = try {
-                store.recordStoredLookup(key, request.phrase, lookedUpAt)
+                store.recordStoredLookup(key, request.phrase, writeStamp())
             } catch (e: RuntimeException) {
-                return rejected(sink, LookupStreamErrorCode.STORAGE_FAILURE)
+                return storageFailure(sink)
+            } catch (e: IOException) {
+                return storageFailure(sink)
             }
             if (recorded != null) {
                 return completeThrough(sink, recorded, ServedFrom.STORED)
@@ -140,7 +155,7 @@ class LookupService internal constructor(
             Admission.FULL -> rejected(sink, LookupStreamErrorCode.BUSY)
             Admission.ACQUIRED ->
                 try {
-                    generateWithinSlot(request, key, lookedUpAt, deadlineNanos, sink)
+                    generateWithinSlot(request, key, deadline, sink)
                 } finally {
                     release(key)
                 }
@@ -155,29 +170,38 @@ class LookupService internal constructor(
     private fun generateWithinSlot(
         request: LookupRequest,
         key: LookupKey,
-        lookedUpAt: Instant,
-        deadlineNanos: Long,
+        deadline: MonotonicDeadline,
         sink: LookupEventSink,
     ): LookupResult {
         // Architect note on T-005: recheck storage after acquiring the slot
         // and before calling the provider. recordStoredLookup is the recheck
         // and the history write at once, and its card is the canonical winner.
         val recheck = try {
-            store.recordStoredLookup(key, request.phrase, lookedUpAt)
+            store.recordStoredLookup(key, request.phrase, writeStamp())
         } catch (e: RuntimeException) {
-            return rejected(sink, LookupStreamErrorCode.STORAGE_FAILURE)
+            return storageFailure(sink)
+        } catch (e: IOException) {
+            return storageFailure(sink)
         }
         if (recheck != null) {
             return completeThrough(sink, recheck, ServedFrom.STORED)
         }
 
         val stream = PreviewStreamState()
-        if (cancellationReached(deadlineNanos)) {
+        if (cancellationReached(deadline)) {
             return rejected(sink, LookupStreamErrorCode.PROVIDER_TIMEOUT)
         }
 
-        return try {
-            val result = provider.generate(ProviderRequest(key, request.targetLanguages, deadlineNanos)) { preview ->
+        // One provider attempt, and separately whatever its preview callback
+        // recorded while the attempt ran. `null` result means the attempt never
+        // returned: the adapter left the typed contract by throwing, whether
+        // that is its own crash (`provider_unavailable`) or the callback's
+        // verdict travelling inside an exception the adapter wrapped around it.
+        // The recorded verdict is what [decideAfterProvider] reads first either
+        // way, so a wrapper cannot overrule it; a checked [IOException] from an
+        // adapter's own transport counts as one more way of not answering.
+        val result: ProviderResult? = try {
+            provider.generate(ProviderRequest(key, request.targetLanguages, deadline.expiresAtNanos)) { preview ->
                 // The adapter calls this at most once, before its final
                 // result; a second call is a contract breach, and a breach
                 // here is provider output that did not hold its shape.
@@ -195,27 +219,42 @@ class LookupService internal constructor(
                     throw StreamBreakException()
                 }
             }
-            // Adapters that swallow a throw from the preview callback still
-            // land on the recorded verdict: whichever way the break or the
-            // rejection surfaced, it already decided this lookup.
-            when {
-                stream.previewRejected -> rejected(sink, LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT)
-                stream.streamBroken -> LookupResult.Interrupted
-                else -> finishGeneration(result, request, key, lookedUpAt, deadlineNanos, sink)
-            }
-        } catch (e: PreviewContractViolationException) {
-            rejected(sink, LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT)
-        } catch (e: StreamBreakException) {
-            if (stream.previewRejected) {
-                rejected(sink, LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT)
-            } else {
-                LookupResult.Interrupted
-            }
         } catch (e: RuntimeException) {
-            // An adapter that leaves the typed contract at all is treated as
-            // one that is not answering: retryable, and nothing persisted.
-            rejected(sink, LookupStreamErrorCode.PROVIDER_UNAVAILABLE)
+            null
+        } catch (e: IOException) {
+            null
         }
+        return decideAfterProvider(stream, result, request, key, deadline, sink)
+    }
+
+    /**
+     * The decision one provider attempt ended on, taken from what the preview
+     * callback recorded rather than from how the call reached this point: the
+     * callback records its verdict before it unwinds the adapter's stack, so a
+     * rejected preview or a broken send survives swallowing, wrapping, and a
+     * crash on either side of the port.
+     *
+     * A broken send wins outright — the transport already refused one write, so
+     * the lookup ends there and the service puts nothing else on it, which is
+     * §4's interrupted lookup with nothing persisted. A rejected preview is
+     * §4's non-retryable `invalid_provider_output`: output that did not hold its
+     * shape, whether the adapter reported it, swallowed the refusal, or wrapped
+     * it. An attempt that recorded nothing and never returned is the adapter's
+     * own failure: retryable `provider_unavailable`. Only an attempt that both
+     * answered and kept its preview contract reaches the persist.
+     */
+    private fun decideAfterProvider(
+        stream: PreviewStreamState,
+        result: ProviderResult?,
+        request: LookupRequest,
+        key: LookupKey,
+        deadline: MonotonicDeadline,
+        sink: LookupEventSink,
+    ): LookupResult = when {
+        stream.streamBroken -> LookupResult.Interrupted
+        stream.previewRejected -> rejected(sink, LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT)
+        result == null -> rejected(sink, LookupStreamErrorCode.PROVIDER_UNAVAILABLE)
+        else -> finishGeneration(result, request, key, deadline, sink)
     }
 
     /**
@@ -234,39 +273,58 @@ class LookupService internal constructor(
         result: ProviderResult,
         request: LookupRequest,
         key: LookupKey,
-        lookedUpAt: Instant,
-        deadlineNanos: Long,
+        deadline: MonotonicDeadline,
         sink: LookupEventSink,
     ): LookupResult =
         when (result) {
             is ProviderResult.Failed -> rejected(sink, result.failure.streamCode)
-            is ProviderResult.Generated -> generatedOutcome(result, request, key, lookedUpAt, deadlineNanos, sink)
+            is ProviderResult.Generated -> generatedOutcome(result, request, key, deadline, sink)
         }
 
-    /** The `Generated` half above, named separately so its checks read as the ordered sequence they are. */
+    /**
+     * The `Generated` half above, named separately so its checks read as the
+     * ordered sequence they are.
+     *
+     * The stamp is the last thing decided before the write, and the completed
+     * card is the last thing decided after it: [GeneratedCard] says the new
+     * card's `updated_at` and history's `looked_up_at` are one instant — the
+     * instant the lookup completed — so the clock is read here, seconds of
+     * provider work after the lookup started, and the card is whatever the
+     * store says won the key. When the insert loses that conflict the outcome
+     * still reports `generated`: the label describes the path this lookup ran
+     * and paid for (§6 measures the two cohorts by path), while the card and
+     * the history row it wrote carry the store's canonical winner.
+     */
     private fun generatedOutcome(
         result: ProviderResult.Generated,
         request: LookupRequest,
         key: LookupKey,
-        lookedUpAt: Instant,
-        deadlineNanos: Long,
+        deadline: MonotonicDeadline,
         sink: LookupEventSink,
     ): LookupResult {
-        if (cancellationReached(deadlineNanos)) {
+        if (cancellationReached(deadline)) {
             return rejected(sink, LookupStreamErrorCode.PROVIDER_TIMEOUT)
         }
         if (CardContentValidator.validateGeneratedContent(result.content, key).isNotEmpty()) {
             return rejected(sink, LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT)
         }
-        if (cancellationReached(deadlineNanos)) {
+        if (cancellationReached(deadline)) {
             return rejected(sink, LookupStreamErrorCode.PROVIDER_TIMEOUT)
         }
         val card = try {
             store.insertGeneratedCard(
-                GeneratedCard(key, result.content, result.provenance, request.phrase, lookedUpAt),
+                GeneratedCard(
+                    key = key,
+                    content = result.content,
+                    provenance = result.provenance,
+                    submittedPhrase = request.phrase,
+                    lookedUpAt = writeStamp(),
+                ),
             )
         } catch (e: RuntimeException) {
-            return rejected(sink, LookupStreamErrorCode.STORAGE_FAILURE)
+            return storageFailure(sink)
+        } catch (e: IOException) {
+            return storageFailure(sink)
         }
         return completeThrough(sink, card, ServedFrom.GENERATED)
     }
@@ -292,23 +350,62 @@ class LookupService internal constructor(
     }
 
     /**
-     * True when this lookup's work is over: its monotonic deadline passed, or
-     * the calling thread was interrupted. [System.nanoTime] is the same clock
-     * [ProviderRequest.deadlineNanos] was computed against, so provider and
-     * service race exactly one deadline; interruption is checked with it
-     * because the port ends an interrupted wait as
+     * True when this lookup's work is over: its monotonic budget is spent, or
+     * the calling thread was interrupted. The budget is [MonotonicDeadline]'s,
+     * measured from the same [nanoTime] reading the provider port was handed,
+     * so provider and service race exactly one deadline; interruption is
+     * checked with it because the port ends an interrupted wait as
      * [app.phrasematch.provider.ProviderFailure.Timeout] and a caller
      * interrupted between provider and persist must not commit either.
      */
-    private fun cancellationReached(deadlineNanos: Long): Boolean =
-        nanoTime() >= deadlineNanos || Thread.currentThread().isInterrupted
+    private fun cancellationReached(deadline: MonotonicDeadline): Boolean =
+        deadline.reachedAt(nanoTime()) || Thread.currentThread().isInterrupted
 
-    /** Emit [event], reporting a broken sink instead of propagating it. */
+    /**
+     * The clock a persistence step stamps its rows with, read at the step's own
+     * write boundary. [GeneratedCard] binds a new card's `updated_at` and
+     * history's `looked_up_at` to "the instant the lookup completed", and every
+     * write the service issues is one call, so each takes its stamp as it is
+     * issued rather than carrying one captured when the lookup started: on the
+     * generation path those are seconds apart.
+     */
+    private fun writeStamp(): Instant = clock.instant()
+
+    /**
+     * §4's sanitized `storage_failure` answer to a failed [CardStore] exchange,
+     * in whichever shape that failure arrived. A JDBC-backed store fails two
+     * ways the caller has to be ready for: the unchecked exception it or Spring
+     * raises, and a checked [IOException] — Jackson's JSON failures are
+     * `IOException`s, and [app.phrasematch.storage.JdbcCardStore]'s row mapper
+     * reads each stored card's content document through
+     * [app.phrasematch.domain.DomainJson], whose refusals are among them.
+     * [CardStore] declares no checked exception and Kotlin never enforces one,
+     * and Spring translates only `SQLException`, so a stored row whose content no
+     * longer satisfies the contract surfaces here as a plain `IOException` —
+     * after `accepted` was already sent, where the only thing the service may do
+     * is end the stream with the §4 code. Nothing a store failure wrote is
+     * visible: each of those exchanges is one transaction that aborted.
+     */
+    private fun storageFailure(sink: LookupEventSink): LookupResult =
+        rejected(sink, LookupStreamErrorCode.STORAGE_FAILURE)
+
+    /**
+     * Emit [event], reporting a broken sink instead of propagating it. A
+     * transport sink fails a flush the way its transport fails: an SSE writer
+     * whose client went away gets `IOException` (`Broken pipe` on a socket
+     * write), a checked exception [LookupEventSink.emit] permits but Kotlin
+     * does not force the caller to react to, and an unchecked failure of the
+     * same kind is the same news. Both end the emitting, and neither is a
+     * lookup failure of its own: §4 decides what the data does next, which is
+     * what [completeThrough] and [LookupResult.Interrupted] report.
+     */
     private fun tryEmit(sink: LookupEventSink, event: LookupEvent): Boolean =
         try {
             sink.emit(event)
             true
         } catch (e: RuntimeException) {
+            false
+        } catch (e: IOException) {
             false
         }
 
@@ -391,22 +488,59 @@ private enum class Admission { ACQUIRED, IN_PROGRESS, FULL }
 /** What one provider attempt's preview callback recorded. */
 private class PreviewStreamState {
     var previewSeen: Boolean = false
+
+    /** The preview was refused before the client saw it: §4's `invalid_provider_output`. */
     var previewRejected: Boolean = false
+
+    /** A validated preview could not be sent: the stream is gone and nothing more is sent. */
     var streamBroken: Boolean = false
 }
 
 /**
+ * One lookup's §6 provider budget, tracked as elapsed time on the monotonic
+ * clock.
+ *
+ * The budget is spent, not passed: [reachedAt] asks whether the difference
+ * between [startNanos] and the reading it is given has reached [budgetNanos],
+ * rather than comparing that reading against [expiresAtNanos]. The difference
+ * is the question §6 asks ("provider work is limited to six seconds elapsed"),
+ * and it is the question [System.nanoTime] can answer — its values are signed
+ * and arbitrary, only differences between two of them are meaningful, and
+ * `now >= start + budget` compares two absolute readings. When a start reading
+ * sits near the `Long` ceiling its deadline wraps to the far negative side
+ * while `now` is still a huge positive, so a budget with every second of it
+ * unused reads as long expired. A subtraction is unaffected: `now - start` is
+ * the small positive difference it always was, on both sides of the wrap.
+ *
+ * [expiresAtNanos] is still what the provider port gets, because
+ * [ProviderRequest] is specified as an absolute nanoTime reading (T-006) and
+ * this service may not quietly re-specify a port it does not own; what it stops
+ * doing is inheriting that wrap into its own rechecks.
+ */
+private class MonotonicDeadline(val startNanos: Long, val budgetNanos: Long) {
+    /** The absolute reading [ProviderRequest.deadlineNanos] is given. */
+    val expiresAtNanos: Long = startNanos + budgetNanos
+
+    /** True once a reading [nowNanos] has spent the whole budget. */
+    fun reachedAt(nowNanos: Long): Boolean = nowNanos - startNanos >= budgetNanos
+}
+
+/**
  * Thrown from the service's preview callback when the adapter's preview does
- * not satisfy §3. It crosses the provider port as the service's own verdict
- * on output that arrived malformed; adapters pass it through, and adapters
- * that swallow it are still caught by the recorded flag.
+ * not satisfy §3. It exists to end the adapter's work at the point the contract
+ * broke; the verdict it carries is already recorded in [PreviewStreamState], so
+ * an adapter may pass it through, swallow it, or wrap it in its own exception
+ * and the lookup still lands on `invalid_provider_output`.
  */
 private class PreviewContractViolationException : RuntimeException("provider preview did not satisfy the §3 contract")
 
 /**
  * Thrown from the service's preview callback when the event sink failed
- * mid-stream, unwinding the provider call so the lookup stops where the
- * broken transport says it stops.
+ * mid-stream, unwinding the provider call so the lookup stops where the broken
+ * transport says it stops. As with [PreviewContractViolationException], the
+ * recording in [PreviewStreamState] is what decides, so an adapter that wraps
+ * this ends the lookup too — without another send attempt on the transport that
+ * already refused one.
  */
 private class StreamBreakException : RuntimeException("the event sink failed mid-stream")
 
