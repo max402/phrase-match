@@ -18,3 +18,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 03:20 — T-002 fix round 1 done (toolchain-following plugin path). Architect round 2: code OK but merge waits for Maxim's GUI check (PM menu + Quit); automated screen capture not permitted at night. T-010 hotkey → qwen, stacked on task/T-002 branch (flash still busy on T-003).
 - 04:05 — T-010 done by qwen (10/10 tests). Architect round 1: CHANGES_REQUESTED (drop SwiftUI/Xcode macro workaround → AppKit NSTextField; unify close/Escape dismissal; keep text on refocus). Sent back to qwen.
 - 04:40 — T-010 round 2: CHANGES_REQUESTED (exclusive hotkey flag, cooperative activation yield, separate app test target). Sent back to qwen (fix round 2).
+- 05:15 — T-010 round 3: production fixes accepted; one test-hardening item left (cross-process hotkey conflict test). Fix round 3 → qwen.
