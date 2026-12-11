@@ -38,7 +38,10 @@ final class CardEditorView: NSView {
     /// the immutable card source that `collectDraft()` carries verbatim.
     private var formSource: CardSource?
     private var sourceLabel: NSTextField?
-    private var meaningField: NSTextField?
+    /// Internal so the offscreen regression tests can assert the draft
+    /// stays visible in the form after a failed conflict retry (T-014
+    /// review round 2 MUST_FIX 2).
+    var meaningField: NSTextField?
     private var targetGroups: [TargetGroup] = []
     private var usageNoteFields: [NSTextField] = []
     private var originStatusPopup: NSPopUpButton?
@@ -94,8 +97,10 @@ final class CardEditorView: NSView {
     /// card with warnings and usage notes is taller than the editor
     /// window. The status area (errors, banners, the recovery control)
     /// lives *below* this viewport, next to the action buttons, so it
-    /// stays visible without scrolling.
-    private let scrollView: NSScrollView = {
+    /// stays visible without scrolling. Internal so the offscreen layout
+    /// regression can assert the viewport keeps a usable height behind a
+    /// long validation error list (T-014 review round 2, nice-to-have).
+    let scrollView: NSScrollView = {
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
@@ -138,7 +143,10 @@ final class CardEditorView: NSView {
         return label
     }()
 
-    private let errorLabel: NSTextField = {
+    /// Internal so the offscreen regression tests can assert the save
+    /// error stays bounded and visible (T-014 review round 2,
+    /// nice-to-have).
+    let errorLabel: NSTextField = {
         let label = NSTextField(wrappingLabelWithString: "")
         label.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
         label.textColor = .systemRed
@@ -149,7 +157,9 @@ final class CardEditorView: NSView {
         return label
     }()
 
-    private let validationLabel: NSTextField = {
+    /// Internal so the offscreen regression tests can assert the
+    /// validation list stays bounded (T-014 review round 2, nice-to-have).
+    let validationLabel: NSTextField = {
         let label = NSTextField(wrappingLabelWithString: "")
         label.font = NSFont.systemFont(ofSize: 11)
         label.textColor = .systemRed
@@ -159,6 +169,27 @@ final class CardEditorView: NSView {
         label.translatesAutoresizingMaskIntoConstraints = false
         return label
     }()
+
+    /// The height cap on the status area's wrapped message labels (T-014
+    /// review round 2, nice-to-have). The status area sits between the
+    /// form's scroll viewport and the action buttons; without a bound, a
+    /// long validation error list would squeeze the viewport away and the
+    /// form would stop scrolling. The cap keeps the form scrollable —
+    /// messages longer than the cap are clipped, and the full text stays
+    /// in the view model's state.
+    static let maximumStatusMessageHeight: CGFloat = 120
+
+    /// The explanation appended whenever a persisted comparison is on
+    /// review and its list structure blocks the resubmission (T-014
+    /// review round 1 MUST_FIX 4, extended to the `.invalid`/`.failed`
+    /// phases by review round 2 MUST_FIX 2): the next PUT replaces the
+    /// full content and the form cannot add, remove, or reorder entries,
+    /// so the user needs to know why Save is disabled — and that the
+    /// draft survives for manual recovery.
+    static let structureMismatchNote =
+        "The current card's entries differ in count from your draft's, "
+        + "so Save is blocked until you close the editor and reopen the "
+        + "card. Your draft stays visible for manual recovery."
 
     private let bannerLabel: NSTextField = {
         let label = NSTextField(wrappingLabelWithString: "")
@@ -190,10 +221,13 @@ final class CardEditorView: NSView {
         return button
     }()
 
-    /// The review of the latest persisted card, shown below the form after
-    /// a conflict or an explicit reload (T-014 acceptance: the draft stays
-    /// visible while the user reloads and reviews the current values).
-    private let reviewStack: NSStackView = {
+    /// The review of the latest persisted card, shown below the form
+    /// whenever a comparison is on review — after a conflict, an explicit
+    /// reload, *and* a failed resubmission (T-014 review round 2 MUST_FIX
+    /// 2: the draft stays visible while the user reloads and reviews the
+    /// current values). Internal so the offscreen regression tests can
+    /// assert it stays visible after a failed retry.
+    let reviewStack: NSStackView = {
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -220,6 +254,10 @@ final class CardEditorView: NSView {
     }()
 
     private var contentWidth: NSLayoutConstraint!
+
+    /// The status area's message height caps, installed in `init` and
+    /// kept for the constraint activation list.
+    private var heightCaps: [NSLayoutConstraint] = []
 
     // MARK: - Init
 
@@ -285,6 +323,22 @@ final class CardEditorView: NSView {
         )
         reviewWidth.priority = .defaultHigh
 
+        // Bound the status area's wrapped message labels (T-014 review
+        // round 2, nice-to-have): a long validation error list or save
+        // error must not squeeze the form's scroll viewport away. The
+        // labels' vertical compression resistance is demoted below the
+        // cap's priority so the cap always wins, and the clipped text
+        // stays complete in the view model's state.
+        for capped in [errorLabel, validationLabel] {
+            capped.setContentCompressionResistancePriority(.defaultLow,
+                                                           for: .vertical)
+            let heightCap = capped.heightAnchor.constraint(
+                lessThanOrEqualToConstant: Self.maximumStatusMessageHeight
+            )
+            heightCap.priority = .defaultHigh
+            heightCaps.append(heightCap)
+        }
+
         NSLayoutConstraint.activate([
             titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 14),
@@ -328,7 +382,7 @@ final class CardEditorView: NSView {
             saveButton.centerYAnchor.constraint(equalTo: cancelButton.centerYAnchor),
             cancelButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             cancelButton.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
-        ])
+        ] + heightCaps)
 
         viewModel.onStateChange = { [weak self] state in
             MainActor.assumeIsolated {
@@ -418,12 +472,21 @@ final class CardEditorView: NSView {
             "\($0.source.phrase) (\($0.source.language)) — source and languages read-only"
         } ?? ""
 
-        // Failure and validation surfaces.
+        // Failure and validation surfaces. When a persisted comparison is
+        // on review and its structure blocks the resubmission (T-014
+        // review round 2 MUST_FIX 2: the guard stays active in `.invalid`
+        // and `.failed` too), the user needs to know why Save is disabled.
+        let structureBlocked = state.persistedForReview != nil
+            && state.draft != nil
+            && !viewModel.canSubmit
         let showsError: Bool
         switch state.phase {
         case .failed, .loadingFailed, .reloadFailed:
             showsError = true
             errorLabel.stringValue = state.failure?.message ?? ""
+            if structureBlocked {
+                errorLabel.stringValue += "\n\n" + Self.structureMismatchNote
+            }
         default:
             showsError = false
         }
@@ -435,6 +498,10 @@ final class CardEditorView: NSView {
             validationLabel.stringValue =
                 "The correction was not saved:\n• "
                 + state.validationErrors.joined(separator: "\n• ")
+            if structureBlocked {
+                validationLabel.stringValue +=
+                    "\n\n" + Self.structureMismatchNote
+            }
         }
 
         // Conflict / reload banners and the review of the current card.
@@ -467,11 +534,7 @@ final class CardEditorView: NSView {
         // manual recovery.
         if showsBanner, state.persistedForReview != nil,
            !viewModel.canSubmit {
-            bannerLabel.stringValue +=
-                " The current card's entries differ in count from your "
-                + "draft's, so Save is blocked until you close the "
-                + "editor and reopen the card. Your draft stays visible "
-                + "for manual recovery."
+            bannerLabel.stringValue += " " + Self.structureMismatchNote
         }
         bannerLabel.isHidden = !showsBanner
 
@@ -480,8 +543,13 @@ final class CardEditorView: NSView {
             successLabel.stringValue = "Saved — revision \(saved.card.revision)."
         }
 
+        // The persisted comparison stays visible whenever it exists
+        // (T-014 review round 2 MUST_FIX 2): a conflict resubmission that
+        // fails validation (`.invalid`) or loses connectivity (`.failed`)
+        // keeps the re-read card in `persistedForReview`, and hiding the
+        // review there lost the very values the user is resubmitting
+        // against.
         let showsReview = state.persistedForReview != nil
-            && (state.phase == .conflict || state.phase == .reloaded)
         reviewStack.isHidden = !showsReview
         if showsReview, let current = state.persistedForReview {
             buildReview(of: current)

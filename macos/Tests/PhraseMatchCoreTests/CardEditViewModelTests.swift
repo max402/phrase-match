@@ -650,6 +650,74 @@ struct CardEditViewModelTests {
         await model.runningTask?.value
     }
 
+    /// Regression (T-014 review round 2 MUST_FIX 2): the list-count guard
+    /// stays active whenever a comparison is on review. A conflict whose
+    /// re-read matches the draft's structure allows a resubmission; when
+    /// that resubmission then *fails* (`.failed`), the comparison is still
+    /// on review and a structurally different draft must not slip past the
+    /// guard — the next PUT replaces the full content. A reload whose card
+    /// matches the draft's structure re-enables submission.
+    @Test func structureGuardStaysActiveAfterAFailedResubmission() async throws {
+        let client = GatedCardEditClient()
+        let model = CardEditViewModel(client: client)
+        let original = try await openAndAwait(model, client: client,
+                                              cardID: cardID, revision: 3)
+
+        let draft = edited(original, meaning: "My draft meaning.")
+        model.save(draft: draft)
+        #expect(await waitForSaveCall(client, count: 1))
+
+        // The conflict's re-read matches the draft's structure: the
+        // resubmission is allowed against its revision.
+        let current = makeFetchedCard(id: cardID, revision: 5)
+        client.failSave(PhraseMatchClientError.conflict(current: current.card))
+        #expect(await waitUntil { model.state.phase == .conflict })
+        await model.runningTask?.value
+        #expect(model.state.persistedForReview != nil)
+        #expect(model.canSubmit)
+
+        // The resubmission carries a structurally different draft and
+        // loses connectivity: `.failed` with the comparison still on
+        // review.
+        var expanded = draft
+        expanded.targets[0].variants.append(
+            CardVariant(phrase: "eine Fliege zum Elefanten aufblasen",
+                        register: "colloquial",
+                        closenessNote: "Vivid but regional.",
+                        example: "Er blies eine Fliege auf."))
+        model.save(draft: expanded)
+        #expect(await waitForSaveCall(client, count: 2))
+        client.failSave(PhraseMatchClientError.transport("boom"), call: 1)
+        #expect(await waitUntil { model.state.phase == .failed })
+        await model.runningTask?.value
+
+        // The comparison survived the failed retry and the guard is still
+        // active: the mismatched draft cannot be resubmitted.
+        #expect(model.state.persistedForReview == current.card)
+        #expect(model.state.draft == expanded)
+        #expect(!model.structureMatchesPersisted)
+        #expect(!model.canSubmit)
+        model.save(draft: draft)
+        #expect(client.saveCallCount == 2,
+                "a blocked resubmission must not issue a request")
+
+        // A reload whose card matches the expanded draft's structure
+        // re-enables submission against its revision.
+        model.reloadCurrent()
+        #expect(await waitForFetchCall(client, count: 2))
+        client.completeFetch(
+            makeFetchedCard(id: cardID, revision: 6, content: expanded),
+            call: 1)
+        #expect(await waitUntil { model.state.phase == .reloaded })
+        await model.runningTask?.value
+        #expect(model.state.draft == expanded)
+        #expect(model.canSubmit)
+
+        client.drainRemainingGates(
+            with: makeFetchedCard(id: cardID, revision: 7, content: expanded))
+        await model.runningTask?.value
+    }
+
     /// `.conflict(current: nil)` (the re-read itself failed) keeps the
     /// draft but blocks submission until an *explicit* reload succeeds;
     /// the reloaded revision then carries the resubmission while the draft
@@ -893,6 +961,34 @@ struct CardEditViewModelTests {
         let errors = CardContentValidator.validate(content,
                                                    originalSource: content.source)
         #expect(errors.isEmpty, "unexpected validation errors: \(errors)")
+    }
+
+    /// Regression (T-014 review round 2 MUST_FIX 3): whitespace is
+    /// collapsed by Unicode scalars and the final NFC is applied after
+    /// lowercasing, so a combining mark attached to a space survives —
+    /// the backend preserves the mark. The character-based split dropped
+    /// the mark together with the separator and treated "a \u{0301}b" and
+    /// "a b" as duplicates.
+    @Test func combiningMarkAttachedToSpaceIsNotADuplicate() {
+        let marked = CardContentValidator.normalize("a \u{0301}b")
+        let plain = CardContentValidator.normalize("a b")
+        #expect(marked != plain)
+        #expect(marked.unicodeScalars.contains("\u{0301}"),
+                "the combining mark was dropped by normalization")
+
+        // Duplicate detection uses the same normalization: the pair is
+        // not flagged as duplicates within a target's variants.
+        var content = makeContent()
+        content.targets[1].variants[0].phrase = "a \u{0301}b"
+        content.targets[1].variants.append(
+            CardVariant(phrase: "a b",
+                        register: "literal",
+                        closenessNote: "Plain spelling.",
+                        example: "An example."))
+        let errors = CardContentValidator.validate(content,
+                                                   originalSource: content.source)
+        #expect(!errors.contains { $0.contains("Duplicate") },
+                "unexpected duplicate errors: \(errors)")
     }
 
     /// The canonical normalization follows plan §3: NFC, trimmed, Unicode

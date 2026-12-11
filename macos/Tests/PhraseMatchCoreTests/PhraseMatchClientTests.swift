@@ -485,6 +485,96 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
         }
     }
 
+    /// Regression (T-014 review round 2 MUST_FIX 1): the *current card*
+    /// fetch — the one the editor open, the explicit conflict reload, and
+    /// the history selection all read through — bypasses the local HTTP
+    /// cache with the same policy the automatic post-conflict re-read
+    /// uses, so a cached revision can never be served as current.
+    @Test func fetchCardBypassesTheLocalCache() async throws {
+        let content = try JSONDecoder().decode(
+            CardContent.self, from: fixtureData("contract/fixtures/fake/make-mountain.json")
+        )
+        let contentJSON = String(data: try WireCoding.makeEncoder().encode(content), encoding: .utf8)!
+        let body = Data("""
+        {"id":"\(cardID.uuidString)","revision":4,"updatedAt":"2026-12-11T13:00:00Z",\
+        "provenance":{"origin":"generated","provider":"fake","model":"fake-deterministic","promptVersion":"poc-1"},\
+        "content":\(contentJSON)}
+        """.utf8)
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 200,
+                          headers: ["Content-Type": "application/json", "ETag": "\"4\""],
+                          body: body)
+        }
+        let client = try makeClient()
+        _ = try await client.fetchCard(id: cardID)
+        let recorded = try #require(MockURLProtocol.recordedRequests.first)
+        #expect(recorded.httpMethod == "GET")
+        #expect(recorded.cachePolicy == .reloadIgnoringLocalCacheData)
+    }
+
+    /// Regression (T-014 review round 2 MUST_FIX 1), end to end through
+    /// the real client and the real view model: every *current card* read
+    /// the editor drives — the open fetch, the automatic post-conflict
+    /// re-read, and the explicit reload — bypasses the local HTTP cache.
+    @Test @MainActor func everyEditorCurrentCardReadBypassesTheCache() async throws {
+        let content = try JSONDecoder().decode(
+            CardContent.self, from: fixtureData("contract/fixtures/fake/make-mountain.json")
+        )
+        let contentJSON = String(data: try WireCoding.makeEncoder().encode(content), encoding: .utf8)!
+        let current = Data("""
+        {"id":"\(cardID.uuidString)","revision":4,"updatedAt":"2026-12-11T13:00:00Z",\
+        "provenance":{"origin":"generated","provider":"fake","model":"fake-deterministic","promptVersion":"poc-1"},\
+        "content":\(contentJSON)}
+        """.utf8)
+        MockURLProtocol.handler = { request, proto in
+            if request.httpMethod == "PUT" {
+                proto.respond(status: 412,
+                              headers: ["Content-Type": "application/json"],
+                              body: Data("""
+                              {"code":"stale_revision","message":"The card changed since it was loaded.","retryable":true}
+                              """.utf8))
+            } else {
+                proto.respond(status: 200,
+                              headers: ["Content-Type": "application/json", "ETag": "\"4\""],
+                              body: current)
+            }
+        }
+        let client = try makeClient()
+        let model = CardEditViewModel(client: client)
+
+        // Poll the main-actor state: the sleeps yield the main actor, so
+        // the transport-driven view model tasks make progress.
+        func settle(_ phase: CardEditPhase) async -> Bool {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while model.state.phase != phase {
+                if ContinuousClock.now >= deadline { return false }
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            return true
+        }
+
+        model.open(cardID: cardID)
+        #expect(await settle(.editing))
+        await model.runningTask?.value
+
+        var draft = try #require(model.state.draft)
+        draft.meaning = "Corrected meaning."
+        model.save(draft: draft)
+        #expect(await settle(.conflict))
+        await model.runningTask?.value
+
+        model.reloadCurrent()
+        #expect(await settle(.reloaded))
+        await model.runningTask?.value
+
+        let gets = MockURLProtocol.recordedRequests.filter { $0.httpMethod == "GET" }
+        #expect(gets.count == 3,
+                "expected the open fetch, the conflict re-read, and the explicit reload")
+        for request in gets {
+            #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+        }
+    }
+
     // MARK: History GET
 
     /// The history cursor is forwarded as an exact decimal string (values

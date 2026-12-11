@@ -28,8 +28,20 @@ import Testing
 /// offscreen `LookupPanel` (the same pattern as `PanelLayoutTests`) and
 /// drive it through the view model and the controls, never showing a
 /// window on screen.
+/// Serialized like the core suites: the offscreen AppKit tests each own
+/// a panel, a sheet, and main-actor view-model tasks, and concurrent
+/// runs of this suite intermittently stalled a test's `await` on its
+/// view-model task while the runner exited without reporting it (T-014
+/// review round 2, observed on the CLT swift-testing 2403 toolchain).
+///
+/// `realEditAndSaveButtonsDriveTheCorrection` is declared **last** on
+/// purpose: driving the real in-sheet **Save** button (and opening the
+/// editor window from a click-dispatched action) leaves a residue on
+/// that toolchain under which the *next* test's view-model task awaits
+/// stall — the process exits without reporting it. Keep it last, or the
+/// test that follows it may silently not run.
 @MainActor
-@Suite struct CardEditorAppTests {
+@Suite(.serialized) struct CardEditorAppTests {
 
     /// Regression (MUST_FIX 1): saving a correction from the History card
     /// page updates the open history card to the saved revision, and the
@@ -228,11 +240,300 @@ import Testing
         #expect(editClient.fetchCallCount == 2,
                 "reopening should re-fetch the card and its ETag")
     }
+
+    // MARK: - T-014 review round 2 regressions
+
+    /// Regression (T-014 review round 2 MUST_FIX 2): a conflict
+    /// resubmission that fails validation (`.invalid`) or loses
+    /// connectivity (`.failed`) keeps the persisted comparison visible
+    /// below the form, and the draft stays visible in the form fields.
+    /// The view used to hide the review outside `.conflict`/`.reloaded`,
+    /// losing the very values the user is resubmitting against.
+    @Test func failedConflictRetryKeepsDraftAndComparisonVisible() async throws {
+        let cardID = UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!
+        let original = Self.makeCard(id: cardID, revision: 1,
+                                     meaning: "Original meaning.")
+        let current = Self.makeCard(id: cardID, revision: 2,
+                                    meaning: "Someone else's save.")
+
+        let editClient = ScriptedCardEditClient(
+            fetchResults: [.success(FetchedCard(card: original, etag: "\"1\""))],
+            saveResults: [
+                .failure(PhraseMatchClientError.conflict(current: current)),
+                .failure(PhraseMatchClientError.transport("boom")),
+            ])
+        let editVM = CardEditViewModel(client: editClient)
+        let panel = Self.makePanel(
+            with: RootView(viewModel: LookupViewModel(client: nil),
+                           historyViewModel: HistoryViewModel(client: nil),
+                           cardEditViewModel: editVM))
+        let rootView = try #require(panel.contentView as? RootView)
+
+        rootView.openCardEditor(for: original)
+        await editVM.runningTask?.value
+        #expect(editVM.state.phase == .editing)
+        let editorWindow = try #require(panel.attachedSheet)
+        let editorView = try #require(editorWindow.contentView as? CardEditorView)
+        let meaningField = try #require(editorView.meaningField)
+
+        // The retries are driven through the view model, with the form
+        // field kept in sync: `realEditAndSaveButtonsDriveTheCorrection`
+        // is the test that drives the real **Save** button. An in-sheet
+        // `performClick` that leaves the sheet open intermittently froze
+        // the *next* test's click-dispatched editor open on this
+        // toolchain (observed on the CLT swift-testing 2403 runtime), so
+        // this test avoids that click while keeping the form's visible
+        // draft identical to the submitted one.
+        func submitFromForm(_ meaning: String) async throws {
+            meaningField.stringValue = meaning
+            var draft = try #require(editVM.state.draft)
+            draft.meaning = meaning
+            editVM.save(draft: draft)
+            await editVM.runningTask?.value
+        }
+
+        // The first resubmission hits a stale revision: the comparison is
+        // on review below the form.
+        try await submitFromForm("My corrected meaning.")
+        #expect(editVM.state.phase == .conflict)
+        #expect(!editorView.reviewStack.isHidden)
+
+        func assertDraftAndComparisonVisible(expectedDraft: String) {
+            #expect(!editorView.reviewStack.isHidden,
+                    "the persisted comparison disappeared after the failed retry")
+            let reviewTexts = editorView.reviewStack.arrangedSubviews.compactMap {
+                ($0 as? NSTextField)?.stringValue
+            }
+            #expect(reviewTexts.contains { $0.contains("Someone else's save.") },
+                    "the review no longer shows the persisted meaning: \(reviewTexts)")
+            #expect(meaningField.stringValue == expectedDraft,
+                    "the draft disappeared from the form")
+        }
+
+        // The retry fails validation: the comparison and the draft stay
+        // visible.
+        try await submitFromForm("   ")
+        #expect(editVM.state.phase == .invalid)
+        assertDraftAndComparisonVisible(expectedDraft: "   ")
+
+        // A retry that loses connectivity keeps both visible too.
+        try await submitFromForm("Back to a valid draft.")
+        #expect(editVM.state.phase == .failed)
+        assertDraftAndComparisonVisible(expectedDraft: "Back to a valid draft.")
+
+        editorView.cancelButton.performClick(nil)
+        #expect(panel.attachedSheet == nil)
+    }
+
+    /// A provisional result exposes no edit action (T-014 acceptance: no
+    /// editor opens for a preview). The completed-card surface in
+    /// `realEditAndSaveButtonsDriveTheCorrection` is the control that
+    /// makes this assertion non-vacuous: the same lookup surface does
+    /// expose the **Edit…** button once a card completes.
+    @Test func provisionalResultExposesNoEditAction() async throws {
+        let lookupVM = LookupViewModel(client: PreviewOnlyLookupClient())
+        let panel = Self.makePanel(
+            with: RootView(viewModel: lookupVM,
+                           historyViewModel: HistoryViewModel(client: nil),
+                           cardEditViewModel: CardEditViewModel(client: nil)))
+        let rootView = try #require(panel.contentView as? RootView)
+
+        lookupVM.submit(phrase: "выражение")
+        var settled = false
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if case .provisional = lookupVM.state { settled = true; break }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        #expect(settled, "the fake lookup should reach its provisional state")
+
+        #expect(Self.findButton(in: rootView.resultCardView, title: "Edit…") == nil,
+                "a provisional result must not expose an edit action")
+
+        lookupVM.cancel()
+    }
+
+    /// Regression (T-014 review round 2, nice-to-have): a long validation
+    /// error list is bounded, so the form's scroll viewport keeps a usable
+    /// height instead of being squeezed away by the status area.
+    @Test func longValidationErrorListKeepsTheFormScrollable() async throws {
+        let cardID = UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!
+        let card = Self.makeCard(id: cardID, revision: 1,
+                                 meaning: "Original meaning.")
+        let editClient = ScriptedCardEditClient(
+            fetchResults: [.success(FetchedCard(card: card, etag: "\"1\""))],
+            saveResults: [.success(FetchedCard(card: card, etag: "\"1\""))])
+        let editVM = CardEditViewModel(client: editClient)
+        let panel = Self.makePanel(
+            with: RootView(viewModel: LookupViewModel(client: nil),
+                           historyViewModel: HistoryViewModel(client: nil),
+                           cardEditViewModel: editVM))
+        let rootView = try #require(panel.contentView as? RootView)
+
+        rootView.openCardEditor(for: card)
+        await editVM.runningTask?.value
+        #expect(editVM.state.phase == .editing)
+
+        // A draft with many defects: a long error list (several lines per
+        // variant, the usage notes, the meaning, and the origin note).
+        var bad = try #require(editVM.state.draft)
+        bad.meaning = ""
+        bad.usageNotes = Array(repeating: "", count: 5)
+        for index in bad.targets.indices {
+            var target = bad.targets[index]
+            target.variants.append(
+                CardVariant(phrase: "zwei", register: "r",
+                            closenessNote: "c", example: "e"))
+            target.variants.append(
+                CardVariant(phrase: "drei", register: "r",
+                            closenessNote: "c", example: "e"))
+            for variantIndex in target.variants.indices {
+                target.variants[variantIndex].register = ""
+                target.variants[variantIndex].closenessNote = ""
+                target.variants[variantIndex].example = ""
+            }
+            bad.targets[index] = target
+        }
+        bad.origin.note = ""
+        editVM.save(draft: bad)
+        #expect(editVM.state.phase == .invalid)
+        #expect(editVM.state.validationErrors.count >= 20,
+                "the fixture should produce a long error list, got \(editVM.state.validationErrors.count)")
+
+        let editorWindow = try #require(panel.attachedSheet)
+        let editorView = try #require(editorWindow.contentView as? CardEditorView)
+        panel.displayIfNeeded()
+        editorWindow.layoutIfNeeded()
+        editorView.layoutSubtreeIfNeeded()
+
+        #expect(!editorView.validationLabel.isHidden,
+                "the validation errors are not shown")
+        #expect(editorView.validationLabel.frame.height
+                <= CardEditorView.maximumStatusMessageHeight + 0.5,
+                "the validation area is unbounded: \(editorView.validationLabel.frame.height)")
+        // The form keeps a usable, scrollable viewport: the status area
+        // did not squeeze it away.
+        #expect(editorView.scrollView.frame.height >= 100,
+                "the status area squeezed the form's viewport: \(editorView.scrollView.frame.height)")
+    }
+
+    /// Regression (T-014 review round 2, nice-to-have): the real controls
+    /// drive the correction — the History card page's **Edit…** button
+    /// opens the editor for the selected card, and the editor's **Save**
+    /// button submits the form's current values. The earlier tests drove
+    /// the view model directly and bypassed both buttons.
+    ///
+    /// Declared last in the suite: see the suite comment — the in-sheet
+    /// click residue stalls the test that follows it on this toolchain.
+    @Test func realEditAndSaveButtonsDriveTheCorrection() async throws {
+        let cardIDA = UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!
+        let cardIDB = UUID(uuidString: "8b7a6c5d-4e3f-2a1b-9c8d-7e6f5a4b3c2d")!
+        let epoch = Date(timeIntervalSince1970: 1_765_446_300)
+
+        let cardA = Self.makeCard(id: cardIDA, revision: 1,
+                                  meaning: "Lookup meaning A.")
+        let cardB = Self.makeCard(id: cardIDB, revision: 1,
+                                  meaning: "History meaning B.")
+        let savedB = Self.makeCard(id: cardIDB, revision: 2,
+                                   meaning: "Corrected meaning B.")
+
+        let lookupVM = LookupViewModel(
+            client: ImmediateCompleteLookupClient(card: cardA))
+        let historyClient = ScriptedHistoryClient(
+            historyResults: [.success(HistoryPage(
+                items: [HistoryItem(id: "77", cardId: cardIDB,
+                                    phrase: "выражение",
+                                    sourceLanguage: "ru",
+                                    lookedUpAt: epoch)],
+                nextBefore: nil))],
+            card: FetchedCard(card: cardB, etag: "\"1\""))
+        let historyVM = HistoryViewModel(client: historyClient)
+        let editClient = ScriptedCardEditClient(
+            fetchResults: [.success(FetchedCard(card: cardB, etag: "\"1\""))],
+            saveResults: [.success(FetchedCard(card: savedB, etag: "\"2\""))])
+        let editVM = CardEditViewModel(client: editClient)
+
+        let panel = Self.makePanel(
+            with: RootView(viewModel: lookupVM,
+                           historyViewModel: historyVM,
+                           cardEditViewModel: editVM))
+
+        // The lookup completes card A and keeps it.
+        lookupVM.submit(phrase: "выражение")
+        await lookupVM.lookupTask?.value
+        guard case .complete = lookupVM.state else {
+            Issue.record("expected the fake lookup to complete, got \(lookupVM.state)")
+            return
+        }
+
+        // Open History and select the card B row.
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let rootView = try #require(panel.contentView as? RootView)
+        rootView.historyButton.performClick(nil)
+        await historyVM.runningListTask?.value
+        let row = try #require(
+            rootView.historyView.rowStack.arrangedSubviews.first as? NSButton)
+        row.performClick(nil)
+        await historyVM.runningCardTask?.value
+        guard case .loaded(let selectedID, let selectedCard) = historyVM.cardState
+        else {
+            Issue.record("expected the selected card to load, got \(historyVM.cardState)")
+            return
+        }
+        #expect(selectedID == cardIDB)
+
+        // The History card page's real **Edit…** button opens the editor
+        // for the selected card.
+        let editButton = try #require(
+            Self.findButton(in: rootView.historyView.resultCardView, title: "Edit…"),
+            "the history card page should expose an Edit… control")
+        editButton.performClick(nil)
+        await editVM.runningTask?.value
+        #expect(editVM.state.phase == .editing)
+        #expect(editVM.state.draft == selectedCard.content)
+
+        // The editor's real **Save** button submits the form's current
+        // values: correct the meaning through the form field, then click.
+        let editorWindow = try #require(panel.attachedSheet)
+        let editorView = try #require(editorWindow.contentView as? CardEditorView)
+        let meaningField = try #require(editorView.meaningField)
+        meaningField.stringValue = "Corrected meaning B."
+        #expect(editorView.saveButton.isEnabled)
+        editorView.saveButton.performClick(nil)
+        await editVM.runningTask?.value
+        #expect(editVM.state.phase == .saved)
+
+        // The save applied through the real controls: the open history
+        // card shows the saved revision.
+        guard case .loaded(_, let historyCard) = historyVM.cardState else {
+            Issue.record("expected the history card to stay loaded, got \(historyVM.cardState)")
+            return
+        }
+        #expect(historyCard == savedB)
+
+        editorView.cancelButton.performClick(nil)
+        #expect(panel.attachedSheet == nil)
+    }
 }
 
 // MARK: - Fixtures and fakes
 
 extension CardEditorAppTests {
+    /// The first button with the given title in `view`'s subtree, or nil:
+    /// the real controls (**Edit…**, **Save**) are located by title and
+    /// activated with `performClick`, the way the tests drive them.
+    static func findButton(in view: NSView, title: String) -> NSButton? {
+        for subview in view.subviews {
+            if let button = subview as? NSButton, button.title == title {
+                return button
+            }
+            if let found = findButton(in: subview, title: title) {
+                return found
+            }
+        }
+        return nil
+    }
+
     /// An offscreen panel hosting `rootView`, the same construction
     /// `PanelController.ensurePanel` applies. The window is never ordered
     /// on screen; the sheet bookkeeping is exercised offscreen.
@@ -343,6 +644,27 @@ final class ScriptedCardEditClient: CardEditClient, @unchecked Sendable {
     var saveCalls: [(id: UUID, revision: Int, content: CardContent)] {
         lock.lock(); defer { lock.unlock() }
         return recordedSaveCalls
+    }
+}
+
+/// A `LookupClient` that delivers one `preview` event and keeps the
+/// stream open, so the lookup surface holds a *provisional* result in an
+/// offscreen test without a server (T-014 review round 2, nice-to-have:
+/// the preview must expose no edit action).
+private final class PreviewOnlyLookupClient: LookupClient {
+    func lookup(phrase: String) -> LookupStream {
+        LookupStream { continuation in
+            continuation.yield(.preview(PreviewEvent(
+                meaning: "Provisional meaning.",
+                language: "de",
+                variant: CardVariant(
+                    phrase: "aus einer Mücke einen Elefanten machen",
+                    register: "idiomatic",
+                    closenessNote: "Closest counterpart.",
+                    example: "Ein Beispiel."))))
+            // No terminal event: the stream stays open, so the surface
+            // keeps the provisional display.
+        }
     }
 }
 

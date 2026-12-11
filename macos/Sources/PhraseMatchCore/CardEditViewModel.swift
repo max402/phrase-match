@@ -156,16 +156,21 @@ public final class CardEditViewModel {
     /// - the requested card must have populated the draft — a failed
     ///   initial open carries none, and Save must not be enabled against
     ///   a form the reused editor never filled;
-    /// - when a re-read current card is on review (`.conflict` with a
-    ///   card, `.reloaded`), its list structure must match the draft's:
-    ///   the form cannot add, remove, or reorder entries (T-014 out of
-    ///   scope), so a changed structure blocks submission and the draft
-    ///   is preserved for manual recovery.
+    /// - whenever a persisted comparison is on review, its list structure
+    ///   must match the draft's: the form cannot add, remove, or reorder
+    ///   entries (T-014 out of scope), so a changed structure blocks
+    ///   submission and the draft is preserved for manual recovery. The
+    ///   guard stays active in *every* submittable phase (T-014 review
+    ///   round 2 MUST_FIX 2): a conflict keeps the re-read card in
+    ///   `persistedForReview` through a failed resubmission (`.invalid`,
+    ///   `.failed`), and the next PUT still replaces the full content, so
+    ///   dropping the guard with the phase would let a structurally
+    ///   different draft slip past it.
     public var canSubmit: Bool {
         guard state.draft != nil else { return false }
         switch state.phase {
         case .editing, .saved, .invalid, .failed:
-            return true
+            return state.persistedForReview == nil || structureMatchesPersisted
         case .conflict, .reloaded:
             return state.persistedForReview != nil
                 && structureMatchesPersisted
@@ -501,16 +506,40 @@ public final class CardEditViewModel {
 /// Validation runs before any request, so an invalid draft is caught
 /// without a round trip — and, per the task, never discards the draft.
 public enum CardContentValidator {
-    /// Canonical phrase normalization per plan §3: Unicode NFC, trimmed,
-    /// Unicode whitespace collapsed (NBSP included), lowercased with a
-    /// root locale. Punctuation, accents, and distinctions such as е/ё
-    /// survive.
+    /// Canonical phrase normalization per plan §3: Unicode whitespace
+    /// collapsed (NBSP included) by *Unicode scalars*, trimmed, root-
+    /// lowercased, and NFC-composed. Punctuation, accents, and
+    /// distinctions such as е/ё survive.
+    ///
+    /// The whitespace collapse runs on scalars, not `Character`s (T-014
+    /// review round 2 MUST_FIX 3): a combining mark that follows a space
+    /// joins that space into a single grapheme cluster whose
+    /// `isWhitespace` follows the space, so a character-based split drops
+    /// the mark together with the separator — `"a \u{0301}b"` normalized
+    /// to `"a b"` and flagged as a duplicate of it, although the backend
+    /// collapses whitespace by scalars and preserves the mark. The final
+    /// NFC is applied *after* lowercasing: lowercasing can produce
+    /// decomposable sequences, and the canonical form is what duplicate
+    /// detection must compare.
     public static func normalize(_ text: String) -> String {
-        let nfc = text.precomposedStringWithCanonicalMapping
-        let collapsed = nfc
-            .split(whereSeparator: { $0.isWhitespace })
-            .joined(separator: " ")
-        return collapsed.lowercased(with: Locale(identifier: "en_POSIX"))
+        var collapsed = String.UnicodeScalarView()
+        var pendingSeparator = false
+        for scalar in text.unicodeScalars {
+            if scalar.properties.isWhitespace {
+                // A separator only becomes pending *between* content
+                // scalars, so leading and trailing runs trim.
+                if !collapsed.isEmpty { pendingSeparator = true }
+                continue
+            }
+            if pendingSeparator {
+                collapsed.append(" ")
+                pendingSeparator = false
+            }
+            collapsed.append(scalar)
+        }
+        return String(collapsed)
+            .lowercased(with: Locale(identifier: "en_POSIX"))
+            .precomposedStringWithCanonicalMapping
     }
 
     /// Whether `text` carries a Unicode control character — category `Cc`
