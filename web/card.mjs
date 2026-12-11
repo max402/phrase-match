@@ -39,6 +39,16 @@ function element(doc, tagName, text, lang) {
   return node;
 }
 
+// "Example: " is an English label; only the example text itself is marked
+// with the target language, so assistive technology does not read the label
+// as German (poc-plan review round 1).
+function exampleParagraph(doc, lang, example) {
+  const paragraph = doc.createElement("p");
+  paragraph.appendChild(doc.createTextNode("Example: "));
+  paragraph.appendChild(element(doc, "span", example, lang));
+  return paragraph;
+}
+
 function list(doc, tagName, items) {
   const ul = doc.createElement(tagName);
   for (const item of items) ul.appendChild(doc.createElement("li")).appendChild(item);
@@ -61,9 +71,9 @@ export function renderPreview(container, preview) {
   const variant = preview.variant;
   if (variant) {
     const lang = preview.language;
-    section.appendChild(element(doc, "h3", languageName(lang), lang));
+    section.appendChild(element(doc, "h3", languageName(lang)));
     section.appendChild(element(doc, "p", variant.phrase, lang));
-    section.appendChild(element(doc, "p", `Example: ${variant.example}`, lang));
+    section.appendChild(exampleParagraph(doc, lang, variant.example));
   }
 
   container.appendChild(section);
@@ -91,7 +101,7 @@ export function renderCard(container, card) {
 
   for (const target of content.targets ?? []) {
     const lang = target.language;
-    section.appendChild(element(doc, "h3", languageName(lang), lang));
+    section.appendChild(element(doc, "h3", languageName(lang)));
 
     // Variant list position is the rank (poc-plan §3).
     const variants = doc.createElement("ol");
@@ -100,7 +110,7 @@ export function renderCard(container, card) {
       item.appendChild(element(doc, "strong", variant.phrase, lang));
       item.appendChild(element(doc, "p", `Register: ${variant.register}`));
       item.appendChild(element(doc, "p", variant.closenessNote));
-      item.appendChild(element(doc, "p", `Example: ${variant.example}`, lang));
+      item.appendChild(exampleParagraph(doc, lang, variant.example));
       variants.appendChild(item);
     }
     section.appendChild(variants);

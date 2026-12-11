@@ -105,6 +105,37 @@ const elementsWithTag = (root, tagName) =>
 const headingsWithText = (root, tagName, text) =>
   elementsWithTag(root, tagName).filter((node) => node.textContent === text);
 
+// Effective language: the `lang` of the nearest ancestor carrying one, or ""
+// for the page's own language (English). Text nodes inherit from their parent.
+function effectiveLang(node) {
+  let current = node;
+  while (current != null) {
+    if (current.lang) return current.lang;
+    current = current.parentNode;
+  }
+  return "";
+}
+
+const textNodes = (root, predicate) =>
+  findAll(root, (node) => node.nodeType === 3 && predicate(node));
+
+// Asserts a fixture string is rendered literally: exactly one element shows it
+// and that element holds it in a single text node. A SPAN wrapper is allowed
+// (it carries the target-language mark); parsed markup elements are not.
+function assertRenderedAsText(container, text, label) {
+  const hosts = findAll(container, (node) => node.nodeType === 1 && node.textContent === text);
+  assert.equal(hosts.length, 1, `${label} is rendered exactly once`);
+  assert.deepEqual(
+    hosts[0].childNodes.map((child) => child.nodeType),
+    [3],
+    `${label} lives in a single text node`
+  );
+}
+
+// Language-name headings are English UI labels even though they introduce
+// foreign-language sections (poc-plan review round 1).
+const LANGUAGE_HEADINGS = { de: "German", en: "English" };
+
 // --- SSE fixture decoding ------------------------------------------------------
 
 // poc-plan §4 frame rule: each frame is one "event:" line plus one "data:"
@@ -169,6 +200,32 @@ describe("renderPreview on the generated.sse preview event", () => {
       phrases.some((n) => n.lang === preview.language),
       "variant phrase is marked with its language"
     );
+  });
+
+  it("keeps the language heading and Example label in English, marking only the example text", () => {
+    const preview = sseEvents("wire/generated.sse").find((e) => e.event === "preview").data;
+    const container = makeContainer();
+    renderPreview(container, preview);
+
+    const headings = headingsWithText(container, "H3", LANGUAGE_HEADINGS[preview.language]);
+    assert.equal(headings.length, 1, "the language heading is shown");
+    assert.notEqual(
+      effectiveLang(headings[0]),
+      preview.language,
+      "the heading label is not pronounced as German"
+    );
+
+    const labels = textNodes(container, (node) => node.textContent.startsWith("Example:"));
+    assert.equal(labels.length, 1, "the Example label is shown once");
+    assert.notEqual(
+      effectiveLang(labels[0]),
+      preview.language,
+      "the Example label is not pronounced as German"
+    );
+
+    const examples = textNodes(container, (node) => node.textContent === preview.variant.example);
+    assert.equal(examples.length, 1, "the example text is shown once");
+    assert.equal(effectiveLang(examples[0]), preview.language, "the example text is marked de");
   });
 
   it("renders the complete card from generated.sse, replacing all provisional content", () => {
@@ -252,6 +309,45 @@ for (const rel of ["seed/dirty-laundry.json", "seed/tighten-screws.json"]) {
         assert.ok(marks.length > 0, `${target.language} variant text is marked ${target.language}`);
       }
     });
+
+    it("marks example text with the target language, not the heading or Example label", () => {
+      const content = readJson(rel);
+      const container = makeContainer();
+      renderCard(container, wrapSeedContent(content));
+
+      for (const target of content.targets) {
+        const headings = headingsWithText(container, "H3", LANGUAGE_HEADINGS[target.language]);
+        assert.equal(headings.length, 1, "the language heading is shown");
+        assert.notEqual(
+          effectiveLang(headings[0]),
+          target.language,
+          "the heading label is not pronounced in the target language"
+        );
+
+        for (const variant of target.variants) {
+          const exampleHosts = findAll(
+            container,
+            (node) => node.nodeType === 1 && node.textContent === variant.example
+          );
+          assert.equal(exampleHosts.length, 1, "the example text is shown once");
+          assert.equal(
+            effectiveLang(exampleHosts[0]),
+            target.language,
+            "example text carries the target language"
+          );
+
+          const labels = textNodes(exampleHosts[0].parentNode, (node) =>
+            node.textContent.startsWith("Example:")
+          );
+          assert.equal(labels.length, 1, "the Example label precedes the example");
+          assert.notEqual(
+            effectiveLang(labels[0]),
+            target.language,
+            "the Example label is not pronounced in the target language"
+          );
+        }
+      }
+    });
   });
 }
 
@@ -313,21 +409,37 @@ describe("renderCard literal text and omitted sections", () => {
     assert.ok(text.includes("warn <u>up</u>"), "warning markup is literal");
     assert.ok(text.includes("origin <hr>"), "origin note markup is literal");
 
-    // Nothing was parsed into elements: no B/SCRIPT/EM/BR/HR/U nodes exist and
-    // each marked-up string lives in exactly one text node.
-    for (const tag of ["B", "SCRIPT", "EM", "BR", "HR", "U", "SPAN"]) {
+    // Nothing was parsed into elements: no B/SCRIPT/EM/BR/HR/U nodes exist.
+    // SPAN is allowed — it wraps the example text as the language mark — so
+    // each fixture string is instead asserted to live in exactly one element
+    // holding a single text node.
+    for (const tag of ["B", "SCRIPT", "EM", "BR", "HR", "U"]) {
       assert.deepEqual(elementsWithTag(container, tag), [], `<${tag.toLowerCase()}> is not an element`);
     }
-    const phraseNodes = findAll(
-      container,
-      (n) => n.nodeType === 1 && n.textContent === content.targets[0].variants[0].phrase
-    );
-    assert.equal(phraseNodes.length, 1);
-    assert.deepEqual(
-      phraseNodes[0].childNodes.map((c) => c.nodeType),
-      [3],
-      "markup lives in a single text node"
-    );
+    assertRenderedAsText(container, content.source.phrase, "source phrase");
+    assertRenderedAsText(container, content.meaning, "meaning");
+    for (const target of content.targets) {
+      for (const variant of target.variants) {
+        assertRenderedAsText(container, variant.phrase, `variant phrase ${variant.phrase}`);
+        assertRenderedAsText(container, variant.closenessNote, "closeness note");
+        assertRenderedAsText(container, variant.example, "example");
+
+        const registers = textNodes(
+          container,
+          (node) => node.textContent === `Register: ${variant.register}`
+        );
+        assert.equal(registers.length, 1, "register is literal text");
+      }
+      for (const warning of target.warnings) {
+        assertRenderedAsText(container, warning.phrase, "warning phrase");
+        const notes = textNodes(
+          container,
+          (node) => node.textContent === ` ${warning.note}`
+        );
+        assert.equal(notes.length, 1, "warning note is literal text");
+      }
+    }
+    assertRenderedAsText(container, content.origin.note, "origin note");
   });
 
   it("omits empty usage-notes and warnings sections", () => {
