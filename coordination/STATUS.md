@@ -42,3 +42,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 11:38 — Added follow-up T-011b (Swift timestamp precision, from T-004 review) → qwen on integration/mac.
 - 11:48 — T-011b done by qwen. Architect: CHANGES_REQUESTED (proleptic Gregorian). Found PanelLayoutTests (T-012) now failing on integration/mac — likely display-dependent; added to qwen's fix round.
 - 11:59 — T-004 round 4: revision overflow check via longValueExact. Fix round 4 → flash. T-004 is the critical path for the backend chain (T-005..T-009).
+- 12:02 — T-011b APPROVE → merged into integration/mac (also fixes panel width with always-visible scrollbars). App rebuilt for Maxim's GUI check. Qwen idle until T-004 merges (then T-009 after T-005).
