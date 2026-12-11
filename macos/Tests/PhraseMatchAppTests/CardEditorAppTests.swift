@@ -34,13 +34,13 @@ import Testing
 /// view-model task while the runner exited without reporting it (T-014
 /// review round 2, observed on the CLT swift-testing 2403 toolchain).
 ///
-/// `realEditAndSaveButtonsDriveTheCorrection` no longer depends on its
-/// declaration order (T-014 review round 3 MUST_FIX 3): it dispatches
-/// the controls' configured AppKit actions with `sendAction(_:to:)`
-/// instead of `performClick` — no offscreen click loop, no residue
-/// that stalls the *next* test's view-model awaits — and releases the
-/// sheet on every exit path via `defer`, so an early `#require` return
-/// cannot leave one attached either.
+/// The whole suite no longer depends on its declaration order (T-014
+/// review round 3 MUST_FIX 3, extended suite-wide by T-011d): every test
+/// dispatches the controls' configured AppKit actions with
+/// `sendAction(_:to:)` instead of `performClick` — no offscreen click
+/// loop, no residue that stalls the *next* test's view-model awaits —
+/// and releases the sheet on every exit path via `defer`, so an early
+/// `#require` return cannot leave one attached either.
 @MainActor
 @Suite(.serialized) struct CardEditorAppTests {
 
@@ -90,14 +90,23 @@ import Testing
             return
         }
 
-        // Open History and select the card B row.
+        // Open History and select the card B row. Every control is driven
+        // through its configured AppKit action (no offscreen click loop),
+        // and the sheet — once attached — is released on *every* exit
+        // path, so an early `#require` return cannot leave residue for
+        // the next test.
         panel.contentView?.layoutSubtreeIfNeeded()
         let rootView = try #require(panel.contentView as? RootView)
-        rootView.historyButton.performClick(nil)
+        defer {
+            if panel.attachedSheet != nil {
+                rootView.dismissCardEditor()
+            }
+        }
+        #expect(Self.dispatchAction(of: rootView.historyButton))
         await historyVM.runningListTask?.value
         let row = try #require(
             rootView.historyView.rowStack.arrangedSubviews.first as? NSButton)
-        row.performClick(nil)
+        #expect(Self.dispatchAction(of: row))
         await historyVM.runningCardTask?.value
         guard case .loaded(let selectedID, let selectedCard) = historyVM.cardState
         else {
@@ -135,10 +144,12 @@ import Testing
         }
         #expect(complete.card == cardA)
 
-        // Done dismisses the sheet and releases the parent window.
+        // Done dismisses the sheet through its configured action and
+        // releases the parent window; the `defer` above is the safety net
+        // for every other exit path.
         let editorWindow = try #require(panel.attachedSheet)
         let editorView = try #require(editorWindow.contentView as? CardEditorView)
-        editorView.cancelButton.performClick(nil)
+        #expect(Self.dispatchAction(of: editorView.cancelButton))
         #expect(panel.attachedSheet == nil,
                 "Done should release the parent window")
     }
@@ -167,6 +178,11 @@ import Testing
                            historyViewModel: HistoryViewModel(client: nil),
                            cardEditViewModel: editVM))
         let rootView = try #require(panel.contentView as? RootView)
+        defer {
+            if panel.attachedSheet != nil {
+                rootView.dismissCardEditor()
+            }
+        }
 
         lookupVM.submit(phrase: "выражение")
         await lookupVM.lookupTask?.value
@@ -190,10 +206,11 @@ import Testing
         #expect(complete.card == savedA)
         #expect(complete.servedFrom == .stored)
 
-        // Done dismisses the sheet.
+        // Done dismisses the sheet through its configured action; the
+        // `defer` above is the safety net for every other exit path.
         let editorWindow = try #require(panel.attachedSheet)
         let editorView = try #require(editorWindow.contentView as? CardEditorView)
-        editorView.cancelButton.performClick(nil)
+        #expect(Self.dispatchAction(of: editorView.cancelButton))
         #expect(panel.attachedSheet == nil)
     }
 
@@ -216,6 +233,11 @@ import Testing
                            historyViewModel: HistoryViewModel(client: nil),
                            cardEditViewModel: editVM))
         let rootView = try #require(panel.contentView as? RootView)
+        defer {
+            if panel.attachedSheet != nil {
+                rootView.dismissCardEditor()
+            }
+        }
 
         // Open: the editor attaches to the panel as a sheet.
         rootView.openCardEditor(for: card)
@@ -225,9 +247,11 @@ import Testing
                                       "the editor should attach as a sheet")
         #expect(firstSheet.contentView is CardEditorView)
 
-        // Cancel releases the parent window.
+        // Cancel releases the parent window, through the control's
+        // configured action; the `defer` above covers every other exit
+        // path, including the reopened sheet left attached at the end.
         let editorView = try #require(firstSheet.contentView as? CardEditorView)
-        editorView.cancelButton.performClick(nil)
+        #expect(Self.dispatchAction(of: editorView.cancelButton))
         #expect(panel.attachedSheet == nil,
                 "Cancel should release the parent window")
         #expect(editVM.state.phase == .idle)
@@ -269,6 +293,11 @@ import Testing
                            historyViewModel: HistoryViewModel(client: nil),
                            cardEditViewModel: editVM))
         let rootView = try #require(panel.contentView as? RootView)
+        defer {
+            if panel.attachedSheet != nil {
+                rootView.dismissCardEditor()
+            }
+        }
 
         rootView.openCardEditor(for: original)
         await editVM.runningTask?.value
@@ -322,7 +351,9 @@ import Testing
         #expect(editVM.state.phase == .failed)
         assertDraftAndComparisonVisible(expectedDraft: "Back to a valid draft.")
 
-        editorView.cancelButton.performClick(nil)
+        // Done dismisses the sheet through its configured action; the
+        // `defer` above is the safety net for every other exit path.
+        #expect(Self.dispatchAction(of: editorView.cancelButton))
         #expect(panel.attachedSheet == nil)
     }
 
@@ -370,6 +401,11 @@ import Testing
                            historyViewModel: HistoryViewModel(client: nil),
                            cardEditViewModel: editVM))
         let rootView = try #require(panel.contentView as? RootView)
+        defer {
+            if panel.attachedSheet != nil {
+                rootView.dismissCardEditor()
+            }
+        }
 
         rootView.openCardEditor(for: card)
         await editVM.runningTask?.value
@@ -663,7 +699,7 @@ import Testing
 extension CardEditorAppTests {
     /// The first button with the given title in `view`'s subtree, or nil:
     /// the real controls (**Edit…**, **Save**) are located by title and
-    /// activated with `performClick`, the way the tests drive them.
+    /// activated with `dispatchAction(of:)`, the way the tests drive them.
     static func findButton(in view: NSView, title: String) -> NSButton? {
         for subview in view.subviews {
             if let button = subview as? NSButton, button.title == title {
