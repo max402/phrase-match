@@ -240,23 +240,30 @@ struct HistoryViewModelTests {
     /// Load more pages with the decimal-string `nextBefore` cursor
     /// (architect notes, T-011 review: server order preserved, bigint
     /// precision kept), appends in that order, and stops on null: a further
-    /// load-more issues no request.
+    /// load-more issues no request. The cursor is above 2^53
+    /// (review round 1, nice-to-have): a pipeline that ever round-trips it
+    /// through a `Double` or `Int64`-via-double would lose precision, so
+    /// the re-requested cursor must be the exact decimal string.
     @Test func loadMoreUsesNextBeforeCursorAndStopsOnNull() async throws {
         let client = GatedHistoryClient()
         let model = HistoryViewModel(client: client)
 
+        // 2^53 + 1: the first integer a double cannot represent exactly.
+        let cursorAboveDoublePrecision = "9007199254740993"
         model.refresh()
         #expect(await waitForHistoryCall(client, count: 1))
         client.completeHistory(makePage(items: [
             makeItem(id: "62", cardID: cardIDA, phrase: "первая"),
             makeItem(id: "61", cardID: cardIDB, phrase: "вторая"),
-        ], nextBefore: "61"))
+        ], nextBefore: cursorAboveDoublePrecision))
         #expect(await waitUntil { model.listState.items.count == 2 })
 
         model.loadMore()
         #expect(await waitForHistoryCall(client, count: 2))
         let secondCall = try #require(client.historyCalls.last)
-        #expect(secondCall.before == "61")
+        // The exact decimal string, not a precision-lost re-encoding
+        // (2^53 + 1 would collapse to 2^53 as a double).
+        #expect(secondCall.before == "9007199254740993")
         #expect(model.listState.isLoadingMore)
         #expect(model.listState.items.count == 2)
 

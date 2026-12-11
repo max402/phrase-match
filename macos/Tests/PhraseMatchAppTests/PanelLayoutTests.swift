@@ -103,6 +103,184 @@ import Testing
         #expect(card.frame.height > clipView.bounds.height,
                 "the fixture card should scroll inside the viewport")
     }
+
+    /// Regression (T-013 review round 1 MUST_FIX 1): on a history page
+    /// long enough to overflow the viewport, the page status, Retry, and
+    /// Load more controls sit in a footer *below* the scroll viewport —
+    /// fully inside the panel's bounds (reachable), never overlapping the
+    /// rows — including after a failed page leaves its error and Retry
+    /// controls up.
+    @Test func longHistoryPageKeepsPagingAndRetryControlsBelowViewport() async throws {
+        // 40 rows overflow the 480-point viewport cap, so controls sharing
+        // the viewport's top edge would overlap the rows (the observed
+        // offscreen defect).
+        let epoch = Date(timeIntervalSince1970: 1_765_446_300)
+        let items = (0..<40).map { index in
+            HistoryItem(id: "\(1000 - index)",
+                        cardId: UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!,
+                        phrase: "выражение номер \(index)",
+                        sourceLanguage: "ru",
+                        lookedUpAt: epoch.addingTimeInterval(TimeInterval(index)))
+        }
+        let firstPage = HistoryPage(items: items, nextBefore: "9007199254740993")
+        let client = ScriptedHistoryClient(
+            historyResults: [
+                .success(firstPage),
+                .failure(PhraseMatchClientError.timeout),
+            ],
+            card: FetchedCard(card: Self.makeLongCard(), etag: "\"1\"")
+        )
+        let historyModel = HistoryViewModel(client: client)
+        let controller = PanelController(
+            viewModel: LookupViewModel(client: nil),
+            historyViewModel: historyModel
+        )
+        controller.visibleFrameOverride = Self.fixedVisibleFrame
+        let panel = controller.ensurePanel()
+        let rootView = try #require(panel.contentView as? RootView)
+        let historyView = rootView.historyView
+
+        // Open History through the entry control, the way the app does.
+        rootView.historyButton.performClick(nil)
+        await historyModel.runningListTask?.value
+        panel.displayIfNeeded()
+        rootView.layoutSubtreeIfNeeded()
+
+        // The fixture is not vacuous: the rows overflow the viewport.
+        #expect(historyView.rowStack.frame.height > RootView.maximumResultViewportHeight,
+                "the fixture page should overflow the viewport: \(historyView.rowStack.frame.height)")
+
+        // Load more is offered (hasMore, nothing in flight) and sits below
+        // the viewport, fully inside the panel's bounds.
+        #expect(!historyView.loadMoreButton.isHidden,
+                "Load more should be offered on a page with more history")
+        // Convert each view's *own* bounds into the history view's
+        // coordinate system (`subview.convert(subview.bounds, ...)`) —
+        // `historyView.convert(subview.bounds, ...)` would map the
+        // receiver's bounds and drop the subview's frame offset.
+        let scrollRect = historyView.listScrollView.convert(
+            historyView.listScrollView.bounds, to: historyView)
+        let loadMoreRect = historyView.loadMoreButton.convert(
+            historyView.loadMoreButton.bounds, to: historyView)
+        #expect(loadMoreRect.height > 0, "Load more collapsed: \(loadMoreRect)")
+        #expect(loadMoreRect.maxY <= scrollRect.minY + 0.5,
+                "Load more overlaps the rows: control at \(loadMoreRect), viewport at \(scrollRect)")
+        #expect(loadMoreRect.minY >= historyView.bounds.minY - 0.5,
+                "Load more hangs below the panel's bounds (unreachable): \(loadMoreRect)")
+        #expect(loadMoreRect.maxY <= historyView.bounds.maxY + 0.5,
+                "Load more hangs above the panel's bounds: \(loadMoreRect)")
+
+        // A failed later page keeps the rows and swaps the footer to the
+        // error plus Retry — both still below the viewport and reachable.
+        historyView.loadMoreButton.performClick(nil)
+        await historyModel.runningListTask?.value
+        panel.displayIfNeeded()
+        rootView.layoutSubtreeIfNeeded()
+
+        let failure = try #require(historyModel.listState.failure)
+        #expect(failure.code == "timeout")
+        #expect(failure.retryable)
+        #expect(!historyView.errorLabel.isHidden, "the page error is not shown")
+        #expect(historyView.errorLabel.stringValue ==
+                "The request took too long. Try again.")
+        #expect(!historyView.retryButton.isHidden,
+                "a retryable failure should offer Retry")
+
+        // The taller footer (error plus Retry) grows the page's height
+        // chain, so the viewport's position shifts: re-measure it against
+        // the settled layout instead of reusing the pre-failure rect.
+        let settledScrollRect = historyView.listScrollView.convert(
+            historyView.listScrollView.bounds, to: historyView)
+        let errorRect = historyView.errorLabel.convert(
+            historyView.errorLabel.bounds, to: historyView)
+        let retryRect = historyView.retryButton.convert(
+            historyView.retryButton.bounds, to: historyView)
+        #expect(errorRect.height > 0, "the error label collapsed: \(errorRect)")
+        #expect(errorRect.maxY <= settledScrollRect.minY + 0.5,
+                "the page error overlaps the rows: error at \(errorRect), viewport at \(settledScrollRect)")
+        #expect(retryRect.height > 0, "Retry collapsed: \(retryRect)")
+        #expect(retryRect.maxY <= settledScrollRect.minY + 0.5,
+                "Retry overlaps the rows: Retry at \(retryRect), viewport at \(settledScrollRect)")
+        #expect(retryRect.minY >= historyView.bounds.minY - 0.5,
+                "Retry hangs below the panel's bounds (unreachable): \(retryRect)")
+        #expect(retryRect.maxY <= historyView.bounds.maxY + 0.5,
+                "Retry hangs above the panel's bounds: \(retryRect)")
+    }
+
+    /// Regression (T-013 review round 1 MUST_FIX 2): History → select a
+    /// card → Back → History no longer leaves the previous card visible
+    /// while the list refreshes behind it. Leaving History clears the
+    /// selection, and reopening refreshes the first page from the start.
+    @Test func returningFromCardResetsSelectionAndReopenRefreshesList() async throws {
+        let epoch = Date(timeIntervalSince1970: 1_765_446_300)
+        let cardIDA = UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!
+        let stalePage = HistoryPage(
+            items: [HistoryItem(id: "30", cardId: cardIDA, phrase: "старая",
+                                sourceLanguage: "ru", lookedUpAt: epoch)],
+            nextBefore: nil
+        )
+        let freshPage = HistoryPage(
+            items: [
+                HistoryItem(id: "31", cardId: cardIDA, phrase: "новая",
+                            sourceLanguage: "ru",
+                            lookedUpAt: epoch.addingTimeInterval(300)),
+                HistoryItem(id: "30", cardId: cardIDA, phrase: "старая",
+                            sourceLanguage: "ru", lookedUpAt: epoch),
+            ],
+            nextBefore: nil
+        )
+        let client = ScriptedHistoryClient(
+            historyResults: [.success(stalePage), .success(freshPage)],
+            card: FetchedCard(card: Self.makeLongCard(), etag: "\"1\"")
+        )
+        let historyModel = HistoryViewModel(client: client)
+        let controller = PanelController(
+            viewModel: LookupViewModel(client: nil),
+            historyViewModel: historyModel
+        )
+        controller.visibleFrameOverride = Self.fixedVisibleFrame
+        let panel = controller.ensurePanel()
+        let rootView = try #require(panel.contentView as? RootView)
+        let historyView = rootView.historyView
+
+        // Open History and wait for the stale first page.
+        rootView.historyButton.performClick(nil)
+        await historyModel.runningListTask?.value
+        #expect(historyModel.listState.items.map(\.id) == ["30"])
+
+        // Select the row through the view: the row is a button (standard
+        // activation), and its action drives the selection.
+        let row = try #require(historyView.rowStack.arrangedSubviews.first as? NSButton)
+        row.performClick(nil)
+        await historyModel.runningCardTask?.value
+        guard case .loaded(let selectedID, _) = historyModel.cardState else {
+            Issue.record("expected the selected card to load, got \(historyModel.cardState)")
+            return
+        }
+        #expect(selectedID == cardIDA)
+        #expect(!historyView.cardContainer.isHidden,
+                "the card page should be visible while a card is selected")
+
+        // The header's Back control returns to the lookup and clears the
+        // selection on the way out.
+        historyView.backButton.performClick(nil)
+        #expect(historyView.isHidden, "Back should restore the lookup page")
+        #expect(historyModel.cardState == .idle,
+                "leaving History should clear the card selection")
+
+        // Reopen History: the refreshed first page replaces the stale
+        // list, and no card page is visible while it loads (the old
+        // defect kept the previous card visible behind the refresh).
+        rootView.historyButton.performClick(nil)
+        #expect(!historyView.isHidden)
+        #expect(historyView.cardContainer.isHidden,
+                "reopening History should not leave the previous card visible")
+        #expect(historyModel.cardState == .idle)
+        await historyModel.runningListTask?.value
+        #expect(client.historyBefores == [nil, nil],
+                "each reopen must refresh the first page from the start")
+        #expect(historyModel.listState.items.map(\.id) == ["31", "30"])
+    }
 }
 
 // MARK: - Test doubles and fixtures
@@ -166,6 +344,48 @@ extension PanelLayoutTests {
                                    note: "Shared tall-tale imagery.")
             )
         )
+    }
+}
+
+/// A `HistoryClient` that resolves every call immediately from a scripted
+/// result list (T-013 review round 1 MUST_FIX 4), so the offscreen
+/// navigation and layout tests reach a settled history state without
+/// run-loop gates. Once the script runs out, the last entry repeats.
+/// Internal (not private) so the temporary geometry probe can share it.
+final class ScriptedHistoryClient: HistoryClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private let historyResults: [Result<HistoryPage, any Error>]
+    private let card: FetchedCard
+    private var recordedBefores: [String?] = []
+
+    init(historyResults: [Result<HistoryPage, any Error>], card: FetchedCard) {
+        precondition(!historyResults.isEmpty)
+        self.historyResults = historyResults
+        self.card = card
+    }
+
+    func fetchHistory(limit: Int?, before: String?) async throws -> HistoryPage {
+        // The lock helpers stay in synchronous contexts: `NSLock`'s
+        // `lock()`/`unlock()` are unavailable from async contexts.
+        let index = recordCall(before)
+        return try historyResults[index].get()
+    }
+
+    private func recordCall(_ before: String?) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        recordedBefores.append(before)
+        return min(recordedBefores.count - 1, historyResults.count - 1)
+    }
+
+    func fetchCard(id: UUID) async throws -> FetchedCard {
+        card
+    }
+
+    /// The `before` cursor of every `fetchHistory` call, in call order.
+    var historyBefores: [String?] {
+        lock.lock(); defer { lock.unlock() }
+        return recordedBefores
     }
 }
 

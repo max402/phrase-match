@@ -18,6 +18,15 @@ import PhraseMatchCore
 /// while a selection is loading, loaded, or failed. The card page can step
 /// back to the list; the header's **Back** control returns to the lookup
 /// via `onReturnToLookup`, routed by `RootView`.
+///
+/// Each page stacks a scroll viewport with a *footer* below it (review
+/// round 1 MUST_FIX 1): the page status, Retry, and Load more controls
+/// live in `listFooter`/`cardFooter` beneath the viewport, never sharing
+/// its top edge, and the footers close each page's height chain so the
+/// panel's height calculation includes them — a long card error and its
+/// Retry stay fully visible and usable. Only the visible controls are
+/// arranged subviews of a footer, so hidden ones add nothing to the
+/// height.
 @MainActor
 final class HistoryView: NSView {
     /// Called by the header's Back control: `RootView` switches the panel
@@ -48,7 +57,9 @@ final class HistoryView: NSView {
     // MARK: - Header
 
     /// Returns to the lookup page (the task's "return path to lookup").
-    private let backButton: NSButton = {
+    /// Internal so the offscreen navigation tests (review round 1
+    /// MUST_FIX 4) can activate it.
+    let backButton: NSButton = {
         let button = NSButton(title: "← Back", target: nil, action: nil)
         button.bezelStyle = .inline
         button.translatesAutoresizingMaskIntoConstraints = false
@@ -64,15 +75,33 @@ final class HistoryView: NSView {
 
     // MARK: - List page
 
-    private let listContainer: NSView = {
+    /// The list page's container. Internal so the offscreen layout tests
+    /// (review round 1 MUST_FIX 4) can assert which page is visible.
+    let listContainer: NSView = {
         let view = NSView()
         view.translatesAutoresizingMaskIntoConstraints = false
         return view
     }()
 
+    /// The list page's footer (review round 1 MUST_FIX 1): the page
+    /// status, Retry, and Load more controls stacked *below* the scroll
+    /// viewport. Its bottom edge closes the page's height chain, so the
+    /// panel's height calculation includes the controls and they stay
+    /// reachable instead of overlapping the rows. Only the visible
+    /// controls are arranged subviews (`syncFooter`).
+    private let listFooter: NSStackView = {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        return stack
+    }()
+
     /// The list's scrollable viewport; the row stack is its document view,
     /// laid out by constraints and capped like the result viewport.
-    private let listScrollView: NSScrollView = {
+    /// Internal for the offscreen layout tests (MUST_FIX 4).
+    let listScrollView: NSScrollView = {
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
@@ -82,7 +111,9 @@ final class HistoryView: NSView {
         return scroll
     }()
 
-    private let rowStack: NSStackView = {
+    /// The rows' stack, the viewport's document view. Internal for the
+    /// offscreen layout tests (review round 1 MUST_FIX 4).
+    let rowStack: NSStackView = {
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -115,7 +146,8 @@ final class HistoryView: NSView {
     }()
 
     /// The failure message for a failed page or an empty failed refresh.
-    private let errorLabel: NSTextField = {
+    /// Internal for the offscreen layout tests (review round 1 MUST_FIX 4).
+    let errorLabel: NSTextField = {
         let label = NSTextField(wrappingLabelWithString: "")
         label.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
         label.textColor = .systemRed
@@ -126,8 +158,10 @@ final class HistoryView: NSView {
         return label
     }()
 
-    /// Retries the failed operation (first page or next page).
-    private let retryButton: NSButton = {
+    /// Retries the failed operation (first page or next page). Shown only
+    /// when the failure is marked retryable (review round 1,
+    /// nice-to-have). Internal for the offscreen layout tests.
+    let retryButton: NSButton = {
         let button = NSButton(title: "Retry", target: nil, action: nil)
         button.bezelStyle = .rounded
         button.isHidden = true
@@ -136,8 +170,9 @@ final class HistoryView: NSView {
     }()
 
     /// Pages past the loaded rows with the `nextBefore` cursor; hidden at
-    /// the end of history and while a page is in flight.
-    private let loadMoreButton: NSButton = {
+    /// the end of history and while a page is in flight. Internal for the
+    /// offscreen layout tests (review round 1 MUST_FIX 4).
+    let loadMoreButton: NSButton = {
         let button = NSButton(title: "Load more", target: nil, action: nil)
         button.bezelStyle = .rounded
         button.isHidden = true
@@ -147,11 +182,29 @@ final class HistoryView: NSView {
 
     // MARK: - Card page
 
-    private let cardContainer: NSView = {
+    /// The card page's container. Internal so the offscreen navigation
+    /// tests (review round 1 MUST_FIX 4) can assert which page is
+    /// visible.
+    let cardContainer: NSView = {
         let view = NSView()
         view.isHidden = true
         view.translatesAutoresizingMaskIntoConstraints = false
         return view
+    }()
+
+    /// The card page's footer (review round 1 MUST_FIX 1): the loading
+    /// label, the card-fetch error, and Retry, stacked *below* the card
+    /// viewport. The footer closes the card page's height chain, so the
+    /// error and its Retry are included in the panel's height
+    /// calculation and a long error stays fully visible and usable. Only
+    /// the visible controls are arranged subviews (`syncFooter`).
+    private let cardFooter: NSStackView = {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        return stack
     }()
 
     /// Steps back from the card to the list without leaving the history.
@@ -183,7 +236,8 @@ final class HistoryView: NSView {
     }()
 
     /// The card-fetch failure message (the list stays behind the card page).
-    private let cardErrorLabel: NSTextField = {
+    /// Internal for the offscreen layout tests.
+    let cardErrorLabel: NSTextField = {
         let label = NSTextField(wrappingLabelWithString: "")
         label.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
         label.textColor = .systemRed
@@ -194,7 +248,8 @@ final class HistoryView: NSView {
         return label
     }()
 
-    /// Re-fetches the selected item's card.
+    /// Re-fetches the selected item's card. Shown only when the failure
+    /// is marked retryable (review round 1, nice-to-have).
     private let cardRetryButton: NSButton = {
         let button = NSButton(title: "Retry", target: nil, action: nil)
         button.bezelStyle = .rounded
@@ -245,12 +300,20 @@ final class HistoryView: NSView {
         listViewportHeight = listScrollView.heightAnchor.constraint(equalToConstant: 0)
         listViewportHeight.priority = .defaultHigh
         cardViewportHeight = cardScrollView.heightAnchor.constraint(equalToConstant: 0)
-        cardViewportHeight.priority = .defaultHigh
+        // The list page is the one visible at start, so its viewport
+        // height is the one the panel must honor exactly; the hidden
+        // card page's is demoted (see `showListPage`/`showCardPage`).
+        cardViewportHeight.priority = .defaultLow
 
         addSubview(backButton)
         addSubview(titleLabel)
         addSubview(listContainer)
         listContainer.addSubview(listScrollView)
+        listContainer.addSubview(listFooter)
+        // The footer controls live in `listContainer` until the first
+        // render moves the visible ones into `listFooter` (`syncFooter`);
+        // the container is their common ancestor, so the wrap constraints
+        // below stay valid across the moves.
         listContainer.addSubview(emptyLabel)
         listContainer.addSubview(loadingLabel)
         listContainer.addSubview(errorLabel)
@@ -259,6 +322,7 @@ final class HistoryView: NSView {
         addSubview(cardContainer)
         cardContainer.addSubview(cardBackButton)
         cardContainer.addSubview(cardHeaderLabel)
+        cardContainer.addSubview(cardFooter)
         cardContainer.addSubview(cardLoadingLabel)
         cardContainer.addSubview(cardErrorLabel)
         cardContainer.addSubview(cardRetryButton)
@@ -291,6 +355,11 @@ final class HistoryView: NSView {
             listContainer.topAnchor.constraint(equalTo: backButton.bottomAnchor, constant: 8),
             listContainer.bottomAnchor.constraint(equalTo: bottomAnchor),
 
+            // The viewport is pinned to the page's top edge and sized by
+            // its (priority-gated) height constraint; the footer's bottom
+            // edge closes the page's height chain below it, so the panel's
+            // height calculation includes the status, Retry, and Load more
+            // controls (review round 1 MUST_FIX 1).
             listScrollView.leadingAnchor.constraint(equalTo: listContainer.leadingAnchor),
             listScrollView.trailingAnchor.constraint(equalTo: listContainer.trailingAnchor),
             listScrollView.topAnchor.constraint(equalTo: listContainer.topAnchor),
@@ -300,27 +369,17 @@ final class HistoryView: NSView {
             rowStack.topAnchor.constraint(equalTo: listScrollView.contentView.topAnchor),
             listWidth,
 
-            emptyLabel.leadingAnchor.constraint(equalTo: listContainer.leadingAnchor),
-            emptyLabel.topAnchor.constraint(equalTo: listContainer.topAnchor, constant: 4),
+            listFooter.leadingAnchor.constraint(equalTo: listContainer.leadingAnchor),
+            listFooter.trailingAnchor.constraint(lessThanOrEqualTo: listContainer.trailingAnchor),
+            listFooter.topAnchor.constraint(equalTo: listScrollView.bottomAnchor, constant: 4),
+            listFooter.bottomAnchor.constraint(equalTo: listContainer.bottomAnchor),
+
+            // The status labels wrap at the panel's content width; the
+            // constraints are installed on `listContainer`, their common
+            // ancestor, so they stay valid while `syncFooter` moves the
+            // labels between the container and the footer stack.
             emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: listContainer.trailingAnchor),
-
-            loadingLabel.leadingAnchor.constraint(equalTo: emptyLabel.leadingAnchor),
-            loadingLabel.topAnchor.constraint(equalTo: emptyLabel.bottomAnchor, constant: 4),
-
-            errorLabel.leadingAnchor.constraint(equalTo: emptyLabel.leadingAnchor),
-            errorLabel.topAnchor.constraint(equalTo: loadingLabel.bottomAnchor, constant: 4),
-            errorLabel.trailingAnchor.constraint(
-                lessThanOrEqualTo: listContainer.trailingAnchor
-            ),
-
-            retryButton.leadingAnchor.constraint(equalTo: emptyLabel.leadingAnchor),
-            retryButton.topAnchor.constraint(equalTo: errorLabel.bottomAnchor, constant: 6),
-
-            loadMoreButton.leadingAnchor.constraint(equalTo: emptyLabel.leadingAnchor),
-            loadMoreButton.topAnchor.constraint(equalTo: retryButton.bottomAnchor, constant: 8),
-            loadMoreButton.bottomAnchor.constraint(
-                lessThanOrEqualTo: listContainer.bottomAnchor
-            ),
+            errorLabel.trailingAnchor.constraint(lessThanOrEqualTo: listContainer.trailingAnchor),
 
             cardContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
             cardContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -335,18 +394,7 @@ final class HistoryView: NSView {
             cardHeaderLabel.trailingAnchor.constraint(
                 lessThanOrEqualTo: cardContainer.trailingAnchor
             ),
-
-            cardLoadingLabel.leadingAnchor.constraint(equalTo: cardHeaderLabel.leadingAnchor),
-            cardLoadingLabel.topAnchor.constraint(equalTo: cardHeaderLabel.bottomAnchor, constant: 4),
-
-            cardErrorLabel.leadingAnchor.constraint(equalTo: cardHeaderLabel.leadingAnchor),
-            cardErrorLabel.topAnchor.constraint(equalTo: cardLoadingLabel.bottomAnchor, constant: 4),
-            cardErrorLabel.trailingAnchor.constraint(
-                lessThanOrEqualTo: cardContainer.trailingAnchor
-            ),
-
-            cardRetryButton.leadingAnchor.constraint(equalTo: cardHeaderLabel.leadingAnchor),
-            cardRetryButton.topAnchor.constraint(equalTo: cardErrorLabel.bottomAnchor, constant: 6),
+            headerWidth,
 
             resultCardView.topAnchor.constraint(equalTo: cardScrollView.contentView.topAnchor),
             resultCardView.leadingAnchor.constraint(equalTo: cardScrollView.contentView.leadingAnchor),
@@ -358,8 +406,18 @@ final class HistoryView: NSView {
                 equalTo: cardHeaderLabel.bottomAnchor, constant: 8
             ),
             cardViewportHeight,
-            cardScrollView.bottomAnchor.constraint(
-                lessThanOrEqualTo: cardContainer.bottomAnchor
+
+            // The card page's error and Retry controls sit below the card
+            // viewport and close the page's height chain, so they are
+            // included in the card page's height calculation (review round
+            // 1 MUST_FIX 1) and a long error stays usable.
+            cardFooter.leadingAnchor.constraint(equalTo: cardContainer.leadingAnchor),
+            cardFooter.trailingAnchor.constraint(lessThanOrEqualTo: cardContainer.trailingAnchor),
+            cardFooter.topAnchor.constraint(equalTo: cardScrollView.bottomAnchor, constant: 4),
+            cardFooter.bottomAnchor.constraint(equalTo: cardContainer.bottomAnchor),
+
+            cardErrorLabel.trailingAnchor.constraint(
+                lessThanOrEqualTo: cardContainer.trailingAnchor
             ),
         ])
 
@@ -406,12 +464,13 @@ final class HistoryView: NSView {
         }
     }
 
-    @objc private func rowClicked(_ gesture: NSClickGestureRecognizer) {
-        // Rows are arranged in `renderedItems` order, so the row's index in
-        // the stack resolves the clicked item (NSView's `tag` is get-only
-        // in this SDK's Swift overlay).
-        guard let row = gesture.view,
-              let index = rowStack.arrangedSubviews.firstIndex(of: row),
+    /// Activate a row (mouse click, keyboard Space/Return with Full
+    /// Keyboard Access, or VoiceOver activation — rows are borderless
+    /// buttons, review round 1 nice-to-have). Rows are arranged in
+    /// `renderedItems` order, so the sender's index in the stack resolves
+    /// the activated item.
+    @objc private func rowActivated(_ sender: NSButton) {
+        guard let index = rowStack.arrangedSubviews.firstIndex(of: sender),
               renderedItems.indices.contains(index)
         else { return }
         let item = renderedItems[index]
@@ -438,7 +497,12 @@ final class HistoryView: NSView {
         for item in state.items {
             let row = makeRow(item: item)
             rowStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(lessThanOrEqualTo: rowStack.widthAnchor).isActive = true
+            // Pin the row button's width to the stack (a common ancestor
+            // exists only once it is arranged): the button's intrinsic
+            // size comes from its empty title, so this is what makes the
+            // phrase wrap at the panel's content width and the whole row
+            // the click/keyboard/VoiceOver target.
+            row.widthAnchor.constraint(equalTo: rowStack.widthAnchor).isActive = true
         }
 
         let showEmpty = state.items.isEmpty && !state.isLoading && state.failure == nil
@@ -448,7 +512,11 @@ final class HistoryView: NSView {
         if let failure = state.failure {
             errorLabel.stringValue = failure.message
         }
-        retryButton.isHidden = state.failure == nil
+        // Retry is offered only when the failure is marked retryable
+        // (review round 1, nice-to-have): a non-retryable failure — a
+        // configuration error or a permanent rejection — shows its message
+        // without an action that cannot succeed.
+        retryButton.isHidden = state.failure == nil || state.failure?.retryable != true
 
         // Load more is available only at a known page boundary with nothing
         // in flight and no failure pending (a failure offers its own Retry);
@@ -459,6 +527,12 @@ final class HistoryView: NSView {
         loadMoreButton.isHidden = !canLoadMore && !state.isLoadingMore
         loadMoreButton.isEnabled = canLoadMore
         loadMoreButton.title = state.isLoadingMore ? "Loading…" : "Load more"
+
+        // The footer below the viewport holds exactly the visible controls,
+        // so hidden ones contribute nothing to the page's height.
+        syncFooter(listFooter, with: [emptyLabel, loadingLabel, errorLabel,
+                                      retryButton, loadMoreButton]
+            .filter { !$0.isHidden })
 
         sizeViewport(listScrollView, document: rowStack,
                      heightConstraint: listViewportHeight)
@@ -477,6 +551,7 @@ final class HistoryView: NSView {
         switch state {
         case .idle:
             showListPage()
+            syncFooter(cardFooter, with: [])
         case .loading(let cardID):
             displayedCardID = cardID
             showCardPage()
@@ -484,6 +559,7 @@ final class HistoryView: NSView {
             cardLoadingLabel.isHidden = false
             cardErrorLabel.isHidden = true
             cardRetryButton.isHidden = true
+            syncFooter(cardFooter, with: [cardLoadingLabel])
             resultCardView.clear()
             sizeViewport(cardScrollView, document: resultCardView,
                          heightConstraint: cardViewportHeight)
@@ -493,6 +569,7 @@ final class HistoryView: NSView {
             cardLoadingLabel.isHidden = true
             cardErrorLabel.isHidden = true
             cardRetryButton.isHidden = true
+            syncFooter(cardFooter, with: [])
             resultCardView.renderCard(card)
             sizeViewport(cardScrollView, document: resultCardView,
                          heightConstraint: cardViewportHeight)
@@ -505,7 +582,13 @@ final class HistoryView: NSView {
             cardLoadingLabel.isHidden = true
             cardErrorLabel.isHidden = false
             cardErrorLabel.stringValue = failure.message
-            cardRetryButton.isHidden = false
+            // Retry is offered only when the failure is marked retryable
+            // (review round 1, nice-to-have).
+            cardRetryButton.isHidden = !failure.retryable
+            syncFooter(cardFooter,
+                       with: failure.retryable
+                           ? [cardErrorLabel, cardRetryButton]
+                           : [cardErrorLabel])
             resultCardView.clear()
             sizeViewport(cardScrollView, document: resultCardView,
                          heightConstraint: cardViewportHeight)
@@ -516,11 +599,34 @@ final class HistoryView: NSView {
     private func showListPage() {
         cardContainer.isHidden = true
         listContainer.isHidden = false
+        // Both pages' chains close the panel's height, but only the
+        // visible page's viewport height must be honored exactly; the
+        // hidden page's is demoted so the two cannot compete for the
+        // panel's height (review round 1 MUST_FIX 1).
+        listViewportHeight.priority = .defaultHigh
+        cardViewportHeight.priority = .defaultLow
     }
 
     private func showCardPage() {
         cardContainer.isHidden = false
         listContainer.isHidden = true
+        listViewportHeight.priority = .defaultLow
+        cardViewportHeight.priority = .defaultHigh
+    }
+
+    /// Sync a footer stack's arranged subviews to the currently visible
+    /// controls, in order. Controls that leave the stack contribute
+    /// nothing to the footer's — and therefore the page's and the
+    /// panel's — height (review round 1 MUST_FIX 1).
+    private func syncFooter(_ stack: NSStackView, with items: [NSView]) {
+        let current = stack.arrangedSubviews
+        for sub in current where !items.contains(where: { $0 === sub }) {
+            stack.removeArrangedSubview(sub)
+            sub.removeFromSuperview()
+        }
+        for item in items where !current.contains(where: { $0 === item }) {
+            stack.addArrangedSubview(item)
+        }
     }
 
     /// Size a scroll viewport to its document's content height, capped like
@@ -535,33 +641,61 @@ final class HistoryView: NSView {
     }
 
     /// One history row: the submitted phrase (kept as submitted, plan §3)
-    /// and the local display time, clickable as a whole row.
+    /// and the local display time. The row is a borderless `NSButton` so
+    /// it has standard keyboard (Full Keyboard Access focus plus
+    /// Space/Return) and VoiceOver activation (review round 1,
+    /// nice-to-have) instead of a bare click gesture; the labels pass
+    /// clicks through to it so the whole row activates.
     private func makeRow(item: HistoryItem) -> NSView {
-        let row = NSStackView()
-        row.orientation = .vertical
-        row.alignment = .leading
-        row.spacing = 2
+        let row = NSButton(title: "", target: self, action: #selector(rowActivated(_:)))
+        row.isBordered = false
+        row.focusRingType = .default
         row.translatesAutoresizingMaskIntoConstraints = false
 
-        let phrase = NSTextField(wrappingLabelWithString: item.phrase)
+        let phrase = PassthroughLabel(wrappingLabelWithString: item.phrase)
         phrase.font = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
         phrase.maximumNumberOfLines = 0
         phrase.lineBreakMode = .byWordWrapping
         phrase.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         phrase.translatesAutoresizingMaskIntoConstraints = false
 
-        let time = NSTextField(labelWithString: dateFormatter.string(from: item.lookedUpAt))
+        let timeText = dateFormatter.string(from: item.lookedUpAt)
+        let time = PassthroughLabel(labelWithString: timeText)
         time.font = NSFont.systemFont(ofSize: 10)
         time.textColor = .secondaryLabelColor
         time.translatesAutoresizingMaskIntoConstraints = false
 
-        row.addArrangedSubview(phrase)
-        row.addArrangedSubview(time)
-        phrase.widthAnchor.constraint(lessThanOrEqualTo: row.widthAnchor).isActive = true
+        row.addSubview(phrase)
+        row.addSubview(time)
+        NSLayoutConstraint.activate([
+            // The row's width is pinned to the row stack by `renderList`
+            // (after the row is arranged, where a common ancestor exists):
+            // the button's intrinsic size comes from its (empty) title,
+            // not its subviews, so without that pin the phrase would not
+            // wrap at the panel's content width.
+            phrase.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 4),
+            phrase.trailingAnchor.constraint(
+                lessThanOrEqualTo: row.trailingAnchor, constant: -4
+            ),
+            phrase.topAnchor.constraint(equalTo: row.topAnchor, constant: 4),
+            time.leadingAnchor.constraint(equalTo: phrase.leadingAnchor),
+            time.topAnchor.constraint(equalTo: phrase.bottomAnchor, constant: 2),
+            time.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -4),
+        ])
 
-        let click = NSClickGestureRecognizer(target: self,
-                                             action: #selector(rowClicked(_:)))
-        row.addGestureRecognizer(click)
+        // VoiceOver reads the row as one button naming the submission;
+        // the button's (empty) title would announce nothing.
+        row.setAccessibilityLabel("\(item.phrase) — looked up \(timeText)")
         return row
+    }
+}
+
+/// A non-interactive label that passes mouse hits through to its
+/// superview — the row button beneath it — so the whole row is the
+/// activation target.
+@MainActor
+private final class PassthroughLabel: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        superview
     }
 }

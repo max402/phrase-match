@@ -38,12 +38,19 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// Drives the lookup behind the panel's result surface.
     private let viewModel: LookupViewModel
 
+    /// Drives the history page (T-013); nil lets `RootView` build one
+    /// from the environment. The offscreen navigation tests (review round
+    /// 1 MUST_FIX 4) inject one backed by a fake history client.
+    private let historyViewModel: HistoryViewModel?
+
     /// Create the controller with an explicit view model. The offscreen
     /// layout regression tests (T-012 review round 2) inject a view model
     /// backed by a fake client so a real card can be rendered without a
-    /// server.
-    init(viewModel: LookupViewModel) {
+    /// server; the history navigation tests inject a history view model
+    /// the same way (T-013 review round 1).
+    init(viewModel: LookupViewModel, historyViewModel: HistoryViewModel? = nil) {
         self.viewModel = viewModel
+        self.historyViewModel = historyViewModel
         super.init()
     }
 
@@ -82,6 +89,13 @@ final class PanelController: NSObject, NSWindowDelegate {
         // path; only the visibility bookkeeping differs.
         _ = policy.show()
         let panel = ensurePanel()
+        // Explicit panel invocation (T-013 review round 1 MUST_FIX 2):
+        // every show resets to the lookup page and clears the history
+        // selection. This is tied to the invocation itself, not to
+        // `NSWindow.didBecomeKeyNotification`, because a hotkey press
+        // while the panel is already key produces no window-key
+        // notification.
+        rootView?.showLookupPage()
         panel.makeKeyAndOrderFront(nil)
         // The panel may have been last sized on a different display;
         // re-fit and re-clamp it to this screen's visible frame.
@@ -138,7 +152,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     func ensurePanel() -> LookupPanel {
         if let panel { return panel }
 
-        let rootView = RootView(viewModel: viewModel)
+        let rootView = RootView(viewModel: viewModel,
+                                historyViewModel: historyViewModel)
         let panel = LookupPanel(
             contentRect: NSRect(x: 0, y: 0,
                                 width: RootView.panelContentWidth, height: 120),

@@ -104,7 +104,9 @@ final class RootView: NSView {
 
     /// Drives the history page (T-013): paged submissions and reopened
     /// cards. Created with the real client unless a test injects one.
-    private let historyViewModel: HistoryViewModel
+    /// Internal so the offscreen navigation tests (review round 1
+    /// MUST_FIX 4) can assert the selection and list state.
+    let historyViewModel: HistoryViewModel
 
     /// The history page, swapped in for the lookup controls by the
     /// **History** entry and swapped back by its **Back** control.
@@ -119,8 +121,10 @@ final class RootView: NSView {
     }()
 
     /// The History entry (T-013): opens the history page in place of the
-    /// lookup controls.
-    private let historyButton: NSButton = {
+    /// lookup controls. Disabled while a lookup is in flight (review round
+    /// 1 MUST_FIX 3). Internal so the offscreen navigation tests can
+    /// activate it.
+    let historyButton: NSButton = {
         let button = NSButton(title: "History", target: nil, action: nil)
         button.bezelStyle = .inline
         button.translatesAutoresizingMaskIntoConstraints = false
@@ -277,26 +281,13 @@ final class RootView: NSView {
         historyView.onResize = { [weak self] in
             self?.onResize?()
         }
-        // Reopening the panel always lands on the lookup page: the history
-        // page is transient within a single showing, and the panel is
-        // reused across shows. Selector-based so the observer holds no
-        // strong reference and needs no `@Sendable` capture of `self`.
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(windowBecameKey(_:)),
-            name: NSWindow.didBecomeKeyNotification,
-            object: nil
-        )
+        // The reset to the lookup page on a panel invocation is tied to
+        // explicit navigation (`showLookupPage` via the Back control) and
+        // explicit invocation (`PanelController.show()`), not to
+        // `NSWindow.didBecomeKeyNotification`: a hotkey press while the
+        // panel is already key produces no window-key notification
+        // (review round 1 MUST_FIX 2).
         render(with: viewModel.state)
-    }
-
-    /// The panel became the key window (it was shown): reset to the lookup
-    /// page so a dismissed history view never greets the next invocation.
-    @objc private func windowBecameKey(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow,
-              window === self.window
-        else { return }
-        showLookupPage()
     }
 
     required init?(coder: NSCoder) {
@@ -314,6 +305,10 @@ final class RootView: NSView {
     }
 
     @objc private func historyTapped() {
+        // A disabled button does not fire its action, but the guard keeps
+        // the invariant explicit for any other invocation path (review
+        // round 1 MUST_FIX 3).
+        guard historyButton.isEnabled else { return }
         showHistoryPage()
     }
 
@@ -332,9 +327,13 @@ final class RootView: NSView {
         progressLabel.isHidden = true
         resultScrollView.isHidden = true
         // The hidden result viewport must not dictate the panel height
-        // while the history page shows; `showLookupPage` restores it from
-        // the current lookup state.
+        // while the history page shows: collapse it *and* demote it below
+        // the history page's own height chain, so a lookup render cannot
+        // resize the panel out from under the history page (review round
+        // 1 MUST_FIX 3). `showLookupPage` restores it from the current
+        // lookup state.
         resultViewportHeight.constant = 0
+        resultViewportHeight.priority = .defaultLow
         historyView.isHidden = false
         historyViewModel.refresh()
         historyView.layoutSubtreeIfNeeded()
@@ -342,11 +341,17 @@ final class RootView: NSView {
     }
 
     /// Swap the history page back for the lookup controls — the return
-    /// path from `HistoryView`'s Back control and the reset applied when
-    /// the panel is reopened — and re-render the current lookup state,
-    /// which restores the result viewport height and the Cancel/progress
-    /// visibility.
-    private func showLookupPage() {
+    /// path from `HistoryView`'s Back control and the reset applied on
+    /// every panel invocation — clear the history selection (review round
+    /// 1 MUST_FIX 2: leaving History must not leave the previous card
+    /// visible when History is reopened), and re-render the current
+    /// lookup state, which restores the result viewport height and the
+    /// Cancel/progress visibility.
+    ///
+    /// Internal so `PanelController.show()` can tie the reset to an
+    /// explicit panel invocation: a hotkey press while the panel is
+    /// already key produces no window-key notification to observe.
+    func showLookupPage() {
         guard !historyView.isHidden else { return }
         historyView.isHidden = true
         titleLabel.isHidden = false
@@ -354,6 +359,8 @@ final class RootView: NSView {
         phraseField.isHidden = false
         submitButton.isHidden = false
         resultScrollView.isHidden = false
+        historyViewModel.clearSelection()
+        resultViewportHeight.priority = .defaultHigh
         render(with: viewModel.state)
     }
 
@@ -367,21 +374,42 @@ final class RootView: NSView {
     private func render(with state: LookupState) {
         resultCardView.clear()
         let isSubmitting: Bool
+        let showsProvisional: Bool
         switch state {
         case .idle:
             isSubmitting = false
+            showsProvisional = false
         case .submitting:
             isSubmitting = true
+            showsProvisional = false
         case .provisional(let preview):
             resultCardView.renderPreview(preview)
             isSubmitting = false
+            showsProvisional = true
         case .complete(let complete):
             resultCardView.renderCard(complete.card)
             isSubmitting = false
+            showsProvisional = false
         case .failed(let failure):
             resultCardView.renderFailure(failure)
             isSubmitting = false
+            showsProvisional = false
         }
+
+        // The History entry is disabled while a lookup is in flight
+        // (submitting or a provisional display, review round 1 MUST_FIX
+        // 3): History then cannot open mid-lookup, so stream events can
+        // neither reveal lookup controls over the history page nor record
+        // first-visible-result timing while the result is hidden.
+        historyButton.isEnabled = !isSubmitting && !showsProvisional
+
+        // While the History page shows, a stream event updates only the
+        // hidden result surface: the lookup controls stay hidden and the
+        // collapsed result viewport stays collapsed, so the lookup's
+        // progress and layout cannot affect the History page. The current
+        // state is kept, and `showLookupPage` re-renders it on the way
+        // back.
+        if !historyView.isHidden { return }
 
         // Size the result viewport to the rendered content: content-driven
         // up to the cap, beyond which the content scrolls. Done before the
