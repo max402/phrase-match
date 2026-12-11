@@ -70,8 +70,15 @@ printf '#!/bin/bash\nhead -1 "$4" > "%s/ticket-seen.txt"; touch "%s/started"; wh
 L(){ env -u DRY_RUN PATH="$T/bin:$PATH" BRANCH=task/zz-br BASE=main bash "$RW" qwen zz "$T/bullet.md"; }
 rm -f "$T/started" "$T/release"
 L > "$T/l1.out" 2>&1 & p1=$!; L > "$T/l2.out" 2>&1 & p2=$!
-while [ ! -e "$T/started" ]; do sleep 0.1; done
-expect fail "a worker is already running" L
+# Bounded waits; on any exit, release and reap the background launchers so the suite can never hang.
+trap 'touch "$T/release"; kill $p1 $p2 2>/dev/null; wait 2>/dev/null; rm -rf "$T"' EXIT
+n=0; while [ ! -e "$T/started" ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done
+[ -e "$T/started" ] || { echo "FAIL: no worker started within 10 s"; fail=1; }
+# The contending launch runs in the background with a deadline: if the lock were broken it would block on release.
+L > "$T/l3.out" 2>&1 & p3=$!
+n=0; while kill -0 $p3 2>/dev/null && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done
+if kill -0 $p3 2>/dev/null; then echo "FAIL: a third launch ran while the worktree was busy"; fail=1; touch "$T/release"; wait $p3
+else wait $p3; r3=$?; [ $r3 -ne 0 ] && grep -q "a worker is already running" "$T/l3.out" && echo "ok (rejected): third launch while busy" || { echo "FAIL: third launch rc=$r3 $(cat "$T/l3.out")"; fail=1; }; fi
 touch "$T/release"; wait $p1; r1=$?; wait $p2; r2=$?
 [ $(( (r1==0) + (r2==0) )) -eq 1 ] && grep -q "already running" "$T/l1.out" "$T/l2.out" && echo "ok: simultaneous launches: exactly one ran" || { echo "FAIL: simultaneous launches r1=$r1 r2=$r2"; fail=1; }
 expect ok "log: $T/logs/qwen-zz-" L

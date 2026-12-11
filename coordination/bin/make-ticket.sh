@@ -3,12 +3,26 @@
 set -eu
 ID="${1:?ID}"; SPEC="${2:?spec}"
 [[ "$ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "bad ticket ID: $ID" >&2; exit 2; }
-MAIN=/Users/max/IdeaProjects/phrase-match.worktrees/main
+MAIN="${PM_MAIN:-/Users/max/IdeaProjects/phrase-match.worktrees/main}"
 [ -f "$MAIN/$SPEC" ] || { echo "missing spec $MAIN/$SPEC" >&2; exit 2; }
 mkdir -p "$MAIN/tickets"
 TMP="$(mktemp "$MAIN/tickets/.$ID.XXXXXX")"
 trap 'rm -f "$TMP"' EXIT
-{ cat "$MAIN/$SPEC"; cat <<RULES
+# Rebase relative Markdown links from the spec's directory to tickets/, so plan and fixture links still resolve.
+rebase_links(){ python3 - "$MAIN" "$MAIN/$SPEC" <<'PY'
+import os, re, sys
+main, spec = sys.argv[1], sys.argv[2]
+src, dst = os.path.dirname(spec), os.path.join(main, "tickets")
+def fix(m):
+    text, target = m.group(1), m.group(2)
+    if re.match(r"^(?:[a-z][a-z0-9+.-]*:|#|/)", target): return m.group(0)
+    path, frag = (target.split("#", 1) + [""])[:2]
+    new = os.path.relpath(os.path.normpath(os.path.join(src, path)), dst)
+    return f"[{text}]({new}{'#' + frag if frag else ''})"
+sys.stdout.write(re.sub(r"\[([^\]]*)\]\(([^)\s]+)\)", fix, open(spec, encoding="utf-8").read()))
+PY
+}
+{ rebase_links || exit 2; cat <<RULES
 
 ---
 ## Worker rules (coordinator)

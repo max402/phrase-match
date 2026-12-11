@@ -5,8 +5,14 @@
 set -u -o pipefail
 REF="${1:?ref}"; BASE="${2:-origin/main}"
 # Files that quote the private wiki corpus (phrase titles, Gemini references, model answers, grades).
-PATHS=(':(top)coordination/eval/results' ':(top)coordination/eval/page/data.json')
 die(){ echo "check failed: $*" >&2; exit 2; }
+# Run from the repository root with literal repository-relative paths, so no pathspec magic, user config
+# (diff.relative) or GIT_*_PATHSPECS setting can change what is scanned.
+for v in $(git rev-parse --local-env-vars 2>/dev/null) GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS; do unset "$v"; done
+TOP="$(git rev-parse --show-toplevel)" || die "not inside a Git checkout"
+cd "$TOP" || die "cannot cd to $TOP"
+export GIT_LITERAL_PATHSPECS=1
+PATHS=('coordination/eval/results' 'coordination/eval/page/data.json')
 TIP="$(git rev-parse --verify -q "$REF^{commit}")" || die "unknown ref $REF"
 B="$(git rev-parse --verify -q "$BASE^{commit}")" || die "unknown base $BASE"
 bad=0
@@ -19,7 +25,7 @@ for c in $commits; do
   [ $# -eq 0 ] && set -- "$(git hash-object -t tree /dev/null)"   # root commit: compare with the empty tree
   for p in "$@"; do
     # --diff-filter=d: every change except deletions; -z avoids pathname quoting.
-    changed="$(git diff --name-only -z --diff-filter=d "$p" "$c" -- "${PATHS[@]}" | tr '\0' '\n')" || die "cannot diff $c against $p"
+    changed="$(git diff --no-relative --no-ext-diff --name-only -z --diff-filter=d "$p" "$c" -- "${PATHS[@]}" | tr '\0' '\n')" || die "cannot diff $c against $p"
     if [ -n "$changed" ]; then echo "commit $(git log --oneline -1 "$c") adds or changes private eval files (vs parent ${p:0:7})" >&2; bad=1; break; fi
   done
 done
