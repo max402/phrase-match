@@ -27,3 +27,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 05:14 — T-011 round 2: CHANGES_REQUESTED (resource deadline for injected sessions, real redirect tests). Fix round 2 → qwen.
 - 05:29 — T-011 round 3: CHANGES_REQUESTED (cancellation must not become timeout/conflict). Fix round 3 → qwen.
 - 05:40 — T-011 round 4: one more cancellation edge case (buffered events after cancel). Fix round 4 → qwen.
+- 05:50 — T-011 round 5: another cancellation edge (queued failure). Fix round 5 → qwen with instruction to audit all cancel paths.
