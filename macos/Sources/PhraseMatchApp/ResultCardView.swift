@@ -22,6 +22,21 @@ final class ResultCardView: NSView {
     /// (plan §4: "Label as provisional").
     static let provisionalColor = NSColor.systemOrange
 
+    /// When true, a completed card carries an **Edit…** control that opens
+    /// the card-correction editor (T-014). Set by `RootView`; the history
+    /// card page leaves it false. Previews never show the control, so no
+    /// editor can open for a provisional result (T-014 acceptance).
+    var editEnabled: Bool = false
+
+    /// Called with the completed card when **Edit…** is tapped. Assigned
+    /// by `RootView`.
+    var onEditTapped: ((CardEnvelope) -> Void)?
+
+    /// The completed card currently rendered, or nil for a preview, a
+    /// failure, or an empty surface: the Edit control resolves its target
+    /// from here, which is what keeps the editor off previews.
+    private var renderedCard: CardEnvelope?
+
     private let contentStack: NSStackView = {
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -59,6 +74,7 @@ final class ResultCardView: NSView {
 
     /// Empty the surface (a new submit, a dismissal reset, or a failure).
     func clear() {
+        renderedCard = nil
         for subview in contentStack.arrangedSubviews {
             contentStack.removeArrangedSubview(subview)
             subview.removeFromSuperview()
@@ -131,6 +147,25 @@ final class ResultCardView: NSView {
         attach(label(provenanceText,
                      font: NSFont.systemFont(ofSize: 10),
                      color: .secondaryLabelColor))
+
+        renderedCard = card
+
+        // The correction entry (T-014): completed cards only — a preview,
+        // a failure, or an empty surface carries no Edit control, so no
+        // editor can open for a provisional result.
+        if editEnabled {
+            let button = NSButton(title: "Edit…", target: self,
+                                  action: #selector(editTapped))
+            button.bezelStyle = .rounded
+            button.translatesAutoresizingMaskIntoConstraints = false
+            attach(button)
+        }
+    }
+
+    /// Open the card-correction editor for the rendered completed card.
+    @objc private func editTapped() {
+        guard let renderedCard, let onEditTapped else { return }
+        onEditTapped(renderedCard)
     }
 
     /// Render a failed lookup: the understandable message and whether an

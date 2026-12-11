@@ -1,0 +1,601 @@
+import Foundation
+
+/// The slice of the typed client (T-011) the card editor consumes: the
+/// card fetch with its strong ETag and the compare-and-set card save.
+///
+/// `PhraseMatchClient` conforms; tests supply a gated fake so the open,
+/// save, conflict, and reload paths are controlled call by call.
+public protocol CardEditClient: Sendable {
+    /// The card with its strong ETag (`"<revision>"`) — card and ETag are
+    /// fetched together so the editor never works from a stale revision
+    /// (T-013 architect note).
+    func fetchCard(id: UUID) async throws -> FetchedCard
+    /// `PUT /cards/{id}`: the complete content with the exact strong
+    /// `If-Match: "<revision>"` precondition. On a stale revision the
+    /// client re-reads the current card and throws
+    /// `.conflict(current:)` — with the re-read card, or `nil` when the
+    /// re-read itself failed (plan §4).
+    func saveCard(id: UUID, revision: Int, content: CardContent) async throws -> FetchedCard
+}
+
+extension PhraseMatchClient: CardEditClient {}
+
+/// The lifecycle phase of the card editor.
+///
+/// Every phase that still carries a user draft keeps it intact: validation
+/// errors (`.invalid`), connectivity failures (`.failed`), and stale
+/// revisions (`.conflict`, `.reloadFailed`) never discard unsaved input
+/// (T-014 acceptance, plan §5.5).
+public enum CardEditPhase: Equatable, Sendable {
+    /// The editor is closed.
+    case idle
+    /// The current card is being fetched before editing starts (or a
+    /// deliberate reload is in flight; `CardEditState.draft` tells the two
+    /// apart — nil on the initial open, retained on a reload).
+    case loading
+    /// The initial card fetch failed.
+    case loadingFailed
+    /// Editing an open draft; `CardEditState.submitRevision` is the
+    /// revision the next save submits against.
+    case editing
+    /// A save is in flight.
+    case saving
+    /// The save succeeded; `CardEditState.saved` carries the new revision.
+    case saved
+    /// A stale revision (412). The draft is retained;
+    /// `CardEditState.persistedForReview` is the current persisted card
+    /// when the client's post-conflict re-read succeeded, and nil when it
+    /// did not — in which case an explicit reload is required before
+    /// resubmission (T-011 architect note).
+    case conflict
+    /// An explicit reload completed: `CardEditState.persistedForReview`
+    /// holds the current card for review and the draft can be resubmitted
+    /// against its revision.
+    case reloaded
+    /// The explicit reload failed; the draft is retained and reload can be
+    /// retried.
+    case reloadFailed
+    /// Client-side validation rejected the draft; `CardEditState
+    /// .validationErrors` lists the problems and the draft is retained.
+    case invalid
+    /// The save failed at the transport level or with a non-conflict HTTP
+    /// status; the draft is retained and can be resubmitted against the
+    /// same revision.
+    case failed
+}
+
+/// The full state of the card editor, mirrored by `onStateChange` for the
+/// view layer.
+///
+/// A value type so the tests can assert whole states. The draft lives in
+/// `draft` from the moment the editor opens (and is retained — replaced
+/// only by the saved content — through every failure), `submitRevision` is
+/// the revision the next `save` submits against, and `persistedForReview`
+/// is the latest known persisted card offered for review after a conflict
+/// or an explicit reload.
+public struct CardEditState: Equatable, Sendable {
+    public var phase: CardEditPhase
+    public var cardID: UUID?
+    public var draft: CardContent?
+    public var submitRevision: Int?
+    public var failure: LookupFailure?
+    public var validationErrors: [String]
+    public var persistedForReview: CardEnvelope?
+    public var saved: FetchedCard?
+
+    public init(phase: CardEditPhase = .idle,
+                cardID: UUID? = nil,
+                draft: CardContent? = nil,
+                submitRevision: Int? = nil,
+                failure: LookupFailure? = nil,
+                validationErrors: [String] = [],
+                persistedForReview: CardEnvelope? = nil,
+                saved: FetchedCard? = nil) {
+        self.phase = phase
+        self.cardID = cardID
+        self.draft = draft
+        self.submitRevision = submitRevision
+        self.failure = failure
+        self.validationErrors = validationErrors
+        self.persistedForReview = persistedForReview
+        self.saved = saved
+    }
+}
+
+/// Drives the Mac card-correction editor (T-014): opens the *current*
+/// card for editing, submits the full edited content with the current
+/// revision through the T-011 client, and survives every failure without
+/// losing the draft.
+///
+/// Semantics required by the task and plan §5.5:
+/// - `open(cardID:)` fetches the card *and its ETag together* before
+///   editing (T-013 architect note), so even an older history entry opens
+///   against the newest persisted revision.
+/// - `save(draft:)` validates the draft client-side, then submits the
+///   complete content with the exact strong `If-Match` revision. A success
+///   adopts the returned revision, so the current view and a later lookup
+///   of the same key show the saved text.
+/// - A stale revision does not replace the stored card: `.conflict` keeps
+///   the draft, offers the re-read current card for review, and requires
+///   an explicit resubmission against that revision. When the re-read
+///   failed (`.conflict(current: nil)`), an explicit `reloadCurrent()` is
+///   required before resubmission (T-011 architect note).
+/// - Validation errors and connectivity failures preserve the unsaved
+///   input; `cancel()` leaves the persisted card alone.
+@MainActor
+public final class CardEditViewModel {
+    /// The current state, mirrored by `onStateChange` for the view layer.
+    public private(set) var state = CardEditState()
+
+    /// Called synchronously on the main actor after every state change.
+    public var onStateChange: ((CardEditState) -> Void)?
+
+    private let client: (any CardEditClient)?
+    /// The latest known persisted card: its source is checked verbatim
+    /// against the draft (plan §3: edits carry the source verbatim) and
+    /// its content seeds the draft.
+    private var openedCard: CardEnvelope?
+
+    private var task: Task<Void, Never>?
+
+    /// Test seam: the in-flight task, so tests can await its exit instead
+    /// of guessing when an open, save, or reload has finished.
+    var runningTask: Task<Void, Never>? { task }
+
+    /// Create the view model.
+    ///
+    /// - Parameter client: the card-edit client; nil (an invalid
+    ///   `PHRASEMATCH_BASE_URL` override) makes every operation fail with
+    ///   a configuration error instead of the editor crashing.
+    public init(client: (any CardEditClient)? = nil) {
+        self.client = client
+    }
+
+    /// Whether a save can be submitted right now. A stale revision without
+    /// a re-read current card (`.conflict` with nil) blocks submission
+    /// until the user explicitly reloads (T-011 architect note).
+    public var canSubmit: Bool {
+        switch state.phase {
+        case .editing, .saved, .invalid, .failed, .reloaded:
+            return true
+        case .conflict:
+            return state.persistedForReview != nil
+        case .idle, .loading, .saving, .loadingFailed, .reloadFailed:
+            return false
+        }
+    }
+
+    /// Whether an explicit reload of the current card can be requested.
+    public var canReload: Bool {
+        guard state.cardID != nil else { return false }
+        switch state.phase {
+        case .editing, .conflict, .reloaded, .reloadFailed, .failed,
+             .loadingFailed:
+            return true
+        case .idle, .loading, .saving, .saved, .invalid:
+            return false
+        }
+    }
+
+    // MARK: - Open
+
+    /// Open the editor for `cardID`: fetch the current card (with its ETag)
+    /// and start editing from its content at its current revision. Any
+    /// in-flight operation is superseded.
+    public func open(cardID: UUID) {
+        task?.cancel()
+        openedCard = nil
+        var next = CardEditState(phase: .loading, cardID: cardID)
+        setState(&next)
+        guard client != nil else {
+            var failed = next
+            failed.phase = .loadingFailed
+            failed.failure = Self.notConfiguredFailure()
+            setState(&failed)
+            return
+        }
+        task = Task { [weak self] in
+            await self?.runOpen(cardID: cardID)
+        }
+    }
+
+    private func runOpen(cardID: UUID) async {
+        guard let client else {
+            var next = state
+            next.phase = .loadingFailed
+            next.failure = Self.notConfiguredFailure()
+            setState(&next)
+            return
+        }
+        do {
+            let fetched = try await client.fetchCard(id: cardID)
+            guard !Task.isCancelled else { return }
+            openedCard = fetched.card
+            var next = state
+            next.phase = .editing
+            next.draft = fetched.card.content
+            next.submitRevision = fetched.card.revision
+            next.failure = nil
+            next.validationErrors = []
+            next.persistedForReview = nil
+            next.saved = nil
+            setState(&next)
+        } catch {
+            guard !Task.isCancelled else { return }
+            var next = state
+            next.phase = .loadingFailed
+            next.failure = Self.failure(from: error)
+            setState(&next)
+        }
+    }
+
+    // MARK: - Save
+
+    /// Validate `draft` and submit the complete content with the current
+    /// revision (plan §5.5: the correction becomes the stored result for
+    /// the key via a compare-and-set). A no-op while no submission is
+    /// allowed — including a stale revision whose re-read failed, which
+    /// must be explicitly reloaded first.
+    public func save(draft: CardContent) {
+        guard canSubmit,
+              let cardID = state.cardID,
+              let revision = state.submitRevision
+        else { return }
+
+        var next = state
+        // The draft is recorded before validation so an invalid or failed
+        // submission still preserves the unsaved input in the state (and
+        // therefore in the editor).
+        next.draft = draft
+        let errors = CardContentValidator.validate(
+            draft, originalSource: openedCard?.content.source)
+        if !errors.isEmpty {
+            next.phase = .invalid
+            next.validationErrors = errors
+            next.failure = nil
+            setState(&next)
+            return
+        }
+        next.phase = .saving
+        next.validationErrors = []
+        next.failure = nil
+        setState(&next)
+        task = Task { [weak self] in
+            await self?.runSave(cardID: cardID, revision: revision, content: draft)
+        }
+    }
+
+    private func runSave(cardID: UUID, revision: Int, content: CardContent) async {
+        guard let client else {
+            var next = state
+            next.phase = .failed
+            next.failure = Self.notConfiguredFailure()
+            setState(&next)
+            return
+        }
+        do {
+            let fetched = try await client.saveCard(id: cardID,
+                                                    revision: revision,
+                                                    content: content)
+            guard !Task.isCancelled else { return }
+            openedCard = fetched.card
+            var next = state
+            next.phase = .saved
+            next.saved = fetched
+            next.draft = fetched.card.content
+            next.submitRevision = fetched.card.revision
+            setState(&next)
+        } catch {
+            guard !Task.isCancelled else { return }
+            // A stale revision is typed by the client either way: with the
+            // re-read current card when available, or nil when the re-read
+            // failed (plan §4). Both keep the draft; only the re-read card
+            // can be reviewed and resubmitted against immediately.
+            if case .conflict(let current)? = error as? PhraseMatchClientError {
+                var next = state
+                next.phase = .conflict
+                next.persistedForReview = current
+                next.saved = nil
+                next.failure = nil
+                if let current {
+                    openedCard = current
+                    next.submitRevision = current.revision
+                }
+                setState(&next)
+            } else {
+                var next = state
+                next.phase = .failed
+                next.failure = Self.failure(from: error)
+                setState(&next)
+            }
+        }
+    }
+
+    // MARK: - Explicit reload
+
+    /// Reload the current card for review without touching the draft
+    /// (T-014 acceptance: "The draft stays visible while the user reloads
+    /// and reviews the current values"). The reloaded revision becomes the
+    /// one an explicit resubmission carries.
+    public func reloadCurrent() {
+        guard canReload, let cardID = state.cardID else { return }
+        var next = state
+        next.phase = .loading
+        next.failure = nil
+        next.validationErrors = []
+        setState(&next)
+        task = Task { [weak self] in
+            await self?.runReload(cardID: cardID)
+        }
+    }
+
+    private func runReload(cardID: UUID) async {
+        guard let client else {
+            var next = state
+            next.phase = .reloadFailed
+            next.failure = Self.notConfiguredFailure()
+            setState(&next)
+            return
+        }
+        do {
+            let fetched = try await client.fetchCard(id: cardID)
+            guard !Task.isCancelled else { return }
+            openedCard = fetched.card
+            var next = state
+            next.phase = .reloaded
+            next.persistedForReview = fetched.card
+            next.submitRevision = fetched.card.revision
+            next.saved = nil
+            setState(&next)
+        } catch {
+            guard !Task.isCancelled else { return }
+            var next = state
+            next.phase = .reloadFailed
+            next.failure = Self.failure(from: error)
+            setState(&next)
+        }
+    }
+
+    // MARK: - Cancel
+
+    /// Close the editor: cancel any in-flight operation and reset to
+    /// `idle`. The persisted card is untouched — a cancel issues no save
+    /// (T-014 acceptance), and an in-flight save's late result cannot
+    /// repaint because the task is cancelled.
+    public func cancel() {
+        task?.cancel()
+        openedCard = nil
+        var next = CardEditState()
+        setState(&next)
+    }
+
+    // MARK: - State plumbing
+
+    private func setState(_ next: inout CardEditState) {
+        state = next
+        onStateChange?(state)
+    }
+
+    // MARK: - Failure mapping
+
+    /// Map a thrown error onto a user-presentable failure, mirroring
+    /// `HistoryViewModel.failure(from:)` with save-aware wording. The
+    /// conflict case never reaches here — `runSave` handles it separately.
+    static func failure(from error: any Error) -> LookupFailure {
+        guard let clientError = error as? PhraseMatchClientError else {
+            return LookupFailure(
+                code: "save_failed",
+                message: "The card could not be saved. Try again.",
+                retryable: true
+            )
+        }
+        switch clientError {
+        case .http(_, .some(let envelope)):
+            return LookupFailure(
+                code: envelope.code, message: envelope.message, retryable: envelope.retryable
+            )
+        case .timeout:
+            return LookupFailure(
+                code: "timeout",
+                message: "The request took too long. Try again.",
+                retryable: true
+            )
+        case .transport:
+            return LookupFailure(
+                code: "transport",
+                message: "Could not reach the PhraseMatch backend. "
+                    + "Check that it is running, then try again.",
+                retryable: true
+            )
+        case .invalidResponse:
+            return LookupFailure(
+                code: "invalid_response",
+                message: "The backend sent an unreadable response.",
+                retryable: false
+            )
+        case .http:
+            return LookupFailure(
+                code: "http_error",
+                message: "The backend rejected the request.",
+                retryable: true
+            )
+        default:
+            return LookupFailure(
+                code: "save_failed",
+                message: "The card could not be saved. Try again.",
+                retryable: true
+            )
+        }
+    }
+
+    private static func notConfiguredFailure() -> LookupFailure {
+        LookupFailure(
+            code: "not_configured",
+            message: "The PhraseMatch backend URL is not a valid loopback URL. "
+                + "Check PHRASEMATCH_BASE_URL.",
+            retryable: false
+        )
+    }
+}
+
+// MARK: - Client-side content validation
+
+/// Client-side validation of edited card content, mirroring the plan §3
+/// invariants the backend enforces on `PUT /cards/{id}`: whitespace-only
+/// text and control characters in single-line fields are rejected, text
+/// length caps follow the schema, each target keeps its fixed language and
+/// entry counts, duplicate normalized phrases are rejected within a
+/// target's variants and against its warnings, and the source travels
+/// verbatim.
+///
+/// Validation runs before any request, so an invalid draft is caught
+/// without a round trip — and, per the task, never discards the draft.
+public enum CardContentValidator {
+    /// Canonical phrase normalization per plan §3: Unicode NFC, trimmed,
+    /// Unicode whitespace collapsed (NBSP included), lowercased with a
+    /// root locale. Punctuation, accents, and distinctions such as е/ё
+    /// survive.
+    public static func normalize(_ text: String) -> String {
+        let nfc = text.precomposedStringWithCanonicalMapping
+        let collapsed = nfc
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        return collapsed.lowercased(with: Locale(identifier: "en_POSIX"))
+    }
+
+    /// Whether `text` carries control characters (Cc), format characters
+    /// (Cf), or the line/paragraph separators — rejected in single-line
+    /// fields (plan §3).
+    public static func containsControlCharacters(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    /// Validate `content` as a complete PUT body. `originalSource` is the
+    /// opened card's source; when provided, the draft must carry it
+    /// verbatim (plan §3: edits never change the source). Returns one
+    /// message per problem; an empty array means the draft may be
+    /// submitted.
+    public static func validate(_ content: CardContent,
+                                originalSource: CardSource? = nil) -> [String] {
+        var errors: [String] = []
+
+        if let originalSource, content.source != originalSource {
+            errors.append("The source phrase and language cannot be edited.")
+        }
+        checkSingleLine(content.source.phrase, field: "Source phrase",
+                        maxLength: 160, errors: &errors)
+        checkNote(content.meaning, field: "Meaning", errors: &errors)
+
+        guard content.targets.count == 2,
+              content.targets[0].language == "de",
+              content.targets[1].language == "en"
+        else {
+            errors.append("Targets must be German then English, unchanged.")
+            return errors
+        }
+        for target in content.targets {
+            errors.append(contentsOf: validateTarget(target))
+        }
+
+        if content.usageNotes.count > 4 {
+            errors.append("There must be at most 4 usage notes.")
+        }
+        for (index, note) in content.usageNotes.enumerated() {
+            checkNote(note, field: "Usage note \(index + 1)", errors: &errors)
+        }
+
+        if !["imagery", "unknown"].contains(content.origin.status) {
+            errors.append("Origin status must be imagery or unknown.")
+        }
+        checkNote(content.origin.note, field: "Origin note", errors: &errors)
+
+        return errors
+    }
+
+    private static func validateTarget(_ target: CardTarget) -> [String] {
+        var errors: [String] = []
+        let name = target.language == "de" ? "German" : "English"
+
+        guard (1...3).contains(target.variants.count) else {
+            errors.append("\(name) must have between 1 and 3 variants.")
+            return errors
+        }
+        var variantKeys: [String] = []
+        for (index, variant) in target.variants.enumerated() {
+            let label = "\(name) variant \(index + 1)"
+            checkSingleLine(variant.phrase, field: "\(label) phrase",
+                            maxLength: 160, errors: &errors)
+            checkSingleLine(variant.register, field: "\(label) register",
+                            maxLength: 60, errors: &errors)
+            checkNote(variant.closenessNote, field: "\(label) closeness note",
+                      errors: &errors)
+            checkNote(variant.example, field: "\(label) example",
+                      errors: &errors)
+            variantKeys.append(normalize(variant.phrase))
+        }
+        // Duplicate normalized phrases within the target's variants
+        // (plan §3).
+        var seen = Set<String>()
+        for (index, key) in variantKeys.enumerated() where !key.isEmpty {
+            if !seen.insert(key).inserted {
+                errors.append(
+                    "Duplicate \(name) variant phrase: "
+                    + "\"\(target.variants[index].phrase)\"."
+                )
+            }
+        }
+
+        if target.warnings.count > 3 {
+            errors.append("\(name) must have at most 3 warnings.")
+        }
+        let variantKeySet = Set(variantKeys)
+        for (index, warning) in target.warnings.enumerated() {
+            let label = "\(name) warning \(index + 1)"
+            checkSingleLine(warning.phrase, field: "\(label) phrase",
+                            maxLength: 160, errors: &errors)
+            checkNote(warning.note, field: "\(label) note", errors: &errors)
+            // A warning must not duplicate a ranked variant for the same
+            // target (plan §3).
+            if variantKeySet.contains(normalize(warning.phrase)),
+               !normalize(warning.phrase).isEmpty {
+                errors.append(
+                    "\(name) warning duplicates a variant: "
+                    + "\"\(warning.phrase)\"."
+                )
+            }
+        }
+        return errors
+    }
+
+    /// A single-line field: required (non-whitespace), within `maxLength`,
+    /// and free of control characters.
+    private static func checkSingleLine(_ text: String, field: String,
+                                        maxLength: Int,
+                                        errors: inout [String]) {
+        if normalize(text).isEmpty {
+            errors.append("\(field) is required.")
+        } else if text.count > maxLength {
+            errors.append("\(field) must be at most \(maxLength) characters.")
+        } else if containsControlCharacters(text) {
+            errors.append("\(field) must not contain control characters.")
+        }
+    }
+
+    /// A note field (meaning, closeness note, example, usage note, warning
+    /// note, origin note): required and within 400 characters.
+    private static func checkNote(_ text: String, field: String,
+                                  errors: inout [String]) {
+        if normalize(text).isEmpty {
+            errors.append("\(field) is required.")
+        } else if text.count > 400 {
+            errors.append("\(field) must be at most 400 characters.")
+        }
+    }
+}
