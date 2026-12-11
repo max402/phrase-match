@@ -26,7 +26,10 @@ import PhraseMatchCore
 /// panel's height calculation includes them — a long card error and its
 /// Retry stay fully visible and usable. Only the visible controls are
 /// arranged subviews of a footer, so hidden ones add nothing to the
-/// height.
+/// height. The wrapped status labels carry their own width cap at the
+/// panel's content width, because a trailing constraint pinned to the
+/// original container is deactivated when `syncFooter` moves a label
+/// into the footer stack (review round 2 MUST_FIX 1).
 @MainActor
 final class HistoryView: NSView {
     /// Called by the header's Back control: `RootView` switches the panel
@@ -131,6 +134,10 @@ final class HistoryView: NSView {
         label.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
         label.textColor = .secondaryLabelColor
         label.isHidden = true
+        // The label's own width cap (installed in `init`) yields to the
+        // footer width instead of the label's intrinsic width, so it can
+        // never inflate the footer past the panel.
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         label.translatesAutoresizingMaskIntoConstraints = false
         return label
     }()
@@ -154,6 +161,10 @@ final class HistoryView: NSView {
         label.maximumNumberOfLines = 0
         label.lineBreakMode = .byWordWrapping
         label.isHidden = true
+        // Low compression resistance lets the label's own width cap (in
+        // `init`) win over its single-line intrinsic width, so a long
+        // failure wraps inside the footer instead of inflating the panel.
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         label.translatesAutoresizingMaskIntoConstraints = false
         return label
     }()
@@ -244,13 +255,19 @@ final class HistoryView: NSView {
         label.maximumNumberOfLines = 0
         label.lineBreakMode = .byWordWrapping
         label.isHidden = true
+        // Low compression resistance lets the label's own width cap (in
+        // `init`) win over its single-line intrinsic width, so a long
+        // card failure wraps inside the footer instead of inflating the
+        // panel (review round 2 MUST_FIX 1).
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         label.translatesAutoresizingMaskIntoConstraints = false
         return label
     }()
 
     /// Re-fetches the selected item's card. Shown only when the failure
-    /// is marked retryable (review round 1, nice-to-have).
-    private let cardRetryButton: NSButton = {
+    /// is marked retryable (review round 1, nice-to-have). Internal for
+    /// the offscreen layout tests (review round 2 MUST_FIX 2).
+    let cardRetryButton: NSButton = {
         let button = NSButton(title: "Retry", target: nil, action: nil)
         button.bezelStyle = .rounded
         button.isHidden = true
@@ -261,7 +278,9 @@ final class HistoryView: NSView {
     /// The reopened card, rendered by the T-012 result view.
     let resultCardView = ResultCardView()
 
-    private let cardScrollView: NSScrollView = {
+    /// The card viewport. Internal for the offscreen layout tests
+    /// (review round 2 MUST_FIX 2), like `listScrollView`.
+    let cardScrollView: NSScrollView = {
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
@@ -344,6 +363,29 @@ final class HistoryView: NSView {
         )
         headerWidth.priority = .defaultHigh
 
+        // The footer status labels (review round 2 MUST_FIX 1) carry the
+        // wrapping bound on *themselves*, not as a trailing constraint
+        // pinned to their container: `syncFooter` moves the visible
+        // controls between the page container and the footer stack, and
+        // `addArrangedSubview` deactivates a trailing constraint that was
+        // installed on the original container (verified with a read-only
+        // AppKit probe). A width cap installed on the label survives
+        // every move and does not depend on the footer's own constraint
+        // chain, so the message stays wrapped at the footer width across
+        // loading, failure, and retry.
+        let emptyWidth = emptyLabel.widthAnchor.constraint(
+            lessThanOrEqualToConstant: RootView.contentWidth
+        )
+        emptyWidth.priority = .defaultHigh
+        let errorWidth = errorLabel.widthAnchor.constraint(
+            lessThanOrEqualToConstant: RootView.contentWidth
+        )
+        errorWidth.priority = .defaultHigh
+        let cardErrorWidth = cardErrorLabel.widthAnchor.constraint(
+            lessThanOrEqualToConstant: RootView.contentWidth
+        )
+        cardErrorWidth.priority = .defaultHigh
+
         NSLayoutConstraint.activate([
             backButton.leadingAnchor.constraint(equalTo: leadingAnchor),
             backButton.topAnchor.constraint(equalTo: topAnchor),
@@ -374,12 +416,11 @@ final class HistoryView: NSView {
             listFooter.topAnchor.constraint(equalTo: listScrollView.bottomAnchor, constant: 4),
             listFooter.bottomAnchor.constraint(equalTo: listContainer.bottomAnchor),
 
-            // The status labels wrap at the panel's content width; the
-            // constraints are installed on `listContainer`, their common
-            // ancestor, so they stay valid while `syncFooter` moves the
-            // labels between the container and the footer stack.
-            emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: listContainer.trailingAnchor),
-            errorLabel.trailingAnchor.constraint(lessThanOrEqualTo: listContainer.trailingAnchor),
+            // The status labels wrap at the panel's content width via
+            // caps installed on the labels themselves, which survive the
+            // footer moves (see the comment above their creation).
+            emptyWidth,
+            errorWidth,
 
             cardContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
             cardContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -416,9 +457,13 @@ final class HistoryView: NSView {
             cardFooter.topAnchor.constraint(equalTo: cardScrollView.bottomAnchor, constant: 4),
             cardFooter.bottomAnchor.constraint(equalTo: cardContainer.bottomAnchor),
 
-            cardErrorLabel.trailingAnchor.constraint(
-                lessThanOrEqualTo: cardContainer.trailingAnchor
-            ),
+            // The card-fetch error wraps at the panel's content width via
+            // a cap installed on the label itself (review round 2
+            // MUST_FIX 1): a trailing constraint pinned to the container
+            // is deactivated when `syncFooter` moves the label into the
+            // footer stack, and the cap must not depend on the footer's
+            // own constraint chain to stay effective.
+            cardErrorWidth,
         ])
 
         historyViewModel.onListStateChange = { [weak self] state in
@@ -488,7 +533,13 @@ final class HistoryView: NSView {
     /// order, the empty state, the failure plus Retry, and the Load more
     /// control gated on `hasMore`.
     private func renderList(_ state: HistoryListState) {
-        let previousCount = renderedItems.count
+        let previousIDs = renderedItems.map(\.id)
+        // The reader's position, saved before the rebuild below: AppKit
+        // resets a scroll viewport's origin to the document origin when
+        // the document's height changes mid-layout (verified by probe —
+        // a grown document bounces the clip view to y=0), so a transition
+        // that keeps or extends the rows has to restore it explicitly.
+        let savedOrigin = listScrollView.contentView.bounds.origin
         renderedItems = state.items
         for subview in rowStack.arrangedSubviews {
             rowStack.removeArrangedSubview(subview)
@@ -536,10 +587,26 @@ final class HistoryView: NSView {
 
         sizeViewport(listScrollView, document: rowStack,
                      heightConstraint: listViewportHeight)
-        // A fresh or replaced list opens at its top; an appended page keeps
-        // the reader's position.
-        if state.items.count <= previousCount || previousCount == 0 {
+        // A fresh or *replaced* list opens at its top; a transition that
+        // keeps the loaded rows — a Load more or Retry in flight, a
+        // failure that retained them — or appends a page keeps the
+        // reader's position (review round 2, nice-to-have: resetting on
+        // an unchanged row count bounced the viewport to the top mid
+        // Load more / Retry). The row IDs decide: the new list is a
+        // replacement only when the previous rows are not its prefix.
+        let itemIDs = state.items.map(\.id)
+        let listReplaced = previousIDs.isEmpty || !itemIDs.starts(with: previousIDs)
+        if listReplaced {
             listScrollView.contentView.scroll(to: NSPoint(x: 0, y: 0))
+        } else if savedOrigin.y > 0 {
+            // Restore the saved position, clamped to the rebuilt
+            // document's scroll range (the document only grows or stays
+            // the same across these transitions, so the clamp is
+            // defensive).
+            let clipHeight = listScrollView.contentView.bounds.height
+            let maxOriginY = max(0, rowStack.frame.height - clipHeight)
+            listScrollView.contentView.scroll(
+                to: NSPoint(x: savedOrigin.x, y: min(savedOrigin.y, maxOriginY)))
         }
 
         onResize?()

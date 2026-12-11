@@ -281,6 +281,203 @@ import Testing
                 "each reopen must refresh the first page from the start")
         #expect(historyModel.listState.items.map(\.id) == ["31", "30"])
     }
+
+    /// Regression (T-013 review round 2 MUST_FIX 1 + 2): a long
+    /// card-fetch error wraps inside the panel and its Retry stays
+    /// reachable — both on the first failure and after a failed retry.
+    /// The wrapping bound used to be a trailing constraint pinned to the
+    /// card container; `addArrangedSubview` deactivates such a constraint
+    /// when the error moves into the footer, so the first long failure
+    /// lost the bound and a single ~2,000-point-wide line could escape
+    /// the panel.
+    @Test func multilineCardErrorAndFailedRetryStayInsideThePanel() async throws {
+        let epoch = Date(timeIntervalSince1970: 1_765_446_300)
+        let page = HistoryPage(
+            items: [HistoryItem(id: "40",
+                                cardId: UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!,
+                                phrase: "выражение",
+                                sourceLanguage: "ru",
+                                lookedUpAt: epoch)],
+            nextBefore: nil
+        )
+        // Far wider than the footer: it only fits by wrapping to several
+        // lines at the panel's content width.
+        let longMessage = String(
+            repeating: "The card service could not return the current revision. ",
+            count: 8
+        )
+        let client = ScriptedHistoryClient(
+            historyResults: [.success(page)],
+            cardResult: .failure(PhraseMatchClientError.http(
+                status: 500,
+                error: ErrorEnvelope(code: "card_unavailable",
+                                     message: longMessage,
+                                     retryable: true)
+            ))
+        )
+        let historyModel = HistoryViewModel(client: client)
+        let controller = PanelController(
+            viewModel: LookupViewModel(client: nil),
+            historyViewModel: historyModel
+        )
+        controller.visibleFrameOverride = Self.fixedVisibleFrame
+        let panel = controller.ensurePanel()
+        let rootView = try #require(panel.contentView as? RootView)
+        let historyView = rootView.historyView
+
+        rootView.historyButton.performClick(nil)
+        await historyModel.runningListTask?.value
+        let row = try #require(historyView.rowStack.arrangedSubviews.first as? NSButton)
+        row.performClick(nil)
+        await historyModel.runningCardTask?.value
+        guard case .failed = historyModel.cardState else {
+            Issue.record("expected the card fetch to fail, got \(historyModel.cardState)")
+            return
+        }
+        panel.displayIfNeeded()
+        rootView.layoutSubtreeIfNeeded()
+
+        #expect(!historyView.cardErrorLabel.isHidden, "the card error is not shown")
+        #expect(historyView.cardErrorLabel.stringValue == longMessage)
+        #expect(!historyView.cardRetryButton.isHidden,
+                "a retryable card failure should offer Retry")
+
+        // NSTextField frames extend ~2 points past the drawn text rect on
+        // each side (focus-ring padding), so bounds-based rects are
+        // checked with a small tolerance.
+        let framePad: CGFloat = 2.5
+        func assertErrorAndRetryInsidePanel(_ stage: String) {
+            let errorRect = historyView.cardErrorLabel.convert(
+                historyView.cardErrorLabel.bounds, to: historyView)
+            let retryRect = historyView.cardRetryButton.convert(
+                historyView.cardRetryButton.bounds, to: historyView)
+            let viewportRect = historyView.cardScrollView.convert(
+                historyView.cardScrollView.bounds, to: historyView)
+            let panelRect = historyView.bounds
+
+            // The message wrapped: several lines tall and no wider than
+            // the footer's content width. Without the wrap bound the
+            // label keeps its single-line intrinsic width (~2,000 points)
+            // and escapes the panel horizontally.
+            #expect(errorRect.height > 32,
+                    "\(stage): the error did not wrap to multiple lines: \(errorRect)")
+            #expect(errorRect.width <= RootView.contentWidth + 2 * framePad,
+                    "\(stage): the wrapped error escaped the footer width: \(errorRect)")
+            #expect(errorRect.minX >= panelRect.minX - framePad,
+                    "\(stage): the error hangs past the panel's leading edge: \(errorRect)")
+            #expect(errorRect.maxX <= panelRect.maxX + framePad,
+                    "\(stage): the error hangs past the panel's trailing edge: \(errorRect)")
+
+            // The error and Retry sit below the card viewport, fully
+            // inside the panel's bounds — reachable, never clipped.
+            #expect(errorRect.maxY <= viewportRect.minY + framePad,
+                    "\(stage): the error overlaps the card viewport: \(errorRect) vs \(viewportRect)")
+            #expect(retryRect.height > 0, "\(stage): Retry collapsed: \(retryRect)")
+            #expect(retryRect.maxY <= viewportRect.minY + framePad,
+                    "\(stage): Retry overlaps the card viewport: \(retryRect) vs \(viewportRect)")
+            #expect(retryRect.minY >= panelRect.minY - framePad,
+                    "\(stage): Retry hangs below the panel's bounds: \(retryRect)")
+            #expect(retryRect.maxY <= panelRect.maxY + framePad,
+                    "\(stage): Retry hangs above the panel's bounds: \(retryRect)")
+        }
+        assertErrorAndRetryInsidePanel("first failure")
+
+        // A failed retry keeps the same guarantees: between the two
+        // failures the error leaves the footer (the loading render) and
+        // comes back, and the wrap bound must survive both moves.
+        historyView.cardRetryButton.performClick(nil)
+        await historyModel.runningCardTask?.value
+        guard case .failed = historyModel.cardState else {
+            Issue.record("expected the retried card fetch to fail again, got \(historyModel.cardState)")
+            return
+        }
+        panel.displayIfNeeded()
+        rootView.layoutSubtreeIfNeeded()
+        assertErrorAndRetryInsidePanel("failed retry")
+    }
+
+    /// Regression (T-013 review round 2, nice-to-have): Load more and
+    /// Retry keep the reader's scroll position. The row count is
+    /// unchanged while a later page is in flight and after a failure
+    /// retains the rows; resetting the viewport on an unchanged count
+    /// used to bounce the list to the top mid-transition.
+    @Test func loadMoreAndRetryKeepTheScrollPosition() async throws {
+        // 40 rows overflow the 480-point viewport cap, so there is a
+        // real scroll range to preserve.
+        let epoch = Date(timeIntervalSince1970: 1_765_446_300)
+        func pageItems(_ range: Range<Int>, idBase: Int) -> [HistoryItem] {
+            range.map { index in
+                HistoryItem(id: "\(idBase - index)",
+                            cardId: UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!,
+                            phrase: "выражение номер \(index)",
+                            sourceLanguage: "ru",
+                            lookedUpAt: epoch.addingTimeInterval(TimeInterval(index)))
+            }
+        }
+        let client = ScriptedHistoryClient(
+            historyResults: [
+                .success(HistoryPage(items: pageItems(0..<40, idBase: 1000),
+                                     nextBefore: "9007199254740993")),
+                .success(HistoryPage(items: pageItems(40..<60, idBase: 960),
+                                     nextBefore: "9007199254740994")),
+                .failure(PhraseMatchClientError.timeout),
+            ],
+            card: FetchedCard(card: Self.makeLongCard(), etag: "\"1\"")
+        )
+        let historyModel = HistoryViewModel(client: client)
+        let controller = PanelController(
+            viewModel: LookupViewModel(client: nil),
+            historyViewModel: historyModel
+        )
+        controller.visibleFrameOverride = Self.fixedVisibleFrame
+        let panel = controller.ensurePanel()
+        let rootView = try #require(panel.contentView as? RootView)
+        let historyView = rootView.historyView
+
+        rootView.historyButton.performClick(nil)
+        await historyModel.runningListTask?.value
+        panel.displayIfNeeded()
+        rootView.layoutSubtreeIfNeeded()
+
+        let clipView = historyView.listScrollView.contentView
+        let keepY: CGFloat = 120
+        clipView.scroll(to: NSPoint(x: 0, y: keepY))
+        #expect(abs(clipView.bounds.origin.y - keepY) < 0.5,
+                "the fixture scroll offset did not stick: \(clipView.bounds.origin.y)")
+
+        // Load more in flight: the rows are unchanged while the next
+        // page fetches, and the viewport must not jump to the top. The
+        // in-flight render runs synchronously inside the click, so the
+        // offset can be read immediately after it.
+        historyView.loadMoreButton.performClick(nil)
+        #expect(abs(clipView.bounds.origin.y - keepY) < 0.5,
+                "Load more in flight reset the viewport to \(clipView.bounds.origin.y)")
+        await historyModel.runningListTask?.value
+        #expect(historyModel.listState.items.count == 60,
+                "the appended page should extend the list")
+        #expect(abs(clipView.bounds.origin.y - keepY) < 0.5,
+                "the appended page reset the viewport to \(clipView.bounds.origin.y)")
+
+        // A failed Load more retains the rows: the failure render keeps
+        // the position too.
+        historyView.loadMoreButton.performClick(nil)
+        await historyModel.runningListTask?.value
+        #expect(historyModel.listState.failure != nil,
+                "the third page fetch should fail")
+        #expect(abs(clipView.bounds.origin.y - keepY) < 0.5,
+                "the failure reset the viewport to \(clipView.bounds.origin.y)")
+
+        // Retry re-requests the same page: the in-flight render (same
+        // row count) and its failure keep the position as well.
+        historyView.retryButton.performClick(nil)
+        #expect(abs(clipView.bounds.origin.y - keepY) < 0.5,
+                "Retry in flight reset the viewport to \(clipView.bounds.origin.y)")
+        await historyModel.runningListTask?.value
+        #expect(abs(clipView.bounds.origin.y - keepY) < 0.5,
+                "the failed retry reset the viewport to \(clipView.bounds.origin.y)")
+        #expect(historyModel.listState.items.count == 60,
+                "the failed retry must not duplicate or drop rows")
+    }
 }
 
 // MARK: - Test doubles and fixtures
@@ -355,13 +552,21 @@ extension PanelLayoutTests {
 final class ScriptedHistoryClient: HistoryClient, @unchecked Sendable {
     private let lock = NSLock()
     private let historyResults: [Result<HistoryPage, any Error>]
-    private let card: FetchedCard
+    private let cardResult: Result<FetchedCard, any Error>
     private var recordedBefores: [String?] = []
 
-    init(historyResults: [Result<HistoryPage, any Error>], card: FetchedCard) {
+    convenience init(historyResults: [Result<HistoryPage, any Error>], card: FetchedCard) {
+        self.init(historyResults: historyResults, cardResult: .success(card))
+    }
+
+    /// Test-facing initializer (review round 2 MUST_FIX 2): the card
+    /// fetch resolves to a fixed result, so a test can drive the
+    /// card page's failure path with a typed, long-message error.
+    init(historyResults: [Result<HistoryPage, any Error>],
+         cardResult: Result<FetchedCard, any Error>) {
         precondition(!historyResults.isEmpty)
         self.historyResults = historyResults
-        self.card = card
+        self.cardResult = cardResult
     }
 
     func fetchHistory(limit: Int?, before: String?) async throws -> HistoryPage {
@@ -379,7 +584,7 @@ final class ScriptedHistoryClient: HistoryClient, @unchecked Sendable {
     }
 
     func fetchCard(id: UUID) async throws -> FetchedCard {
-        card
+        try cardResult.get()
     }
 
     /// The `before` cursor of every `fetchHistory` call, in call order.
