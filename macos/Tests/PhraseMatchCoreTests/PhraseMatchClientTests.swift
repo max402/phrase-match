@@ -30,6 +30,13 @@ private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
         return stopped
     }
 
+    /// True once `urlProtocolDidFinishLoading` ran: the response completed
+    /// normally, rather than being cancelled or failed mid-flight.
+    var didComplete: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return finished
+    }
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
@@ -68,7 +75,32 @@ private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
         client.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     }
 
+    /// Report a redirect through Foundation's `URLProtocolClient` redirect
+    /// callback, so the session runs its real redirect handling and consults
+    /// the task delegate's `willPerformHTTPRedirection` — a 3xx merely
+    /// delivered via `didReceive` bypasses that callback entirely. The
+    /// redirect is then answered with the 3xx itself and completion: a
+    /// rejecting delegate makes that the response the task completes with,
+    /// and the destination URL is requested only if the redirect is followed.
+    func redirect(to destination: URL, status: Int) {
+        guard let client, let url = request.url else { return }
+        let redirectResponse = HTTPURLResponse(
+            url: url, statusCode: status, httpVersion: "HTTP/1.1",
+            headerFields: ["Location": destination.absoluteString]
+        )!
+        client.urlProtocol(self, wasRedirectedTo: URLRequest(url: destination),
+                           redirectResponse: redirectResponse)
+        client.urlProtocol(self, didReceive: redirectResponse, cacheStoragePolicy: .notAllowed)
+        end()
+    }
+
     func write(_ data: Data) {
+        // A write after teardown or completion is a no-op: the session no
+        // longer accepts data for this task.
+        lock.lock()
+        let isDone = stopped || finished
+        lock.unlock()
+        if isDone { return }
         // ObjC `URLProtocol:didLoadData:` imports as `urlProtocol(_:didLoad:)`.
         client?.urlProtocol(self, didLoad: data)
     }
@@ -150,6 +182,28 @@ private final class EventBox: @unchecked Sendable {
     }
 }
 
+/// Thread-safe outcome handoff for an awaited call that a test must keep
+/// feeding data to while it is in flight.
+private final class CallBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedError: (any Error)?
+    private var completed = false
+
+    func complete(error: (any Error)?) {
+        lock.lock(); storedError = error; completed = true; lock.unlock()
+    }
+
+    var error: (any Error)? {
+        lock.lock(); defer { lock.unlock() }
+        return storedError
+    }
+
+    var isDone: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return completed
+    }
+}
+
 // MARK: - Fixture and mock helpers
 
 /// Resolve a shared contract fixture by repository-relative path.
@@ -192,11 +246,14 @@ private func fixtureFrameChunks(_ name: String) throws -> [Data] {
     return chunks
 }
 
-private func makeClient() throws -> PhraseMatchClient {
+private func makeClient(resourceDeadline: TimeInterval = PhraseMatchClient.resourceDeadline)
+    throws -> PhraseMatchClient {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [MockURLProtocol.self]
     let session = URLSession(configuration: configuration)
-    return try PhraseMatchClient(baseURLString: "http://127.0.0.1:8080", session: session)
+    return try PhraseMatchClient(baseURLString: "http://127.0.0.1:8080",
+                                 session: session,
+                                 resourceDeadline: resourceDeadline)
 }
 
 /// Poll `condition` until true or the timeout expires; returns whether it held.
@@ -807,6 +864,155 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
         #expect(recorded.timeoutInterval == PhraseMatchClient.resourceDeadline)
     }
 
+    /// The resource deadline covers a stream that keeps delivering data
+    /// (review round 2, item 1): `URLRequest.timeoutInterval` only measures
+    /// idle time and an injected session carries no
+    /// `timeoutIntervalForResource`, so a client-side deadline must still
+    /// fire — as `.timeout` — and cancel the transfer while the response is
+    /// open. The short injected deadline stands in for the twelve-second
+    /// default; the mechanism is identical.
+    @Test func lookupResourceDeadlineCoversContinuousData() async throws {
+        let client = try makeClient(resourceDeadline: 0.5)
+        let chunks = try fixtureFrameChunks("generated.sse")
+        let box = StreamBox()
+        MockURLProtocol.handler = { _, proto in
+            proto.beginResponse(status: 200, headers: [
+                "Content-Type": "text/event-stream",
+            ])
+            proto.write(chunks[0]) // accepted
+            box.store(proto)
+        }
+        let events = EventBox()
+        let consumer = Task {
+            do {
+                for try await event in client.lookup(phrase: "делать из мухи слона") {
+                    events.append(event)
+                }
+            } catch {
+                events.setError(error)
+            }
+        }
+        #expect(await waitUntil { events.all.count == 1 })
+
+        // Keep the connection busy past every idle timeout while the
+        // deadline approaches: comment frames keep arriving (well inside
+        // the 0.5 s idle window), but no terminal event ever does. Only a
+        // true resource deadline can end this stream.
+        let proto = try #require(box.value)
+        let pollingDeadline = ContinuousClock.now + .seconds(5)
+        while events.lastError == nil && ContinuousClock.now < pollingDeadline {
+            proto.write(Data(": keep-alive\n\n".utf8))
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        await consumer.value
+
+        let delivered = events.all
+        #expect(delivered.count == 1) // the keep-alives yield no events
+        guard case .accepted = try #require(delivered.first) else {
+            Issue.record("expected accepted, got \(delivered)"); return
+        }
+        let failed = events.lastError
+        guard case .some(.timeout) = failed as? PhraseMatchClientError else {
+            Issue.record("expected .timeout, got \(String(describing: failed))")
+            return
+        }
+        // The deadline cancelled the transfer itself: the mock observed
+        // teardown of the network task while the response was still open.
+        #expect(proto.didStop)
+        #expect(!proto.didComplete)
+    }
+
+    /// The resource deadline also covers ordinary JSON calls on an injected
+    /// session (review round 2, item 1): a response that keeps trickling
+    /// data past the deadline is cut off with `.timeout` and the transfer is
+    /// cancelled, even though no idle timeout fires.
+    @Test func jsonResourceDeadlineCoversContinuousData() async throws {
+        let client = try makeClient(resourceDeadline: 0.5)
+        let box = StreamBox()
+        MockURLProtocol.handler = { _, proto in
+            proto.beginResponse(status: 200, headers: [
+                "Content-Type": "application/json", "ETag": "\"1\"",
+            ])
+            proto.write(Data("{\"id\":".utf8))
+            box.store(proto)
+        }
+        let outcome = CallBox()
+        let fetcher = Task {
+            do {
+                _ = try await client.fetchCard(id: cardID)
+                outcome.complete(error: nil)
+            } catch {
+                outcome.complete(error: error)
+            }
+        }
+        #expect(await waitUntil { box.value != nil })
+
+        // Whitespace keeps the body arriving without ever completing the
+        // JSON document, well inside the idle-timeout window.
+        let proto = try #require(box.value)
+        let pollingDeadline = ContinuousClock.now + .seconds(5)
+        while !outcome.isDone && ContinuousClock.now < pollingDeadline {
+            proto.write(Data(" ".utf8))
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        await fetcher.value
+
+        guard case .some(.timeout) = outcome.error as? PhraseMatchClientError else {
+            Issue.record("expected .timeout, got \(String(describing: outcome.error))")
+            return
+        }
+        #expect(proto.didStop)
+        #expect(!proto.didComplete)
+    }
+
+    /// Reaching the terminal event cancels the transfer even though the
+    /// server keeps the response open: a superseded or dismissed lookup
+    /// stops consuming a slot without waiting for the server to finish
+    /// (review round 2, nice-to-have).
+    @Test func terminalEventCancelsTransferWhileResponseOpen() async throws {
+        let chunks = try fixtureFrameChunks("generated.sse")
+        #expect(chunks.count == 3)
+        let box = StreamBox()
+        MockURLProtocol.handler = { _, proto in
+            proto.beginResponse(status: 200, headers: [
+                "Content-Type": "text/event-stream",
+            ])
+            proto.write(chunks[0]) // accepted
+            proto.write(chunks[2]) // complete — terminal
+            box.store(proto)
+            // The response stays open: `end()` is never called.
+        }
+        let client = try makeClient()
+        let events = EventBox()
+        let consumer = Task {
+            do {
+                for try await event in client.lookup(phrase: "делать из мухи слона") {
+                    events.append(event)
+                }
+            } catch {
+                events.setError(error)
+            }
+        }
+        await consumer.value
+
+        let delivered = events.all
+        #expect(delivered.count == 2)
+        guard case .accepted = try #require(delivered.first) else {
+            Issue.record("expected accepted, got \(delivered)"); return
+        }
+        guard case .complete = try #require(delivered.last) else {
+            Issue.record("expected complete, got \(delivered)"); return
+        }
+        #expect(events.lastError == nil)
+
+        // The transfer was torn down by the client while the response was
+        // still open, not by the server finishing it.
+        let proto = try #require(box.value)
+        #expect(await waitUntil({ proto.didStop }, timeout: .seconds(5)))
+        #expect(!proto.didComplete)
+    }
+
     /// An unterminated `complete` frame at EOF is discarded, not flushed:
     /// the SSE framing algorithm dispatches a frame only on its terminating
     /// blank line, so the lookup is interrupted (review round 1, item 2).
@@ -855,15 +1061,17 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
 
     /// HTTP redirects are rejected for both the JSON and the lookup path:
     /// requests stay on the configured loopback origin (review round 1,
-    /// item 3). A 3xx surfaces as a typed HTTP error and is never followed.
+    /// item 3). The redirect is exercised for real — reported through
+    /// Foundation's `URLProtocolClient` redirect callback so the session runs
+    /// its redirect handling (review round 2, item 2). The client returns
+    /// the original typed 3xx and never requests the destination.
     @Test func redirectsAreRejectedForJsonAndLookupCalls() async throws {
         let client = try makeClient()
+        let destination = URL(string: "http://127.0.0.1:8080/elsewhere")!
 
         // JSON call: GET /cards/{id} -> 302.
         MockURLProtocol.handler = { _, proto in
-            proto.respond(status: 302,
-                          headers: ["Location": "http://127.0.0.1:8080/elsewhere"],
-                          body: Data())
+            proto.redirect(to: destination, status: 302)
         }
         do {
             _ = try await client.fetchCard(id: cardID)
@@ -881,9 +1089,7 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
         // Lookup call: POST /lookups -> 307.
         MockURLProtocol.reset()
         MockURLProtocol.handler = { _, proto in
-            proto.respond(status: 307,
-                          headers: ["Location": "http://127.0.0.1:8080/elsewhere"],
-                          body: Data())
+            proto.redirect(to: destination, status: 307)
         }
         do {
             for try await _ in client.lookup(phrase: "делать из мухи слона") {}

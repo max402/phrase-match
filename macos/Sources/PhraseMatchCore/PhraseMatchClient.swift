@@ -39,44 +39,10 @@ public enum PhraseMatchClientError: Error, Equatable, Sendable {
     case timeout
 }
 
-/// Captures the data task behind `URLSession.bytes(for:delegate:)` so the
-/// stream can be cancelled as soon as a terminal event arrives or the
-/// consumer goes away. Also rejects HTTP redirects so a lookup stays on
-/// the configured loopback origin.
-final class LookupStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let lock = NSLock()
-    private var task: URLSessionTask?
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
-                    didReceive response: URLResponse,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        lock.lock()
-        task = dataTask
-        lock.unlock()
-        completionHandler(.allow)
-    }
-
-    /// Never follow a redirect: the task completes with the 3xx response and
-    /// the caller surfaces it as a typed HTTP error.
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest,
-                    completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-
-    /// Cancel the underlying network task, if the response has arrived.
-    func cancelTask() {
-        lock.lock()
-        let task = self.task
-        self.task = nil
-        lock.unlock()
-        task?.cancel()
-    }
-}
-
-/// Rejects every HTTP redirect for ordinary JSON calls so a request stays
-/// on the configured loopback origin (plan §2: no cross-origin access).
+/// Rejects every HTTP redirect so a request stays on the configured
+/// loopback origin (plan §2: no cross-origin access). Used for both the
+/// JSON calls and the lookup stream: the task then completes with the 3xx
+/// response and the caller surfaces it as a typed HTTP error.
 final class RedirectRejectingDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
@@ -112,6 +78,9 @@ public struct PhraseMatchClient: Sendable {
 
     private let session: URLSession
     private let redirectRejector = RedirectRejectingDelegate()
+    /// The deadline enforced client-side for every request, whatever session
+    /// carries it (see `withResourceDeadline`).
+    private let resourceDeadline: TimeInterval
 
     /// Create a client.
     ///
@@ -121,19 +90,25 @@ public struct PhraseMatchClient: Sendable {
     ///     to `http://127.0.0.1:8080`.
     ///   - session: an injected session (tests register mock protocols);
     ///     a fresh session with the resource deadline is built otherwise.
-    ///     Either way, every request carries `resourceDeadline` as its
-    ///     timeout.
-    public init(baseURLString: String? = nil, session: URLSession? = nil) throws {
+    ///   - resourceDeadline: the per-request deadline. Defaults to
+    ///     `PhraseMatchClient.resourceDeadline` (twelve seconds). It is
+    ///     enforced client-side for every session — Foundation's
+    ///     `timeoutInterval` measures idle time only, so a stream that keeps
+    ///     trickling data would otherwise run past it.
+    public init(baseURLString: String? = nil,
+                session: URLSession? = nil,
+                resourceDeadline: TimeInterval = PhraseMatchClient.resourceDeadline) throws {
         let raw = baseURLString
             ?? ProcessInfo.processInfo.environment[Self.baseURLEnvironmentKey]
             ?? Self.defaultBaseURLString
         self.baseURL = try Self.validatedBaseURL(raw)
+        self.resourceDeadline = resourceDeadline
         if let session {
             self.session = session
         } else {
             let configuration = URLSessionConfiguration.default
-            configuration.timeoutIntervalForRequest = Self.resourceDeadline
-            configuration.timeoutIntervalForResource = Self.resourceDeadline
+            configuration.timeoutIntervalForRequest = resourceDeadline
+            configuration.timeoutIntervalForResource = resourceDeadline
             self.session = URLSession(configuration: configuration)
         }
     }
@@ -272,7 +247,13 @@ public struct PhraseMatchClient: Sendable {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    try await runLookup(phrase: phrase, continuation: continuation)
+                    // The resource deadline holds for the whole stream on
+                    // every session: an idle-timeout-only Foundation setup
+                    // would never cut off a stream that keeps delivering
+                    // data.
+                    try await withResourceDeadline {
+                        try await self.runLookup(phrase: phrase, continuation: continuation)
+                    }
                 } catch is CancellationError {
                     // The consumer went away: cancellation is not a failure.
                     continuation.finish()
@@ -290,6 +271,47 @@ public struct PhraseMatchClient: Sendable {
         }
     }
 
+    /// The resource deadline as a client-side race, for every session the
+    /// client was constructed with.
+    ///
+    /// Foundation only enforces `URLRequest.timeoutInterval` (and
+    /// `URLSessionConfiguration.timeoutIntervalForRequest`) as *idle*
+    /// timeouts — they reset whenever data arrives — and an injected session
+    /// may carry no `timeoutIntervalForResource` at all. Racing the work
+    /// against a timer enforces the contract deadline regardless: when it
+    /// expires, the work task is cancelled — which tears down the underlying
+    /// transport — and `.timeout` is thrown.
+    private func withResourceDeadline<T: Sendable>(
+        _ work: @Sendable @escaping () async throws -> T
+    ) async throws -> T {
+        let nanoseconds = UInt64(max(0, resourceDeadline) * 1_000_000_000)
+        return try await withThrowingTaskGroup(of: DeadlineRace<T>.self) { group in
+            group.addTask {
+                .finished(try await work())
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: nanoseconds)
+                return .deadlineExceeded
+            }
+            let first = try await group.next() ?? .deadlineExceeded
+            // The loser is cancelled: on expiry this tears down the transfer;
+            // on completion it stops the timer. Its (discarded) error is
+            // never delivered.
+            group.cancelAll()
+            switch first {
+            case .finished(let value):
+                return value
+            case .deadlineExceeded:
+                throw PhraseMatchClientError.timeout
+            }
+        }
+    }
+
+    private enum DeadlineRace<T: Sendable>: Sendable {
+        case finished(T)
+        case deadlineExceeded
+    }
+
     private func runLookup(
         phrase: String,
         continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation
@@ -299,21 +321,22 @@ public struct PhraseMatchClient: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.httpBody = try WireCoding.makeEncoder().encode(LookupRequest(phrase: phrase))
-        request.timeoutInterval = Self.resourceDeadline
+        request.timeoutInterval = resourceDeadline
 
-        let streamDelegate = LookupStreamDelegate()
         let bytes: URLSession.AsyncBytes
         let response: URLResponse
         do {
-            (bytes, response) = try await session.bytes(for: request, delegate: streamDelegate)
+            (bytes, response) = try await session.bytes(for: request, delegate: redirectRejector)
         } catch {
             // The stream never started: a transport failure is typed as
             // such, deadline expiry as `.timeout`.
             throw mapLookupFailure(error, streamStarted: false)
         }
-        // Release the connection on every exit path: terminal event, typed
-        // error, cancellation, or broken transport.
-        defer { streamDelegate.cancelTask() }
+        // Release the transfer on every exit path — terminal event, typed
+        // error, cancellation, deadline, or broken transport — by cancelling
+        // the task behind the byte stream directly, even while the response
+        // is still open.
+        defer { bytes.task.cancel() }
 
         do {
             try await consumeLookup(bytes: bytes, response: response, continuation: continuation)
@@ -461,8 +484,15 @@ public struct PhraseMatchClient: Sendable {
     private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         // The resource deadline holds on every construction path, including
         // an injected session whose configuration carries no timeout.
-        var request = request
-        request.timeoutInterval = Self.resourceDeadline
+        var prepared = request
+        prepared.timeoutInterval = resourceDeadline
+        let request = prepared
+        return try await withResourceDeadline {
+            try await self.performSend(request)
+        }
+    }
+
+    private func performSend(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         do {
             let (data, response) = try await session.data(for: request, delegate: redirectRejector)
             guard let http = response as? HTTPURLResponse else {
