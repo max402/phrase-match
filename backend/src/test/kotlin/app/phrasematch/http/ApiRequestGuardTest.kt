@@ -13,6 +13,7 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.springframework.core.Ordered
 import org.springframework.mock.web.MockHttpServletRequest
 import org.springframework.mock.web.MockHttpServletResponse
 
@@ -32,12 +33,12 @@ import org.springframework.mock.web.MockHttpServletResponse
  * length from the body — so those requests report their own declared length,
  * which is what a real chunked request does.
  *
- * The registry question — that the guard is applied to `/api/v1` and to nothing
- * else — is asserted two ways: [StreamingHttpConfiguration] carries the URL
- * pattern the container will match, and the guard checks the path itself, so a
- * `/health` liveness probe reaches the chain with a foreign Host while a lookup
- * under the same foreign Host is refused. [LookupControllerTest] then shows the
- * container-side registration on a live server.
+ * Which requests the guard *sees* is decided by the container's filter mapping
+ * (the decoded, normalized path), not by the guard — so it is asserted here as
+ * a registration fact (the URL pattern, its async support, and its place in the
+ * chain) and on a live server in [LookupControllerTest], which shows `/health`
+ * unswept, and a percent-encoded spelling of an API route swept exactly like
+ * the canonical one.
  *
  * Every refusal is asserted as a §4 envelope read from the response body —
  * exactly `{code,message,retryable}`, the code's own status, no retry promised
@@ -185,30 +186,27 @@ class ApiRequestGuardTest {
         assertTrue(filter(forwardedTwice).allowed) { "a proxy that duplicated one value changed nothing" }
     }
 
-    // --- path scope (§4: API paths start at /api/v1; /health is plain liveness)
+    // --- registry (§4: API paths start at /api/v1; /health is plain liveness)
+    //
+    // The guard itself answers every request the container maps to it — on a
+    // live server [LookupControllerTest] shows `/health` unswept and an
+    // encoded spelling of an API route swept exactly like the canonical one.
+    // What is checked here is the registry that decides *which* requests reach
+    // the filter at all: the mapping the container matches decoded, normalized
+    // paths against, its async support, and its place ahead of Boot's filters.
 
     @Test
-    fun `the guard answers the api tree and leaves health alone`() {
-        val guarded = filter(request(path = "/api/v1/lookups", host = "phrasematch.example:8080", localPort = 8080))
-        assertFalse(guarded.allowed)
-        assertEnvelope(guarded, "forbidden_origin", 403, retryable = false)
-
-        val health = filter(request(path = "/health", host = "phrasematch.example:8080", localPort = 8080))
-        assertTrue(health.allowed, "liveness is defined as a local probe, not an API route")
-        assertEquals(200, health.response.status)
-
-        val unrelated = filter(request(path = "/actuator/health", host = "phrasematch.example:8080", localPort = 8080))
-        assertTrue(unrelated.allowed)
-    }
-
-    @Test
-    fun `the URL pattern the container registers the guard for is the api tree`() {
+    fun `the registration puts the guard on the api tree, async-supported, ahead of every application filter`() {
         val registration = StreamingHttpConfiguration().apiRequestGuard()
         assertEquals(setOf(StreamingHttpConfiguration.API_URL_PATTERN), registration.urlPatterns) {
             "the guard must be registered for the API tree and nothing else"
         }
         assertTrue(registration.isAsyncSupported) {
             "the lookup route starts MVC async request processing, which a non-async-supported filter would block"
+        }
+        assertTrue(registration.order < Ordered.HIGHEST_PRECEDENCE + 2) {
+            "the guard must run before Boot's ordered form-content decoder (at Ordered.HIGHEST_PRECEDENCE + 2), " +
+                "or that decoder reads a form PUT body before §4's cap sees it"
         }
     }
 
