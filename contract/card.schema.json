@@ -7,8 +7,8 @@
     "utcDateTime": {
       "type": "string",
       "format": "date-time",
-      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?Z$",
-      "description": "Instant in UTC written in RFC 3339 canonical form: uppercase T, a literal Z offset, optional fractional seconds of any digit count. A numeric offset is rejected even when it denotes UTC (+00:00 included), and lowercase t or z is rejected: RFC 3339 section 5.6 lets a specification require uppercase T and Z, and fixing the form keeps stored and wire times text-comparable and unambiguous. The date-time format keyword adds calendar validity, which the pattern alone does not check."
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?Z$",
+      "description": "Instant in UTC written in RFC 3339 canonical form: uppercase T, a literal Z offset, and optional fractional seconds of 1 to 9 digits — nanosecond precision or coarser, with no fraction at all on a whole second and a lone dot never a fraction. Nine digits is the ceiling by choice: it is the finest precision the JVM behind this API stores and emits exactly, so a fraction within it is accepted as written and a finer one is rejected rather than rounded or truncated into a different instant. A numeric offset is rejected even when it denotes UTC (+00:00 included), and lowercase t or z is rejected: RFC 3339 section 5.6 lets a specification require uppercase T and Z, and fixing the form keeps stored and wire times text-comparable and unambiguous. The date-time format keyword adds calendar validity, which the pattern alone does not check."
     }
   },
   "type": "object",
