@@ -55,3 +55,5 @@ Keep the result container in an English page context so headings, labels and exp
 ## Architect note (from T-021 review)
 
 Keep the single-POST policy at the upstream proxy and verify that aborting a superseded lookup closes the upstream stream.
+
+Verify single-POST redirect behavior with native browser fetch: a manual redirect appears as `opaqueredirect` with status 0, so the UI needs meaningful fallback text (T-021 note).
