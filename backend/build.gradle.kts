@@ -72,13 +72,19 @@ kotlin {
 
 tasks.withType<Test> {
     useJUnitPlatform()
-    // Docker on Maxim's Mac is Rancher Desktop, whose socket is not the
-    // default /var/run/docker.sock, and ~/.testcontainers.properties may not
-    // be written here, so Testcontainers is pointed at it through the test
-    // environment. An externally set DOCKER_HOST always wins.
-    environment("DOCKER_HOST", System.getenv("DOCKER_HOST") ?: "unix:///Users/max/.rd/docker.sock")
-    // Ryuk exists to reclaim containers a crashed run leaked; Testcontainers'
-    // own JVM shutdown hook stops the containers this suite starts, and the
-    // host has no pinned ryuk image for this Testcontainers version.
-    environment("TESTCONTAINERS_RYUK_DISABLED", "true")
+    // Testcontainers keeps its own defaults everywhere except the one setup
+    // that needs help: Docker on Maxim's Mac is Rancher Desktop, whose socket
+    // is not the default /var/run/docker.sock, and ~/.testcontainers.properties
+    // may not be written here. So DOCKER_HOST is pointed at the Rancher socket
+    // only when nothing set it externally and that socket is actually present;
+    // a default-socket Docker, a CI daemon, or an exported DOCKER_HOST keeps
+    // the normal Testcontainers configuration, Ryuk the reaper included. The
+    // Ryuk override rides along because it exists for this host: its image set
+    // has no pinned ryuk for this Testcontainers version, and Testcontainers'
+    // own JVM shutdown hook already stops the containers this suite starts.
+    val rancherSocket = File("/Users/max/.rd/docker.sock")
+    if (System.getenv("DOCKER_HOST") == null && rancherSocket.exists()) {
+        environment("DOCKER_HOST", "unix://${rancherSocket.absolutePath}")
+        environment("TESTCONTAINERS_RYUK_DISABLED", "true")
+    }
 }
