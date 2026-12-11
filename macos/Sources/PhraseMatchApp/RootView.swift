@@ -102,25 +102,66 @@ final class RootView: NSView {
 
     private let viewModel: LookupViewModel
 
+    /// Drives the history page (T-013): paged submissions and reopened
+    /// cards. Created with the real client unless a test injects one.
+    /// Internal so the offscreen navigation tests (review round 1
+    /// MUST_FIX 4) can assert the selection and list state.
+    let historyViewModel: HistoryViewModel
+
+    /// The history page, swapped in for the lookup controls by the
+    /// **History** entry and swapped back by its **Back** control.
+    let historyView: HistoryView
+
+    /// The app title. Hidden while the history page shows.
+    private let titleLabel: NSTextField = {
+        let label = NSTextField(labelWithString: AppDefaults.displayName)
+        label.font = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .bold)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        return label
+    }()
+
+    /// The History entry (T-013): opens the history page in place of the
+    /// lookup controls. Disabled while a lookup is in flight (review round
+    /// 1 MUST_FIX 3). Internal so the offscreen navigation tests can
+    /// activate it.
+    let historyButton: NSButton = {
+        let button = NSButton(title: "History", target: nil, action: nil)
+        button.bezelStyle = .inline
+        button.translatesAutoresizingMaskIntoConstraints = false
+        return button
+    }()
+
     /// Called after every render so the controller can re-fit the panel.
     /// Invoked on the main actor from `render(with:)`.
     var onResize: (@MainActor () -> Void)?
 
-    init(viewModel: LookupViewModel) {
+    init(viewModel: LookupViewModel, historyViewModel: HistoryViewModel? = nil) {
         self.viewModel = viewModel
+        let historyVM = historyViewModel
+            ?? HistoryViewModel(client: try? PhraseMatchClient())
+        self.historyViewModel = historyVM
+        self.historyView = HistoryView(historyViewModel: historyVM)
         super.init(frame: NSRect(x: 0, y: 0, width: 360, height: 120))
 
-        let titleLabel = NSTextField(labelWithString: AppDefaults.displayName)
-        titleLabel.font = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .bold)
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        // The return path from the history page: a closure capturing
+        // `self` can only be formed after `super.init`.
+        historyView.onReturnToLookup = { [weak self] in
+            self?.showLookupPage()
+        }
 
         addSubview(titleLabel)
+        addSubview(historyButton)
         addSubview(phraseField)
         addSubview(submitButton)
         addSubview(cancelButton)
         addSubview(progressIndicator)
         addSubview(progressLabel)
         addSubview(resultScrollView)
+
+        // The history page (T-013) starts hidden behind the History entry;
+        // `showHistoryPage`/`showLookupPage` swap the two pages.
+        historyView.isHidden = true
+        addSubview(historyView)
 
         // The result surface is the scroll view's document view: pinned to
         // the content area's top and sides so its height stays content-
@@ -163,6 +204,8 @@ final class RootView: NSView {
         // Return in the focused field submits explicitly, like the button.
         phraseField.target = self
         phraseField.action = #selector(submitTapped)
+        historyButton.target = self
+        historyButton.action = #selector(historyTapped)
 
         NSLayoutConstraint.activate([
             titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
@@ -213,6 +256,18 @@ final class RootView: NSView {
             ),
             resultScrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16),
             resultViewportHeight,
+
+            // The History entry sits opposite the title on its row.
+            historyButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            historyButton.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+
+            // The history page fills the panel's content area; it is
+            // swapped against the lookup controls, which stay pinned in
+            // place while hidden.
+            historyView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            historyView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            historyView.topAnchor.constraint(equalTo: topAnchor, constant: 16),
+            historyView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16),
         ])
 
         viewModel.onStateChange = { [weak self] state in
@@ -221,6 +276,17 @@ final class RootView: NSView {
                 self?.render(with: state)
             }
         }
+        // The history page re-fits the panel through the same callback the
+        // lookup result surface uses.
+        historyView.onResize = { [weak self] in
+            self?.onResize?()
+        }
+        // The reset to the lookup page on a panel invocation is tied to
+        // explicit navigation (`showLookupPage` via the Back control) and
+        // explicit invocation (`PanelController.show()`), not to
+        // `NSWindow.didBecomeKeyNotification`: a hotkey press while the
+        // panel is already key produces no window-key notification
+        // (review round 1 MUST_FIX 2).
         render(with: viewModel.state)
     }
 
@@ -238,6 +304,66 @@ final class RootView: NSView {
         viewModel.cancel()
     }
 
+    @objc private func historyTapped() {
+        // A disabled button does not fire its action, but the guard keeps
+        // the invariant explicit for any other invocation path (review
+        // round 1 MUST_FIX 3).
+        guard historyButton.isEnabled else { return }
+        showHistoryPage()
+    }
+
+    // MARK: - History page (T-013)
+
+    /// Swap the lookup controls for the history page and refresh its first
+    /// page: reopening the history always shows the newest submissions,
+    /// including ones completed since the last visit.
+    private func showHistoryPage() {
+        titleLabel.isHidden = true
+        historyButton.isHidden = true
+        phraseField.isHidden = true
+        submitButton.isHidden = true
+        cancelButton.isHidden = true
+        progressIndicator.isHidden = true
+        progressLabel.isHidden = true
+        resultScrollView.isHidden = true
+        // The hidden result viewport must not dictate the panel height
+        // while the history page shows: collapse it *and* demote it below
+        // the history page's own height chain, so a lookup render cannot
+        // resize the panel out from under the history page (review round
+        // 1 MUST_FIX 3). `showLookupPage` restores it from the current
+        // lookup state.
+        resultViewportHeight.constant = 0
+        resultViewportHeight.priority = .defaultLow
+        historyView.isHidden = false
+        historyViewModel.refresh()
+        historyView.layoutSubtreeIfNeeded()
+        onResize?()
+    }
+
+    /// Swap the history page back for the lookup controls — the return
+    /// path from `HistoryView`'s Back control and the reset applied on
+    /// every panel invocation — clear the history selection (review round
+    /// 1 MUST_FIX 2: leaving History must not leave the previous card
+    /// visible when History is reopened), and re-render the current
+    /// lookup state, which restores the result viewport height and the
+    /// Cancel/progress visibility.
+    ///
+    /// Internal so `PanelController.show()` can tie the reset to an
+    /// explicit panel invocation: a hotkey press while the panel is
+    /// already key produces no window-key notification to observe.
+    func showLookupPage() {
+        guard !historyView.isHidden else { return }
+        historyView.isHidden = true
+        titleLabel.isHidden = false
+        historyButton.isHidden = false
+        phraseField.isHidden = false
+        submitButton.isHidden = false
+        resultScrollView.isHidden = false
+        historyViewModel.clearSelection()
+        resultViewportHeight.priority = .defaultHigh
+        render(with: viewModel.state)
+    }
+
     // MARK: - Rendering
 
     /// Mirror the current lookup state onto the panel: the submitting
@@ -248,21 +374,42 @@ final class RootView: NSView {
     private func render(with state: LookupState) {
         resultCardView.clear()
         let isSubmitting: Bool
+        let showsProvisional: Bool
         switch state {
         case .idle:
             isSubmitting = false
+            showsProvisional = false
         case .submitting:
             isSubmitting = true
+            showsProvisional = false
         case .provisional(let preview):
             resultCardView.renderPreview(preview)
             isSubmitting = false
+            showsProvisional = true
         case .complete(let complete):
             resultCardView.renderCard(complete.card)
             isSubmitting = false
+            showsProvisional = false
         case .failed(let failure):
             resultCardView.renderFailure(failure)
             isSubmitting = false
+            showsProvisional = false
         }
+
+        // The History entry is disabled while a lookup is in flight
+        // (submitting or a provisional display, review round 1 MUST_FIX
+        // 3): History then cannot open mid-lookup, so stream events can
+        // neither reveal lookup controls over the history page nor record
+        // first-visible-result timing while the result is hidden.
+        historyButton.isEnabled = !isSubmitting && !showsProvisional
+
+        // While the History page shows, a stream event updates only the
+        // hidden result surface: the lookup controls stay hidden and the
+        // collapsed result viewport stays collapsed, so the lookup's
+        // progress and layout cannot affect the History page. The current
+        // state is kept, and `showLookupPage` re-renders it on the way
+        // back.
+        if !historyView.isHidden { return }
 
         // Size the result viewport to the rendered content: content-driven
         // up to the cap, beyond which the content scrolls. Done before the
