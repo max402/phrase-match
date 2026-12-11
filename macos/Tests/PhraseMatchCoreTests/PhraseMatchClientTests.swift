@@ -1,5 +1,8 @@
 import Foundation
-import PhraseMatchCore
+// `@testable` for the internal initializer that carries the shortened
+// resource deadline and the redirect-allowance control (review round 3,
+// nice-to-haves): both stay out of the public API.
+@testable import PhraseMatchCore
 import Testing
 
 // MARK: - Mock transport
@@ -246,14 +249,15 @@ private func fixtureFrameChunks(_ name: String) throws -> [Data] {
     return chunks
 }
 
-private func makeClient(resourceDeadline: TimeInterval = PhraseMatchClient.resourceDeadline)
-    throws -> PhraseMatchClient {
+private func makeClient(resourceDeadline: TimeInterval = PhraseMatchClient.resourceDeadline,
+                        rejectsRedirects: Bool = true) throws -> PhraseMatchClient {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [MockURLProtocol.self]
     let session = URLSession(configuration: configuration)
     return try PhraseMatchClient(baseURLString: "http://127.0.0.1:8080",
                                  session: session,
-                                 resourceDeadline: resourceDeadline)
+                                 resourceDeadline: resourceDeadline,
+                                 rejectsRedirects: rejectsRedirects)
 }
 
 /// Poll `condition` until true or the timeout expires; returns whether it held.
@@ -611,6 +615,99 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
             #expect(reRead == nil)
         }
         #expect(MockURLProtocol.recordedRequests.map(\.httpMethod) == ["PUT", "GET"])
+    }
+
+    /// Cancelling an in-flight JSON request surfaces cancellation, not
+    /// `.timeout` (review round 3, must-fix 1): the deadline timer must not
+    /// swallow the `Task.sleep` cancellation and win the race against the
+    /// cancelled work as `.deadlineExceeded`.
+    @Test func cancellingInFlightJsonRequestIsNotReportedAsTimeout() async throws {
+        let box = StreamBox()
+        MockURLProtocol.handler = { _, proto in
+            proto.beginResponse(status: 200,
+                                headers: ["Content-Type": "application/json"])
+            proto.write(Data("{\"id\":".utf8))
+            box.store(proto)
+            // The response stays open: only cancellation can end it.
+        }
+        let client = try makeClient()
+        let outcome = CallBox()
+        let fetcher = Task {
+            do {
+                _ = try await client.fetchCard(id: cardID)
+                outcome.complete(error: nil)
+            } catch {
+                outcome.complete(error: error)
+            }
+        }
+        #expect(await waitUntil { box.value != nil })
+
+        // Cancel the caller mid-transfer.
+        fetcher.cancel()
+        await fetcher.value
+
+        guard let outcomeError = outcome.error else {
+            Issue.record("expected the fetch to fail with cancellation")
+            return
+        }
+        guard outcomeError is CancellationError else {
+            Issue.record("expected CancellationError, got \(outcomeError)")
+            return
+        }
+        let proto = try #require(box.value)
+        #expect(proto.didStop)
+    }
+
+    /// Cancelling during the 412 conflict re-read surfaces cancellation, not
+    /// a bare `.conflict(current: nil)` (review round 3, must-fix 1): the
+    /// re-read's catch-all must not turn cancellation into a failed re-read.
+    @Test func cancellingConflictRefreshIsNotMaskedByConflict() async throws {
+        let content = try JSONDecoder().decode(
+            CardContent.self, from: fixtureData("contract/fixtures/fake/make-mountain.json")
+        )
+        let box = StreamBox()
+        MockURLProtocol.handler = { request, proto in
+            if request.httpMethod == "PUT" {
+                proto.respond(status: 412,
+                              headers: ["Content-Type": "application/json"],
+                              body: Data("""
+                              {"code":"stale_revision","message":"The card changed.","retryable":true}
+                              """.utf8))
+            } else {
+                // The re-read stays open with a partial body: only
+                // cancellation can end it.
+                proto.beginResponse(status: 200,
+                                    headers: ["Content-Type": "application/json"])
+                proto.write(Data("{\"id\":".utf8))
+                box.store(proto)
+            }
+        }
+        let client = try makeClient()
+        let outcome = CallBox()
+        let saver = Task {
+            do {
+                _ = try await client.saveCard(id: cardID, revision: 1, content: content)
+                outcome.complete(error: nil)
+            } catch {
+                outcome.complete(error: error)
+            }
+        }
+        // Wait until the PUT's 412 has been answered and the re-read is in
+        // flight, then cancel the caller.
+        #expect(await waitUntil { box.value != nil })
+        saver.cancel()
+        await saver.value
+
+        guard let outcomeError = outcome.error else {
+            Issue.record("expected the save to fail with cancellation")
+            return
+        }
+        guard outcomeError is CancellationError else {
+            Issue.record("expected CancellationError, got \(outcomeError)")
+            return
+        }
+        let proto = try #require(box.value)
+        #expect(proto.didStop)
     }
 
     // MARK: Lookup stream
@@ -1102,6 +1199,41 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
         }
         #expect(MockURLProtocol.recordedRequests.count == 1)
         #expect(MockURLProtocol.recordedRequests.first?.url?.path == "/api/v1/lookups")
+    }
+
+    /// Control for the redirect rejection test (review round 3,
+    /// nice-to-have): with the rejection lifted, the very same mock redirect
+    /// really does carry the session to the destination — the destination is
+    /// requested and answered — so the rejection assertions above (exactly
+    /// one recorded request, typed 3xx) are not vacuous.
+    @Test func redirectControlReachesDestinationWhenAllowed() async throws {
+        let client = try makeClient(rejectsRedirects: false)
+        let destination = URL(string: "http://127.0.0.1:8080/elsewhere")!
+        MockURLProtocol.handler = { request, proto in
+            if request.url == destination {
+                // The destination answers with a typed error: reaching it at
+                // all is what this control verifies.
+                proto.respond(status: 404,
+                              headers: ["Content-Type": "application/json"],
+                              body: Data("""
+                              {"code":"not_found","message":"Gone.","retryable":false}
+                              """.utf8))
+            } else {
+                proto.redirect(to: destination, status: 302)
+            }
+        }
+        do {
+            _ = try await client.fetchCard(id: cardID)
+            Issue.record("expected the destination's typed 404")
+        } catch let error as PhraseMatchClientError {
+            guard case .http(404, .some(let decoded)) = error else {
+                Issue.record("expected .http(404) from the destination, got \(error)")
+                return
+            }
+            #expect(decoded.code == "not_found")
+        }
+        let paths = MockURLProtocol.recordedRequests.compactMap(\.url?.path)
+        #expect(paths == ["/api/v1/cards/\(cardID.uuidString.lowercased())", "/elsewhere"])
     }
 
     /// Cancelling the consumer cancels the network task and stops delivery:

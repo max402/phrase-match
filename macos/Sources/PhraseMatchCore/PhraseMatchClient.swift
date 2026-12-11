@@ -43,12 +43,23 @@ public enum PhraseMatchClientError: Error, Equatable, Sendable {
 /// loopback origin (plan §2: no cross-origin access). Used for both the
 /// JSON calls and the lookup stream: the task then completes with the 3xx
 /// response and the caller surfaces it as a typed HTTP error.
+///
+/// Tests may construct the delegate with `rejectsRedirects: false` to hand
+/// the redirect back and let the session follow it — the control that proves
+/// the rejection assertion is not vacuous (review round 3, nice-to-have).
 final class RedirectRejectingDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let rejectsRedirects: Bool
+
+    init(rejectsRedirects: Bool) {
+        self.rejectsRedirects = rejectsRedirects
+        super.init()
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
+        completionHandler(rejectsRedirects ? nil : request)
     }
 }
 
@@ -77,7 +88,7 @@ public struct PhraseMatchClient: Sendable {
     public let baseURL: URL
 
     private let session: URLSession
-    private let redirectRejector = RedirectRejectingDelegate()
+    private let redirectRejector: RedirectRejectingDelegate
     /// The deadline enforced client-side for every request, whatever session
     /// carries it (see `withResourceDeadline`).
     private let resourceDeadline: TimeInterval
@@ -90,19 +101,34 @@ public struct PhraseMatchClient: Sendable {
     ///     to `http://127.0.0.1:8080`.
     ///   - session: an injected session (tests register mock protocols);
     ///     a fresh session with the resource deadline is built otherwise.
-    ///   - resourceDeadline: the per-request deadline. Defaults to
-    ///     `PhraseMatchClient.resourceDeadline` (twelve seconds). It is
-    ///     enforced client-side for every session — Foundation's
-    ///     `timeoutInterval` measures idle time only, so a stream that keeps
-    ///     trickling data would otherwise run past it.
-    public init(baseURLString: String? = nil,
-                session: URLSession? = nil,
-                resourceDeadline: TimeInterval = PhraseMatchClient.resourceDeadline) throws {
+    public init(baseURLString: String? = nil, session: URLSession? = nil) throws {
+        try self.init(baseURLString: baseURLString,
+                      session: session,
+                      resourceDeadline: PhraseMatchClient.resourceDeadline)
+    }
+
+    /// Test-facing initializer (review round 3, nice-to-have): the shortened
+    /// resource deadline and the redirect policy stay internal to the module,
+    /// so the public API cannot be handed values such as `.infinity` that
+    /// would trap during conversion to the timer's nanoseconds, nor silently
+    /// widen the loopback-only redirect policy.
+    ///
+    /// - Parameter resourceDeadline: the per-request deadline. It is enforced
+    ///   client-side for every session — Foundation's `timeoutInterval`
+    ///   measures idle time only, so a stream that keeps trickling data
+    ///   would otherwise run past it.
+    /// - Parameter rejectsRedirects: when false (tests only), the session
+    ///   follows redirects; the control that the rejection is observable.
+    init(baseURLString: String? = nil,
+         session: URLSession? = nil,
+         resourceDeadline: TimeInterval = PhraseMatchClient.resourceDeadline,
+         rejectsRedirects: Bool = true) throws {
         let raw = baseURLString
             ?? ProcessInfo.processInfo.environment[Self.baseURLEnvironmentKey]
             ?? Self.defaultBaseURLString
         self.baseURL = try Self.validatedBaseURL(raw)
         self.resourceDeadline = resourceDeadline
+        self.redirectRejector = RedirectRejectingDelegate(rejectsRedirects: rejectsRedirects)
         if let session {
             self.session = session
         } else {
@@ -197,8 +223,10 @@ public struct PhraseMatchClient: Sendable {
         guard (200..<300).contains(http.statusCode) else {
             if http.statusCode == 412 {
                 // Re-read the current card on conflict (plan §4/§5.5); a
-                // failed re-read still yields the typed conflict.
-                let current = await latestCardAfterConflict(id: id)
+                // failed re-read still yields the typed conflict. Cancellation
+                // of the re-read is *not* a failed re-read: it propagates so
+                // a cancelled save is not masked as `.conflict(current: nil)`.
+                let current = try await latestCardAfterConflict(id: id)
                 throw PhraseMatchClientError.conflict(current: current)
             }
             throw httpError(status: http.statusCode, body: data)
@@ -212,7 +240,9 @@ public struct PhraseMatchClient: Sendable {
     /// The card as stored right now, after a 412 conflict. The re-read must
     /// not be served from cache, and any failure (transport, status, or
     /// decoding) yields nil: the caller still throws the typed conflict.
-    private func latestCardAfterConflict(id: UUID) async -> CardEnvelope? {
+    /// Cancellation is the exception — it propagates instead of masquerading
+    /// as a failed re-read (review round 3, item 1).
+    private func latestCardAfterConflict(id: UUID) async throws -> CardEnvelope? {
         var request = URLRequest(url: cardURL(id))
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -221,6 +251,10 @@ public struct PhraseMatchClient: Sendable {
             let (data, http) = try await send(request)
             guard (200..<300).contains(http.statusCode) else { return nil }
             return try decode(CardEnvelope.self, from: data)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
         } catch {
             return nil
         }
@@ -284,19 +318,33 @@ public struct PhraseMatchClient: Sendable {
     private func withResourceDeadline<T: Sendable>(
         _ work: @Sendable @escaping () async throws -> T
     ) async throws -> T {
-        let nanoseconds = UInt64(max(0, resourceDeadline) * 1_000_000_000)
+        // Clamp before converting: a value outside the representable range
+        // (negative, NaN, `.infinity`) would otherwise trap the `UInt64`
+        // conversion.
+        let seconds = min(max(0, resourceDeadline), Double(UInt32.max))
+        let nanoseconds = UInt64(seconds * 1_000_000_000)
         return try await withThrowingTaskGroup(of: DeadlineRace<T>.self) { group in
             group.addTask {
                 .finished(try await work())
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: nanoseconds)
+                // The sleep's cancellation must propagate, not be swallowed:
+                // when the caller cancels an in-flight request, the timer
+                // wakes with `CancellationError` and has to lose the race
+                // against the cancelled work as *cancellation* — reporting
+                // `.deadlineExceeded` here would turn a cancelled request
+                // into a spurious `.timeout` (review round 3, item 1). When
+                // the work finishes first, `cancelAll()` stops this timer
+                // and its (unread) `CancellationError` is discarded with it.
+                try await Task.sleep(nanoseconds: nanoseconds)
                 return .deadlineExceeded
             }
-            let first = try await group.next() ?? .deadlineExceeded
+            // Both child tasks are always pending at this point, so `next()`
+            // yields a result rather than nil; a child that throws (only the
+            // cancellation path) rethrows here and propagates to the caller.
+            let first = try await group.next()!
             // The loser is cancelled: on expiry this tears down the transfer;
-            // on completion it stops the timer. Its (discarded) error is
-            // never delivered.
+            // on completion it stops the timer.
             group.cancelAll()
             switch first {
             case .finished(let value):
