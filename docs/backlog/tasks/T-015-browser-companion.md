@@ -45,3 +45,7 @@ With the fake-provider backend and browser server running, open `http://127.0.0.
 
 - [ ] The listed tests and acceptance checks pass.
 - [ ] Commit the task on its branch with message `T-015: exercise semantic lookup SSE in a browser`.
+
+## Architect note (from T-020 review)
+
+Set the page language to English and verify the language changes for Russian source text and German examples during the browser smoke check.
