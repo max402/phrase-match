@@ -16,6 +16,10 @@ import Testing
 ///    must keep the panel bounded (it used to inflate past 2,100 points)
 ///    and must open the result viewport at the top of the card (it used to
 ///    open below the meaning and the top-ranked variant).
+///
+/// Both tests clamp against a fixed `visibleFrameOverride` (T-011b review
+/// round 1) so the asserted geometry does not depend on the attached
+/// display, and settle deferred layout before asserting.
 @MainActor
 @Suite struct PanelLayoutTests {
     /// Regression (MUST_FIX 1): the phrase field is pinned to both panel
@@ -23,6 +27,7 @@ import Testing
     /// the intended content width.
     @Test func idlePanelKeepsPhraseFieldWithinBothMargins() throws {
         let controller = PanelController(viewModel: LookupViewModel(client: nil))
+        controller.visibleFrameOverride = Self.fixedVisibleFrame
         let panel = controller.ensurePanel()
         let rootView = try #require(panel.contentView as? RootView)
         // Force a layout pass on the never-displayed content view so the
@@ -56,6 +61,7 @@ import Testing
             )
         )
         let controller = PanelController(viewModel: viewModel)
+        controller.visibleFrameOverride = Self.fixedVisibleFrame
         let panel = controller.ensurePanel()
         let rootView = try #require(panel.contentView as? RootView)
 
@@ -69,6 +75,13 @@ import Testing
             Issue.record("expected the fake card to complete, got \(viewModel.state)")
             return
         }
+
+        // Settle any deferred layout before asserting: AppKit runs
+        // constraint-driven window fixes on the next display cycle, and
+        // reading the geometry before it settles made this test depend on
+        // run-loop timing (T-011b review round 1).
+        panel.displayIfNeeded()
+        rootView.layoutSubtreeIfNeeded()
 
         // (1) The panel's width stays bounded even though the card's text
         // is thousands of points wide as single lines.
@@ -95,6 +108,15 @@ import Testing
 // MARK: - Test doubles and fixtures
 
 extension PanelLayoutTests {
+    /// The screen frame every layout test clamps against (T-011b review
+    /// round 1): a fixed, generous rect injected through
+    /// `PanelController.visibleFrameOverride` so the tests assert the
+    /// panel's own geometry instead of whatever display the test process
+    /// happens to run on. It is larger than the panel in both dimensions,
+    /// so no clamp kicks in and every assertion below exercises the real
+    /// layout.
+    static let fixedVisibleFrame = NSRect(x: 0, y: 0, width: 1440, height: 900)
+
     /// A card whose meaning alone wraps to many viewport heights at the
     /// panel's content width, plus enough ranked variants to push the
     /// completed content well past the viewport cap.
