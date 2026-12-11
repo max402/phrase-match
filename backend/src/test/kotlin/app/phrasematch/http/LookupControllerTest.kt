@@ -31,10 +31,15 @@ import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
+import java.time.Duration
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -67,35 +72,34 @@ import org.testcontainers.junit.jupiter.Testcontainers
 import org.testcontainers.utility.DockerImageName
 
 /**
- * T-008's HTTP suite: `POST /api/v1/lookups` over a **real loopback socket**,
+ * T-008's HTTP suite: `POST /api/v1/lookups` over a real loopback socket,
  * against the real Tomcat, the real MVC async stack, [LookupController] and its
  * [LookupErrorHandler], [ApiRequestGuard] as registered by
- * [StreamingHttpConfiguration], and the production [app.phrasematch.storage.JdbcCardStore]
- * on a Testcontainers PostgreSQL.
+ * [StreamingHttpConfiguration], and the production
+ * [app.phrasematch.storage.JdbcCardStore] on a Testcontainers PostgreSQL.
  *
- * The client here is a byte-level one on purpose — `HttpURLConnection`, `HttpClient`,
- * and MockMvc all buffer, and every one of them buffers exactly what this task is
- * about. This one writes request bytes, reads response bytes as they arrive, and
- * assembles §4's frames from them itself, so "preview bytes are readable before
- * completion" is an observation about the socket rather than an inference from an
- * event log. Frame assembly is deliberately strict where §4 is strict and tolerant
- * where §4 is tolerant: a frame is dispatched only on its blank line, its `data:`
- * line must hold exactly one JSON object (read through [DomainJson]'s
- * trailing-token rule), unknown fields and comments are ignored, and every line and
- * every whole frame must decode as complete UTF-8 text — a frame the container cut
- * in the middle of a multi-byte character fails here instead of arriving as
- * replacement characters.
+ * §4's stream claims are byte-level, so frame-level reading uses a raw socket
+ * client that writes request bytes, reads response bytes as they arrive, and
+ * assembles §4's frames itself: "preview bytes are readable before completion"
+ * is then an observation about the socket, not an inference from an event log.
+ * The assembly is strict where §4 is strict (a frame dispatches only on its
+ * blank line, its `data:` line holds exactly one JSON object read through
+ * [DomainJson]'s trailing-token rule, every line and frame decodes as complete
+ * UTF-8) and tolerant where §4 is (unknown fields, comments, arbitrary chunk
+ * boundaries). Exchanges that are plain request-then-answer — refusals,
+ * refusals-before-decoding — use the JDK's [HttpClient] instead: nothing about
+ * them needs raw bytes. Requests whose spelling must reach the wire exactly as
+ * written (a percent-encoded path), and requests that fill the pool or vanish
+ * mid-stream, ride the raw client too.
  *
- * The provider is a double the test drives, and in its gated mode it hands over a
- * preview and then blocks inside `generate` until the test releases it — the task's
- * "pauses completion until the test observes a full preview". The double raises its
- * "still working" flag *before* handing the preview over, so observing the frame on
- * the wire proves the lookup was still running, with no polling and no race.
- *
- * Waits are bounded everywhere: a missing frame, a stalled stream, or an
- * unreleased gate fails with a message rather than hanging, and the stream's own
- * §6 ten-second ceiling means a broken server ends the response before the client's
- * read budget does.
+ * The provider is a double the test drives; gated mode hands over a preview and
+ * blocks until the test releases it — the task's "pauses completion until the
+ * test observes a full preview" — with the "still working" flag raised *before*
+ * the preview is handed over, so a client that has read a preview has provably
+ * read it mid-lookup. Waits are bounded everywhere: a missing frame, a stalled
+ * stream, or an unreleased gate fails with a message rather than hanging, and
+ * the stream's own §6 ceiling means a broken server ends a response before the
+ * client's read budget does.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @Testcontainers
@@ -105,8 +109,8 @@ class LookupControllerTest {
     /**
      * Replaces the fixture provider and the JDBC store behind the production
      * [app.phrasematch.lookup.LookupService] with the two doubles this suite
-     * drives. Both are `@Primary`, so the service's own constructor injection
-     * picks them; everything below the port is the production code.
+     * drives. Both are `@Primary`, so the service's constructor injection picks
+     * them; everything below the ports is production code.
      */
     @TestConfiguration
     open class ControlledDoubles {
@@ -127,7 +131,7 @@ class LookupControllerTest {
         /** §4's cap, mirrored from the guard for the boundary tests. */
         private const val BODY_CAP = 32 * 1024
 
-        /** §6's client allowance: longer than the server's own stream ceiling, so only a real stall times out. */
+        /** §6's client allowance: longer than the server's stream ceiling, so only a real stall times out. */
         private const val READ_BUDGET_MILLIS = 12_000
 
         @JvmField
@@ -167,6 +171,7 @@ class LookupControllerTest {
     private val coldPhrase: String get() = provider.fixture.source.phrase
 
     private val loopback: Loopback get() = Loopback(port)
+    private val standard: Standard get() = Standard(port)
 
     @BeforeEach
     fun resetToSeededState() {
@@ -289,9 +294,9 @@ class LookupControllerTest {
 
     /**
      * The task's pinned case: the preview is readable on the socket while the
-     * provider is still working. The double blocks after handing the preview over
-     * and before its final content, so the frame the client has read and the
-     * provider still inside `generate` are both true at once.
+     * provider is still working — the double blocks after handing the preview
+     * over and before its final content, so the frame the client has read and
+     * the provider still inside `generate` are both true at once.
      */
     @Test
     fun `a preview arrives in full on the loopback socket while the provider is still working`() {
@@ -483,7 +488,144 @@ class LookupControllerTest {
         assertEquals(0, provider.callCount, "the cap is applied before a lookup could start")
     }
 
-    // ── capacity and the client going away (§6, §4) ──────────────────────────
+    /**
+     * The guard decides which requests it sees by the container's filter
+     * mapping — the decoded, normalized path — so spellings of an API route
+     * whose *raw* URI the old in-filter prefix test skipped are swept exactly
+     * like the canonical route: refused by Host and by the cap before
+     * decoding, and served by the same lookup route when valid.
+     */
+    @Test
+    fun `a noncanonical spelling of an api path meets the same guard and the same route`() {
+        val alien = "phrasematch.example:$port"
+        // Both spellings normalize and decode to the lookup route: the container's
+        // filter mapping sees them there, and so does MVC's matcher.
+        val spellings = listOf(
+            "/api/%76%31/lookups", // the same route, one layer of percent-encoding deeper
+            "/api/v1;jsessionid=x/lookups", // ... or carrying a matrix parameter the mapping strips
+        )
+        for (path in spellings) {
+            loopback.exchange(Request(path = path, body = lookupBody(seedPhrase), hostHeader = alien)).use { refusal ->
+                assertEquals(403, refusal.status, "$path: the guard runs for every spelling the container maps")
+                assertEquals("forbidden_origin", refusalEnvelope(refusal).get("code").asText(), "$path: §4's access verdict")
+            }
+            loopback.exchange(Request(path = path, body = paddedBody(BODY_CAP + 1))).use { refusal ->
+                assertEquals(413, refusal.status, "$path: §4's cap applies before decoding on this spelling too")
+                assertEquals("payload_too_large", refusalEnvelope(refusal).get("code").asText(), "$path: §4's size verdict")
+            }
+            loopback.exchange(Request(path = path, body = lookupBody(seedPhrase))).use { stream ->
+                assertEquals(200, stream.status, "$path is routed as the lookup route it spells")
+                assertStreamHeaders(stream)
+                assertEquals(
+                    listOf("accepted", "complete"),
+                    stream.awaitFramesToTheEnd().map { it.name },
+                    "$path streams exactly like the canonical spelling",
+                )
+            }
+        }
+
+        // A dot-segment spelling shows the disagreement the removed second check
+        // used to cause, from the other side: the container normalizes the path
+        // before consulting the filter mapping, so the guard's verdict — refused
+        // for the alien authority, capped on the body — is the server's answer
+        // for this spelling too; MVC matches the raw path, so a well-formed
+        // request with it simply has no route (404), which is the routing
+        // question, not the guard's.
+        val dotted = "/api/x/../v1/lookups"
+        loopback.exchange(Request(path = dotted, body = lookupBody(seedPhrase), hostHeader = alien)).use { refusal ->
+            assertEquals(403, refusal.status, "$dotted: normalization happens before the mapping, so the guard sees this spelling")
+            assertEquals("forbidden_origin", refusalEnvelope(refusal).get("code").asText(), "$dotted: §4's access verdict")
+        }
+        loopback.exchange(Request(path = dotted, body = paddedBody(BODY_CAP + 1))).use { refusal ->
+            assertEquals(413, refusal.status, "$dotted: and the cap reaches it before decoding")
+            assertEquals("payload_too_large", refusalEnvelope(refusal).get("code").asText(), "$dotted: §4's size verdict")
+        }
+        loopback.exchange(Request(path = dotted, body = lookupBody(seedPhrase))).use { unrouted ->
+            assertEquals(
+                404,
+                unrouted.status,
+                "$dotted: the guard ran and passed; MVC matches the raw path, so the routing answer to this spelling is no route",
+            )
+        }
+
+        assertEquals(2, rowCount("lookup_history"), "the two served spellings were two served lookups")
+        assertEquals(0, provider.callCount, "both were stored hits; the provider stayed out")
+    }
+
+    // ── what reaches the guard, and what reaches MVC's parsers first ────────
+
+    /**
+     * §4's cap must be the first reader of a form body: Boot's form-content
+     * filter (a PUT/PATCH/DELETE form decoder that runs as an ordered filter)
+     * would otherwise buffer and decode the whole body before the guard saw
+     * it. The chunked case has no declared length at all, so the guard's
+     * capped read is the only thing that can say 413.
+     */
+    @Test
+    fun `an oversized form PUT is capped before Spring decodes it`() {
+        val formBody = ("phrase=" + "b".repeat(40 * 1024)).toByteArray(StandardCharsets.US_ASCII)
+
+        loopback.exchange(
+            Request(
+                path = "/api/v1/lookups",
+                method = "PUT",
+                body = formBody,
+                contentType = "application/x-www-form-urlencoded",
+                chunked = true,
+            ),
+        ).use { refusal ->
+            assertEquals(413, refusal.status, "a chunked form PUT is capped by the guard's read, not swallowed by the form decoder")
+            assertEquals("payload_too_large", refusalEnvelope(refusal).get("code").asText())
+        }
+
+        val declared = standard.exchange(
+            method = "PUT",
+            path = "/api/v1/lookups",
+            body = formBody,
+            contentType = "application/x-www-form-urlencoded",
+        )
+        assertEquals(413, declared.status, "a declared length above the cap is refused without reading the body")
+        val envelope = DomainJson.readDocument(declared.bodyText)
+        assertEquals("payload_too_large", envelope.get("code").asText())
+        assertEquals(0, provider.callCount, "no lookup machinery ran for either request")
+    }
+
+    /**
+     * The route's `unsupported_media_type` verdict must come before MVC hands
+     * the body to the container's multipart parser: [StreamingHttpConfiguration]'s
+     * resolver reports no request as multipart, so a multipart lookup — even one
+     * comfortably under the cap — arrives at the controller untouched and is
+     * refused on its type, not parsed first at container limits that are not §4's.
+     */
+    @Test
+    fun `a multipart lookup is refused on its media type before MVC parses a part`() {
+        val multipartBody = (
+            "--probe-boundary\r\nContent-Disposition: form-data; name=\"phrase\"\r\n\r\n" +
+                "делать из мухи слона\r\n--probe-boundary--\r\n"
+            ).toByteArray(StandardCharsets.UTF_8)
+        assertTrue(multipartBody.size < BODY_CAP, "the body is comfortably under §4's cap; only its type is at issue")
+
+        val refusal = standard.exchange(
+            method = "POST",
+            path = LOOKUP_PATH,
+            body = multipartBody,
+            contentType = "multipart/form-data; boundary=probe-boundary",
+        )
+
+        assertEquals(415, refusal.status, "the API's media-type refusal is the server's first decision about this body")
+        val envelope = DomainJson.readDocument(refusal.bodyText)
+        assertEquals(
+            setOf("code", "message", "retryable"),
+            envelope.fieldNames().asSequence().toSet(),
+            "a refusal before the stream is exactly §4's envelope",
+        )
+        assertEquals("unsupported_media_type", envelope.get("code").asText())
+        assertFalse(envelope.get("retryable").asBoolean(), "§4's body-type verdict is not retryable")
+        assertTrue(envelope.get("message").asText().isNotBlank())
+        assertEquals(0, provider.callCount, "a refused request started no lookup")
+    }
+
+    // ── capacity, the ceiling, and the client going away (§6, §4) ───────────
 
     @Test
     fun `a twelfth concurrent submission is refused before any stream opens`() {
@@ -537,6 +679,127 @@ class LookupControllerTest {
         }
     }
 
+    /**
+     * §6's ten-second ceiling is the whole §4 promise for a stream nobody
+     * answers: every one of the twelve admitted exchanges ends at it. The
+     * difference this test pins is what the ceiling *does to the work*: the
+     * four running lookups are interrupted out of their blocked storage read,
+     * and the queued jobs do not outlive their exchanges — each is cancelled
+     * the moment its own exchange expires, and a job dequeued after its own
+     * deadline never starts its lookup — so after the expiry nothing has
+     * reached the delegate store or the provider, the pool is empty again
+     * without the gate ever being opened, and the next lookup streams normally
+     * on a pool and generation slots returned intact.
+     */
+    @Test
+    fun `the stream ceiling expires queued work before its lookup starts and returns capacity`() {
+        // Reads are counted relative to this point: the @BeforeEach fresh-state
+        // probe already served one through the store before the test began.
+        val servedAtStart = store.servedReads
+        store.holdReads()
+        val sockets = (1..StreamingHttpConfiguration.STREAM_CAPACITY).map { index ->
+            loopback.send(Request(body = lookupBody("фраза ожидания $index")))
+        }
+        try {
+            awaitWithin(READ_BUDGET_MILLIS.toLong(), "the pool to fill with the submissions it was given") {
+                streamWorkers.activeCount == StreamingHttpConfiguration.STREAM_WORKERS &&
+                    streamWorkers.queueSize == StreamingHttpConfiguration.STREAM_QUEUE_CAPACITY &&
+                    store.heldLookups == StreamingHttpConfiguration.STREAM_WORKERS
+            }
+
+            val outcomes = sockets.map { socket ->
+                socket.soTimeout = READ_BUDGET_MILLIS
+                val startedAt = System.nanoTime()
+                Response(socket).use { response ->
+                    val frames = response.awaitFramesToTheEnd().map { it.name }
+                    // Measured after the reads: what matters is when the body
+                    // ended, and for a stream that was already open, the frames
+                    // and the end arrive while this read waits.
+                    val elapsedMillis = (System.nanoTime() - startedAt) / 1_000_000L
+                    Outcome(response.status, frames, elapsedMillis)
+                }
+            }
+
+            // Every admitted exchange ends at the ceiling: §4's interrupted
+            // lookup, retried explicitly. The first client to observe it is the
+            // one whose `accepted` had already reached it, so its stream must
+            // have stayed open for about the full ten seconds before closing.
+            outcomes.forEach { outcome ->
+                assertEquals(200, outcome.status, "an admitted exchange is completed, not aborted")
+            }
+            outcomes.take(StreamingHttpConfiguration.STREAM_WORKERS).forEach { outcome ->
+                assertEquals(
+                    listOf("accepted"),
+                    outcome.frames,
+                    "a running lookup streamed its accepted frame and then met the ceiling with no terminal event",
+                )
+            }
+            // The first client is the one that was already streaming when the
+            // ceiling fell, so only its wait can show the stream staying open
+            // for roughly the full ten seconds rather than closing at once;
+            // everything the later sockets read had already been buffered.
+            val firstExpiryMillis = outcomes.first().elapsedMillis
+            assertTrue(
+                firstExpiryMillis in 6_000..READ_BUDGET_MILLIS,
+                "the ceiling was observed on the socket, not shortcut: the open stream closed after $firstExpiryMillis ms, " +
+                    "expected it to close near ${StreamingHttpConfiguration.STREAM_TIMEOUT.toMillis()} ms",
+            )
+            // What expiry guarantees for the eight queued exchanges is asserted
+            // below, where it bites: no queued lookup reaches any effect — no
+            // storage read completes, no provider call is made, no terminal
+            // event arrives. The one frame a queued exchange can legally carry
+            // is `accepted`, and only when the queue hands its job to a worker
+            // freed by another exchange's expiry in the sub-millisecond gap
+            // before this exchange's own expiry is dispatched; the controller's
+            // deadline check closes every wider case, and preview or completion
+            // are impossible here anyway — the provider sits behind a storage
+            // read this test never releases.
+            outcomes.drop(StreamingHttpConfiguration.STREAM_WORKERS).forEach { outcome ->
+                assertTrue(
+                    outcome.frames == emptyList<String?>() || outcome.frames == listOf<String?>("accepted"),
+                    "an expired queued exchange carries at most an accepted frame and never a terminal event, got ${outcome.frames}",
+                )
+            }
+
+            assertEquals(0, provider.callCount, "no expired lookup, running or queued, reached the provider")
+            val servedAtExpiry = store.servedReads
+            assertEquals(
+                servedAtStart,
+                servedAtExpiry,
+                "no expired lookup completed the storage read its worker was blocked in",
+            )
+
+            awaitWithin(READ_BUDGET_MILLIS.toLong(), "the cancelled jobs and interrupted workers to drain the pool") {
+                streamWorkers.activeCount == 0 && streamWorkers.queueSize == 0
+            }
+            assertEquals(
+                servedAtExpiry,
+                store.servedReads,
+                "draining did not resurrect the queued lookups: cancelled jobs never reached the store",
+            )
+        } finally {
+            store.releaseReads()
+            sockets.forEach { socket -> runCatching { socket.close() } }
+        }
+
+        loopback.exchange(Request(body = lookupBody(seedPhrase))).use { stream ->
+            assertEquals(200, stream.status, "capacity came back: the pool serves again after the expiry")
+            assertEquals(
+                listOf("accepted", "complete"),
+                stream.awaitFramesToTheEnd().map { it.name },
+                "a stored lookup runs normally on the recovered workers",
+            )
+        }
+        loopback.exchange(Request(body = lookupBody("последующий после истечения"))).use { stream ->
+            assertEquals(200, stream.status, "a cold lookup still gets a stream")
+            assertEquals(
+                listOf("accepted", "preview", "complete"),
+                stream.awaitFramesToTheEnd().map { it.name },
+                "and generation capacity returned: nothing expired a generation slot",
+            )
+        }
+    }
+
     @Test
     fun `a client that goes away mid-stream leaves whole data behind and frees its worker`() {
         provider.mode = ControlledProvider.Mode.GATED
@@ -554,8 +817,8 @@ class LookupControllerTest {
         }
         // Wait for the lookup to be over end to end — provider returned, worker
         // handed back — so the data assertions below read a settled store rather
-        // than a transaction that is still in flight. §6's stream ceiling bounds
-        // the wait even if the server never notices the gone client.
+        // than a transaction that is still in flight. The exchange's own failure
+        // callbacks may end the lookup long before §6's ceiling bounds the wait.
         awaitWithin(READ_BUDGET_MILLIS.toLong(), "the disconnected lookup to finish and release its worker") {
             !provider.isAwaitingCompletion && streamWorkers.activeCount == 0
         }
@@ -636,17 +899,15 @@ class LookupControllerTest {
     /**
      * A provider whose behavior *and timing* the test drives. In gated mode it
      * hands its preview over and then blocks inside [LookupProvider.generate]
-     * until the test releases it, which is what makes the preview-before-completion
-     * claim observable from the client's side. [isAwaitingCompletion] is raised
-     * **before** the preview is handed over, so a client that has read a preview
-     * frame has provably read it while this provider was still running — no
-     * polling, and no ordering luck.
+     * until the test releases or interrupts it, which is what makes
+     * preview-before-completion observable from the client's side and what lets
+     * the ceiling test see a blocked worker actually released.
+     * [isAwaitingCompletion] is raised **before** the preview is handed over, so
+     * a client that has read a preview frame has provably read it mid-lookup.
      *
      * Its bounded wait follows the rule the architect note on T-008 pins for
-     * adapters: the budget is `deadlineNanos - start` and the work spent is
-     * `now - start`, so the two are compared as differences and stay right across
-     * a `System.nanoTime` wrap. (The note leaves the fixture adapter's absolute
-     * comparison to T-018; this double does not repeat it.)
+     * adapters: budget and spent work are compared as differences, so they stay
+     * right across a `System.nanoTime` wrap.
      */
     private class ControlledProvider : LookupProvider {
 
@@ -742,12 +1003,12 @@ class LookupControllerTest {
     }
 
     /**
-     * The production JDBC store with one switch: [holdReads] makes [findCard] wait.
-     * That is the first thing a lookup does after admission, so the pool can be
-     * filled with lookups that are genuinely mid-flight — each holding a worker,
-     * and holding no database connection, because the wait happens before the
-     * delegate is called and the controller has already handed the request to async
-     * processing, so no Tomcat thread is held either.
+     * The production JDBC store with two switches for the capacity tests:
+     * [holdReads] makes [findCard] wait — that is the first thing an admitted
+     * lookup does, so the pool fills with genuinely mid-flight lookups, each
+     * holding a worker and no database connection — and `servedReads` counts
+     * the reads that actually reached the delegate, which is how the ceiling
+     * test proves an expired job never completed a lookup of its own.
      */
     private class GateableCardStore(private val delegate: CardStore) : CardStore {
 
@@ -755,12 +1016,16 @@ class LookupControllerTest {
         private var hold: CountDownLatch? = null
 
         private val held = AtomicInteger()
+        private val served = AtomicInteger()
 
         val heldLookups: Int get() = held.get()
+        val servedReads: Int get() = served.get()
 
         fun reset() {
             hold?.countDown()
             hold = null
+            held.set(0)
+            served.set(0)
         }
 
         fun holdReads() {
@@ -775,7 +1040,10 @@ class LookupControllerTest {
         }
 
         override fun findCard(key: LookupKey): Card? {
-            val gate = hold ?: return delegate.findCard(key)
+            val gate = hold ?: run {
+                served.incrementAndGet()
+                return delegate.findCard(key)
+            }
             held.incrementAndGet()
             try {
                 check(gate.await(HOLD_BUDGET_SECONDS, TimeUnit.SECONDS)) {
@@ -784,6 +1052,7 @@ class LookupControllerTest {
             } finally {
                 held.decrementAndGet()
             }
+            served.incrementAndGet()
             return delegate.findCard(key)
         }
 
@@ -796,6 +1065,9 @@ class LookupControllerTest {
     // ── assertions and fixtures ──────────────────────────────────────────────
 
     private data class Refusal(val what: String, val request: Request, val code: String, val status: Int)
+
+    /** What one expired exchange looked like from its client: its status, its frames, and how long it stayed open. */
+    private data class Outcome(val status: Int, val frames: List<String?>, val elapsedMillis: Long)
 
     /** §4's headers for a stream that has been admitted: its media type, UTF-8, and no-cache. */
     private fun assertStreamHeaders(stream: Response) {
@@ -813,10 +1085,9 @@ class LookupControllerTest {
     }
 
     /**
-     * §4's frame, asserted on the bytes the server wrote: an `event:` line naming
-     * the event, one `data:` line holding the event's one JSON object, and the
-     * blank line that dispatches it — nothing else, and no line break inside the
-     * payload that would split the frame in two.
+     * §4's frame, asserted on the bytes the server wrote: an `event:` line, one
+     * `data:` line holding the event's one JSON object, and the dispatching
+     * blank line — nothing else, and no line break inside the payload.
      */
     private fun assertFrameShape(frame: Frame, name: String) {
         assertEquals(name, frame.name, "a frame names its event, got ${showable(frame.raw)}")
@@ -892,9 +1163,9 @@ class LookupControllerTest {
         checkNotNull(jdbc.queryForObject("SELECT count(*) FROM $table", Int::class.java)) { "the $table count came back null" }
 
     /**
-     * MVC's async request timeout, which is what bounds an open stream. Read from
-     * the adapter field because no public getter exists for it, and the value —
-     * not the configuration call that set it — is the thing §6 pins.
+     * MVC's async request timeout — what bounds an open stream that carries no
+     * per-emitter timeout. Read from the adapter field because there is no
+     * public getter, and the value, not the call that set it, is what §6 pins.
      */
     private fun asyncRequestTimeoutMillis(): Long {
         val field = RequestMappingHandlerAdapter::class.java.getDeclaredField("asyncRequestTimeout")
@@ -919,9 +1190,14 @@ class LookupControllerTest {
     }
 }
 
-// ── the loopback client ──────────────────────────────────────────────────────
+// ── the clients ──────────────────────────────────────────────────────────────
 
-/** One request to write. `chunked` is what makes §4's cap meet a body with no declared length. */
+/**
+ * One request to write on the raw client. `chunked` is what makes §4's cap meet
+ * a body with no declared length; `path` reaches the wire byte-for-byte, which
+ * is the point of the noncanonical-spelling test; `hostHeader` states an
+ * authority the guard must notice or not.
+ */
 private data class Request(
     val path: String = LOOKUP_PATH,
     val method: String = "POST",
@@ -945,10 +1221,9 @@ private data class Frame(val name: String?, val json: JsonNode, val raw: String)
 /**
  * A loopback HTTP/1.1 client with no buffering layer in it.
  *
- * [send] writes a request and hands back the open connection without reading
- * anything, which is how a test fills the streaming pool: a queued submission has
- * written its whole request and has not received a byte back, and reading the
- * response of the fifth request would block until a worker freed.
+ * [send] writes a request and hands back the open connection without reading,
+ * which is how the capacity tests fill the streaming pool: a queued submission
+ * has written its whole request and received no byte back.
  */
 private class Loopback(private val port: Int) {
 
@@ -994,7 +1269,40 @@ private class Loopback(private val port: Int) {
             CRLF + body + "\r\n0\r\n\r\n".toByteArray(StandardCharsets.US_ASCII)
 }
 
-/** The response side: head parsed, body read as it arrives, §4's frames assembled from bytes. */
+/** The JDK HttpClient used for plain exchanges: nothing about them needs raw bytes. */
+private class Standard(private val port: Int) {
+
+    private val client = HttpClient.newBuilder()
+        .version(HttpClient.Version.HTTP_1_1)
+        .connectTimeout(Duration.ofMillis(CONNECT_TIMEOUT_MILLIS.toLong()))
+        .build()
+
+    /** One buffered method-path-body exchange; the envelope and status are all its caller reads. */
+    fun exchange(
+        method: String,
+        path: String,
+        body: ByteArray,
+        contentType: String? = null,
+        origin: String? = null,
+    ): SimpleResponse {
+        val builder = HttpRequest.newBuilder(URI("http://$LOOPBACK_HOST:$port$path"))
+            .timeout(Duration.ofMillis(READ_BUDGET_MILLIS.toLong()))
+            .method(method, HttpRequest.BodyPublishers.ofByteArray(body))
+        contentType?.let { builder.header("Content-Type", it) }
+        origin?.let { builder.header("Origin", it) }
+        val response = client.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray())
+        return SimpleResponse(
+            response.statusCode(),
+            response.headers().firstValue("Content-Type").orElse(""),
+            String(response.body(), StandardCharsets.UTF_8),
+        )
+    }
+}
+
+/** A buffered exchange: status, the one header its readers consult, and the whole body as text. */
+private data class SimpleResponse(val status: Int, val contentType: String, val bodyText: String)
+
+/** The response side of the raw client: head parsed, body read as it arrives, §4's frames assembled from bytes. */
 private class Response(private val socket: Socket) : Closeable {
 
     val status: Int
@@ -1048,14 +1356,10 @@ private class Response(private val socket: Socket) : Closeable {
 
     /**
      * The next frame, or why there is not one: [NextFrame.Ended] is §4's
-     * interrupted lookup — the response ended before a terminal event — and
-     * [NextFrame.TimedOut] is this client's read budget spent.
-     *
-     * A frame is dispatched only on a blank line, so chunk boundaries, comments,
-     * and fields this client does not know cannot end one early, and a chunk
-     * boundary inside a multi-byte character cannot corrupt it: bytes are
-     * reassembled per line, and both the line and the whole frame must decode as
-     * complete UTF-8.
+     * interrupted lookup, [NextFrame.TimedOut] this client's read budget spent.
+     * A frame dispatches only on a blank line, so chunk boundaries, comments,
+     * and unknown fields cannot end one early, and bytes are reassembled per
+     * line so a boundary inside a multi-byte character cannot corrupt it.
      */
     fun nextFrame(): NextFrame {
         val frameBytes = ByteArrayOutputStream()
@@ -1170,8 +1474,8 @@ private class RawLines(input: InputStream) {
 
     /**
      * One line, terminator stripped, decoded as ISO-8859-1 — the encoding that
-     * reads the ASCII of a status line, a header, or a chunk size without failing
-     * on a byte it was not written for. Null at a clean end of what is being read.
+     * reads the ASCII of a status line, a header, or a chunk size without
+     * failing on a byte it was not written for. Null at a clean end.
      */
     fun readLine(): String? {
         val content = ByteArrayOutputStream()
@@ -1217,8 +1521,8 @@ private class RawLines(input: InputStream) {
 
 /**
  * The response body as bytes: chunk framing, a declared length honored as the
- * bound it is, and line reads that hand back the bytes they consumed so a frame's
- * own bytes can be reconstructed exactly.
+ * bound it is, and line reads that hand back the bytes they consumed so a
+ * frame's own bytes can be reconstructed exactly.
  */
 private class BodyReader(
     private val lines: RawLines,
@@ -1229,7 +1533,7 @@ private class BodyReader(
     private var served = 0L
     private var atEnd = false
 
-    /** A byte read ahead while telling CRLF from a lone CR, kept here so its accounting is not counted twice. */
+    /** A byte read ahead while telling CRLF from a lone CR, kept so its accounting is not counted twice. */
     private var pending = NO_BYTE
 
     /** The next body byte, or -1 once the body is known to be over. */
@@ -1237,7 +1541,7 @@ private class BodyReader(
         if (pending != NO_BYTE) {
             val carried = pending
             pending = NO_BYTE
-            return carried // already charged against the chunk or the declared length when it was read ahead
+            return carried // already charged against the chunk or the declared length when read ahead
         }
         if (atEnd) return ENDED
         if (chunked) {
