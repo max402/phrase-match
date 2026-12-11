@@ -44,3 +44,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 11:59 — T-004 round 4: revision overflow check via longValueExact. Fix round 4 → flash. T-004 is the critical path for the backend chain (T-005..T-009).
 - 12:02 — T-011b APPROVE → merged into integration/mac (also fixes panel width with always-visible scrollbars). App rebuilt for Maxim's GUI check. Qwen idle until T-004 merges (then T-009 after T-005).
 - 12:43 — T-004 architect round 5: APPROVE → merged to main, then T-006 merged; backend + contract tests green on main. T-005 Postgres card store → flash.
+- 12:44 — Started Rancher Desktop (Docker) for T-005 integration tests.
