@@ -32,15 +32,15 @@ Run from the worktree root on Maxim's Mac.
 python3 -m unittest discover -s scripts/tests -p 'test_poc_smoke.py'
 (cd backend && ./gradlew test bootJar)
 swift test --package-path macos
-node --test web/*.test.mjs
 npm ci --prefix contract
+node --test web/*.test.mjs
 npm --prefix contract test
 ./scripts/poc-smoke.sh
 ```
 
 ## Branch name
 
-`task/T-016-poc-smoke`
+`feat/T-016`
 
 ## Definition of done
 
@@ -52,3 +52,7 @@ npm --prefix contract test
 Select the executable Boot JAR explicitly; `backend/build/libs` may also contain a `-plain.jar`.
 
 Exercise the packaged backend against a fresh Compose volume (T-005 note).
+
+## Architect note (from T-014 review)
+
+Verify a correction is visible immediately in History, when reopening an older history entry, and on a same-key lookup after a backend restart.

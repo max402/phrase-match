@@ -35,7 +35,7 @@ python3 -m unittest discover -s scripts/tests -p 'test_poc_latency.py'
 
 ## Branch name
 
-`task/T-017-latency-baseline`
+`feat/T-017`
 
 ## Definition of done
 

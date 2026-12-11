@@ -34,7 +34,7 @@ Run from the worktree root on Maxim's Mac.
 
 ## Branch name
 
-`task/T-008-lookup-sse`
+`task/T-008-lookup-sse` (legacy; predates the feat/<ID> convention)
 
 ## Definition of done
 
@@ -54,3 +54,11 @@ Give the large-exponent revision regression test a hard timeout (T-004 note).
 ## Architect note (from T-009 review)
 
 Provide one shared pre-decode body limit and Host/Origin guard for all `/api/v1/**` routes; reuse the error envelope and cover card PUT when integrated.
+
+## Architect note (from T-007 review)
+
+Keep `servedFrom=generated` when an insert loses the key conflict (it names the lookup path that ran). `complete.card` and history use the canonical winner the store returns. T-008 and T-017 rely on this.
+
+## Architect note (from T-007 review)
+
+Provider adapters must check deadlines by subtraction (elapsed time), not by comparing absolute `nanoTime` values, so they agree with the service across signed wraparound. `FixtureLookupProvider.kt` still compares absolute values: fix it in T-008 (not later), with a regression that sets the clock near `Long.MAX_VALUE` so the deadline wraps.

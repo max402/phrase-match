@@ -14,4 +14,4 @@ VERDICT: APPROVE | CHANGES_REQUESTED
 MUST_FIX: numbered list of concrete required changes (file + what to change), or 'none'
 NICE_TO_HAVE: short list or 'none'
 NOTES_FOR_BACKLOG: anything later tasks or the plan must account for, or 'none'"
-cd "$WT" && codex exec --skip-git-repo-check -s read-only -C "$WT" -o "$LOGS/review-$TASK-$ROUND.out" "$PROMPT" > "$LOGS/review-$TASK-$ROUND.log" 2>&1
+cd "$WT" && codex exec --skip-git-repo-check -s read-only -C "$WT" -o "$LOGS/review-$TASK-$ROUND.out" "$PROMPT" < /dev/null > "$LOGS/review-$TASK-$ROUND.log" 2>&1

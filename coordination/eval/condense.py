@@ -3,7 +3,8 @@
 import json, sys, importlib.util
 spec = importlib.util.spec_from_file_location("e", __file__.replace("condense.py", "run_eval.py"))
 e = importlib.util.module_from_spec(spec); spec.loader.exec_module(e)
-R = __file__.replace("condense.py", "results/")
+import os
+R = os.environ["EVAL_RESULTS"].rstrip("/") + "/"
 runs = ["flash-nothink", "qwen-nothink", "qwen-think"]
 data = {r: {json.loads(l)["phrase"]: json.loads(l) for l in open(R + r + ".jsonl", encoding="utf-8")} for r in runs}
 out = []

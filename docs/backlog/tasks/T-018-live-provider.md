@@ -35,9 +35,13 @@ Run from the worktree root on Maxim's Mac.
 
 ## Branch name
 
-`task/T-018-live-provider`
+`feat/T-018`
 
 ## Definition of done
 
 - [ ] The listed tests and acceptance checks pass.
 - [ ] Commit the task on its branch with message `T-018: add the approved opt-in live model adapter`.
+
+## Architect note (from T-008 review)
+
+Fix `FixtureLookupProvider`'s absolute-`nanoTime` deadline comparison here (use elapsed-time subtraction).

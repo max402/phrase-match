@@ -1,6 +1,6 @@
 # Decisions for Maxim
 
-The local macOS PoC can start now with SwiftPM, loopback services and the deterministic fake. These decisions govern what happens beyond that baseline.
+The macOS PoC uses SwiftPM, loopback services and the deterministic fake. These decisions govern what happens beyond that baseline.
 
 ## D1. Live model, input privacy, and spend
 
@@ -10,9 +10,9 @@ The local macOS PoC can start now with SwiftPM, loopback services and the determ
 - **Local model runtime.** Keep inference on your machine, with quality and latency dependent on the model, hardware, and load.
 - **Hosted model.** Benchmark a provider that accepts structured requests. Confirm its terms for content retention, training, data region, and cost before enabling it.
 
-**Recommendation.** Keep the fake as the default. For live evaluation, start with one approved hosted candidate if sending an explicit test phrase is acceptable. Choose a local candidate if input must stay on the Mac. Share the endpoint, model, credential source, permitted inputs, and spending ceiling with the coordinator. Start with synthetic or public test phrases and measure usefulness, first-result latency, completion, and spend before allowing personal writing.
+**Recommendation after local evaluation.** Keep the fake as the PoC default. If Maxim approves model-assisted drafting, use Flash Next without reasoning to draft cards for a reviewed cache. It averaged 3.42/5 with valid JSON on all 50 phrases and 12 hallucination flags. All evaluated runs fell short for standalone generation. The proposed draft workflow would queue misses and serve a card only after fluent human review. See the [aggregate results](../../coordination/eval/summary.md); phrase-level evidence is private (`$EVAL_RESULTS/grading-summary.md` on Maxim's Mac).
 
-**Blocked until decided.** T-018 and T-019, arbitrary-phrase live evaluation, and any claim about live latency, quality, or cost. The offline PoC and two first-wave tasks can proceed.
+**Pending Maxim's call.** Keep an authored-only catalog or approve Flash Next for drafts and name who reviews them. If approved, record the endpoint, permitted inputs, credential source and usage limits. Rescope T-018 and T-019 for asynchronous drafting and review before assigning them. The offline PoC and first web lookup can proceed with curated fixtures.
 
 ## D2. Pilot audience, hosting, and distribution
 
@@ -36,7 +36,7 @@ The local macOS PoC can start now with SwiftPM, loopback services and the determ
 
 **Recommendation.** Keep macOS as the first PoC client and the local browser companion as the contract proof. Follow it with web lookup in the same languages, then decide on multi-device history, corrections, and additional languages based on pilot feedback.
 
-**Blocked until decided.** Scoping the first full web release, expanding the language corpus, and designing cross-device sharing. T-015's local browser companion can proceed once the Mac flow is integrated.
+**Confirmed scope.** The first web slice is lookup in the same languages. History, corrections, cross-device sync and additional languages can be reconsidered from usage. T-015 stays in the PoC and reuses the fixture-tested web modules.
 
 ## Maxim's answers (2026-12-11)
 
@@ -47,3 +47,27 @@ The local macOS PoC can start now with SwiftPM, loopback services and the determ
 - **P1:** push `main` to GitHub.
 - **P2 review rounds:** unlimited; quality over number of iterations.
 - **GUI check** for T-002/T-010/T-011/T-012: OK.
+
+## D4. Web framework
+
+**Options.** Native HTML, CSS and JavaScript modules with the T-015 Node proxy, or a framework such as React with Vite.
+
+**Recommendation.** Choose native modules for the one-page lookup and reuse T-015. Revisit when several views need shared client state.
+
+**Decision gate.** T-022. T-020 and T-021 can start against fixtures in either case.
+
+## D5. Web hosting
+
+**Options.** Keep the first web slice on Maxim's Mac, or run a private HTTPS pilot on OCI for named testers.
+
+**Recommendation.** Start on the Mac with a separate web database. Choose a private pilot after local acceptance if remote access is needed.
+
+**Decision gate.** T-025 requires a hosted target and a named pilot audience.
+
+## D6. Web authentication
+
+**Options.** Loopback access for Maxim locally, an existing managed sign-in service with a named tester allowlist for a hosted pilot, or product accounts with their own user data.
+
+**Recommendation.** Use loopback access on the Mac. If hosting is approved, put the entire pilot behind managed sign-in and keep history and editing routes private. Revisit product accounts when sync is in scope.
+
+**Decision gate.** T-025 requires a confirmed access method for the approved hosted pilot.

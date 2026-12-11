@@ -2,9 +2,10 @@
 """Run the Gemini example phrases (wiki raw/example-phrases-max.md.md) through local models.
 Usage: run_eval.py <flash|qwen> <think|nothink> <out.jsonl>
 Streams each request to measure time to first answer token and total time."""
+import os
 import json, os, re, sys, time, urllib.request
 
-SRC = "/Users/max/IdeaProjects/phrase-match/phrase-match-llm-wiki/raw/example-phrases-max.md.md"
+SRC = os.environ.get("PHRASES_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "phrase-match-llm-wiki", "raw", "example-phrases-max.md.md"))
 SERVERS = {"flash": ("http://192.168.2.163:8000", "flash-next"), "qwen": ("http://192.168.2.194:8000", "qwen4")}
 SYSTEM = """You are PhraseMatch, an expert in cross-lingual idioms. The user types a phrase, idiom, proverb or slang expression in their language.
 Find the closest IDIOMATIC equivalents (what a native speaker would actually say in the same situation), not literal translations.
@@ -19,6 +20,8 @@ Answer with ONLY a JSON object, no prose, in this shape:
 Give 2-3 variants per target language, best first. Be accurate; do not invent idioms."""
 
 def phrases():
+    if not os.path.exists(SRC):
+        raise SystemExit(f"Phrase corpus not found: {SRC}\nSet PHRASES_FILE to the wiki's raw/example-phrases-max.md.md (see coordination/eval/README.md).")
     text = open(SRC, encoding="utf-8").read()
     parts = re.split(r"^## ", text, flags=re.M)[1:]
     out = []

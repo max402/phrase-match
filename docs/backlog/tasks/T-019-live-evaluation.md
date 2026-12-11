@@ -41,7 +41,7 @@ python3 scripts/live/evaluate.py --allow-live --base-url http://127.0.0.1:18081 
 
 ## Branch name
 
-`task/T-019-live-evaluation`
+`feat/T-019`
 
 ## Definition of done
 
