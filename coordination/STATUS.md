@@ -40,3 +40,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 10:32 — T-006 architect round 2: APPROVE; merges right after T-004. Qwen idle (T-009 waits on T-005).
 - 11:37 — T-004 round 3: one exact-decimal parsing fix. Fix round 3 → flash.
 - 11:38 — Added follow-up T-011b (Swift timestamp precision, from T-004 review) → qwen on integration/mac.
+- 11:48 — T-011b done by qwen. Architect: CHANGES_REQUESTED (proleptic Gregorian). Found PanelLayoutTests (T-012) now failing on integration/mac — likely display-dependent; added to qwen's fix round.
