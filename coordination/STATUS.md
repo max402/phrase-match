@@ -26,3 +26,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 05:04 — T-011 done by qwen (37 tests). Architect round 1: CHANGES_REQUESTED (stream error mapping/timeouts, EOF framing, URL/redirect safety, 412 conflict path). Fix round 1 → qwen. Notes added to T-012, T-013.
 - 05:14 — T-011 round 2: CHANGES_REQUESTED (resource deadline for injected sessions, real redirect tests). Fix round 2 → qwen.
 - 05:29 — T-011 round 3: CHANGES_REQUESTED (cancellation must not become timeout/conflict). Fix round 3 → qwen.
+- 05:40 — T-011 round 4: one more cancellation edge case (buffered events after cancel). Fix round 4 → qwen.
