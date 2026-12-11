@@ -1,51 +1,41 @@
 package app.phrasematch.http
 
+import jakarta.servlet.http.HttpServletRequest
 import java.time.Duration
 import org.springframework.boot.web.servlet.FilterRegistrationBean
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import org.springframework.core.Ordered
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor
+import org.springframework.web.multipart.MultipartHttpServletRequest
+import org.springframework.web.multipart.MultipartResolver
 import org.springframework.web.servlet.config.annotation.AsyncSupportConfigurer
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer
 
 /**
  * The HTTP-side bounds poc-plan §6 puts on serving: MVC's async support runs on
- * a fixed pool of [STREAM_WORKERS] streaming workers with a queue of
- * [STREAM_QUEUE_CAPACITY] waiting submissions, and an open stream lives at most
- * [STREAM_TIMEOUT] — the §6 ceiling "the stream to ten seconds on the server".
+ * a fixed pool of [STREAM_WORKERS] workers with a queue of [STREAM_QUEUE_CAPACITY]
+ * waiting submissions, and an open stream lives at most [STREAM_TIMEOUT] — §6's
+ * "the stream to ten seconds on the server".
  *
- * Both bounds are one owner on purpose:
+ * Both bounds have one owner. The pool is a bean handed to MVC's async support
+ * *and* injected into [LookupController], which submits each lookup run to it,
+ * so the submissions and MVC's own async dispatching share one bounded set of
+ * threads; its default rejection policy aborts rather than blocking the
+ * submitter, which is §6's "refuse overload rather than accumulate unbounded
+ * work" — and because the controller submits before the stream opens, a
+ * refusal is a before-the-stream `busy` answer. Declaring this bean also
+ * replaces MVC's default per-request executor and backs Boot's
+ * `applicationTaskExecutor` off, so the process has exactly the one executor
+ * §6 asks for. The timeout is set on MVC's async support and, per request, on
+ * each emitter the controller creates.
  *
- * - The pool is a bean, handed to MVC's async support *and* injected into
- *   [LookupController], which submits each lookup run to it. MVC's own async
- *   dispatching and the streams it serves therefore share one bounded set of
- *   threads rather than each keeping a private pool that could double the
- *   process's concurrent work; and because the controller submits before the
- *   stream opens, a submission this pool refuses is a before-the-stream
- *   refusal [LookupController] can answer with the §4 envelope.
- *   `ThreadPoolTaskExecutor`'s default rejection policy is abort — it throws
- *   [org.springframework.core.task.TaskRejectedException] instead of blocking
- *   the submitter, which is exactly §6's "refuse overload rather than
- *   accumulate unbounded work". A pool that queued without bound, or whose
- *   submission blocked the request thread waiting for a worker, would turn
- *   overload into latency the client cannot see.
- *
- *   Declaring this bean is also what replaces Spring MVC's default
- *   per-request-thread executor for async handling, and it makes Spring Boot's
- *   own `applicationTaskExecutor` back off: the process has exactly one task
- *   executor of this kind, the bounded one §6 asks for.
- *
- * - The timeout is set twice for the two ways a stream is bounded: on MVC's
- *   async support as the default async-request timeout, and on each
- *   `ResponseBodyEmitter` the controller creates (§4's stream events ride on MVC's
- *   async request processing, whose timeout is what ends a stream a stalled
- *   client or a stuck provider cannot otherwise close).
- *
- * The second bean registers T-008's [ApiRequestGuard] for the API route tree
- * only: §2 gives the loopback Host and Origin checks and §4's pre-decode body
- * cap to every route under `/api/v1`, and `/health` stays the unguarded local
- * liveness probe it is defined as. Registering the guard here rather than
- * component-scanning it in is what scopes it to those paths.
+ * The other two beans scope the request layer to this API: [apiRequestGuard]
+ * registers the §2/§4 request guard for the API tree only — `/health` stays
+ * the unguarded local probe it is defined as — ahead of every application
+ * filter, and [multipartResolver] keeps the servlet container from parsing a
+ * multipart body before a route has answered its media type, because this
+ * API's bodies are JSON (§4).
  */
 @Configuration
 class StreamingHttpConfiguration : WebMvcConfigurer {
@@ -57,11 +47,10 @@ class StreamingHttpConfiguration : WebMvcConfigurer {
 
     /**
      * The bounded streaming pool §6 asks for: four workers, a queue of eight,
-     * and refusal beyond that. The queue is deliberately short — a submission
-     * that has to wait eight deep is already waiting longer than the contract's
-     * client is given for the whole lookup (§6 gives the client twelve seconds),
-     * so the honest answer to a twelfth concurrent submission is the `busy`
-     * envelope, not a place in line.
+     * refusal beyond that. The queue is deliberately short — a submission
+     * waiting eight deep is already waiting longer than §6 gives the client for
+     * the whole lookup — so the honest answer to a thirteenth concurrent
+     * submission is the `busy` envelope, not a place in line.
      */
     @Bean
     fun streamWorkers(): ThreadPoolTaskExecutor = ThreadPoolTaskExecutor().apply {
@@ -72,24 +61,39 @@ class StreamingHttpConfiguration : WebMvcConfigurer {
     }
 
     /**
-     * The §2/§4 request guard, mapped to the API tree.
+     * The §2/§4 request guard, mapped to the API tree — the one place that
+     * decides which requests the guard sees (see [ApiRequestGuard]).
      *
-     * `asyncSupported` is set because the lookup route starts MVC async
-     * request processing: a filter registered without it would make the
-     * container refuse that start. The guard itself runs on the initial
-     * request only ([org.springframework.web.filter.OncePerRequestFilter]
-     * skips the async dispatch that later closes the stream), so it inspects
-     * every API request exactly once.
+     * `asyncSupported` is set because the lookup route starts MVC async request
+     * processing, which a non-async-supported filter would make the container
+     * refuse; [ApiRequestGuard] still inspects every request exactly once
+     * because [org.springframework.web.filter.OncePerRequestFilter] skips the
+     * async dispatch that later closes the stream.
      */
     @Bean
     fun apiRequestGuard(): FilterRegistrationBean<ApiRequestGuard> =
         FilterRegistrationBean(ApiRequestGuard()).apply {
             addUrlPatterns(API_URL_PATTERN)
             setAsyncSupported(true)
-            // Ahead of every application filter, so no other filter can read
-            // or buffer an API request body before the cap is applied.
             setOrder(API_GUARD_ORDER)
         }
+
+    /**
+     * A [MultipartResolver] that reports no request as multipart, declared
+     * under the name MVC looks for so Boot's standard resolver backs off.
+     *
+     * Spring's default arrangement has `DispatcherServlet` hand every
+     * `multipart/form-data` request to the container's part parser before
+     * handler mapping runs — parsing a body this API refuses on its media type
+     * at all, under container limits that are not §4's, and behind the body
+     * cap's buffered copy. With this resolver the request arrives at the
+     * controller untouched, and the controller's `unsupported_media_type`
+     * refusal (§4's ordering: malformed, oversized, and unsupported-media
+     * requests fail before the route runs) is the server's first decision
+     * about the body.
+     */
+    @Bean
+    fun multipartResolver(): MultipartResolver = JsonBodiesOnlyResolver
 
     companion object {
         /** §6: four bounded MVC streaming workers. */
@@ -110,7 +114,28 @@ class StreamingHttpConfiguration : WebMvcConfigurer {
         /** The route tree [ApiRequestGuard] is registered for: all of `/api/v1`. */
         const val API_URL_PATTERN: String = "/api/v1/*"
 
-        /** Early, but after the container-level ordered filters Boot registers. */
-        const val API_GUARD_ORDER: Int = -100
+        /**
+         * First in the filter chain: ahead of Boot's ordered filters — the
+         * form-content decoder included, which sits at `Ordered.HIGHEST_PRECEDENCE
+         * + 2` — so §4's cap reads a PUT/PATCH/DELETE body before any decoder
+         * does and Host and Origin are checked before anything touches the
+         * request.
+         */
+        const val API_GUARD_ORDER: Int = Ordered.HIGHEST_PRECEDENCE
     }
+}
+
+/**
+ * The resolver [StreamingHttpConfiguration.multipartResolver] publishes: MVC
+ * asks `isMultipart` before it resolves anything, so with this bean no
+ * request is ever handed to the container's part parser and
+ * [resolveMultipart] is unreachable by contract.
+ */
+private object JsonBodiesOnlyResolver : MultipartResolver {
+    override fun isMultipart(request: HttpServletRequest): Boolean = false
+
+    override fun resolveMultipart(request: HttpServletRequest): MultipartHttpServletRequest =
+        throw UnsupportedOperationException("the PhraseMatch API consumes JSON bodies only")
+
+    override fun cleanupMultipart(request: MultipartHttpServletRequest) = Unit
 }
