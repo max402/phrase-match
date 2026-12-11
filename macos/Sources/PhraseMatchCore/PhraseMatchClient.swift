@@ -46,7 +46,7 @@ public enum PhraseMatchClientError: Error, Equatable, Sendable {
 ///
 /// Tests may construct the delegate with `rejectsRedirects: false` to hand
 /// the redirect back and let the session follow it — the control that proves
-/// the rejection assertion is not vacuous (review round 3, nice-to-have).
+/// the rejection assertion is not vacuous.
 final class RedirectRejectingDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let rejectsRedirects: Bool
 
@@ -60,6 +60,63 @@ final class RedirectRejectingDelegate: NSObject, URLSessionDataDelegate, @unchec
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(rejectsRedirects ? nil : request)
+    }
+}
+
+/// The event sequence returned by `lookup(phrase:)`.
+///
+/// A thin `AsyncSequence` wrapper around the `AsyncThrowingStream` that
+/// carries the events. Its iterator checks cancellation at every element
+/// boundary: the stream's own iterator hands already-buffered elements to a
+/// cancelled consumer without re-checking cancellation — the buffered fast
+/// path never suspends — so a superseded lookup could otherwise still deliver
+/// a queued `preview` or `complete` to a caller that has moved on. A
+/// cancelled consumer ends the lookup quietly at the next element instead.
+public struct LookupStream: AsyncSequence, Sendable {
+    public typealias Element = ServerEvent
+
+    private let stream: AsyncThrowingStream<ServerEvent, any Error>
+    private let continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation
+
+    /// Wrap the stream built by `build`. The build closure runs synchronously
+    /// during initialization, so the continuation is captured before the
+    /// wrapper escapes.
+    init(_ build: (AsyncThrowingStream<ServerEvent, any Error>.Continuation) -> Void) {
+        var captured: AsyncThrowingStream<ServerEvent, any Error>.Continuation!
+        stream = AsyncThrowingStream { continuation in
+            captured = continuation
+            build(continuation)
+        }
+        continuation = captured
+    }
+
+    public func makeAsyncIterator() -> Iterator {
+        Iterator(stream: stream, continuation: continuation)
+    }
+
+    /// The iterator: drops events that were queued across a cancellation and
+    /// ends the lookup quietly instead of delivering them.
+    public struct Iterator: AsyncIteratorProtocol {
+        private let continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation
+        private var base: AsyncThrowingStream<ServerEvent, any Error>.AsyncIterator
+
+        init(stream: AsyncThrowingStream<ServerEvent, any Error>,
+             continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation) {
+            self.continuation = continuation
+            self.base = stream.makeAsyncIterator()
+        }
+
+        public mutating func next() async throws -> Element? {
+            guard let event = try await base.next() else { return nil }
+            // The consumer moved on while this event sat in the buffer: drop
+            // it and finish the stream — which cancels the network task —
+            // rather than deliver a stale event.
+            guard !Task.isCancelled else {
+                continuation.finish()
+                return nil
+            }
+            return event
+        }
     }
 }
 
@@ -107,8 +164,8 @@ public struct PhraseMatchClient: Sendable {
                       resourceDeadline: PhraseMatchClient.resourceDeadline)
     }
 
-    /// Test-facing initializer (review round 3, nice-to-have): the shortened
-    /// resource deadline and the redirect policy stay internal to the module,
+    /// Test-facing initializer: the shortened resource deadline and the
+    /// redirect policy stay internal to the module,
     /// so the public API cannot be handed values such as `.infinity` that
     /// would trap during conversion to the timer's nanoseconds, nor silently
     /// widen the loopback-only redirect policy.
@@ -241,7 +298,7 @@ public struct PhraseMatchClient: Sendable {
     /// not be served from cache, and any failure (transport, status, or
     /// decoding) yields nil: the caller still throws the typed conflict.
     /// Cancellation is the exception — it propagates instead of masquerading
-    /// as a failed re-read (review round 3, item 1).
+    /// as a failed re-read.
     private func latestCardAfterConflict(id: UUID) async throws -> CardEnvelope? {
         var request = URLRequest(url: cardURL(id))
         request.httpMethod = "GET"
@@ -276,9 +333,11 @@ public struct PhraseMatchClient: Sendable {
     /// - Deadline expiry throws `.timeout`; consumer cancellation is quiet.
     /// - Cancelling the consumer (or the stream) cancels the network task;
     ///   reaching the terminal event also cancels it, so superseded or
-    ///   dismissed lookups stop delivering and stop consuming a slot.
-    public func lookup(phrase: String) -> AsyncThrowingStream<ServerEvent, any Error> {
-        AsyncThrowingStream { continuation in
+    ///   dismissed lookups stop delivering and stop consuming a slot. Events
+    ///   already queued at cancellation time are dropped, not delivered
+    ///   (see `LookupStream`).
+    public func lookup(phrase: String) -> LookupStream {
+        LookupStream { continuation in
             let task = Task {
                 do {
                     // The resource deadline holds for the whole stream on
@@ -333,8 +392,8 @@ public struct PhraseMatchClient: Sendable {
                 // wakes with `CancellationError` and has to lose the race
                 // against the cancelled work as *cancellation* — reporting
                 // `.deadlineExceeded` here would turn a cancelled request
-                // into a spurious `.timeout` (review round 3, item 1). When
-                // the work finishes first, `cancelAll()` stops this timer
+                // into a spurious `.timeout`. When the work finishes first,
+                // `cancelAll()` stops this timer
                 // and its (unread) `CancellationError` is discarded with it.
                 try await Task.sleep(nanoseconds: nanoseconds)
                 return .deadlineExceeded

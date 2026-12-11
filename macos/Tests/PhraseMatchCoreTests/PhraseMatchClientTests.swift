@@ -1,7 +1,7 @@
 import Foundation
 // `@testable` for the internal initializer that carries the shortened
-// resource deadline and the redirect-allowance control (review round 3,
-// nice-to-haves): both stay out of the public API.
+// resource deadline and the redirect-allowance control: both stay out of
+// the public API.
 @testable import PhraseMatchCore
 import Testing
 
@@ -204,6 +204,37 @@ private final class CallBox: @unchecked Sendable {
     var isDone: Bool {
         lock.lock(); defer { lock.unlock() }
         return completed
+    }
+}
+
+/// A one-shot pause/resume gate. `wait()` suspends until `open()` is called;
+/// task cancellation does not release the waiter — the point is to resume an
+/// already-cancelled consumer deterministically.
+private final class Gate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var opened = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if opened {
+                lock.unlock()
+                continuation.resume()
+                return
+            }
+            waiter = continuation
+            lock.unlock()
+        }
+    }
+
+    func open() {
+        lock.lock()
+        opened = true
+        let pending = waiter
+        waiter = nil
+        lock.unlock()
+        pending?.resume()
     }
 }
 
@@ -618,7 +649,7 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
     }
 
     /// Cancelling an in-flight JSON request surfaces cancellation, not
-    /// `.timeout` (review round 3, must-fix 1): the deadline timer must not
+    /// `.timeout`: the deadline timer must not
     /// swallow the `Task.sleep` cancellation and win the race against the
     /// cancelled work as `.deadlineExceeded`.
     @Test func cancellingInFlightJsonRequestIsNotReportedAsTimeout() async throws {
@@ -659,7 +690,7 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
     }
 
     /// Cancelling during the 412 conflict re-read surfaces cancellation, not
-    /// a bare `.conflict(current: nil)` (review round 3, must-fix 1): the
+    /// a bare `.conflict(current: nil)`: the
     /// re-read's catch-all must not turn cancellation into a failed re-read.
     @Test func cancellingConflictRefreshIsNotMaskedByConflict() async throws {
         let content = try JSONDecoder().decode(
@@ -880,7 +911,7 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
     }
 
     /// A connection drop after a delivered preview is an interrupted lookup,
-    /// not a raw Foundation error (review round 1, item 1).
+    /// not a raw Foundation error.
     @Test func lookupConnectionDropAfterPreviewIsInterrupted() async throws {
         let chunks = try fixtureFrameChunks("generated.sse")
         let box = StreamBox()
@@ -921,8 +952,8 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
         }
     }
 
-    /// Deadline expiry on the lookup stream is the typed `.timeout`
-    /// (review round 1, item 1), and every request carries the twelve-second
+    /// Deadline expiry on the lookup stream is the typed `.timeout`, and
+    /// every request carries the twelve-second
     /// resource deadline whatever session the client was constructed with.
     @Test func lookupDeadlineExpiryIsTypedTimeout() async throws {
         let chunks = try fixtureFrameChunks("generated.sse")
@@ -961,8 +992,8 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
         #expect(recorded.timeoutInterval == PhraseMatchClient.resourceDeadline)
     }
 
-    /// The resource deadline covers a stream that keeps delivering data
-    /// (review round 2, item 1): `URLRequest.timeoutInterval` only measures
+    /// The resource deadline covers a stream that keeps delivering data:
+    /// `URLRequest.timeoutInterval` only measures
     /// idle time and an injected session carries no
     /// `timeoutIntervalForResource`, so a client-side deadline must still
     /// fire — as `.timeout` — and cancel the transfer while the response is
@@ -1021,7 +1052,7 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
     }
 
     /// The resource deadline also covers ordinary JSON calls on an injected
-    /// session (review round 2, item 1): a response that keeps trickling
+    /// session: a response that keeps trickling
     /// data past the deadline is cut off with `.timeout` and the transfer is
     /// cancelled, even though no idle timeout fires.
     @Test func jsonResourceDeadlineCoversContinuousData() async throws {
@@ -1065,8 +1096,7 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
 
     /// Reaching the terminal event cancels the transfer even though the
     /// server keeps the response open: a superseded or dismissed lookup
-    /// stops consuming a slot without waiting for the server to finish
-    /// (review round 2, nice-to-have).
+    /// stops consuming a slot without waiting for the server to finish.
     @Test func terminalEventCancelsTransferWhileResponseOpen() async throws {
         let chunks = try fixtureFrameChunks("generated.sse")
         #expect(chunks.count == 3)
@@ -1112,7 +1142,7 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
 
     /// An unterminated `complete` frame at EOF is discarded, not flushed:
     /// the SSE framing algorithm dispatches a frame only on its terminating
-    /// blank line, so the lookup is interrupted (review round 1, item 2).
+    /// blank line, so the lookup is interrupted.
     @Test func lookupUnterminatedCompleteIsInterrupted() async throws {
         let chunks = try fixtureFrameChunks("stored.sse")
         #expect(chunks.count == 2)
@@ -1157,10 +1187,10 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
     }
 
     /// HTTP redirects are rejected for both the JSON and the lookup path:
-    /// requests stay on the configured loopback origin (review round 1,
-    /// item 3). The redirect is exercised for real — reported through
+    /// requests stay on the configured loopback origin. The redirect is
+    /// exercised for real — reported through
     /// Foundation's `URLProtocolClient` redirect callback so the session runs
-    /// its redirect handling (review round 2, item 2). The client returns
+    /// its redirect handling. The client returns
     /// the original typed 3xx and never requests the destination.
     @Test func redirectsAreRejectedForJsonAndLookupCalls() async throws {
         let client = try makeClient()
@@ -1201,8 +1231,8 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
         #expect(MockURLProtocol.recordedRequests.first?.url?.path == "/api/v1/lookups")
     }
 
-    /// Control for the redirect rejection test (review round 3,
-    /// nice-to-have): with the rejection lifted, the very same mock redirect
+    /// Control for the redirect rejection test: with the rejection lifted,
+    /// the very same mock redirect
     /// really does carry the session to the destination — the destination is
     /// requested and answered — so the rejection assertions above (exactly
     /// one recorded request, typed 3xx) are not vacuous.
@@ -1278,6 +1308,64 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
         #expect(events.lastError == nil)
         guard case .accepted = try #require(delivered.first) else {
             Issue.record("expected accepted"); return
+        }
+    }
+
+    /// A cancelled consumer must not receive events that were already queued:
+    /// `AsyncThrowingStream` delivers buffered elements without re-checking
+    /// cancellation, so the lookup wrapper drops them and the stream ends
+    /// quietly after the last event the caller actually consumed. The
+    /// cancellation-while-waiting case is covered by
+    /// `lookupCancellationStopsDelivery`; this is the buffered variant.
+    @Test func cancelledConsumerDoesNotReceiveQueuedEvents() async throws {
+        let chunks = try fixtureFrameChunks("generated.sse")
+        #expect(chunks.count == 3)
+        let box = StreamBox()
+        MockURLProtocol.handler = { _, proto in
+            proto.beginResponse(status: 200, headers: [
+                "Content-Type": "text/event-stream",
+            ])
+            proto.write(chunks[0]) // accepted
+            box.store(proto)
+        }
+        let client = try makeClient()
+        let events = EventBox()
+        let gate = Gate()
+        let consumer = Task {
+            do {
+                for try await event in client.lookup(phrase: "делать из мухи слона") {
+                    events.append(event)
+                    if events.all.count == 1 {
+                        // Pause after `accepted`: the remaining frames are
+                        // queued while this consumer is not reading.
+                        await gate.wait()
+                    }
+                }
+            } catch {
+                events.setError(error)
+            }
+        }
+        #expect(await waitUntil { events.all.count == 1 })
+
+        // Queue the rest of the stream while the consumer is paused. The
+        // terminal event's teardown of the transfer proves both frames were
+        // parsed and buffered for the not-yet-resumed consumer.
+        let proto = try #require(box.value)
+        proto.write(chunks[1]) // preview
+        proto.write(chunks[2]) // complete — terminal
+        #expect(await waitUntil({ proto.didStop }, timeout: .seconds(5)))
+
+        // Cancel the superseded lookup, then resume the consumer: the queued
+        // preview and complete must not reach the caller.
+        consumer.cancel()
+        gate.open()
+        await consumer.value
+
+        let delivered = events.all
+        #expect(delivered.count == 1)
+        #expect(events.lastError == nil)
+        guard case .accepted = try #require(delivered.first) else {
+            Issue.record("expected accepted, got \(delivered)"); return
         }
     }
 
