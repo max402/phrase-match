@@ -60,3 +60,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 16:48 — T-014 done by qwen (98+9 tests; the known client flake hit once). Architect review round 1 started. New T-011c (flaky cancellation test, ~1 in 4 full runs) → qwen.
 - 16:50 — T-014 round 1: CHANGES_REQUESTED (save routing to history, sheet lifecycle, fetch retry, full conflict review, validation vs contract, tests). Fix round 1 queued for qwen after T-011c.
 - 17:00 — T-011c APPROVE (round 1) → merged to local main. Follow-up noted: sibling cancellation test needs the same bounded wait. T-014 fix round 1 → qwen.
+- 17:03 — T-007 done by flash (69 backend tests). Architect round 1: CHANGES_REQUESTED (IOException from sink, wrapped preview failures, Jackson errors → storage_failure, write-boundary timestamps). Fix round 1 → flash.

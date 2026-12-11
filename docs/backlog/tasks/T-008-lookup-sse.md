@@ -54,3 +54,7 @@ Give the large-exponent revision regression test a hard timeout (T-004 note).
 ## Architect note (from T-009 review)
 
 Provide one shared pre-decode body limit and Host/Origin guard for all `/api/v1/**` routes; reuse the error envelope and cover card PUT when integrated.
+
+## Architect note (from T-007 review)
+
+Keep `servedFrom=generated` when an insert loses the key conflict (it names the lookup path that ran). `complete.card` and history use the canonical winner the store returns. T-008 and T-017 rely on this.
