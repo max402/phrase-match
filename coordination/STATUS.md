@@ -56,3 +56,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 15:38 — T-013 round 2: CHANGES_REQUESTED (error label width constraints, layout tests). Fix round 2 → qwen.
 - 16:04 — T-013 APPROVE (round 3) → merged to main, pushed. One PhraseMatchClientTests failure seen once under heavy machine load (eval running); 9 reruns clean — watching for a flake. T-014 Mac corrections → qwen.
 - 16:04 — GitHub main has rules (PRs required, no merge commits, locked); my 3 pushes went through only as admin bypasses. Paused direct pushes until Maxim decides.
+- 16:10 — T-007 flash run died with a 5-min stream timeout (flash server was busy with the eval), nothing committed. Relaunched on flash with longer stream timeouts.
