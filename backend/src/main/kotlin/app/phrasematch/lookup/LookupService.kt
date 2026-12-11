@@ -58,11 +58,16 @@ import org.springframework.stereotype.Component
  *    that wraps the exception it was handed cannot change the lookup's answer.
  * 4. A `Generated` result is validated with
  *    [CardContentValidator.validateGeneratedContent] before the store sees
- *    it, and the *same* monotonic deadline is rechecked before persisting —
- *    including immediately before the transactional insert — so a provider
- *    that hands back a late success never gets a late payload into the
- *    database (architect note on T-006; interruption, which the port surfaces
- *    as [app.phrasematch.provider.ProviderFailure.Timeout], is the same
+ *    it, the submission — content, provenance, phrase and its [writeStamp]
+ *    stamp — is prepared, and only then is the *same* monotonic deadline
+ *    rechecked one final time, immediately before the transactional insert:
+ *    the recheck that matters is the last one before the write, because
+ *    reading the clock and assembling the submission are themselves work that
+ *    can straddle the deadline. A provider that hands back a late success, and
+ *    a lookup cancelled during that final preparation, therefore never get a
+ *    payload into the database (architect note on T-006 and the PR 24 review;
+ *    interruption, which the port surfaces as
+ *    [app.phrasematch.provider.ProviderFailure.Timeout], is the same
  *    cancellation here). Persistence is one
  *    [CardStore.insertGeneratedCard] call: card and history together, stamped
  *    by [writeStamp] at that write boundary, with the store's key-conflict
@@ -262,10 +267,12 @@ class LookupService internal constructor(
      * verdict and needs nothing else — nothing persists on any failure. A
      * `Generated` must clear the deadline and the content validator before
      * the store is called, and clear the deadline once more immediately
-     * before the insert, because the deadline recheck that matters is the one
-     * closest to the write: a provider may return a success the instant after
-     * its own deadline passed, and validation time can straddle the deadline
-     * too. Only then do card and history commit together, and the card the
+     * before the insert — after its submission, stamp included, is prepared —
+     * because the deadline recheck that matters is the one closest to the
+     * write: a provider may return a success the instant after its own
+     * deadline passed, and validation, the clock read and the assembly of the
+     * submission can straddle the deadline too. Only then do card and history
+     * commit together, and the card the
      * store returns — a fresh insert or the winner of a key conflict — is
      * what the client completes with.
      */
@@ -285,15 +292,23 @@ class LookupService internal constructor(
      * The `Generated` half above, named separately so its checks read as the
      * ordered sequence they are.
      *
-     * The stamp is the last thing decided before the write, and the completed
-     * card is the last thing decided after it: [GeneratedCard] says the new
-     * card's `updated_at` and history's `looked_up_at` are one instant — the
-     * instant the lookup completed — so the clock is read here, seconds of
-     * provider work after the lookup started, and the card is whatever the
-     * store says won the key. When the insert loses that conflict the outcome
-     * still reports `generated`: the label describes the path this lookup ran
-     * and paid for (§6 measures the two cohorts by path), while the card and
-     * the history row it wrote carry the store's canonical winner.
+     * The stamp is read while the submission is prepared — [GeneratedCard] says
+     * the new card's `updated_at` and history's `looked_up_at` are one instant,
+     * the instant the lookup completed, so the clock is read here, seconds of
+     * provider work after the lookup started — and the cancellation recheck is
+     * the last thing decided before the store is called. Reading that clock and
+     * constructing the submission take time, and preparation is exactly where a
+     * lookup can cross its own budget: a recheck that runs *before* them lets
+     * work the recheck never saw reach the database, so the recheck that guards
+     * the write has to sit after everything that precedes the write (PR 24
+     * review round 1). A rejected preparation discards the stamp it read: it is
+     * a value nothing wrote, which is why reading it early costs nothing.
+     *
+     * The completed card is whatever the store says won the key. When the
+     * insert loses that conflict the outcome still reports `generated`: the
+     * label describes the path this lookup ran and paid for (§6 measures the two
+     * cohorts by path), while the card and the history row it wrote carry the
+     * store's canonical winner.
      */
     private fun generatedOutcome(
         result: ProviderResult.Generated,
@@ -308,19 +323,18 @@ class LookupService internal constructor(
         if (CardContentValidator.validateGeneratedContent(result.content, key).isNotEmpty()) {
             return rejected(sink, LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT)
         }
+        val submission = GeneratedCard(
+            key = key,
+            content = result.content,
+            provenance = result.provenance,
+            submittedPhrase = request.phrase,
+            lookedUpAt = writeStamp(),
+        )
         if (cancellationReached(deadline)) {
             return rejected(sink, LookupStreamErrorCode.PROVIDER_TIMEOUT)
         }
         val card = try {
-            store.insertGeneratedCard(
-                GeneratedCard(
-                    key = key,
-                    content = result.content,
-                    provenance = result.provenance,
-                    submittedPhrase = request.phrase,
-                    lookedUpAt = writeStamp(),
-                ),
-            )
+            store.insertGeneratedCard(submission)
         } catch (e: RuntimeException) {
             return storageFailure(sink)
         } catch (e: IOException) {

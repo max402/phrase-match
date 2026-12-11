@@ -33,6 +33,18 @@
 // __proto__ are delivered as unknown events (the event-schema lookup is
 // own-property only) and the lookup still reaches the stored fixture's
 // complete frame.
+// Round 7 adds: a successful response must be the contract's own 200 +
+// text/event-stream (parameters and letter case free) or it rejects as a
+// protocol error with the body cancelled and no callback — `201 text/plain`
+// used to resolve the stored fixture; the known-event sequence is checked
+// before onEvent, so a complete with no accepted, an event before accepted, a
+// second accepted, a second preview and a stored complete after a preview all
+// reject while unknown names still travel anywhere; and the deadline is
+// rechecked on an injected monotonic clock after the fetch, after each body
+// read and before each frame, because a timer callback cannot run while
+// onEvent holds the loop (mocked and never ticked in that regression, so only
+// the check can answer it). The empty-200 case is now an empty *event stream*:
+// a 200 with no media type is the protocol error above.
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -493,8 +505,14 @@ describe("lookup failure typing", () => {
     assert.deepEqual(events.map(([name]) => name), ["accepted"], "no terminal callback is delivered");
   });
 
-  it("rejects an empty 200 body as an interrupted lookup", async () => {
-    const { fetchImpl } = fetchStub(() => new Response(null, { status: 200 }));
+  it("rejects an empty 200 event stream as an interrupted lookup", async () => {
+    // Review round 7 split these two cases: a 200 that is not an event stream
+    // (no media type, another media type, another status) is a protocol error
+    // before the body is read at all, while this one — the contract's stream,
+    // carrying no body — is the immediate EOF it always was.
+    const { fetchImpl } = fetchStub(
+      () => new Response(null, { status: 200, headers: { "content-type": "text/event-stream" } })
+    );
     await assert.rejects(lookup(PHRASE, { fetchImpl }), (error) => {
       assertTyped(error, "eof", (e) => assert.ok(e instanceof InterruptedLookupError));
       return true;
@@ -1431,6 +1449,53 @@ describe("lookup cancellation and timeout", () => {
     assert.equal(ctl.locked, false, "the reader lock is released on timeout");
     await yieldToEventLoop();
   });
+
+  it("refuses a frame delivered after the budget was spent while the timer is still queued", async (t) => {
+    // Regression (review round 7): the deadline timer is a macrotask, so it
+    // cannot run while onEvent holds the event loop. The reproduction kept the
+    // accepted handler busy for 40 ms against a 15 ms deadline and the lookup
+    // resolved anyway, because the rest of the chunk was dispatched before the
+    // queued timer ever ran. setTimeout is mocked here and never ticked, so the
+    // timer provably never answers this lookup, and the clock the budget is
+    // measured on is injected and advanced by what the busy handler burns — the
+    // same seam T-007's service injects its monotonic reading through.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
+    let nowMs = 1_000;
+    const events = [];
+    const ctl = controlledStream();
+    const { stream, push } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+
+    const done = lookup(PHRASE, {
+      fetchImpl,
+      onEvent: (name, data) => {
+        events.push([name, data]);
+        // Stands for the handler that held the loop for 40 ms: on the injected
+        // monotonic clock that is 40 ms of elapsed time and nothing else.
+        if (name === "accepted") nowMs += 40;
+      },
+      deadlineMs: 15,
+      nowImpl: () => nowMs,
+    });
+    // accepted, preview and complete in one chunk: the parser dispatches all
+    // three inside one synchronous push(), which is the shape that resolved.
+    // The stream is left open so the cancellation below is observable.
+    push(readBytes("wire/generated.sse"));
+
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "timeout", (e) => assert.ok(e instanceof TimeoutLookupError));
+      return true;
+    });
+    assert.deepEqual(
+      events.map(([name]) => name),
+      ["accepted"],
+      "the preview and the late complete are refused, not delivered"
+    );
+    assert.ok(ctl.cancelCount >= 1, "the open body is cancelled");
+    assert.equal(ctl.locked, false, "the reader is released");
+    assert.equal(calls.length, 1, "still exactly one POST");
+  });
 });
 
 // --- Terminal-event discipline -----------------------------------------------------------
@@ -1472,5 +1537,289 @@ describe("lookup terminal events", () => {
     );
     close();
     assert.deepEqual(await done, { card, servedFrom: "generated" });
+  });
+});
+
+// --- The response contract (review round 7) -----------------------------------------------
+
+describe("lookup response contract", () => {
+  // Each case feeds the stored fixture's own SSE bytes through a response the
+  // contract does not describe. This is the reproduction that resolved a stored
+  // card from `201 text/plain`: `response.ok` is true for every 2xx whatever the
+  // media type says, and the client asked nothing else about the response.
+  const notAContractStream = [
+    {
+      label: "201 with text/plain",
+      init: { status: 201, headers: { "content-type": "text/plain" } },
+    },
+    { label: "200 with no content-type at all", init: { status: 200 } },
+    {
+      label: "200 with application/json",
+      init: { status: 200, headers: { "content-type": "application/json" } },
+    },
+    {
+      label: "200 with text/plain;charset=UTF-8",
+      init: { status: 200, headers: { "content-type": "text/plain;charset=UTF-8" } },
+    },
+    {
+      label: "202 with text/event-stream",
+      init: { status: 202, headers: { "content-type": "text/event-stream" } },
+    },
+    {
+      label: "200 with text/event-streamx, a prefix rather than the type",
+      init: { status: 200, headers: { "content-type": "text/event-streamx" } },
+    },
+    {
+      label: "200 with parameters but no type",
+      init: { status: 200, headers: { "content-type": ";charset=utf-8" } },
+    },
+  ];
+
+  it("rejects a successful response that is not 200 text/event-stream and cancels the body", async () => {
+    const bytes = readBytes("wire/stored.sse");
+    for (const { label, init } of notAContractStream) {
+      const ctl = controlledStream();
+      const { stream, push } = ctl; // deliberately never closed: the cancel is the assertion
+      const { fetchImpl, calls } = fetchStub(() => new Response(stream, init));
+      const { events, onEvent } = recordedEvents();
+
+      const done = lookup(PHRASE, { onEvent, fetchImpl });
+      push(bytes);
+
+      await assert.rejects(
+        done,
+        (error) => {
+          assertTyped(error, "protocol", (e) => {
+            assert.ok(e instanceof ProtocolLookupError);
+            assert.match(e.message, /event stream/i, "the rejection names what the response was not");
+          });
+          return true;
+        },
+        `the ${label} response must not resolve`
+      );
+      assert.deepEqual(events, [], `no callback fires for the ${label} response`);
+      assert.ok(ctl.cancelCount >= 1, `the ${label} body is cancelled rather than left open`);
+      assert.equal(ctl.locked, false, `the ${label} reader lock is released`);
+      assert.equal(calls.length, 1, `the ${label} response is still exactly one POST`);
+    }
+  });
+
+  it("accepts 200 event-stream in any letter case and with parameters", async () => {
+    // The rejection above is about the media type, not its spelling: media types
+    // are case-insensitive and parameters after `;` are part of the header but
+    // not of the type (RFC 9110 §8.3.1), so every spelling of the contract's
+    // stream still has to resolve the stored fixture.
+    for (const header of [
+      "text/event-stream",
+      "text/event-stream; charset=utf-8",
+      "text/event-stream;charset=UTF-8",
+      "TEXT/EVENT-STREAM;CHARSET=UTF-8",
+    ]) {
+      const { stream, push, close } = controlledStream();
+      const { fetchImpl } = fetchStub(
+        () => new Response(stream, { status: 200, headers: { "Content-Type": header } })
+      );
+      const done = lookup(PHRASE, { fetchImpl });
+      push(readBytes("wire/stored.sse"));
+      close();
+
+      const result = await done;
+      assert.equal(
+        result.servedFrom,
+        "stored",
+        `the stored fixture resolves when content-type is ${JSON.stringify(header)}`
+      );
+      assert.deepEqual(result.card.content, readJson("fake/make-mountain.json"));
+    }
+  });
+});
+
+// --- The known-event sequence (review round 7) ---------------------------------------------
+
+describe("lookup known-event sequence", () => {
+  const frame = (name, data) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+  const ACCEPTED = { requestId: "0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f" };
+  const fixtureContent = readJson("fake/make-mountain.json");
+  // Every payload below is contract-valid on its own — the preview is the same
+  // first variant the generated fixture previews — so a rejection here can only
+  // come from where the frame arrived, never from what it carried.
+  const PREVIEW = {
+    meaning: fixtureContent.meaning,
+    language: "de",
+    variant: fixtureContent.targets[0].variants[0],
+  };
+  const COMPLETE_STORED = { card: cardEnvelope(), servedFrom: "stored" };
+  const COMPLETE_GENERATED = { card: cardEnvelope(), servedFrom: "generated" };
+  const LOOKUP_ERROR = {
+    code: "provider_timeout",
+    message: "Provider generation timed out.",
+    retryable: true,
+  };
+
+  // One chunk, one push: the parser dispatches every frame in it synchronously,
+  // so the sequence is decided as the wire would decide it. The stream is left
+  // open, which is what makes the cancellation on rejection observable.
+  function runSequence(frames) {
+    const ctl = controlledStream();
+    const { stream, push } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(utf8(frames.join("")));
+    return { done, events, calls, ctl };
+  }
+
+  it("rejects known events that arrive in an order §4 does not send", async () => {
+    const cases = [
+      {
+        label: "a complete with no accepted at all",
+        frames: [frame("complete", COMPLETE_GENERATED)],
+        delivered: [],
+      },
+      {
+        label: "a preview before the accepted",
+        frames: [
+          frame("preview", PREVIEW),
+          frame("accepted", ACCEPTED),
+          frame("complete", COMPLETE_GENERATED),
+        ],
+        delivered: [],
+      },
+      {
+        label: "a lookup_error before the accepted",
+        frames: [frame("lookup_error", LOOKUP_ERROR)],
+        delivered: [],
+      },
+      {
+        label: "a second accepted",
+        frames: [
+          frame("accepted", ACCEPTED),
+          frame("accepted", ACCEPTED),
+          frame("complete", COMPLETE_GENERATED),
+        ],
+        delivered: ["accepted"],
+      },
+      {
+        label: "a second preview on a generated lookup",
+        frames: [
+          frame("accepted", ACCEPTED),
+          frame("preview", PREVIEW),
+          frame("preview", PREVIEW),
+          frame("complete", COMPLETE_GENERATED),
+        ],
+        delivered: ["accepted", "preview"],
+      },
+      {
+        label: "a stored complete after a preview",
+        frames: [
+          frame("accepted", ACCEPTED),
+          frame("preview", PREVIEW),
+          frame("complete", COMPLETE_STORED),
+        ],
+        delivered: ["accepted", "preview"],
+      },
+    ];
+
+    for (const { label, frames, delivered } of cases) {
+      const { done, events, calls, ctl } = runSequence(frames);
+      await assert.rejects(
+        done,
+        (error) => {
+          assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+          return true;
+        },
+        `${label}: must reject as a protocol error`
+      );
+      assert.deepEqual(
+        events.map(([name]) => name),
+        delivered,
+        `${label}: onEvent sees the frames up to the impossible one and no more`
+      );
+      assert.ok(ctl.cancelCount >= 1, `${label}: the body is cancelled`);
+      assert.equal(ctl.locked, false, `${label}: the reader lock is released`);
+      assert.equal(calls.length, 1, `${label}: still exactly one POST`);
+    }
+  });
+
+  it("keeps the orders §4 does send working, and unknown events anywhere among them", async () => {
+    // The other half of the rule: nothing the backend legitimately sends may now
+    // be refused, and an unknown name must not become a sequence violation. §4
+    // says a client must ignore unknown event names anywhere, so a heartbeat
+    // before `accepted` neither needs one nor counts against the ones around it.
+    const cases = [
+      {
+        label: "stored: accepted straight to complete",
+        frames: [frame("accepted", ACCEPTED), frame("complete", COMPLETE_STORED)],
+        names: ["accepted", "complete"],
+        servedFrom: "stored",
+      },
+      {
+        label: "generated: accepted, preview, complete",
+        frames: [
+          frame("accepted", ACCEPTED),
+          frame("preview", PREVIEW),
+          frame("complete", COMPLETE_GENERATED),
+        ],
+        names: ["accepted", "preview", "complete"],
+        servedFrom: "generated",
+      },
+      {
+        label: "a miss that previews and then fails: accepted, preview, lookup_error",
+        frames: [frame("accepted", ACCEPTED), frame("preview", PREVIEW), frame("lookup_error", LOOKUP_ERROR)],
+        names: ["accepted", "preview", "lookup_error"],
+        failureType: "stream_error",
+      },
+      {
+        label: "unknown events before accepted, between accepted and preview, and after the preview",
+        frames: [
+          frame("heartbeat", { seq: 1 }),
+          frame("accepted", ACCEPTED),
+          frame("heartbeat", { seq: 2 }),
+          frame("preview", PREVIEW),
+          frame("heartbeat", { seq: 3 }),
+          frame("complete", COMPLETE_GENERATED),
+        ],
+        names: ["heartbeat", "accepted", "heartbeat", "preview", "heartbeat", "complete"],
+        servedFrom: "generated",
+      },
+      {
+        label: "the fixture's own generated stream, byte for byte",
+        fixture: "wire/generated.sse",
+        names: ["accepted", "preview", "complete"],
+        servedFrom: "generated",
+      },
+      {
+        label: "the fixture's own stored stream, byte for byte",
+        fixture: "wire/stored.sse",
+        names: ["accepted", "complete"],
+        servedFrom: "stored",
+      },
+    ];
+
+    for (const c of cases) {
+      const ctl = controlledStream();
+      const { stream, push } = ctl;
+      const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+      const { events, onEvent } = recordedEvents();
+      const done = lookup(PHRASE, { onEvent, fetchImpl });
+      push(c.fixture ? readBytes(c.fixture) : utf8(c.frames.join("")));
+
+      if (c.servedFrom) {
+        const result = await done;
+        assert.equal(result.servedFrom, c.servedFrom, `${c.label}: resolves`);
+      } else {
+        await assert.rejects(
+          done,
+          (error) => {
+            assertTyped(error, c.failureType);
+            return true;
+          },
+          `${c.label}: rejects with its own typed failure, not as a protocol error`
+        );
+      }
+      assert.deepEqual(events.map(([name]) => name), c.names, `${c.label}: every frame is delivered`);
+      assert.equal(ctl.locked, false, `${c.label}: the reader lock is released`);
+      assert.equal(calls.length, 1, `${c.label}: still exactly one POST`);
+    }
   });
 });

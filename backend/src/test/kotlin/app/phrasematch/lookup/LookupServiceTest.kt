@@ -274,11 +274,21 @@ class LookupServiceTest {
      * test sets rather than a sleep, so the instant a write stamps its rows with
      * is an instant the test can compare against. The double ignores zone
      * changes: [LookupService] reads only the instant from its clock.
+     *
+     * [onRead] runs on every read, before the instant is returned. A real clock
+     * read is not free and not separate from the monotonic budget — it is work
+     * the lookup spends wall time on — so a test that wants "the budget was spent
+     * by the stamp read itself" arms this hook with the [NanoClock] advance it
+     * stands for, and reads it as the count of reads that happened after arming.
      */
     private class MovingClock(start: Instant) : Clock() {
         private var current = start
+        var onRead: (() -> Unit)? = null
         fun advanceTo(value: Instant) { current = value }
-        override fun instant(): Instant = current
+        override fun instant(): Instant {
+            onRead?.invoke()
+            return current
+        }
         override fun getZone(): ZoneId = ZoneOffset.UTC
         override fun withZone(zone: ZoneId): Clock = this
     }
@@ -776,6 +786,45 @@ class LookupServiceTest {
         }
         val retry = subject.lookup(validRequest("делать из мухи слона"), RecordingSink(log))
         assertTrue(retry is LookupResult.GeneratedHit, "the timeout released the reservation: $retry")
+    }
+
+    @Test
+    fun `a lookup whose budget is spent while its submission is prepared persists nothing`() {
+        // PR 24 review round 1: the cancellation recheck that guards the write
+        // must be the last thing decided before the store is called. The provider
+        // here answers with GENERATION_SPENT of its budget left over, so every
+        // recheck it is followed by passes — and the wall-clock read that stamps
+        // the write is itself what spends the rest. A recheck run before that
+        // read passes, then the insert commits a payload whose budget is gone.
+        val log = newLog()
+        val store = RecordingStore(log)
+        val nano = NanoClock()
+        val wall = MovingClock(FIXTURE_INSTANT)
+        var stampReads = 0
+        val provider = ScriptedProvider { request, onPreview ->
+            onPreview.onPreview(validPreview())
+            nano.advance(GENERATION_SPENT.toNanos())
+            // Armed only now, after the after-slot recheck read the clock, so the
+            // single read this hook counts is the persist-boundary one.
+            wall.onRead = {
+                stampReads += 1
+                nano.advanceTo(request.deadlineNanos)
+            }
+            ProviderResult.Generated(generatedContentFor(request.key), DOUBLE_PROVENANCE)
+        }
+        val subject = service(store, provider, clock = wall, nanoTime = nano)
+
+        val result = subject.lookup(validRequest("делать из мухи слона"), RecordingSink(log))
+
+        assertEquals(1, stampReads, "the write stamp really was read: the timeout follows the preparation, not an earlier check")
+        assertEquals(
+            LookupResult.Rejected(LookupStreamErrorCode.PROVIDER_TIMEOUT, true),
+            result,
+            "a lookup cancelled while assembling its submission does not call the store",
+        )
+        assertEquals(listOf("accepted", "preview", "error:provider_timeout"), log, "the preview stands, the insert never happened")
+        assertNull(store.cardFor(fixtureKey), "no card for a lookup that stopped before the write")
+        assertEquals(emptyList<HistoryRow>(), store.history, "and no history row either")
     }
 
     @Test
