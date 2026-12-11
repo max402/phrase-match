@@ -65,11 +65,12 @@ class FixtureLookupProviderTest {
      * content, across a deterministic gap" is an assertion on order, not on
      * wall-clock timing.
      */
-    private class RecordingWaiter : GapWaiter {
+    private class RecordingWaiter(val log: MutableList<String> = mutableListOf()) : GapWaiter {
         val calls = mutableListOf<Long>()
         var lastDeadlineNanos: Long = 0
         var complete = true
         override fun awaitGap(gapNanos: Long, deadlineNanos: Long): Boolean {
+            log += "wait"
             calls += gapNanos
             lastDeadlineNanos = deadlineNanos
             return complete
@@ -89,7 +90,7 @@ class FixtureLookupProviderTest {
     @Test
     fun `known miss emits exactly one preview before deterministic final content`() {
         val log = mutableListOf<String>()
-        val waiter = RecordingWaiter()
+        val waiter = RecordingWaiter(log)
         val provider = FixtureLookupProvider(TimeUnit.MILLISECONDS.toNanos(120), waiter)
         val sink = RecordingSink(log)
         val request = request()
@@ -97,7 +98,9 @@ class FixtureLookupProviderTest {
         val result = provider.generate(request, sink)
 
         // One preview, then the gap, then the final content — in that order.
-        assertEquals(listOf("preview"), log, "the preview must be emitted exactly once")
+        // The shared log makes the ordering itself the assertion: preview
+        // before wait, each exactly once.
+        assertEquals(listOf("preview", "wait"), log, "the preview must be emitted exactly once, before the bounded wait")
         assertEquals(listOf(TimeUnit.MILLISECONDS.toNanos(120)), waiter.calls, "the bounded gap must run exactly once at the configured length")
         assertEquals(request.deadlineNanos, waiter.lastDeadlineNanos, "the adapter must honor the request's monotonic deadline")
 
@@ -195,20 +198,27 @@ class FixtureLookupProviderTest {
     }
 
     @Test
-    fun `an already expired deadline fails immediately`() {
+    fun `an already expired deadline fails immediately without invoking the preview callback`() {
         val provider = FixtureLookupProvider(TimeUnit.SECONDS.toNanos(6), ThreadGapWaiter)
+        val sink = RecordingSink(mutableListOf())
         val expired = ProviderRequest(fixtureKeyOf("делать из мухи слона"), listOf(TargetLanguage.DE, TargetLanguage.EN), System.nanoTime() - 1)
-        assertEquals(ProviderResult.Failed(ProviderFailure.Timeout), provider.generate(expired) { })
+
+        val result = provider.generate(expired, sink)
+
+        assertEquals(ProviderResult.Failed(ProviderFailure.Timeout), result, "an expired deadline must end as a timeout, not a success")
+        assertEquals(emptyList<LookupPreview>(), sink.previews, "a callback that sends SSE must not start after the deadline expired")
     }
 
     @Test
     fun `interruption ends the bounded wait and the flag is not swallowed`() {
         val provider = FixtureLookupProvider(TimeUnit.SECONDS.toNanos(6), ThreadGapWaiter)
+        val sink = RecordingSink(mutableListOf())
         Thread.currentThread().interrupt()
         try {
-            val result = provider.generate(request()) { }
+            val result = provider.generate(request(), sink)
             assertEquals(ProviderResult.Failed(ProviderFailure.Timeout), result, "an interrupted wait must end as a timeout")
-            assertTrue(Thread.interrupted(), "the consumed interrupt flag must be restored, not swallowed")
+            assertEquals(emptyList<LookupPreview>(), sink.previews, "a callback that sends SSE must not start after the caller was interrupted")
+            assertTrue(Thread.interrupted(), "the interrupt flag must survive the cancelled call, not be swallowed")
         } finally {
             Thread.interrupted() // leave the test thread clean either way
         }

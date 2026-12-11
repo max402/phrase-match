@@ -35,9 +35,12 @@ fun interface GapWaiter {
  *
  * The work honors [ProviderRequest.deadlineNanos] and interruption through
  * [GapWaiter]: whichever ends the gap first yields [ProviderFailure.Timeout],
- * never a late final payload presented as success. The gap length and the
- * waiter are constructor-injected for tests; the no-arg constructor Spring
- * uses pairs the default gap with the real sleeping waiter.
+ * never a late final payload presented as success. The deadline and the
+ * interrupt flag are also checked before the preview callback and again
+ * before the final result is presented, so a cancelled call never even
+ * starts its callback and never returns a late success. The gap length and
+ * the waiter are constructor-injected for tests; the no-arg constructor
+ * Spring uses pairs the default gap with the real sleeping waiter.
  */
 @Component
 class FixtureLookupProvider : LookupProvider {
@@ -58,15 +61,29 @@ class FixtureLookupProvider : LookupProvider {
         if (request.key != fixture.key) {
             return ProviderResult.Failed(ProviderFailure.UnsupportedPhrase)
         }
-        onPreview.onPreview(fixture.preview)
-        return if (gapWaiter.awaitGap(gapNanos, request.deadlineNanos)) {
-            ProviderResult.Generated(fixture.content, PROVENANCE)
-        } else {
-            // The deadline or an interrupt ended the bounded wait: the preview
-            // was real, but no final content may be presented as if it landed.
-            ProviderResult.Failed(ProviderFailure.Timeout)
+        // Cancellation is checked before the preview callback as well: a sink
+        // that sends SSE must not start after the deadline expired or the
+        // caller was interrupted, or it would delay the timeout. The interrupt
+        // flag is read, never consumed, so it survives into the failure path.
+        if (endedByCancellation(request.deadlineNanos)) {
+            return ProviderResult.Failed(ProviderFailure.Timeout)
         }
+        onPreview.onPreview(fixture.preview)
+        // The same check again after the bounded wait: a waiter may complete
+        // just as the deadline passes or an interrupt arrives, and a late
+        // success must never be presented as Generated.
+        if (endedByCancellation(request.deadlineNanos) || !gapWaiter.awaitGap(gapNanos, request.deadlineNanos)) {
+            return ProviderResult.Failed(ProviderFailure.Timeout)
+        }
+        if (endedByCancellation(request.deadlineNanos)) {
+            return ProviderResult.Failed(ProviderFailure.Timeout)
+        }
+        return ProviderResult.Generated(fixture.content, PROVENANCE)
     }
+
+    /** True once [deadlineNanos] has passed or the caller's interrupt flag is set. */
+    private fun endedByCancellation(deadlineNanos: Long): Boolean =
+        System.nanoTime() >= deadlineNanos || Thread.currentThread().isInterrupted
 
     /** One loaded fixture: its canonical key, its validated content, its preview. */
     private class Fixture(val key: LookupKey, val content: CardContent, val preview: LookupPreview)
