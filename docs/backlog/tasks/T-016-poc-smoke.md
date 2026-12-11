@@ -46,3 +46,7 @@ npm --prefix contract test
 
 - [ ] The listed tests and acceptance checks pass.
 - [ ] Commit the task on its branch with message `T-016: verify offline lookup, corrections and restart end to end`.
+
+## Architect note (from T-001 review)
+
+Select the executable Boot JAR explicitly; `backend/build/libs` may also contain a `-plain.jar`.

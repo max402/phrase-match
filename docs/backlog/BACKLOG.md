@@ -6,7 +6,7 @@ Dependencies refer to tasks integrated into local `main`. Reassess blocked rows 
 
 | ID | Title | Worker | Depends on | Status | Description |
 |---|---|---|---|---|---|
-| [T-001](tasks/T-001-backend-skeleton.md) | Backend skeleton **(first wave)** | flash | — | ready | Pin wrapper and JDK, boot Spring and test health. 2–3 h. |
+| [T-001](tasks/T-001-backend-skeleton.md) | Backend skeleton **(first wave)** | flash | — | done | Pin wrapper and JDK, boot Spring and test health. 2–3 h. |
 | [T-002](tasks/T-002-swiftpm-skeleton.md) | SwiftPM skeleton **(first wave)** | qwen | — | ready | Build/test with CLT and assemble a local app bundle. 2–3 h. |
 | [T-003](tasks/T-003-contract-fixtures.md) | Contract and fixtures | qwen | — | ready | Validate schemas, reference cards, and wire examples. 3–4 h. |
 | [T-004](tasks/T-004-backend-domain.md) | JVM card types and validation | flash | T-001, T-003 | blocked | Implement wire/payload types, normalization and invariants. 2–4 h. |

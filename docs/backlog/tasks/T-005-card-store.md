@@ -42,3 +42,7 @@ docker compose config -q
 
 - [ ] The listed tests and acceptance checks pass.
 - [ ] Commit the task on its branch with message `T-005: persist cards and completed lookups in PostgreSQL`.
+
+## Architect note (from T-001 review)
+
+Use `kotlin("plugin.spring")` at the pinned Kotlin version where Spring needs subclass proxies (configuration, `@Transactional` services).

@@ -12,3 +12,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 2026-12-11 01:55 CET — Architect delivered `docs/plan/poc-plan.md`, `docs/plan/decisions-for-maxim.md` (D1 live model/spend, D2 pilot/hosting/distribution, D3 web slice/languages) and backlog T-001..T-019. Committed to main.
 - 2026-12-11 01:58 CET — Assigned T-001 backend skeleton → flash; T-002 SwiftPM skeleton → qwen. Launcher: `coordination/bin/run-worker.sh`. Next in queue: T-003 contract fixtures → qwen.
 - 02:10 — T-001 done by flash (Gradle 8.14.9 wrapper, Spring Boot 3.5, /health). Coordinator re-ran `./gradlew test bootJar`: pass. Sent to architect review (round 1). Flash idle → took T-003 contract fixtures (was in qwen's queue; qwen still on T-002).
+- 02:25 — T-001 architect APPROVED round 1 → merged to main. Architect notes added to T-005, T-008, T-016.
