@@ -8,6 +8,10 @@ import app.phrasematch.domain.DomainJson
 import app.phrasematch.storage.CardEdit
 import app.phrasematch.storage.CardEditOutcome
 import app.phrasematch.storage.CardLibrary
+import jakarta.servlet.http.HttpServletRequest
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.time.Instant
 import java.util.UUID
 import org.springframework.http.InvalidMediaTypeException
@@ -16,7 +20,6 @@ import org.springframework.http.ResponseEntity
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PutMapping
-import org.springframework.web.bind.annotation.RequestBody
 import org.springframework.web.bind.annotation.RequestHeader
 import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RestController
@@ -26,16 +29,19 @@ import org.springframework.web.bind.annotation.RestController
  * ETag, and the revisioned correction.
  *
  * The PUT is the whole §4 precondition contract, and the order below is what
- * makes its four failure cases distinguishable:
+ * makes its failure cases distinguishable:
  *
  * 1. no `If-Match` at all — `428 precondition_required`; a save always states
- *    the revision it read;
+ *    the revision it read. The verdict is reached before the body is read at
+ *    all, so an empty or unreadable body without the header is still a 428;
  * 2. a malformed precondition (weak `W/`, unquoted, wildcard, several tags,
- *    or a number that is not the exact decimal revision) — `400
- *    invalid_request`; only the exact strong form `"<revision>"` parses;
+ *    a zero or zero-padded number, or a number wider than a `Long`) — `400
+ *    invalid_request`; only the exact strong form `"<revision>"` GET emits —
+ *    one quoted, unpadded, positive decimal — parses;
  * 3. a missing card — `404 not_found`;
- * 4. an oversized, malformed, or invalid body — `413 payload_too_large` or
- *    `400 invalid_request`, decided before the edit is attempted;
+ * 4. an oversized, non-UTF-8, malformed, or invalid body — `413
+ *    payload_too_large` or `400 invalid_request`, decided before the edit is
+ *    attempted;
  * 5. a stale revision — `412 stale_revision`, with the card re-read at
  *    conflict so the message can name the revision the editor must reload
  *    (§4: "Re-read the current card on conflict"; §5 step 5: the stale edit
@@ -67,18 +73,18 @@ class CardController(private val cards: CardLibrary) {
         @PathVariable id: UUID,
         @RequestHeader(name = "Content-Type", required = false) contentType: String?,
         @RequestHeader(name = "If-Match", required = false) ifMatch: String?,
-        @RequestBody body: String,
+        request: HttpServletRequest,
     ): ResponseEntity<String> {
         requireJsonContentType(contentType)
+        // The precondition verdict comes before the body is touched: a save
+        // without (or with a malformed) If-Match is rejected without reading
+        // or buffering a single body byte, empty bodies included.
         val expectedRevision = parseIfMatch(ifMatch)
 
         val current = cards.findCardById(id)
             ?: throw ApiException(ApiErrorCode.NOT_FOUND, "no card is stored under the id \"$id\"")
 
-        if (body.toByteArray(Charsets.UTF_8).size > MAX_BODY_BYTES) {
-            throw ApiException(ApiErrorCode.PAYLOAD_TOO_LARGE, "a card document is limited to $MAX_BODY_BYTES bytes")
-        }
-        val content = parseContent(body)
+        val content = parseContent(readBody(request))
 
         val violations = CardContentValidator.validateContent(content)
         if (violations.isNotEmpty()) {
@@ -114,7 +120,10 @@ class CardController(private val cards: CardLibrary) {
      * mapping's `consumes` so the failure surfaces with a handler method —
      * the scoped [ApiErrorHandler] then answers it with the envelope instead
      * of the container's empty-bodied default. A missing or unparseable
-     * Content-Type is as unsupported as a wrong one.
+     * Content-Type is as unsupported as a wrong one, and so is a wildcard:
+     * only a concrete JSON media type — `application/json` or a structured
+     * `application/<subtype>+json` — is accepted, with any parameters (a
+     * charset, say) ignored.
      */
     private fun requireJsonContentType(contentType: String?) {
         val parsed = try {
@@ -122,7 +131,12 @@ class CardController(private val cards: CardLibrary) {
         } catch (failure: InvalidMediaTypeException) {
             null
         }
-        if (parsed == null || !parsed.isCompatibleWith(MediaType.APPLICATION_JSON)) {
+        val subtype = parsed?.subtype?.lowercase()
+        val concreteJson =
+            parsed != null &&
+                parsed.type.equals("application", ignoreCase = true) &&
+                (subtype == "json" || subtype?.endsWith("+json") == true)
+        if (!concreteJson) {
             throw ApiException(
                 ApiErrorCode.UNSUPPORTED_MEDIA_TYPE,
                 "this endpoint accepts application/json request bodies, got: ${clipMessage(contentType)}",
@@ -132,9 +146,12 @@ class CardController(private val cards: CardLibrary) {
 
     /**
      * The exact strong entity tag §4 requires: the whole header value is one
-     * quoted decimal, `"<revision>"`. A weak tag, a wildcard, a list, an
-     * unquoted number, or padding is a malformed precondition, not a typo to
-     * forgive; a decimal too wide for a `Long` revision is malformed too.
+     * quoted positive decimal, `"<revision>"`, spelled exactly as the GET's
+     * ETag spells it. A weak tag, a wildcard, a list, an unquoted number, or
+     * padding is a malformed precondition, not a typo to forgive; so are a
+     * zero revision (the schema starts revisions at 1) and zero padding
+     * (`"01"` is not what GET emitted for revision 1); a decimal too wide for
+     * a `Long` revision is malformed too.
      */
     private fun parseIfMatch(ifMatch: String?): Long {
         if (ifMatch == null) {
@@ -144,10 +161,49 @@ class CardController(private val cards: CardLibrary) {
             )
         }
         val tag = STRONG_REVISION_ETAG.matchEntire(ifMatch)
-            ?: throw invalid("If-Match must be the exact strong entity tag \"<revision>\", got: ${clipMessage(ifMatch)}")
+            ?: throw invalid("If-Match must be the exact strong entity tag \"<revision>\" that GET returned — one quoted, unpadded, positive decimal, got: ${clipMessage(ifMatch)}")
         val revision = tag.groupValues[1].toLongOrNull()
             ?: throw invalid("the If-Match revision is not a number this contract can hold, got: ${clipMessage(ifMatch)}")
         return revision
+    }
+
+    /**
+     * §4's 32 KiB cap, enforced on the raw request bytes before any decoding.
+     *
+     * The body is read straight off the request's input stream, at most
+     * `MAX_BODY_BYTES + 1` bytes, so the cap holds with or without a
+     * `Content-Length` header — a chunked request, or one whose declared
+     * length is absent or lying, is still bounded, and an oversized body is
+     * never fully buffered. A declared length above the cap short-circuits
+     * without reading at all; the bounded read is the verdict when the header
+     * cannot be trusted. The bytes are then decoded as UTF-8 strictly: a
+     * malformed sequence is an `invalid_request`, not a replacement character
+     * smuggled into a stored document.
+     */
+    private fun readBody(request: HttpServletRequest): String {
+        if (request.contentLengthLong > MAX_BODY_BYTES) {
+            throw payloadTooLarge()
+        }
+        val bytes = ByteArray(MAX_BODY_BYTES + 1)
+        var total = 0
+        val stream = request.inputStream
+        while (total < bytes.size) {
+            val read = stream.read(bytes, total, bytes.size - total)
+            if (read < 0) break
+            total += read
+        }
+        if (total > MAX_BODY_BYTES) {
+            throw payloadTooLarge()
+        }
+        return try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes, 0, total))
+                .toString()
+        } catch (failure: CharacterCodingException) {
+            throw invalid("the request body is not valid UTF-8 text")
+        }
     }
 
     private fun parseContent(body: String): CardContent =
@@ -159,11 +215,17 @@ class CardController(private val cards: CardLibrary) {
 
     private fun invalid(message: String) = ApiException(ApiErrorCode.INVALID_REQUEST, message)
 
+    private fun payloadTooLarge() = ApiException(
+        ApiErrorCode.PAYLOAD_TOO_LARGE,
+        "a card document is limited to $MAX_BODY_BYTES bytes",
+    )
+
     private companion object {
         /** §4 caps request bodies at 32 KiB before decoding. */
         const val MAX_BODY_BYTES = 32 * 1024
 
-        val STRONG_REVISION_ETAG = Regex("\"([0-9]+)\"")
+        /** One quoted, unpadded, positive decimal — exactly what GET emits. */
+        val STRONG_REVISION_ETAG = Regex("\"([1-9][0-9]*)\"")
     }
 }
 

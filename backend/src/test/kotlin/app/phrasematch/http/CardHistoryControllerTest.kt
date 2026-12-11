@@ -1,17 +1,26 @@
 package app.phrasematch.http
 
+import app.phrasematch.domain.ApiErrorCode
 import app.phrasematch.domain.CardContent
 import app.phrasematch.domain.DomainJson
 import app.phrasematch.domain.LookupKey
 import app.phrasematch.storage.CardLibrary
 import app.phrasematch.storage.CardStore
 import app.phrasematch.storage.SeedCards
+import app.phrasematch.storage.forPostgres
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -20,6 +29,7 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.http.MediaType
 import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.mock.web.MockHttpServletRequest
 import org.springframework.mock.web.MockHttpServletResponse
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
@@ -53,6 +63,8 @@ class CardHistoryControllerTest {
 
     @Autowired private lateinit var mockMvc: MockMvc
 
+    @Autowired private lateinit var cardController: CardController
+
     @Autowired private lateinit var cards: CardLibrary
 
     @Autowired private lateinit var store: CardStore
@@ -64,6 +76,9 @@ class CardHistoryControllerTest {
     companion object {
         private const val POSTGRES_SERVICE_PORT = 5432
         private const val SEED_FIXTURE = "contract/fixtures/seed/tighten-screws.json"
+
+        /** §4's cap on request bodies, mirrored for the boundary tests. */
+        private const val BODY_CAP = 32 * 1024
 
         @JvmField
         @Container
@@ -185,10 +200,29 @@ class CardHistoryControllerTest {
     }
 
     @Test
+    fun `PUT without If-Match answers 428 even when the body is empty`() {
+        // The absent-precondition verdict is reached before the body is bound
+        // or read: an empty JSON PUT without the header is a 428, not a 400
+        // from body binding (review round 1).
+        val card = seedCard()
+        val response = mockMvc.perform(
+            put("/api/v1/cards/${card.id}")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(""),
+        )
+            .andReturn().response
+        assertEnvelope(response, "precondition_required", 428, retryable = false)
+        assertEquals(1L, checkNotNull(cards.findCardById(card.id)).revision)
+    }
+
+    @Test
     fun `PUT with a malformed precondition answers 400 invalid_request`() {
         val card = seedCard()
         val body = DomainJson.mapper.writeValueAsString(contentOf(SEED_FIXTURE))
-        val malformed = listOf("W/\"1\"", "1", "\"abc\"", "*", "\"1\", \"2\"", "\"\"", " \"1\" ")
+        // Zero-padded and zero revisions are rejected: GET emits one quoted,
+        // unpadded, positive decimal, and "01" is not what it emitted for 1
+        // (review round 1).
+        val malformed = listOf("W/\"1\"", "1", "\"abc\"", "*", "\"1\", \"2\"", "\"\"", " \"1\" ", "\"01\"", "\"0\"", "\"0000000000000000000000001\"")
         for (header in malformed) {
             val response = mockMvc.perform(
                 put("/api/v1/cards/${card.id}")
@@ -229,6 +263,30 @@ class CardHistoryControllerTest {
         val stored = checkNotNull(cards.findCardById(card.id))
         assertEquals(2L, stored.revision)
         assertEquals("The first writer's corrected meaning.", stored.content.meaning)
+    }
+
+    @Test
+    fun `PUT with the widest Long revision against an ordinary card answers 412 and changes nothing`() {
+        // The increment is computed only after the revision comparison: an
+        // expected revision of Long.MAX_VALUE against a revision-1 card is a
+        // stale revision, not an overflow that throws before the comparison
+        // (review round 1, JdbcCardLibrary).
+        val card = seedCard()
+        val response = mockMvc.perform(
+            put("/api/v1/cards/${card.id}")
+                .header("If-Match", "\"9223372036854775807\"")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(DomainJson.mapper.writeValueAsString(contentOf(SEED_FIXTURE))),
+        )
+            .andReturn().response
+        val envelope = assertEnvelope(response, "stale_revision", 412, retryable = false)
+        assertTrue(envelope.get("message").asText().contains("9223372036854775807")) {
+            "the message names the precondition it compared against: ${envelope.get("message").asText()}"
+        }
+
+        val stored = checkNotNull(cards.findCardById(card.id))
+        assertEquals(1L, stored.revision) { "the card is unchanged" }
+        assertEquals(contentOf(SEED_FIXTURE).meaning, stored.content.meaning) { "the stored content is unchanged" }
     }
 
     @Test
@@ -295,17 +353,36 @@ class CardHistoryControllerTest {
     }
 
     @Test
-    fun `PUT with a wrong media type answers 415 unsupported_media_type`() {
+    fun `PUT with a wrong or wildcard media type answers 415 unsupported_media_type`() {
         val card = seedCard()
-        val response = mockMvc.perform(
+        val body = DomainJson.mapper.writeValueAsString(contentOf(SEED_FIXTURE))
+        // Only a concrete JSON media type is accepted: a foreign type, and a
+        // wildcard that merely *might* be JSON, are both unsupported
+        // (review round 1).
+        for (type in listOf("text/plain", "*/*", "application/*")) {
+            val response = mockMvc.perform(
+                put("/api/v1/cards/${card.id}")
+                    .header("If-Match", "\"1\"")
+                    .contentType(type)
+                    .content(body),
+            )
+                .andReturn().response
+            assertEnvelope(response, "unsupported_media_type", 415, retryable = false) { "Content-Type: $type" }
+        }
+        assertEquals(1L, checkNotNull(cards.findCardById(card.id)).revision) { "no attempt applied" }
+    }
+
+    @Test
+    fun `PUT with a structured plus-json media type applies`() {
+        val card = seedCard()
+        mockMvc.perform(
             put("/api/v1/cards/${card.id}")
                 .header("If-Match", "\"1\"")
-                .contentType(MediaType.TEXT_PLAIN)
+                .contentType("application/vnd.phrasematch.card+json")
                 .content(DomainJson.mapper.writeValueAsString(contentOf(SEED_FIXTURE))),
         )
-            .andExpect(status().isUnsupportedMediaType)
-            .andReturn().response
-        assertEnvelope(response, "unsupported_media_type", 415, retryable = false)
+            .andExpect(status().isOk)
+            .andExpect(header().string("ETag", "\"2\""))
     }
 
     @Test
@@ -324,6 +401,93 @@ class CardHistoryControllerTest {
     }
 
     @Test
+    fun `PUT at exactly the 32 KiB byte boundary applies and one byte above answers 413`() {
+        // The cap is on raw bytes (§4: "cap request bodies at 32 KiB before
+        // decoding"): exactly BODY_CAP bytes is within it, one byte more is
+        // not — measured on the wire bytes, not on characters or on the
+        // decoded string.
+        val card = seedCard()
+        val base = DomainJson.mapper.writeValueAsString(contentOf(SEED_FIXTURE)).toByteArray(Charsets.UTF_8)
+        assertTrue(base.size <= BODY_CAP)
+        val exact = base + " ".repeat(BODY_CAP - base.size).toByteArray(Charsets.UTF_8)
+        assertEquals(BODY_CAP, exact.size)
+
+        // One byte over first, while the card is still at revision 1: 413 and
+        // nothing applied.
+        val oversized = mockMvc.perform(
+            put("/api/v1/cards/${card.id}")
+                .header("If-Match", "\"1\"")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(exact + " ".toByteArray()),
+        )
+            .andReturn().response
+        assertEnvelope(oversized, "payload_too_large", 413, retryable = false)
+        assertEquals(1L, checkNotNull(cards.findCardById(card.id)).revision)
+
+        // Exactly at the cap: applies.
+        val result = mockMvc.perform(
+            put("/api/v1/cards/${card.id}")
+                .header("If-Match", "\"1\"")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(exact),
+        )
+            .andExpect(status().isOk)
+            .andExpect(header().string("ETag", "\"2\""))
+            .andReturn()
+        assertEquals(2, DomainJson.readDocument(result.response.contentAsString).get("revision").asInt())
+    }
+
+    @Test
+    fun `PUT caps an oversized body even when no Content-Length is declared`() {
+        // The chunked case: a request that declares no content length at all
+        // must still be capped, from the bounded read rather than the header
+        // (review round 1). The controller is invoked directly with a request
+        // whose length reporting says "unknown", which MockMvc's builder
+        // cannot express.
+        val card = seedCard()
+        val oversized =
+            (DomainJson.mapper.writeValueAsString(contentOf(SEED_FIXTURE)) + " ".repeat(33 * 1024))
+                .toByteArray(Charsets.UTF_8)
+        val request = object : MockHttpServletRequest("PUT", "/api/v1/cards/${card.id}") {
+            override fun getContentLengthLong(): Long = -1
+            override fun getContentLength(): Int = -1
+        }
+        request.addHeader("If-Match", "\"1\"")
+        request.addHeader("Content-Type", "application/json")
+        request.addHeader("Transfer-Encoding", "chunked")
+        request.setContent(oversized)
+
+        val failure = assertThrows(ApiException::class.java) {
+            cardController.putCard(card.id, "application/json", "\"1\"", request)
+        }
+        assertEquals(ApiErrorCode.PAYLOAD_TOO_LARGE, failure.code)
+        assertEquals(1L, checkNotNull(cards.findCardById(card.id)).revision) { "the oversized body was never applied" }
+    }
+
+    @Test
+    fun `PUT with invalid UTF-8 bytes answers 400 invalid_request`() {
+        // A malformed byte sequence is refused before decoding can smuggle a
+        // replacement character into a stored document (review round 1).
+        val card = seedCard()
+        val base = DomainJson.mapper.writeValueAsString(contentOf(SEED_FIXTURE)).toByteArray(Charsets.UTF_8)
+        // A truncated two-byte sequence: 0xC3 expects a continuation byte and
+        // hits end of input instead.
+        val broken = base + byteArrayOf(0xC3.toByte())
+        val response = mockMvc.perform(
+            put("/api/v1/cards/${card.id}")
+                .header("If-Match", "\"1\"")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(broken),
+        )
+            .andReturn().response
+        val envelope = assertEnvelope(response, "invalid_request", 400, retryable = false)
+        assertTrue(envelope.get("message").asText().contains("UTF-8")) {
+            "the message names the encoding failure: ${envelope.get("message").asText()}"
+        }
+        assertEquals(1L, checkNotNull(cards.findCardById(card.id)).revision) { "the invalid body was never applied" }
+    }
+
+    @Test
     fun `two writers on one revision - one succeeds, one goes stale, and history resolves to the winner`() {
         val content = contentOf(SEED_FIXTURE)
         val key = keyOf(content)
@@ -334,24 +498,41 @@ class CardHistoryControllerTest {
         val first = contentWithMeaning(SEED_FIXTURE, "The winning writer's corrected meaning.")
         val second = contentWithMeaning(SEED_FIXTURE, "The losing writer's corrected meaning.")
 
-        mockMvc.perform(
-            put("/api/v1/cards/${card.id}")
-                .header("If-Match", "\"1\"")
-                .contentType(MediaType.APPLICATION_JSON)
-                .content(DomainJson.mapper.writeValueAsString(first)),
-        ).andExpect(status().isOk).andExpect(header().string("ETag", "\"2\""))
-
-        val staleResponse = mockMvc.perform(
-            put("/api/v1/cards/${card.id}")
-                .header("If-Match", "\"1\"")
-                .contentType(MediaType.APPLICATION_JSON)
-                .content(DomainJson.mapper.writeValueAsString(second)),
+        // The two PUTs are released together, not sent sequentially: the race
+        // the acceptance criteria describe happens between two in-flight
+        // transactions, and the CAS is what must settle it (review round 1).
+        val responses = runConcurrently(
+            listOf(
+                Callable {
+                    mockMvc.perform(
+                        put("/api/v1/cards/${card.id}")
+                            .header("If-Match", "\"1\"")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(DomainJson.mapper.writeValueAsString(first)),
+                    ).andReturn().response
+                },
+                Callable {
+                    mockMvc.perform(
+                        put("/api/v1/cards/${card.id}")
+                            .header("If-Match", "\"1\"")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(DomainJson.mapper.writeValueAsString(second)),
+                    ).andReturn().response
+                },
+            ),
         )
-            .andReturn().response
-        assertEnvelope(staleResponse, "stale_revision", 412, retryable = false)
+
+        val winners = responses.filter { it.status == 200 }
+        val stale = responses.filter { it.status == 412 }
+        assertEquals(1, winners.size, "exactly one simultaneous writer wins, got ${responses.map { it.status }}")
+        assertEquals(1, stale.size, "exactly one simultaneous writer goes stale, got ${responses.map { it.status }}")
+        assertEquals("\"2\"", winners.single().getHeader("ETag"))
+        assertEnvelope(stale.single(), "stale_revision", 412, retryable = false)
 
         // The history entry resolves to the winner's card, and the card it
-        // resolves to is what the winner wrote.
+        // resolves to is exactly what the winner wrote. Which writer wins a
+        // simultaneous race is not predetermined — the contract is that the
+        // stored card is one of the two contents and history resolves to it.
         val historyResponse = mockMvc.perform(get("/api/v1/history"))
             .andExpect(status().isOk)
             .andReturn().response
@@ -364,8 +545,34 @@ class CardHistoryControllerTest {
                 .andExpect(status().isOk)
                 .andReturn().response.contentAsString,
         )
-        assertEquals("The winning writer's corrected meaning.", resolved.get("content").get("meaning").asText())
+        val stored = checkNotNull(cards.findCardById(card.id))
+        assertTrue(
+            stored.content.meaning == "The winning writer's corrected meaning." ||
+                stored.content.meaning == "The losing writer's corrected meaning.",
+            "the stored card is one of the two writers' content: ${stored.content.meaning}",
+        )
+        assertEquals(stored.content.meaning, resolved.get("content").get("meaning").asText()) {
+            "history resolves to the winner's card, which is what the winner wrote"
+        }
         assertEquals(2, resolved.get("revision").asInt())
+        assertEquals(2L, stored.revision)
+    }
+
+    private fun runConcurrently(calls: List<Callable<MockHttpServletResponse>>): List<MockHttpServletResponse> {
+        val executor: ExecutorService = Executors.newFixedThreadPool(calls.size)
+        try {
+            val gate = CountDownLatch(1)
+            val futures = calls.map { call ->
+                executor.submit(Callable {
+                    gate.await(10, TimeUnit.SECONDS)
+                    call.call()
+                })
+            }
+            gate.countDown()
+            return futures.map { it.get(30, TimeUnit.SECONDS) }
+        } finally {
+            executor.shutdownNow()
+        }
     }
 
     // --- GET /history -----------------------------------------------------------------
@@ -466,7 +673,47 @@ class CardHistoryControllerTest {
         }
     }
 
+    @Test
+    fun `GET history keeps ids above the JavaScript safe integer exact in the response and the before cursor`() {
+        // 2^53 + 1 and 2^53 + 3: past Number.MAX_SAFE_INTEGER, where a double
+        // would round both to 9007199254740992. The ids and the cursor must
+        // arrive as the exact decimal strings §4 promises (review round 1).
+        val card = seedCard()
+        insertHistoryRow(9007199254740993L, card.id, "поиск выше безопасного предела")
+        insertHistoryRow(9007199254740995L, card.id, "ещё один выше безопасного предела")
+
+        val page = historyPage(null, "1")
+        val newest = page.get("items").get(0)
+        assertTrue(newest.get("id").isTextual) { "ids are JSON strings, not numbers" }
+        assertEquals("9007199254740995", newest.get("id").asText())
+        val cursor = page.get("nextBefore")
+        assertTrue(cursor.isTextual) { "the cursor is a JSON string, not a number" }
+        assertEquals("9007199254740995", cursor.asText()) {
+            "the cursor is the last returned id, exact to the digit; a float round-trip would answer 9007199254740996"
+        }
+        assertNotEquals("9007199254740996", cursor.asText()) { "the cursor is not the JavaScript-rounded value" }
+
+        // The exact big cursor pages exclusively to the other big row.
+        val rest = historyPage("9007199254740995", "1")
+        assertEquals(listOf("9007199254740993"), rest.get("items").map { it.get("id").asText() })
+        assertTrue(rest.get("nextBefore").isNull)
+    }
+
     // --- helpers ------------------------------------------------------------------------
+
+    private fun insertHistoryRow(id: Long, cardId: UUID, phrase: String) {
+        // lookup_history.id is GENERATED ALWAYS AS IDENTITY: OVERRIDING
+        // SYSTEM VALUE is what lets a test place a row at an exact id.
+        jdbc.update(
+            "INSERT INTO lookup_history " +
+                "(id, card_id, phrase, source_language, looked_up_at) " +
+                "OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, 'ru', ?::timestamptz)",
+            id,
+            cardId,
+            phrase,
+            Instant.parse("2026-12-11T21:00:00Z").forPostgres(),
+        )
+    }
 
     private fun seedCard() =
         checkNotNull(store.findCard(keyOf(contentOf(SEED_FIXTURE)))) { "the seed fixture must be stored" }

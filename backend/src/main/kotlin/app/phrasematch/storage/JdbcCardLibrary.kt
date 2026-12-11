@@ -72,16 +72,21 @@ class JdbcCardLibrary(
     override fun applyRevision(edit: CardEdit): CardEditOutcome {
         val contentJson = DomainJson.mapper.writeValueAsString(edit.content)
         val stampedAt = edit.editedAt.forPostgres()
-        val newRevision = Math.addExact(edit.expectedRevision, 1)
         return checkNotNull(
             transactions.execute {
                 val current = selectCardById(edit.cardId) ?: return@execute CardEditOutcome.Missing
                 if (current.revision != edit.expectedRevision) {
                     // The row moved on between the caller's read and this
                     // write: report the conflict with the card as it stands
-                    // now (§4: re-read the current card on conflict).
+                    // now (§4: re-read the current card on conflict). The
+                    // increment is deliberately computed only after this
+                    // comparison: an expected revision of Long.MAX_VALUE
+                    // against an ordinary card is a stale revision, not an
+                    // overflow — the overflow would only be reachable when
+                    // the card itself sits at the widest revision there is.
                     return@execute CardEditOutcome.Stale(current)
                 }
+                val newRevision = Math.addExact(edit.expectedRevision, 1)
                 val updated = jdbc.update(
                     UPDATE_CARD_REVISION_SQL,
                     contentJson,

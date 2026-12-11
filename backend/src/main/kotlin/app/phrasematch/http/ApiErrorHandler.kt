@@ -11,6 +11,7 @@ import org.springframework.http.converter.HttpMessageNotReadableException
 import org.springframework.web.HttpMediaTypeNotSupportedException
 import org.springframework.web.bind.annotation.ExceptionHandler
 import org.springframework.web.bind.annotation.RestControllerAdvice
+import org.springframework.transaction.TransactionException
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException
 
 /**
@@ -67,7 +68,12 @@ private const val ELLIPSIS = "..."
  * - a wrong `Content-Type` on a correction — `unsupported_media_type`;
  * - an unreadable body — `invalid_request`;
  * - a database failure — `storage_failure`, retryable per its code, with a
- *   fixed message so no SQL or driver text ever reaches the user.
+ *   fixed message so no SQL or driver text ever reaches the user. This covers
+ *   the transaction layer's own failures too: a transaction that cannot start
+ *   ([org.springframework.transaction.CannotCreateTransactionException]) or a
+ *   transaction system failure ([org.springframework.transaction.TransactionSystemException]) fall outside the
+ *   [DataAccessException] hierarchy but are the same storage verdict for the
+ *   client.
  */
 @RestControllerAdvice(assignableTypes = [CardController::class, HistoryController::class])
 class ApiErrorHandler {
@@ -94,5 +100,15 @@ class ApiErrorHandler {
 
     @ExceptionHandler(DataAccessException::class)
     fun handleStorageFailure(failure: DataAccessException): ResponseEntity<String> =
+        apiErrorEnvelope(ApiErrorCode.STORAGE_FAILURE, "the storage layer failed; the request can be retried")
+
+    /**
+     * A failed transaction boundary that never became a statement failure —
+     * a transaction that could not start, or a transaction-system failure —
+     * is the same storage verdict for the client: `503 storage_failure`,
+     * retryable, with the fixed message so no driver text leaks.
+     */
+    @ExceptionHandler(TransactionException::class)
+    fun handleTransactionFailure(failure: TransactionException): ResponseEntity<String> =
         apiErrorEnvelope(ApiErrorCode.STORAGE_FAILURE, "the storage layer failed; the request can be retried")
 }
