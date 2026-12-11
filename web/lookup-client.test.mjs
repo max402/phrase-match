@@ -1,0 +1,1476 @@
+// Tests for web/lookup-client.mjs (T-021). Runs offline on Node 24:
+//   node --test web/lookup-client.test.mjs
+//
+// The shared wire fixtures from contract/fixtures drive the client through a
+// controlled ReadableStream and an injected fetchImpl. The tests cover the
+// acceptance criteria: useful preview delivered while the fake response is
+// still open (split Cyrillic bytes, a character split inside the preview
+// frame itself, and split CRLF boundaries), stored hits skipping preview, and
+// distinct typed handling for HTTP errors, terminal stream errors, EOF before
+// terminal, abort and timeout — with at most one POST per lookup and the
+// reader released on every exit. Review round 2 adds regressions for HTTP
+// error body cleanup (locked after a normal rejection, open and uncancelled
+// after a timeout, late-arriving bodies) and for malformed terminal payloads
+// (a card {} and a lookup_error {} must reject before onEvent). Review
+// round 3 adds regressions for the full card envelope: a non-UUID id, an
+// invalid updatedAt, generated provenance without its provider fields, and
+// empty or renderer-incomplete content must all reject before onEvent,
+// while the servedFrom cases carry a valid card so each isolates its field.
+// Round 4 adds: contract text bounds counted in Unicode code points (a valid
+// 400-code-point meaning with supplementary characters), calendar validity
+// for years 0000-0099 (0096-02-29 is a real leap day), the closed object
+// shapes of the shared schemas (a seed card with an extra provider field
+// must reject), and the empty-"data:" frame regression that must reject with
+// ProtocolLookupError instead of vanishing behind a later complete.
+// Round 5 adds: every contract event envelope (accepted, preview, complete,
+// lookup_error) is validated against the schemas the contract tests compile
+// — a complete with an extra field, a lookup_error with an empty message or
+// the HTTP-only code invalid_request, an accepted requestId that is not a
+// UUID and a malformed preview all reject before onEvent — and a
+// blank-line-terminated terminal frame that omits its data: field rejects
+// with ProtocolLookupError instead of letting a later complete resolve.
+// Round 6 adds: events literally named constructor, toString or
+// __proto__ are delivered as unknown events (the event-schema lookup is
+// own-property only) and the lookup still reaches the stored fixture's
+// complete frame.
+
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  lookup,
+  LookupError,
+  HttpLookupError,
+  TransportLookupError,
+  StreamLookupError,
+  InterruptedLookupError,
+  AbortLookupError,
+  TimeoutLookupError,
+  ProtocolLookupError,
+  LOOKUP_PATH,
+  REQUEST_DEADLINE_MS,
+} from "./lookup-client.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const fixturesDir = path.resolve(here, "..", "contract", "fixtures");
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+const PHRASE = "делать из мухи слона";
+
+const readBytes = (rel) => new Uint8Array(readFileSync(path.join(fixturesDir, rel)));
+const readJson = (rel) => JSON.parse(readFileSync(path.join(fixturesDir, rel), "utf8"));
+const utf8 = (s) => new Uint8Array(encoder.encode(s));
+
+function toCrlf(bytes) {
+  return encoder.encode(decoder.decode(bytes).replaceAll("\n", "\r\n"));
+}
+
+function indexOfSequence(haystack, needle, from = 0) {
+  for (let i = from; i <= haystack.length - needle.length; i += 1) {
+    let hit = true;
+    for (let j = 0; j < needle.length; j += 1) {
+      if (haystack[i + j] !== needle[j]) {
+        hit = false;
+        break;
+      }
+    }
+    if (hit) return i;
+  }
+  return -1;
+}
+
+// --- Controlled stream and fetch stub -------------------------------------------
+
+// A ReadableStream the test feeds by hand, so frames can be delivered while
+// the response is still open and cancellation can be observed. The cancel
+// counter only increments when the client cancels an open stream (after a
+// clean close() the source cancel is not invoked).
+function controlledStream() {
+  const state = { controller: null, cancelCount: 0, done: false };
+  const stream = new ReadableStream({
+    start(c) {
+      state.controller = c;
+    },
+    cancel() {
+      state.cancelCount += 1;
+      state.done = true;
+    },
+  });
+  return {
+    stream,
+    push(bytes) {
+      if (state.done) return; // the reader was cancelled or the stream closed
+      try {
+        state.controller.enqueue(bytes);
+      } catch {
+        state.done = true;
+      }
+    },
+    close() {
+      if (state.done) return;
+      state.done = true;
+      state.controller.close();
+    },
+    error(err) {
+      if (state.done) return;
+      state.done = true;
+      state.controller.error(err);
+    },
+    get cancelCount() {
+      return state.cancelCount;
+    },
+    // Review round 1: the client must release the reader *lock* on every
+    // exit, not just cancel the stream. cancel() leaves stream.locked true.
+    get locked() {
+      return stream.locked;
+    },
+  };
+}
+
+function fetchStub(makeResponse) {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    return makeResponse(url, init);
+  };
+  return { fetchImpl, calls };
+}
+
+const sseResponse = (stream) =>
+  new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+
+const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+// Let the client reach its pending body read after the test pushed bytes.
+const settleRead = async () => {
+  await yieldToEventLoop();
+  await yieldToEventLoop();
+};
+
+function recordedEvents() {
+  const events = [];
+  return {
+    events,
+    onEvent: (name, data) => events.push([name, data]),
+  };
+}
+
+function assertTyped(error, type, ExtraCheck) {
+  assert.ok(error instanceof LookupError, "every failure is a LookupError");
+  assert.equal(error.type, type, `failure type is ${type}`);
+  if (ExtraCheck) ExtraCheck(error);
+}
+
+// A wire-valid Card envelope (contract/card.schema.json: {id, revision,
+// updatedAt, provenance, content} with a UUID id, a valid RFC 3339 UTC
+// updatedAt, fully-specified generated provenance and the full fixture
+// content). Review round 3 requires the client to reject terminals whose
+// card breaks any part of the contract, so the well-formed tests carry the
+// full envelope and malformed variants override individual fields.
+function cardEnvelope(overrides = {}) {
+  return {
+    id: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45",
+    revision: 1,
+    updatedAt: "2026-12-11T10:05:00.412377Z",
+    provenance: {
+      origin: "generated",
+      provider: "fake",
+      model: "fake-deterministic",
+      promptVersion: "poc-1",
+    },
+    content: readJson("fake/make-mountain.json"),
+    ...overrides,
+  };
+}
+
+// --- Request shape and the happy generated path ------------------------------------
+
+describe("lookup request and generated.sse", () => {
+  it("sends exactly one fixed POST to /api/v1/lookups and resolves with the complete payload", async () => {
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    const bytes = readBytes("wire/generated.sse");
+    push(bytes);
+    close();
+    const result = await done;
+
+    assert.equal(calls.length, 1, "at most one POST per lookup");
+    assert.equal(calls[0].url, LOOKUP_PATH);
+    assert.equal(calls[0].url, "/api/v1/lookups", "the route is relative");
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(calls[0].init.headers["Content-Type"], "application/json");
+    assert.equal(calls[0].init.headers.Accept, "text/event-stream");
+    assert.equal(
+      calls[0].init.redirect,
+      "manual",
+      "redirect following is disabled so a 307/308 cannot issue a second POST"
+    );
+    assert.deepEqual(JSON.parse(calls[0].init.body), {
+      phrase: PHRASE,
+      sourceLanguage: "ru",
+      targetLanguages: ["de", "en"],
+    });
+    assert.deepEqual(JSON.parse(calls[0].init.body), readJson("wire/lookup-request.json"));
+
+    assert.deepEqual(events.map(([name]) => name), ["accepted", "preview", "complete"]);
+    assert.equal(result.servedFrom, "generated");
+    assert.deepEqual(result.card.content, readJson("fake/make-mountain.json"));
+    assert.equal(events[1][1].variant.phrase, "aus einer Mücke einen Elefanten machen");
+    assert.equal(ctl.locked, false, "the reader lock is released on completion");
+  });
+
+  it("delivers the preview while the response is still open, across split UTF-8 and split CRLF", async () => {
+    const crlf = toCrlf(readBytes("wire/generated.sse"));
+
+    // Split inside the blank line that ends the preview frame, between its
+    // CR and LF: the frame may only dispatch when the next chunk starts.
+    const firstBreak = indexOfSequence(crlf, [0x0d, 0x0a, 0x0d, 0x0a]);
+    const secondBreak = indexOfSequence(crlf, [0x0d, 0x0a, 0x0d, 0x0a], firstBreak + 1);
+    assert.ok(secondBreak > 0, "the fixture has a second frame terminator");
+    const splitCrlf = secondBreak + 3; // chunk ends with ...\r\n\r
+
+    // Split between the two bytes of the Cyrillic "д" in the complete card.
+    const splitUtf8 = indexOfSequence(crlf, utf8("д"));
+    assert.ok(splitUtf8 > splitCrlf, "the Cyrillic split sits inside the last frame");
+
+    const { stream, push, close } = controlledStream();
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+
+    push(crlf.slice(0, splitCrlf));
+    push(crlf.slice(splitCrlf, splitUtf8 + 1));
+    await settleRead();
+
+    // accepted and preview arrived; the response is still open (never closed).
+    assert.deepEqual(events.map(([name]) => name), ["accepted", "preview"]);
+    assert.ok(!events[1][1].variant.phrase.includes("\uFFFD"), "preview text is intact");
+
+    push(crlf.slice(splitUtf8 + 1));
+    close();
+    const result = await done;
+
+    assert.deepEqual(events.map(([name]) => name), ["accepted", "preview", "complete"]);
+    assert.equal(result.servedFrom, "generated");
+    assert.equal(
+      result.card.content.source.phrase,
+      PHRASE,
+      "the Cyrillic phrase reassembled exactly across the split"
+    );
+    assert.deepEqual(result.card.content, readJson("fake/make-mountain.json"));
+    assert.equal(calls.length, 1, "still exactly one POST");
+  });
+
+  it("reassembles a character split inside the preview frame itself", async () => {
+    // Review round 2 (nice-to-have): the existing Cyrillic split exercises a
+    // later `complete` frame. This splits a two-byte character inside the
+    // preview's own data and asserts the full meaning, variant and example
+    // arrive before the stream closes.
+    const crlf = toCrlf(readBytes("wire/generated.sse"));
+    const text = decoder.decode(crlf);
+    const [, previewFrame] = text.split("\r\n\r\n");
+
+    // Split between the two bytes of the first "ü" (in the preview's variant
+    // phrase): chunk 1 must end with the lone leading byte 0xC3.
+    const split = indexOfSequence(crlf, utf8("ü"));
+    const firstBreak = indexOfSequence(crlf, [0x0d, 0x0a, 0x0d, 0x0a]);
+    const secondBreak = indexOfSequence(crlf, [0x0d, 0x0a, 0x0d, 0x0a], firstBreak + 1);
+    assert.ok(split > firstBreak && split < secondBreak, "the split sits inside the preview frame");
+
+    const expectedPreview = JSON.parse(
+      previewFrame
+        .split("\r\n")
+        .find((line) => line.startsWith("data:"))
+        .slice("data:".length)
+    );
+
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(crlf.slice(0, split + 1)); // ends with the leading byte of "ü"
+    push(crlf.slice(split + 1, secondBreak + 4)); // completes the preview frame; stream stays open
+    await settleRead();
+
+    assert.deepEqual(
+      events.map(([name]) => name),
+      ["accepted", "preview"],
+      "the preview is delivered as soon as its frame completes, while the response is open"
+    );
+    const preview = events[1][1];
+    assert.deepEqual(preview, expectedPreview, "the split character reassembled exactly");
+    assert.ok(!JSON.stringify(preview).includes("\uFFFD"), "no replacement characters in the preview");
+    assert.equal(preview.variant.phrase, "aus einer Mücke einen Elefanten machen");
+    assert.equal(preview.variant.example, "Ständig machen sie aus einer Mücke einen Elefanten.");
+    assert.equal(preview.language, "de");
+
+    push(crlf.slice(secondBreak + 4)); // the complete frame follows
+    close();
+    const result = await done;
+
+    assert.deepEqual(events.map(([name]) => name), ["accepted", "preview", "complete"]);
+    assert.equal(result.servedFrom, "generated");
+    assert.equal(calls.length, 1, "still exactly one POST");
+  });
+
+  it("resolves a stored hit from accepted straight to complete with no preview", async () => {
+    const { stream, push, close } = controlledStream();
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(readBytes("wire/stored.sse"));
+    close();
+    const result = await done;
+
+    assert.deepEqual(events.map(([name]) => name), ["accepted", "complete"], "stored hits skip preview");
+    assert.equal(result.servedFrom, "stored");
+    assert.deepEqual(result.card.content, readJson("fake/make-mountain.json"));
+    assert.equal(calls.length, 1);
+  });
+});
+
+// --- Typed failure handling ----------------------------------------------------------
+
+describe("lookup failure typing", () => {
+  it("rejects a typed HTTP error from the JSON envelope", async () => {
+    const envelope = readJson("wire/error.json");
+    const { fetchImpl, calls } = fetchStub(
+      () => new Response(JSON.stringify(envelope), { status: 400 })
+    );
+
+    await assert.rejects(
+      lookup(PHRASE, { fetchImpl }),
+      (error) => {
+        assertTyped(error, "http", (e) => {
+          assert.ok(e instanceof HttpLookupError);
+          assert.equal(e.status, 400);
+          assert.equal(e.code, "invalid_request");
+          assert.equal(e.retryable, false);
+          assert.equal(e.message, envelope.message);
+        });
+        return true;
+      }
+    );
+    assert.equal(calls.length, 1, "the failed request is still one POST");
+  });
+
+  it("rejects a typed HTTP error even without a parseable envelope body", async () => {
+    const { fetchImpl } = fetchStub(() => new Response("upstream exploded", { status: 503 }));
+    await assert.rejects(lookup(PHRASE, { fetchImpl }), (error) => {
+      assertTyped(error, "http", (e) => {
+        assert.equal(e.status, 503);
+        assert.equal(e.code, null);
+        assert.equal(e.retryable, null);
+      });
+      return true;
+    });
+  });
+
+  it("treats a 307/308 redirect as a typed HTTP error without a second POST", async () => {
+    // Review round 1: with redirect: "manual" a 307/308 is returned to the
+    // client instead of being followed into another POST.
+    const { fetchImpl, calls } = fetchStub(
+      () => new Response("", { status: 308, headers: { Location: "/api/v1/lookups" } })
+    );
+    await assert.rejects(lookup(PHRASE, { fetchImpl }), (error) => {
+      assertTyped(error, "http", (e) => {
+        assert.ok(e instanceof HttpLookupError);
+        assert.equal(e.status, 308);
+      });
+      return true;
+    });
+    assert.equal(calls.length, 1, "the redirect does not issue a second POST");
+    assert.equal(calls[0].init.redirect, "manual");
+  });
+
+  it("delivers lookup_error as a typed terminal event and rejects", async () => {
+    const { stream, push, close } = controlledStream();
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(readBytes("wire/error.sse"));
+    close();
+
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "stream_error", (e) => {
+        assert.ok(e instanceof StreamLookupError);
+        assert.equal(e.code, "unsupported_phrase");
+        assert.equal(e.retryable, false);
+        assert.match(e.message, /not in the seed data/);
+      });
+      return true;
+    });
+
+    assert.deepEqual(events.map(([name]) => name), ["accepted", "lookup_error"]);
+    assert.equal(events[1][1].code, "unsupported_phrase", "the terminal event was delivered typed");
+    assert.equal(calls.length, 1);
+  });
+
+  it("rejects an interrupted lookup when the stream ends before a terminal event", async () => {
+    const lf = readBytes("wire/generated.sse");
+    // Keep only accepted + preview (up to the second blank line), then EOF.
+    const firstBreak = indexOfSequence(lf, utf8("\n\n"));
+    const secondBreak = indexOfSequence(lf, utf8("\n\n"), firstBreak + 1);
+    const truncated = lf.slice(0, secondBreak + 2);
+
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(truncated);
+    close();
+
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "eof", (e) => assert.ok(e instanceof InterruptedLookupError));
+      return true;
+    });
+    assert.deepEqual(events.map(([name]) => name), ["accepted", "preview"]);
+    assert.equal(calls.length, 1);
+    assert.equal(ctl.locked, false, "the reader lock is released on EOF");
+    // The stream was cleanly closed, so the client's reader.cancel() on exit
+    // is a no-op at the source; release is observable on abort and timeout
+    // below, where the stream is still open at the moment of cancellation.
+  });
+
+  it("rejects a complete frame truncated at EOF as an interrupted lookup", async () => {
+    // Regression (review round 1): stored.sse minus its final newline. The
+    // complete data line ends, but its blank line never arrives, so the
+    // frame is not dispatched and the lookup must not resolve.
+    const stored = readBytes("wire/stored.sse");
+    const trimmed = stored.slice(0, stored.length - 1);
+
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(trimmed);
+    close();
+
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "eof", (e) => assert.ok(e instanceof InterruptedLookupError));
+      return true;
+    });
+    assert.deepEqual(events.map(([name]) => name), ["accepted"], "no terminal callback is delivered");
+    assert.equal(calls.length, 1);
+    assert.equal(ctl.locked, false);
+  });
+
+  it("rejects a lookup_error frame truncated at EOF as an interrupted lookup", async () => {
+    // The same truncation on error.sse: EOF during an unterminated
+    // lookup_error is an interrupted lookup, not a typed stream error.
+    const err = readBytes("wire/error.sse");
+    const trimmed = err.slice(0, err.length - 1);
+
+    const { stream, push, close } = controlledStream();
+    const { fetchImpl } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(trimmed);
+    close();
+
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "eof", (e) => assert.ok(e instanceof InterruptedLookupError));
+      return true;
+    });
+    assert.deepEqual(events.map(([name]) => name), ["accepted"], "no terminal callback is delivered");
+  });
+
+  it("rejects an empty 200 body as an interrupted lookup", async () => {
+    const { fetchImpl } = fetchStub(() => new Response(null, { status: 200 }));
+    await assert.rejects(lookup(PHRASE, { fetchImpl }), (error) => {
+      assertTyped(error, "eof", (e) => assert.ok(e instanceof InterruptedLookupError));
+      return true;
+    });
+  });
+
+  it("rejects a transport error when fetch itself fails", async () => {
+    const cause = new TypeError("network down");
+    const { fetchImpl, calls } = fetchStub(() => {
+      throw cause;
+    });
+    await assert.rejects(lookup(PHRASE, { fetchImpl }), (error) => {
+      assertTyped(error, "transport", (e) => {
+        assert.ok(e instanceof TransportLookupError);
+        assert.equal(e.cause, cause);
+      });
+      return true;
+    });
+    assert.equal(calls.length, 1);
+  });
+
+  it("rejects a stream that errors mid-read as a transport error", async () => {
+    const ctl = controlledStream();
+    const { stream, push, error: failStream } = ctl;
+    const { fetchImpl } = fetchStub(() => sseResponse(stream));
+    const done = lookup(PHRASE, { fetchImpl });
+    push(utf8("event: accepted\ndata: {\"requestId\":\"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f\"}\n\n"));
+    await settleRead();
+    failStream(new TypeError("connection reset"));
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "transport", (e) => assert.ok(e instanceof TransportLookupError));
+      return true;
+    });
+    assert.equal(ctl.locked, false, "the reader lock is released on stream error");
+    await yieldToEventLoop();
+  });
+
+  it("rejects malformed JSON frame data as a protocol error", async () => {
+    const { stream, push, close } = controlledStream();
+    const { fetchImpl } = fetchStub(() => sseResponse(stream));
+    const done = lookup(PHRASE, { fetchImpl });
+    push(utf8("event: preview\ndata: {not json}\n\n"));
+    close();
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+      return true;
+    });
+  });
+});
+
+// --- HTTP error body cleanup (review round 2) ------------------------------------------
+
+describe("HTTP error body cleanup", () => {
+  it("releases the error body's reader lock after a normal rejection", async () => {
+    // Regression: the 503 body was read with response.text(), which the
+    // shared cleanup knew nothing about; a controlled body stayed locked
+    // after the lookup rejected normally.
+    const envelope = { code: "busy", message: "Upstream is at capacity.", retryable: true };
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => new Response(stream, { status: 503 }));
+
+    const done = lookup(PHRASE, { fetchImpl });
+    push(utf8(JSON.stringify(envelope)));
+    close();
+
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "http", (e) => {
+        assert.ok(e instanceof HttpLookupError);
+        assert.equal(e.status, 503);
+        assert.equal(e.code, envelope.code, "the envelope was read through the registered reader");
+        assert.equal(e.retryable, envelope.retryable);
+        assert.equal(e.message, envelope.message);
+      });
+      return true;
+    });
+    assert.equal(ctl.locked, false, "the error body's reader lock is released after rejection");
+    assert.equal(calls.length, 1);
+  });
+
+  it("cancels an open error body when the deadline fires mid-read", async (t) => {
+    // Regression: a stalled 503 body stayed open and uncancelled after the
+    // timeout, because response.text() did not go through the cleanup.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ctl = controlledStream();
+    const { stream } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => new Response(stream, { status: 503 }));
+
+    const done = lookup(PHRASE, { fetchImpl, deadlineMs: 30 });
+    await settleRead();
+    t.mock.timers.tick(30);
+
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "timeout", (e) => assert.ok(e instanceof TimeoutLookupError));
+      return true;
+    });
+    assert.ok(ctl.cancelCount >= 1, "the stalled error body is cancelled on timeout");
+    assert.equal(ctl.locked, false, "the reader lock is released on timeout");
+    assert.equal(calls.length, 1);
+  });
+
+  it("cancels a response body that arrives after the lookup already settled", async () => {
+    // Regression: a response resolving after an abort was dropped without
+    // cancelling its body, leaving the stream open and uncancelled.
+    const ac = new AbortController();
+    const ctl = controlledStream();
+    const { stream } = ctl;
+    let releaseFetch;
+    const gate = new Promise((resolve) => {
+      releaseFetch = resolve;
+    });
+    const { fetchImpl, calls } = fetchStub(async () => {
+      await gate;
+      return sseResponse(stream);
+    });
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, { signal: ac.signal, onEvent, fetchImpl });
+    await settleRead();
+    ac.abort();
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "abort", (e) => assert.ok(e instanceof AbortLookupError));
+      return true;
+    });
+
+    releaseFetch();
+    await settleRead();
+    await settleRead();
+    assert.ok(ctl.cancelCount >= 1, "the late response body is cancelled");
+    assert.equal(ctl.locked, false, "the late response body is not left locked");
+    assert.deepEqual(events, [], "a late response delivers no events");
+    assert.equal(calls.length, 1, "still exactly one POST");
+  });
+});
+
+// --- Payload validation (review round 1) ----------------------------------------------
+
+describe("lookup payload validation", () => {
+  const frame = (name, data) => `event: ${name}\ndata: ${data}\n\n`;
+
+  async function runWith(framesText) {
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(utf8(framesText));
+    close();
+    return { done, events, calls };
+  }
+
+  it("rejects event data that is valid JSON but not one object", async () => {
+    for (const data of ["null", "42", '"just a string"', "[1,2]", "true"]) {
+      const { done, events, calls } = await runWith(
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') + frame("preview", data)
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `onEvent never sees the non-object frame (data: ${data})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("rejects event: complete with data: null instead of resolving", async () => {
+    const { done, events, calls } = await runWith(
+      frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') + frame("complete", "null")
+    );
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+      return true;
+    });
+    assert.deepEqual(events.map(([name]) => name), ["accepted"], "complete with null data is not delivered");
+    assert.equal(calls.length, 1);
+  });
+
+  it("rejects a complete payload without a card or with an invalid servedFrom", async () => {
+    // Review round 3 (nice-to-have): the servedFrom cases carry the full
+    // valid card, so each rejection can only come from the field the case
+    // isolates — the old minimal {"id":"c"} cards failed the card checks
+    // first and proved nothing about servedFrom.
+    const card = cardEnvelope();
+    const badPayloads = [
+      { servedFrom: "stored" }, // no card at all
+      { card }, // no servedFrom
+      { card, servedFrom: null },
+      { card, servedFrom: "cached" }, // servedFrom outside the contract
+      { card, servedFrom: "Stored" }, // servedFrom is case-sensitive
+      { card: null, servedFrom: "generated" },
+      { card: [1, 2], servedFrom: "stored" }, // card is not a JSON object
+    ];
+    for (const payload of badPayloads) {
+      const data = JSON.stringify(payload);
+      const { done, events } = await runWith(
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') + frame("complete", data)
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `malformed complete is not delivered (${data})`
+      );
+    }
+  });
+
+  it("accepts a well-formed complete payload", async () => {
+    const card = cardEnvelope();
+    const { done, events } = await runWith(
+      frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
+        frame("complete", JSON.stringify({ card, servedFrom: "generated" }))
+    );
+    assert.deepEqual(await done, { card, servedFrom: "generated" });
+    assert.deepEqual(events.map(([name]) => name), ["accepted", "complete"]);
+  });
+
+  it("rejects a complete whose card lacks the required envelope fields", async () => {
+    // Review round 2: card {} used to resolve and render an empty result.
+    const base = cardEnvelope();
+    const { content, ...rest } = base;
+    const malformedCards = [
+      {}, // the review's empty card: nothing renders
+      rest, // no content
+      { ...base, id: "" }, // empty id
+      { ...base, id: 42 }, // id is not a string
+      { ...base, id: undefined }, // id missing
+      { ...base, revision: undefined }, // revision missing
+      { ...base, revision: "1" }, // revision is not an integer
+      { ...base, revision: 0 }, // revision is not positive
+      { ...base, updatedAt: undefined }, // updatedAt missing
+      { ...base, updatedAt: 12345 }, // updatedAt is not a string
+      { ...base, provenance: undefined }, // provenance missing
+      { ...base, provenance: "seed" }, // provenance is not an object
+      { ...base, provenance: { origin: "cached" } }, // origin outside the contract
+      { ...base, content: undefined }, // content missing
+      { ...base, content: [1, 2] }, // content is not a JSON object
+    ];
+    for (const card of malformedCards) {
+      const { done, events, calls } = await runWith(
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
+          frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `malformed card envelope is not delivered (${JSON.stringify(card)})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("rejects a complete whose card breaks contract details (review round 3)", async () => {
+    // The round-3 fixture probe: the client accepted a non-UUID id, an
+    // invalid updatedAt and generated provenance without provider, model or
+    // promptVersion. Each case below must reject with ProtocolLookupError
+    // and deliver no complete callback.
+    const base = cardEnvelope();
+    const malformedCards = [
+      // id must be a UUID string (card.schema.json pattern)
+      { ...base, id: "not-a-uuid" },
+      { ...base, id: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c4" }, // one hex digit short
+      { ...base, id: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45g" }, // non-hex character
+      { ...base, id: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45 " }, // trailing space
+      // updatedAt must be an RFC 3339 UTC instant (utcDateTime definition)
+      { ...base, updatedAt: "2026-12-11" }, // date only, no time or zone
+      { ...base, updatedAt: "2026-12-11T10:05:00" }, // no literal Z offset
+      { ...base, updatedAt: "2026-12-11T10:05:00+00:00" }, // numeric offset rejected even for UTC
+      { ...base, updatedAt: "2026-12-11t10:05:00z" }, // lowercase t and z rejected
+      { ...base, updatedAt: "2026-02-30T00:00:00Z" }, // shape-valid but not a real calendar date
+      { ...base, updatedAt: "2026-13-01T00:00:00Z" }, // month 13
+      { ...base, updatedAt: "2026-12-11T25:05:00Z" }, // hour 25
+      // generated provenance carries provider, model and promptVersion
+      { ...base, provenance: { origin: "generated" } }, // all three provider fields missing
+      {
+        ...base,
+        provenance: { origin: "generated", provider: "fake", model: "fake-deterministic" },
+      }, // promptVersion missing
+      {
+        ...base,
+        provenance: { origin: "generated", provider: "", model: "m", promptVersion: "p" },
+      }, // empty provider
+      {
+        ...base,
+        provenance: { origin: "generated", provider: "p".repeat(121), model: "m", promptVersion: "p" },
+      }, // provider above the contract's maxLength
+    ];
+    for (const card of malformedCards) {
+      const { done, events, calls } = await runWith(
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
+          frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `malformed card detail is not delivered (${JSON.stringify(card)})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("rejects a complete whose card content lacks the fields the renderer reads", async () => {
+    // Review round 3: content: {} used to resolve and render a blank card.
+    // validateCard() checks the CardContent fields renderCard() reads
+    // (card-content.schema.json): ru source, meaning, exactly two targets
+    // (de then en) with 1–3 variants and ≤3 warnings each, ≤4 usage notes
+    // and the origin block.
+    const base = cardEnvelope();
+    const content = base.content;
+    const [deTarget, enTarget] = content.targets;
+    const malformedCards = [
+      { ...base, content: {} }, // the round-3 probe: empty content renders blank
+      { ...base, content: { ...content, meaning: undefined } }, // meaning missing
+      { ...base, content: { ...content, meaning: "" } }, // meaning empty
+      { ...base, content: { ...content, meaning: "x".repeat(401) } }, // meaning above maxLength
+      { ...base, content: { ...content, source: undefined } }, // source missing
+      { ...base, content: { ...content, source: { phrase: "делать", language: "en" } } }, // source language not ru
+      { ...base, content: { ...content, source: { phrase: "", language: "ru" } } }, // source phrase empty
+      { ...base, content: { ...content, targets: [deTarget] } }, // only one target
+      { ...base, content: { ...content, targets: [deTarget, deTarget] } }, // second target is not en
+      { ...base, content: { ...content, targets: [enTarget, deTarget] } }, // targets reversed
+      {
+        ...base,
+        content: { ...content, targets: [{ ...deTarget, variants: undefined }, enTarget] },
+      }, // target variants missing
+      {
+        ...base,
+        content: { ...content, targets: [{ ...deTarget, variants: [] }, enTarget] },
+      }, // no ranked variant
+      {
+        ...base,
+        content: {
+          ...content,
+          targets: [{ ...deTarget, variants: [{ ...deTarget.variants[0], example: undefined }] }, enTarget],
+        },
+      }, // variant missing example
+      {
+        ...base,
+        content: {
+          ...content,
+          targets: [{ ...deTarget, variants: [{ ...deTarget.variants[0], register: "" }] }, enTarget],
+        },
+      }, // variant register empty
+      {
+        ...base,
+        content: { ...content, targets: [{ ...deTarget, warnings: undefined }, enTarget] },
+      }, // target warnings missing (absence is explicit in the contract)
+      {
+        ...base,
+        content: {
+          ...content,
+          targets: [
+            {
+              ...deTarget,
+              warnings: [1, 2, 3, 4].map((i) => ({ phrase: `w${i}`, note: "literal transfer" })),
+            },
+            enTarget,
+          ],
+        },
+      }, // four warnings, above maxItems 3
+      { ...base, content: { ...content, usageNotes: "none" } }, // usageNotes not an array
+      { ...base, content: { ...content, usageNotes: ["a", "b", "c", "d", "e"] } }, // five usage notes
+      { ...base, content: { ...content, usageNotes: [""] } }, // empty usage note
+      { ...base, content: { ...content, origin: undefined } }, // origin missing
+      { ...base, content: { ...content, origin: { status: "legend", note: "shared imagery" } } }, // status outside the enum
+      { ...base, content: { ...content, origin: { status: "imagery" } } }, // origin note missing
+    ];
+    for (const card of malformedCards) {
+      const { done, events, calls } = await runWith(
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
+          frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `malformed card content is not delivered (${JSON.stringify(card.content)})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("accepts contract-valid card variants the pattern checks would miss", async () => {
+    // The valid side of the round-3 checks: a seed card carries only its
+    // origin, an uppercase UUID is hex-valid, a whole-second updatedAt has
+    // no fraction, and a nine-digit fraction is the contract's ceiling.
+    const validCards = [
+      cardEnvelope({ provenance: { origin: "seed" } }),
+      cardEnvelope({ id: "3F9B1C7D-2A64-4E5F-9C8B-7A0D1E2F3C45" }),
+      cardEnvelope({ updatedAt: "2026-12-11T10:05:00Z" }), // no fraction at all
+      cardEnvelope({ updatedAt: "2026-12-11T10:05:00.123456789Z" }), // nine-digit fraction
+      cardEnvelope({ updatedAt: "2024-02-29T00:00:00Z" }), // a real leap day
+      // Review round 4: years 0000-0099 are real years. The old hand-written
+      // check normalized them through Date.UTC, which adds 1900, and wrongly
+      // rejected these valid leap days.
+      cardEnvelope({ updatedAt: "0096-02-29T00:00:00Z" }), // leap day, year < 100
+      cardEnvelope({ updatedAt: "0004-02-29T00:00:00Z" }),
+      cardEnvelope({ updatedAt: "0000-02-29T00:00:00Z" }), // year 0 is a leap year (divisible by 400)
+    ];
+    for (const card of validCards) {
+      const { done, events } = await runWith(
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
+          frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
+      );
+      assert.deepEqual(await done, { card, servedFrom: "stored" }, JSON.stringify(card.updatedAt));
+      assert.deepEqual(events.map(([name]) => name), ["accepted", "complete"]);
+    }
+  });
+
+  it("counts contract text bounds in Unicode code points, not UTF-16 units", async () => {
+    // Review round 4: String.length counts UTF-16 code units, so a valid
+    // 400-code-point meaning containing supplementary characters (emoji: two
+    // units each) was wrongly rejected by the hand-written isText check. The
+    // schema-driven validator counts code points, as JSON Schema does.
+    const base = cardEnvelope();
+    const content = base.content;
+    const supplementary = "\u{1F600}\u{1F600}";
+    const atLimit = "x".repeat(398) + supplementary; // 400 code points
+    const aboveLimit = "x".repeat(399) + supplementary; // 401 code points
+    assert.equal([...atLimit].length, 400, "the valid case is exactly 400 code points");
+    assert.ok(atLimit.length > 400, "but more than 400 UTF-16 code units");
+    assert.equal([...aboveLimit].length, 401);
+
+    const valid = { ...base, content: { ...content, meaning: atLimit } };
+    const { done } = await runWith(
+      frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
+        frame("complete", JSON.stringify({ card: valid, servedFrom: "stored" }))
+    );
+    assert.deepEqual(await done, { card: valid, servedFrom: "stored" });
+
+    const { done: badDone, events } = await runWith(
+      frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
+        frame(
+          "complete",
+          JSON.stringify({
+            card: { ...base, content: { ...content, meaning: aboveLimit } },
+            servedFrom: "stored",
+          })
+        )
+    );
+    await assert.rejects(badDone, (error) => {
+      assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+      return true;
+    });
+    assert.deepEqual(events.map(([name]) => name), ["accepted"]);
+  });
+
+  it("rejects calendar-impossible low years and century non-leap days", async () => {
+    // Review round 4: the valid side (0096-02-29, 0000-02-29) is covered by
+    // the valid-card variants above; these shapes are admitted by the pattern
+    // but are not real calendar days.
+    const base = cardEnvelope();
+    const malformedCards = [
+      { ...base, updatedAt: "0099-02-29T00:00:00Z" }, // not a leap year
+      { ...base, updatedAt: "0100-02-29T00:00:00Z" }, // century non-leap year
+      { ...base, updatedAt: "1900-02-29T00:00:00Z" },
+      { ...base, updatedAt: "0096-02-30T00:00:00Z" }, // leap year, but no Feb 30
+    ];
+    for (const card of malformedCards) {
+      const { done, events, calls } = await runWith(
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
+          frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `impossible calendar day is not delivered (${card.updatedAt})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("enforces the closed object shapes of the shared schemas", async () => {
+    // Review round 4: the client delivered a seed card carrying a `provider`
+    // field, which contract/card.schema.json's additionalProperties:false
+    // rejects. Every object in the two shared schemas is closed: an extra
+    // field at any level must reject before onEvent.
+    const base = cardEnvelope();
+    const content = base.content;
+    const [deTarget, enTarget] = content.targets;
+    const generated = {
+      origin: "generated",
+      provider: "fake",
+      model: "fake-deterministic",
+      promptVersion: "poc-1",
+    };
+    const malformedCards = [
+      // the round-4 probe: seed provenance with generated-card fields
+      { ...base, provenance: { origin: "seed", provider: "fake" } },
+      { ...base, provenance: { origin: "seed", model: "m", promptVersion: "p" } },
+      { ...base, provenance: { ...generated, extra: true } },
+      // closed shapes at every nested level
+      { ...base, extra: "not part of the Card envelope" },
+      { ...base, content: { ...content, extra: 1 } },
+      { ...base, content: { ...content, source: { ...content.source, extra: 1 } } },
+      { ...base, content: { ...content, targets: [{ ...deTarget, extra: 1 }, enTarget] } },
+      {
+        ...base,
+        content: {
+          ...content,
+          targets: [{ ...deTarget, variants: [{ ...deTarget.variants[0], extra: 1 }] }, enTarget],
+        },
+      },
+      {
+        ...base,
+        content: {
+          ...content,
+          targets: [{ ...deTarget, warnings: [{ ...deTarget.warnings[0], extra: 1 }] }, enTarget],
+        },
+      },
+      { ...base, content: { ...content, origin: { ...content.origin, extra: 1 } } },
+    ];
+    for (const card of malformedCards) {
+      const { done, events, calls } = await runWith(
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
+          frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `extra property is not delivered (${JSON.stringify(card).slice(0, 120)})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("rejects a lookup_error frame whose data field is explicitly empty", async () => {
+    // Review round 4: "event: lookup_error\ndata:\n\n" used to disappear —
+    // the parser dispatched nothing for empty data — and the later complete
+    // frame resolved the lookup. The frame reaches the client with data "",
+    // which rejects with ProtocolLookupError before any terminal callback
+    // is delivered; since review round 5 an omitted data: field takes the
+    // same path (see the regression below).
+    const card = cardEnvelope();
+    const { done, events, calls } = await runWith(
+      frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') +
+        "event: lookup_error\ndata:\n\n" +
+        frame("complete", JSON.stringify({ card, servedFrom: "generated" }))
+    );
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+      return true;
+    });
+    assert.deepEqual(events.map(([name]) => name), ["accepted"], "no terminal callback is delivered");
+    assert.equal(calls.length, 1);
+  });
+
+  it("rejects a malformed lookup_error before delivering it", async () => {
+    // Review round 2: lookup_error {} used to reach onEvent and reject with
+    // no code and no retryable flag.
+    const malformedErrors = [
+      {}, // the review's bare object
+      { code: "busy" }, // no message, no retryable
+      { code: "busy", retryable: true }, // no message
+      { message: "Slow down.", retryable: true }, // no code
+      { code: "", message: "Slow down.", retryable: true }, // empty code
+      { code: 503, message: "Slow down.", retryable: true }, // code is not a string
+      { code: "busy", message: "Slow down.", retryable: "yes" }, // retryable is not a boolean
+      { code: "busy", message: null, retryable: true }, // message is not a string
+      { code: "busy", message: "", retryable: true }, // empty message (round 5: minLength 1)
+      { code: "invalid_request", message: "Slow down.", retryable: true }, // HTTP-only code (round 5)
+      { code: "busy", message: "Slow down.", retryable: true, status: 503 }, // extra field (round 5)
+    ];
+    for (const payload of malformedErrors) {
+      const { done, events, calls } = await runWith(
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') + frame("lookup_error", JSON.stringify(payload))
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `malformed lookup_error is not delivered (${JSON.stringify(payload)})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("delivers a well-formed retryable lookup_error and rejects typed", async () => {
+    const payload = {
+      code: "provider_timeout",
+      message: "The provider took too long to answer.",
+      retryable: true,
+    };
+    const { done, events } = await runWith(
+      frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') + frame("lookup_error", JSON.stringify(payload))
+    );
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "stream_error", (e) => {
+        assert.ok(e instanceof StreamLookupError);
+        assert.equal(e.code, "provider_timeout");
+        assert.equal(e.retryable, true, "the contract's retryability flag survives");
+        assert.equal(e.message, payload.message);
+      });
+      return true;
+    });
+    assert.deepEqual(events.map(([name]) => name), ["accepted", "lookup_error"]);
+    assert.deepEqual(events[1][1], payload);
+  });
+
+  // --- Review round 5: full event-envelope validation ---------------------------
+
+  const ACCEPTED = '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}';
+
+  it("rejects a complete payload with an extra field", async () => {
+    // The complete envelope is a closed shape. The hand-written check
+    // validated card and servedFrom but still resolved an envelope carrying
+    // a third field; the contract's complete schema (additionalProperties:
+    // false) rejects it.
+    const card = cardEnvelope();
+    const payloads = [
+      { card, servedFrom: "stored", extra: true },
+      { card, servedFrom: "stored", requestId: "0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f" },
+    ];
+    for (const payload of payloads) {
+      const { done, events, calls } = await runWith(
+        frame("accepted", ACCEPTED) + frame("complete", JSON.stringify(payload))
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `complete with an extra field is not delivered (${JSON.stringify(Object.keys(payload))})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("rejects a blank-line-terminated terminal frame that omits the data field", async () => {
+    // Review round 5: the round-4 fix handled an explicit empty "data:"
+    // field, but an omitted field disappeared entirely and a later
+    // well-formed terminal resolved the lookup. Both terminals must surface
+    // as ProtocolLookupError with no terminal callback, even when a valid
+    // terminal frame follows in the same stream.
+    const card = cardEnvelope();
+    const goodComplete = frame("complete", JSON.stringify({ card, servedFrom: "generated" }));
+    const cases = [
+      ["complete", "event: complete\n\n"],
+      ["lookup_error", "event: lookup_error\n\n"],
+    ];
+    for (const [label, dataless] of cases) {
+      const { done, events, calls } = await runWith(frame("accepted", ACCEPTED) + dataless + goodComplete);
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `no terminal callback is delivered for a data-less ${label}`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("rejects an accepted frame whose requestId is not a UUID", async () => {
+    // Review round 5: every contract event envelope is validated, so the
+    // accepted frame's requestId must be a UUID (poc-plan §4).
+    const badPayloads = [
+      { requestId: "r" },
+      { requestId: "" },
+      { requestId: 42 },
+      { requestId: null },
+      { requestId: "0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6" }, // one hex digit short
+      {}, // requestId missing
+      { requestId: "0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f", extra: 1 },
+    ];
+    for (const payload of badPayloads) {
+      const { done, events, calls } = await runWith(frame("accepted", JSON.stringify(payload)));
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events,
+        [],
+        `malformed accepted is not delivered (${JSON.stringify(payload)})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("rejects a preview frame that violates the preview shape", async () => {
+    // Review round 5: preview carries {meaning, language, variant} with the
+    // §3 field types — the envelope and the variant are closed shapes and
+    // the meaning is a 1–400-code-point note.
+    const content = readJson("fake/make-mountain.json");
+    const validVariant = content.targets[0].variants[0];
+    const base = { meaning: content.meaning, language: "de", variant: validVariant };
+    const badPayloads = [
+      { meaning: content.meaning }, // language and variant missing
+      { ...base, language: "fr" }, // not one of the contract's targets
+      { ...base, extra: 1 }, // closed envelope
+      { ...base, meaning: "" }, // note minLength 1
+      { ...base, variant: { phrase: validVariant.phrase, register: "neutral" } }, // variant missing closenessNote and example
+      { ...base, variant: { ...validVariant, extra: 1 } }, // closed variant
+    ];
+    for (const payload of badPayloads) {
+      const { done, events, calls } = await runWith(
+        frame("accepted", ACCEPTED) + frame("preview", JSON.stringify(payload))
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `malformed preview is not delivered (${JSON.stringify(payload).slice(0, 90)})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("rejects a lookup_error message above the contract bound and delivers it at the bound", async () => {
+    // The lookup_error schema bounds message at 1–500 characters; the
+    // hand-written check only required "a string".
+    const overBound = { code: "busy", message: "x".repeat(501), retryable: true };
+    const atBound = { code: "busy", message: "x".repeat(500), retryable: true };
+
+    const { done, events } = await runWith(
+      frame("accepted", ACCEPTED) + frame("lookup_error", JSON.stringify(overBound))
+    );
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+      return true;
+    });
+    assert.deepEqual(events.map(([name]) => name), ["accepted"]);
+
+    const { done: okDone, events: okEvents } = await runWith(
+      frame("accepted", ACCEPTED) + frame("lookup_error", JSON.stringify(atBound))
+    );
+    await assert.rejects(okDone, (error) => {
+      assertTyped(error, "stream_error", (e) => {
+        assert.ok(e instanceof StreamLookupError);
+        assert.equal(e.code, "busy");
+        assert.equal(e.message, atBound.message);
+      });
+      return true;
+    });
+    assert.deepEqual(okEvents.map(([name]) => name), ["accepted", "lookup_error"]);
+  });
+
+  it("delivers events named constructor, toString or __proto__ and reaches complete", async () => {
+    // Review round 6: validateEvent read EVENT_SCHEMAS[name] with a plain
+    // property read, so an event literally named "constructor" (or
+    // "toString", "__proto__") resolved to an inherited Object.prototype
+    // member instead of undefined. The frame was then looked up as a
+    // schema-backed name whose wire schema does not exist and rejected
+    // with ProtocolLookupError — inserted before the stored fixture's
+    // complete frame it killed the lookup. With the own-property lookup
+    // these names are unknown events: delivered unvalidated, and the
+    // lookup still resolves at complete.
+    const stored = decoder.decode(readBytes("wire/stored.sse"));
+    const [acceptedPart, completePart] = stored.split("\n\n");
+    assert.ok(acceptedPart.includes("event: accepted"), "test premise: stored.sse shape");
+    assert.ok(completePart.includes("event: complete"), "test premise: stored.sse shape");
+
+    const oddFrames = ["constructor", "toString", "__proto__"]
+      .map((name) => `event: ${name}\ndata: {"seen":true}\n\n`)
+      .join("");
+    const { done, events, calls } = await runWith(
+      acceptedPart + "\n\n" + oddFrames + completePart + "\n\n"
+    );
+
+    const result = await done;
+    assert.equal(result.servedFrom, "stored", "the lookup reaches the fixture's complete");
+    assert.deepEqual(result.card.content, readJson("fake/make-mountain.json"));
+    assert.deepEqual(
+      events.map(([name]) => name),
+      ["accepted", "constructor", "toString", "__proto__", "complete"],
+      "the Object.prototype-named events are delivered in wire order"
+    );
+    for (const [, payload] of events.slice(1, 4)) {
+      assert.deepEqual(payload, { seen: true });
+    }
+    assert.equal(calls.length, 1, "still exactly one POST");
+  });
+
+  it("delivers an unknown event name unvalidated and keeps looking up", async () => {
+    // Forward compatibility (poc-plan §4): a name outside the contract has
+    // no schema. Its JSON-object payload is delivered as-is — even one that
+    // would violate a contract envelope shape — and the lookup continues to
+    // its terminal event.
+    const { done, events } = await runWith(
+      frame("accepted", ACCEPTED) +
+        "event: heartbeat\ndata: {\"anything\":[1,2]}\n\n" +
+        frame("complete", JSON.stringify({ card: cardEnvelope(), servedFrom: "stored" }))
+    );
+    const result = await done;
+    assert.equal(result.servedFrom, "stored");
+    assert.deepEqual(events.map(([name]) => name), ["accepted", "heartbeat", "complete"]);
+    assert.deepEqual(events[1][1], { anything: [1, 2] });
+  });
+});
+
+// --- Cancellation and timeout ---------------------------------------------------------
+
+describe("lookup cancellation and timeout", () => {
+  it("stops delivering events on abort and releases the reader", async () => {
+    const ac = new AbortController();
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, { signal: ac.signal, onEvent, fetchImpl });
+    push(utf8("event: accepted\ndata: {\"requestId\":\"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f\"}\n\n"));
+    await settleRead();
+    assert.deepEqual(events.map(([name]) => name), ["accepted"]);
+
+    ac.abort();
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "abort", (e) => assert.ok(e instanceof AbortLookupError));
+      return true;
+    });
+    await settleRead();
+    assert.ok(ctl.cancelCount >= 1, "the body reader is released on abort");
+    assert.equal(ctl.locked, false, "the reader lock is released on abort");
+
+    // Late frames must not repaint: delivery stopped at the abort.
+    push(utf8("event: preview\ndata: {\"meaning\":\"late\"}\n\n"));
+    push(readBytes("wire/generated.sse"));
+    close();
+    await settleRead();
+    assert.deepEqual(events.map(([name]) => name), ["accepted"], "aborted work stops delivering events");
+    assert.equal(calls.length, 1, "the aborted lookup sent exactly one POST");
+  });
+
+  it("performs no POST at all when the signal is already aborted", async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const { fetchImpl, calls } = fetchStub(() => new Response(null, { status: 200 }));
+    await assert.rejects(lookup(PHRASE, { signal: ac.signal, fetchImpl }), (error) => {
+      assertTyped(error, "abort");
+      return true;
+    });
+    assert.equal(calls.length, 0, "an already-cancelled lookup sends nothing");
+  });
+
+  it("enforces the twelve-second deadline through an open body", async (t) => {
+    assert.equal(REQUEST_DEADLINE_MS, 12_000, "the contract deadline is twelve seconds");
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    await settleRead();
+    push(utf8("event: accepted\ndata: {\"requestId\":\"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f\"}\n\n"));
+    await settleRead();
+    assert.deepEqual(events.map(([name]) => name), ["accepted"]);
+
+    // One millisecond short of the deadline: the lookup is still open.
+    t.mock.timers.tick(REQUEST_DEADLINE_MS - 1);
+    await settleRead();
+    let state = "pending";
+    done.then(
+      () => {
+        state = "resolved";
+      },
+      () => {
+        state = "rejected";
+      }
+    );
+    await yieldToEventLoop();
+    assert.equal(state, "pending", "the deadline has not elapsed");
+
+    t.mock.timers.tick(1);
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "timeout", (e) => assert.ok(e instanceof TimeoutLookupError));
+      return true;
+    });
+
+    // The deadline fired mid-body-read; delivery stops and the reader is gone.
+    push(utf8("event: preview\ndata: {\"meaning\":\"late\"}\n\n"));
+    close();
+    await settleRead();
+    assert.deepEqual(events.map(([name]) => name), ["accepted"], "timed-out work stops delivering events");
+    assert.equal(calls.length, 1, "the timed-out lookup sent exactly one POST");
+    assert.ok(ctl.cancelCount >= 1, "the body reader is released on timeout");
+    assert.equal(ctl.locked, false, "the reader lock is released on timeout");
+  });
+
+  it("a short deadlineMs override also rejects mid-read", async (t) => {
+    // Review round 1: mock time keeps deadline coverage deterministic, and
+    // the deadline timer is no longer unref'd, so an otherwise-idle loop
+    // still reaches the timeout instead of exiting early.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ctl = controlledStream();
+    const { stream, push } = ctl;
+    const { fetchImpl } = fetchStub(() => sseResponse(stream));
+    const done = lookup(PHRASE, { fetchImpl, deadlineMs: 30 });
+    await settleRead();
+    push(utf8("event: accepted\ndata: {\"requestId\":\"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f\"}\n\n"));
+    await settleRead();
+    t.mock.timers.tick(30);
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "timeout", (e) => assert.ok(e instanceof TimeoutLookupError));
+      return true;
+    });
+    assert.equal(ctl.locked, false, "the reader lock is released on timeout");
+    await yieldToEventLoop();
+  });
+});
+
+// --- Terminal-event discipline -----------------------------------------------------------
+
+describe("lookup terminal events", () => {
+  it("ends at the first terminal event and ignores later frames", async () => {
+    const { stream, push, close } = controlledStream();
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+
+    const frame = (name, data) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+    const firstCard = cardEnvelope({ id: "aaaaaaaa-0000-4000-8000-000000000001" });
+    const secondCard = cardEnvelope({ id: "bbbbbbbb-0000-4000-8000-000000000002" });
+    const firstComplete = frame("complete", { card: firstCard, servedFrom: "stored" });
+    const secondComplete = frame("complete", { card: secondCard, servedFrom: "generated" });
+
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(utf8(frame("accepted", { requestId: "0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f" }) + firstComplete + secondComplete));
+    close();
+
+    const result = await done;
+    assert.deepEqual(result, { card: firstCard, servedFrom: "stored" });
+    assert.deepEqual(events.map(([name]) => name), ["accepted", "complete"]);
+    assert.equal(calls.length, 1);
+  });
+
+  it("resolves without an onEvent handler", async () => {
+    const card = cardEnvelope();
+    const { stream, push, close } = controlledStream();
+    const { fetchImpl } = fetchStub(() => sseResponse(stream));
+    const done = lookup(PHRASE, { fetchImpl });
+    push(
+      utf8(
+        "event: accepted\ndata: {\"requestId\":\"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f\"}\n\n" +
+          "event: complete\ndata: " +
+          JSON.stringify({ card, servedFrom: "generated" }) +
+          "\n\n"
+      )
+    );
+    close();
+    assert.deepEqual(await done, { card, servedFrom: "generated" });
+  });
+});
