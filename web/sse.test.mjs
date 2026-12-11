@@ -26,15 +26,18 @@ const readText = (rel) => readFileSync(path.join(fixturesDir, rel), "utf8");
 
 // Independent of SseParser: split on newlines, apply the poc-plan §4 frame
 // rule (one "event:" line, one "data:" line, blank line; ":" lines are
-// comments). Data stays a string here; callers parse it.
+// comments). Data stays a string here; callers parse it. A frame dispatches
+// when it carries at least one data field, even an empty one (review round
+// 4); a frame with no data field at all does not dispatch.
 function referenceParse(text) {
   const frames = [];
   let event = "";
   let dataLines = [];
   const dispatch = () => {
     const data = dataLines.join("\n");
+    const hasData = dataLines.length > 0;
     dataLines = [];
-    if (data !== "") frames.push({ event: event === "" ? "message" : event, data });
+    if (hasData) frames.push({ event: event === "" ? "message" : event, data });
     event = "";
   };
   for (const line of text.split(/\r\n|\n|\r/)) {
@@ -303,15 +306,32 @@ describe("SseParser comments, unknown events and field rules", () => {
     assert.deepEqual(frames, [{ event: "message", data: "first\n second" }]);
   });
 
-  it("does not dispatch a frame without data and resets its event name", () => {
-    // A bare "data" line appends an empty value; the joined data is "" so
-    // the SSE spec dispatches nothing and the event name is reset (the
-    // following data-only frame is therefore named "message", not "named").
+  it("does not dispatch a frame without a data field and resets its event name", () => {
+    // A frame carrying no data field at all is not dispatched, and its event
+    // name is reset (the following data-only frame is therefore named
+    // "message", not "named").
     const { parser, frames } = makeParser();
-    parser.push(utf8("event: named\ndata\n\n"));
+    parser.push(utf8("event: named\n\n"));
     parser.push(utf8("data: x\n\n"));
     parser.end();
     assert.deepEqual(frames, [{ event: "message", data: "x" }]);
+  });
+
+  it("dispatches a frame with an explicit empty data: field", () => {
+    // Review round 4: "data:" with an empty value is a real field. The frame
+    // must dispatch with data "" so the lookup client can reject the
+    // unparseable payload instead of the frame silently disappearing and a
+    // later complete resolving the lookup.
+    const { parser, frames } = makeParser();
+    parser.push(utf8("event: lookup_error\ndata:\n\n"));
+    parser.end();
+    assert.deepEqual(frames, [{ event: "lookup_error", data: "" }]);
+
+    // The bare "data" line (no colon) is the same empty field.
+    const bare = makeParser();
+    bare.parser.push(utf8("event: named\ndata\n\n"));
+    bare.parser.end();
+    assert.deepEqual(bare.frames, [{ event: "named", data: "" }]);
   });
 
   it("ignores unknown field names and keeps id/retry out of frames", () => {

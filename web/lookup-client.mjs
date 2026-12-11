@@ -14,15 +14,18 @@
 //   Unknown event names are delivered too (forward compatibility). A frame
 //   is delivered only once its terminating blank line has arrived; event
 //   data must be one JSON object. Terminal payloads are validated against
-//   the contract before onEvent sees them (review rounds 2 and 3):
-//   `complete` must carry a card that passes validateCard() — the full
-//   Card wire envelope of contract/card.schema.json (UUID id, positive
-//   revision, RFC 3339 UTC updatedAt, seed or fully-specified generated
-//   provenance) and of contract/card-content.schema.json (the source,
-//   meaning, de/en targets with variants and warnings, usageNotes and
-//   origin fields the renderer reads) — plus a valid servedFrom, and
-//   `lookup_error` must carry {code, message, retryable} fields of the
-//   contract's types (poc-plan §4). Otherwise a ProtocolLookupError rejects.
+//   the contract before onEvent sees them (review rounds 2–4): `complete`
+//   must carry a card that passes validateCard() — the schema-driven check
+//   of web/contract-validate.mjs, which interprets the closed object shapes
+//   of contract/card.schema.json (UUID id, positive revision, RFC 3339 UTC
+//   updatedAt with real calendar validity including years 0000-0099, seed or
+//   fully-specified generated provenance) and its referenced
+//   contract/card-content.schema.json (source, meaning with code-point
+//   length bounds, de/en targets with variants and warnings, usageNotes and
+//   origin; additionalProperties:false rejects extra fields at every
+//   level) — plus a valid servedFrom, and `lookup_error` must carry
+//   {code, message, retryable} fields of the contract's types (poc-plan
+//   §4). Otherwise a ProtocolLookupError rejects.
 // - The first terminal event ends the lookup: `complete` resolves the
 //   returned promise with the event payload ({card, servedFrom});
 //   `lookup_error` rejects with a typed StreamLookupError. Frames after the
@@ -46,6 +49,7 @@
 // This module is transport only: proxying, UI state and card rendering live
 // elsewhere (T-015, T-020, T-022).
 
+import { validateCard } from "./contract-validate.mjs";
 import { SseParser } from "./sse.mjs";
 
 /** Relative lookup route (poc-plan §4); the browser resolves it against the page. */
@@ -149,146 +153,8 @@ const TERMINAL_EVENTS = new Set(["complete", "lookup_error"]);
 /** The only servedFrom values the contract allows on a complete event (poc-plan §4). */
 const SERVED_FROM_VALUES = new Set(["stored", "generated"]);
 
-/** Card id is a UUID string (contract/card.schema.json). */
-const UUID_PATTERN =
-  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
-
-/**
- * updatedAt is an instant in UTC in RFC 3339 canonical form
- * (contract/card.schema.json $defs.utcDateTime): uppercase T, a literal Z,
- * optional fractional seconds of 1–9 digits, no numeric offset. Calendar
- * validity (a real month/day) is checked separately below, as the schema's
- * date-time format requires.
- */
-const UTC_DATE_TIME_PATTERN =
-  /^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?Z$/;
-
 function isJsonObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** A contract string field: present, a string, within [1, maxLength]. */
-function isText(value, maxLength) {
-  return typeof value === "string" && value.length >= 1 && value.length <= maxLength;
-}
-
-/**
- * True only for a real calendar instant: the pattern admits shapes like
- * 2026-02-30, so the date is normalized through Date.UTC (which overflows
- * Feb 30 into Mar 2) and compared back. Hour/minute/second ranges are
- * already enforced by the pattern.
- */
-function isValidUtcDateTime(value) {
-  if (typeof value !== "string" || !UTC_DATE_TIME_PATTERN.test(value)) return false;
-  const [year, month, day] = value.slice(0, 10).split("-").map(Number);
-  const normalized = new Date(Date.UTC(year, month - 1, day));
-  return (
-    normalized.getUTCFullYear() === year &&
-    normalized.getUTCMonth() === month - 1 &&
-    normalized.getUTCDate() === day
-  );
-}
-
-/**
- * Provenance is {origin:"seed"} or {origin:"generated", provider, model,
- * promptVersion} with the contract's length bounds (card.schema.json). A
- * generated card without its provider fields is malformed: the review round
- * 3 probe found the client accepting provenance without them. Unknown extra
- * properties are tolerated (forward compatibility), as for unknown events.
- */
-function isValidProvenance(provenance) {
-  if (!isJsonObject(provenance)) return false;
-  if (provenance.origin === "seed") return true;
-  if (provenance.origin !== "generated") return false;
-  return (
-    isText(provenance.provider, 120) &&
-    isText(provenance.model, 120) &&
-    isText(provenance.promptVersion, 60)
-  );
-}
-
-/** One ranked variant of a target (card-content.schema.json $defs.variant). */
-function isValidVariant(variant) {
-  return (
-    isJsonObject(variant) &&
-    isText(variant.phrase, 160) &&
-    isText(variant.register, 60) &&
-    isText(variant.closenessNote, 400) &&
-    isText(variant.example, 400)
-  );
-}
-
-/** One warning of a target (card-content.schema.json $defs.target.warnings). */
-function isValidWarning(warning) {
-  return isJsonObject(warning) && isText(warning.phrase, 160) && isText(warning.note, 400);
-}
-
-/**
- * One target at its fixed contract position: the de target comes first, the
- * en target second, each with 1–3 ranked variants and at most 3 warnings
- * (card-content.schema.json; the renderer prints them in this order).
- */
-function isValidTarget(target, language) {
-  return (
-    isJsonObject(target) &&
-    target.language === language &&
-    Array.isArray(target.variants) &&
-    target.variants.length >= 1 &&
-    target.variants.length <= 3 &&
-    target.variants.every(isValidVariant) &&
-    Array.isArray(target.warnings) &&
-    target.warnings.length <= 3 &&
-    target.warnings.every(isValidWarning)
-  );
-}
-
-/**
- * The CardContent fields renderCard() (web/card.mjs, T-020) reads: the ru
- * source, the meaning, exactly two targets (de then en) with their variants
- * and warnings, the usage notes and the origin block — all per
- * contract/card-content.schema.json. An empty {} content renders blank, so
- * it is malformed here rather than at paint time (review round 3).
- */
-function isValidCardContent(content) {
-  return (
-    isJsonObject(content) &&
-    isJsonObject(content.source) &&
-    isText(content.source.phrase, 160) &&
-    content.source.language === "ru" &&
-    isText(content.meaning, 400) &&
-    Array.isArray(content.targets) &&
-    content.targets.length === 2 &&
-    isValidTarget(content.targets[0], "de") &&
-    isValidTarget(content.targets[1], "en") &&
-    Array.isArray(content.usageNotes) &&
-    content.usageNotes.length <= 4 &&
-    content.usageNotes.every((note) => isText(note, 400)) &&
-    isJsonObject(content.origin) &&
-    (content.origin.status === "imagery" || content.origin.status === "unknown") &&
-    isText(content.origin.note, 400)
-  );
-}
-
-/**
- * Full validation of the `complete` card envelope (review round 3): a Card
- * is {id, revision, updatedAt, provenance, content} per
- * contract/card.schema.json — UUID id, positive integer revision, a valid
- * RFC 3339 UTC updatedAt, seed or fully-specified generated provenance —
- * and its content satisfies the CardContent fields the renderer needs per
- * contract/card-content.schema.json. A terminal can never resolve or reach
- * onEvent with an empty or half-formed card.
- */
-function validateCard(card) {
-  return (
-    isJsonObject(card) &&
-    typeof card.id === "string" &&
-    UUID_PATTERN.test(card.id) &&
-    Number.isInteger(card.revision) &&
-    card.revision >= 1 &&
-    isValidUtcDateTime(card.updatedAt) &&
-    isValidProvenance(card.provenance) &&
-    isValidCardContent(card.content)
-  );
 }
 
 /**
@@ -414,10 +280,10 @@ export function lookup(phrase, options = {}) {
       return;
     }
     // Validate the payload before onEvent sees it and before a terminal event
-    // can resolve or reject (review rounds 1–3): every frame carries one
-    // JSON object; `complete` carries a card that passes the full validateCard()
-    // envelope and content checks plus a valid servedFrom; `lookup_error`
-    // carries {code, message, retryable}.
+    // can resolve or reject (review rounds 1–4): every frame carries one
+    // JSON object; `complete` carries a card that passes the schema-driven
+    // validateCard() of web/contract-validate.mjs plus a valid servedFrom;
+    // `lookup_error` carries {code, message, retryable}.
     if (!isJsonObject(payload)) {
       finish(new ProtocolLookupError("A lookup event carried JSON data that was not one object."));
       return;

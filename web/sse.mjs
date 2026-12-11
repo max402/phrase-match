@@ -15,9 +15,12 @@
 // - Field lines follow the SSE wire format: "field: value" with one optional
 //   leading space stripped; a bare field name means an empty value.
 // - A blank line dispatches the accumulated frame as {event, data}, where
-//   data joins multiple "data:" lines with "\n". Frames without data are not
-//   dispatched. Unknown field names and unknown event names pass through
-//   untouched (forward compatibility, poc-plan §4).
+//   data joins multiple "data:" lines with "\n". A frame that carries no
+//   "data:" field at all is not dispatched; a frame with an explicit empty
+//   "data:" field IS dispatched with data "" (review round 4), so a client
+//   can see the frame and reject its malformed (unparseable) payload instead
+//   of the frame silently disappearing. Unknown field names and unknown
+//   event names pass through untouched (forward compatibility, poc-plan §4).
 // - A frame is dispatched only once its terminating blank line has arrived:
 //   end() flushes a pending decoder tail and processes an unterminated final
 //   line, but a frame accumulated without a trailing blank line is dropped,
@@ -149,9 +152,15 @@ export class SseParser {
   #dispatch() {
     const data = this.#dataLines.join("\n");
     const event = this.#eventName;
+    // A frame is dispatched when it carries at least one "data:" field, even
+    // when every value is empty (review round 4): "data:" with an empty value
+    // is a real field, and the client must be able to reject the frame whose
+    // data does not parse as JSON instead of the frame vanishing. A frame
+    // with no data field at all is not dispatched.
+    const hasData = this.#dataLines.length > 0;
     this.#dataLines = [];
     this.#eventName = "";
-    if (data === "") return; // the SSE spec dispatches data-only frames
+    if (!hasData) return;
     this.#onFrame({ event: event === "" ? "message" : event, data });
   }
 }

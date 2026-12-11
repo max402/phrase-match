@@ -16,6 +16,12 @@
 // invalid updatedAt, generated provenance without its provider fields, and
 // empty or renderer-incomplete content must all reject before onEvent,
 // while the servedFrom cases carry a valid card so each isolates its field.
+// Round 4 adds: contract text bounds counted in Unicode code points (a valid
+// 400-code-point meaning with supplementary characters), calendar validity
+// for years 0000-0099 (0096-02-29 is a real leap day), the closed object
+// shapes of the shared schemas (a seed card with an extra provider field
+// must reject), and the empty-"data:" frame regression that must reject with
+// ProtocolLookupError instead of vanishing behind a later complete.
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -887,6 +893,12 @@ describe("lookup payload validation", () => {
       cardEnvelope({ updatedAt: "2026-12-11T10:05:00Z" }), // no fraction at all
       cardEnvelope({ updatedAt: "2026-12-11T10:05:00.123456789Z" }), // nine-digit fraction
       cardEnvelope({ updatedAt: "2024-02-29T00:00:00Z" }), // a real leap day
+      // Review round 4: years 0000-0099 are real years. The old hand-written
+      // check normalized them through Date.UTC, which adds 1900, and wrongly
+      // rejected these valid leap days.
+      cardEnvelope({ updatedAt: "0096-02-29T00:00:00Z" }), // leap day, year < 100
+      cardEnvelope({ updatedAt: "0004-02-29T00:00:00Z" }),
+      cardEnvelope({ updatedAt: "0000-02-29T00:00:00Z" }), // year 0 is a leap year (divisible by 400)
     ];
     for (const card of validCards) {
       const { done, events } = await runWith(
@@ -896,6 +908,151 @@ describe("lookup payload validation", () => {
       assert.deepEqual(await done, { card, servedFrom: "stored" }, JSON.stringify(card.updatedAt));
       assert.deepEqual(events.map(([name]) => name), ["accepted", "complete"]);
     }
+  });
+
+  it("counts contract text bounds in Unicode code points, not UTF-16 units", async () => {
+    // Review round 4: String.length counts UTF-16 code units, so a valid
+    // 400-code-point meaning containing supplementary characters (emoji: two
+    // units each) was wrongly rejected by the hand-written isText check. The
+    // schema-driven validator counts code points, as JSON Schema does.
+    const base = cardEnvelope();
+    const content = base.content;
+    const supplementary = "\u{1F600}\u{1F600}";
+    const atLimit = "x".repeat(398) + supplementary; // 400 code points
+    const aboveLimit = "x".repeat(399) + supplementary; // 401 code points
+    assert.equal([...atLimit].length, 400, "the valid case is exactly 400 code points");
+    assert.ok(atLimit.length > 400, "but more than 400 UTF-16 code units");
+    assert.equal([...aboveLimit].length, 401);
+
+    const valid = { ...base, content: { ...content, meaning: atLimit } };
+    const { done } = await runWith(
+      frame("accepted", '{"requestId":"r"}') +
+        frame("complete", JSON.stringify({ card: valid, servedFrom: "stored" }))
+    );
+    assert.deepEqual(await done, { card: valid, servedFrom: "stored" });
+
+    const { done: badDone, events } = await runWith(
+      frame("accepted", '{"requestId":"r"}') +
+        frame(
+          "complete",
+          JSON.stringify({
+            card: { ...base, content: { ...content, meaning: aboveLimit } },
+            servedFrom: "stored",
+          })
+        )
+    );
+    await assert.rejects(badDone, (error) => {
+      assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+      return true;
+    });
+    assert.deepEqual(events.map(([name]) => name), ["accepted"]);
+  });
+
+  it("rejects calendar-impossible low years and century non-leap days", async () => {
+    // Review round 4: the valid side (0096-02-29, 0000-02-29) is covered by
+    // the valid-card variants above; these shapes are admitted by the pattern
+    // but are not real calendar days.
+    const base = cardEnvelope();
+    const malformedCards = [
+      { ...base, updatedAt: "0099-02-29T00:00:00Z" }, // not a leap year
+      { ...base, updatedAt: "0100-02-29T00:00:00Z" }, // century non-leap year
+      { ...base, updatedAt: "1900-02-29T00:00:00Z" },
+      { ...base, updatedAt: "0096-02-30T00:00:00Z" }, // leap year, but no Feb 30
+    ];
+    for (const card of malformedCards) {
+      const { done, events, calls } = await runWith(
+        frame("accepted", '{"requestId":"r"}') +
+          frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `impossible calendar day is not delivered (${card.updatedAt})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("enforces the closed object shapes of the shared schemas", async () => {
+    // Review round 4: the client delivered a seed card carrying a `provider`
+    // field, which contract/card.schema.json's additionalProperties:false
+    // rejects. Every object in the two shared schemas is closed: an extra
+    // field at any level must reject before onEvent.
+    const base = cardEnvelope();
+    const content = base.content;
+    const [deTarget, enTarget] = content.targets;
+    const generated = {
+      origin: "generated",
+      provider: "fake",
+      model: "fake-deterministic",
+      promptVersion: "poc-1",
+    };
+    const malformedCards = [
+      // the round-4 probe: seed provenance with generated-card fields
+      { ...base, provenance: { origin: "seed", provider: "fake" } },
+      { ...base, provenance: { origin: "seed", model: "m", promptVersion: "p" } },
+      { ...base, provenance: { ...generated, extra: true } },
+      // closed shapes at every nested level
+      { ...base, extra: "not part of the Card envelope" },
+      { ...base, content: { ...content, extra: 1 } },
+      { ...base, content: { ...content, source: { ...content.source, extra: 1 } } },
+      { ...base, content: { ...content, targets: [{ ...deTarget, extra: 1 }, enTarget] } },
+      {
+        ...base,
+        content: {
+          ...content,
+          targets: [{ ...deTarget, variants: [{ ...deTarget.variants[0], extra: 1 }] }, enTarget],
+        },
+      },
+      {
+        ...base,
+        content: {
+          ...content,
+          targets: [{ ...deTarget, warnings: [{ ...deTarget.warnings[0], extra: 1 }] }, enTarget],
+        },
+      },
+      { ...base, content: { ...content, origin: { ...content.origin, extra: 1 } } },
+    ];
+    for (const card of malformedCards) {
+      const { done, events, calls } = await runWith(
+        frame("accepted", '{"requestId":"r"}') +
+          frame("complete", JSON.stringify({ card, servedFrom: "stored" }))
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `extra property is not delivered (${JSON.stringify(card).slice(0, 120)})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("rejects a lookup_error frame whose data field is explicitly empty", async () => {
+    // Review round 4: "event: lookup_error\ndata:\n\n" used to disappear —
+    // the parser dispatched nothing for empty data — and the later complete
+    // frame resolved the lookup. The frame must now reach the client with
+    // data "", whose unparseable JSON rejects with ProtocolLookupError
+    // before any terminal callback is delivered.
+    const card = cardEnvelope();
+    const { done, events, calls } = await runWith(
+      frame("accepted", '{"requestId":"r"}') +
+        "event: lookup_error\ndata:\n\n" +
+        frame("complete", JSON.stringify({ card, servedFrom: "generated" }))
+    );
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+      return true;
+    });
+    assert.deepEqual(events.map(([name]) => name), ["accepted"], "no terminal callback is delivered");
+    assert.equal(calls.length, 1);
   });
 
   it("rejects a malformed lookup_error before delivering it", async () => {
@@ -1104,4 +1261,3 @@ describe("lookup terminal events", () => {
     assert.deepEqual(await done, { card, servedFrom: "generated" });
   });
 });
-
