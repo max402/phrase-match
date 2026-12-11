@@ -9,3 +9,5 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 ## Log
 
 - 2026-12-11 01:45 CET — Loop set up. Local `main` fast-forwarded to `PHR-7_Architecture` (wiki submodule commit). Both worker servers answer (flash-next, qwen4). Architect briefed for PoC planning (`prompts/001-architect-plan.md`).
+- 2026-12-11 01:55 CET — Architect delivered `docs/plan/poc-plan.md`, `docs/plan/decisions-for-maxim.md` (D1 live model/spend, D2 pilot/hosting/distribution, D3 web slice/languages) and backlog T-001..T-019. Committed to main.
+- 2026-12-11 01:58 CET — Assigned T-001 backend skeleton → flash; T-002 SwiftPM skeleton → qwen. Launcher: `coordination/bin/run-worker.sh`. Next in queue: T-003 contract fixtures → qwen.
