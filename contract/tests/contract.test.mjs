@@ -22,6 +22,8 @@ import assert from "node:assert/strict";
 import AjvModule from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
 
+import { CARD_ID, CONTENT_ID, EVENT_SCHEMAS, WIRE_SCHEMAS } from "../wire-schemas.mjs";
+
 const Ajv2020 = AjvModule.default ?? AjvModule;
 const addFormats = addFormatsModule.default ?? addFormatsModule;
 
@@ -30,9 +32,6 @@ const contractDir = path.resolve(here, "..");
 
 const readJson = (rel) => JSON.parse(readFileSync(path.join(contractDir, rel), "utf8"));
 const readBytes = (rel) => readFileSync(path.join(contractDir, rel));
-
-const CONTENT_ID = "https://schema.phrasematch.local/contract/card-content.schema.json";
-const CARD_ID = "https://schema.phrasematch.local/contract/card.schema.json";
 
 const contentSchema = readJson("card-content.schema.json");
 const cardSchema = readJson("card.schema.json");
@@ -50,9 +49,6 @@ ajv.addSchema(cardSchema);
 const validateCardContent = ajv.getSchema(CONTENT_ID);
 const validateCard = ajv.getSchema(CARD_ID);
 
-const UUID_PATTERN = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
-const DECIMAL_PATTERN = "^[0-9]+$";
-
 // poc-plan §3: `updated_at` (UTC) and a UTC lookup time; §4: "IDs are UUID
 // strings; times are RFC 3339 UTC". Canonical form only: uppercase T, a literal
 // Z, and an optional fractional second of 1 to 9 digits. Nine is the ceiling by
@@ -64,143 +60,23 @@ const DECIMAL_PATTERN = "^[0-9]+$";
 // even when it denotes UTC (+00:00 included) and lowercase t/z is rejected:
 // RFC 3339 §5.6 lets a specification require uppercase T and Z, and fixing the
 // form keeps times unambiguous and text-comparable. The format keyword adds
-// calendar validity, which the pattern alone does not check.
+// calendar validity, which the pattern alone does not check. contract/wire-
+// schemas.mjs carries the same rule for the history page's lookedUpAt, and the
+// schema-document tests below pin the two to stay identical.
 const UTC_DATE_TIME_PATTERN =
   "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?Z$";
 const UTC_DATE_TIME_RE = new RegExp(UTC_DATE_TIME_PATTERN, "u");
-const utcDateTime = { type: "string", format: "date-time", pattern: UTC_DATE_TIME_PATTERN };
 
-const noteRef = { $ref: `${CONTENT_ID}#/$defs/note` };
-const variantRef = { $ref: `${CONTENT_ID}#/$defs/variant` };
-const uuidString = { type: "string", pattern: UUID_PATTERN };
-const decimalString = { type: "string", pattern: DECIMAL_PATTERN };
-
-// Event and wire payload shapes are inline here rather than extra schema files:
-// poc-plan §4 defines them in prose; card.schema.json and card-content.schema.json
-// are the only published schema documents.
-const wireSchemas = {
-  lookupRequest: {
-    type: "object",
-    additionalProperties: false,
-    required: ["phrase", "sourceLanguage", "targetLanguages"],
-    properties: {
-      phrase: { type: "string", minLength: 1, maxLength: 160 },
-      sourceLanguage: { type: "string", const: "ru" },
-      targetLanguages: {
-        type: "array",
-        minItems: 2,
-        prefixItems: [
-          { type: "string", const: "de" },
-          { type: "string", const: "en" },
-        ],
-        items: false,
-      },
-    },
-  },
-  accepted: {
-    type: "object",
-    additionalProperties: false,
-    required: ["requestId"],
-    properties: { requestId: uuidString },
-  },
-  preview: {
-    type: "object",
-    additionalProperties: false,
-    required: ["meaning", "language", "variant"],
-    properties: {
-      meaning: noteRef,
-      language: { type: "string", enum: ["de", "en"] },
-      variant: variantRef,
-    },
-  },
-  complete: {
-    type: "object",
-    additionalProperties: false,
-    required: ["card", "servedFrom"],
-    properties: {
-      card: { $ref: CARD_ID },
-      servedFrom: { type: "string", enum: ["stored", "generated"] },
-    },
-  },
-  lookupError: {
-    type: "object",
-    additionalProperties: false,
-    required: ["code", "message", "retryable"],
-    properties: {
-      code: {
-        type: "string",
-        enum: [
-          "unsupported_phrase",
-          "invalid_provider_output",
-          "lookup_in_progress",
-          "busy",
-          "provider_timeout",
-          "provider_unavailable",
-          "storage_failure",
-        ],
-      },
-      message: { type: "string", minLength: 1, maxLength: 500 },
-      retryable: { type: "boolean" },
-    },
-  },
-  envelopeError: {
-    type: "object",
-    additionalProperties: false,
-    required: ["code", "message", "retryable"],
-    properties: {
-      code: {
-        type: "string",
-        enum: [
-          "invalid_request",
-          "forbidden_origin",
-          "not_found",
-          "stale_revision",
-          "payload_too_large",
-          "unsupported_media_type",
-          "precondition_required",
-          "busy",
-          "storage_failure",
-        ],
-      },
-      message: { type: "string", minLength: 1, maxLength: 500 },
-      retryable: { type: "boolean" },
-    },
-  },
-  historyPage: {
-    type: "object",
-    additionalProperties: false,
-    required: ["items", "nextBefore"],
-    properties: {
-      items: {
-        type: "array",
-        items: {
-          type: "object",
-          additionalProperties: false,
-          required: ["id", "cardId", "phrase", "sourceLanguage", "lookedUpAt"],
-          properties: {
-            id: decimalString,
-            cardId: uuidString,
-            phrase: { type: "string", minLength: 1, maxLength: 160 },
-            sourceLanguage: { type: "string", const: "ru" },
-            lookedUpAt: utcDateTime,
-          },
-        },
-      },
-      nextBefore: { type: ["string", "null"], pattern: DECIMAL_PATTERN },
-    },
-  },
-};
-
+// The wire event and one-shot payload schemas (accepted, preview, complete,
+// lookup_error, the HTTP error envelope, the lookup request and the history
+// page) and the event-name map are shared data in contract/wire-schemas.mjs:
+// the same module web/generate-schemas.mjs imports for the browser client
+// (T-003b). They are compiled here with Ajv exactly as an inline definition
+// would be, so the fixtures below enforce the shared shapes.
 const validateWire = Object.fromEntries(
-  Object.entries(wireSchemas).map(([name, schema]) => [name, ajv.compile(schema)]),
+  Object.entries(WIRE_SCHEMAS).map(([name, schema]) => [name, ajv.compile(schema)]),
 );
 
-const EVENT_SCHEMAS = {
-  accepted: "accepted",
-  preview: "preview",
-  complete: "complete",
-  lookup_error: "lookupError",
-};
 const TERMINAL_EVENTS = new Set(["complete", "lookup_error"]);
 
 const ajvSummary = (errors) =>
@@ -344,13 +220,16 @@ function analyzeStream(bytes, { expectedEvents } = {}) {
     if (frame.otherFieldNames.length) {
       push(where, `carries field(s) outside the documented frame shape: ${frame.otherFieldNames.join(", ")}`);
     }
-    if (frame.eventCount === 1 && !(frame.event in EVENT_SCHEMAS)) {
+    // Own-property checks only: `frame.event in EVENT_SCHEMAS` or a direct
+    // index answers for inherited Object.prototype members ("constructor",
+    // "toString", "__proto__"), which are not contract event names.
+    if (frame.eventCount === 1 && !Object.hasOwn(EVENT_SCHEMAS, frame.event)) {
       push(where, `"${frame.event}" is not a contract event name`);
     }
     if (frame.dataCount === 1) {
       const { dataJson, error } = analyzeDataPayload(frame.data);
       if (error) push(where, error);
-      else {
+      else if (Object.hasOwn(EVENT_SCHEMAS, frame.event)) {
         const validate = validateWire[EVENT_SCHEMAS[frame.event]];
         if (validate && !validate(dataJson)) {
           push(where, `payload violates the ${frame.event} shape: ${ajvSummary(validate.errors)}`);
@@ -363,7 +242,9 @@ function analyzeStream(bytes, { expectedEvents } = {}) {
   // §4 lets a reader ignore unknown event names for forward compatibility, so the
   // ordering rules judge only the contract events a reader would act on; the
   // per-frame rule above still reports the unknown name itself.
-  const names = dispatched.filter((frame) => frame.event in EVENT_SCHEMAS).map((frame) => frame.event);
+  const names = dispatched
+    .filter((frame) => Object.hasOwn(EVENT_SCHEMAS, frame.event))
+    .map((frame) => frame.event);
   if (expectedEvents && JSON.stringify(names) !== JSON.stringify(expectedEvents)) {
     push(
       "stream",
@@ -646,7 +527,7 @@ describe("schema documents", () => {
     expectValid(validateCard, card, "seed envelope over the tighten-screws fixture");
   });
 
-  it("the card's UTC rule is one reusable def, and lookedUpAt here reuses it exactly", () => {
+  it("the card's UTC rule is one reusable def, and the shared wire history schema reuses it exactly", () => {
     assert.equal(cardSchema.properties.updatedAt.$ref, "#/$defs/utcDateTime");
     const utc = cardSchema.$defs?.utcDateTime;
     assert.ok(utc, "card.schema.json must define a reusable canonical-UTC date-time def");
@@ -655,6 +536,16 @@ describe("schema documents", () => {
       utc.pattern,
       UTC_DATE_TIME_PATTERN,
       "the lookedUpAt rule enforced in this file must stay identical to the card's updatedAt rule",
+    );
+    // lookedUpAt now lives in the shared wire-schemas module (T-003b): its
+    // rule must stay identical to the card's def as well.
+    const wireLookedUpAt =
+      WIRE_SCHEMAS.historyPage.properties.items.items.properties.lookedUpAt;
+    assert.equal(wireLookedUpAt.format, "date-time");
+    assert.equal(
+      wireLookedUpAt.pattern,
+      utc.pattern,
+      "the shared wire history rule must stay identical to the card's updatedAt rule",
     );
     assert.ok(
       !UTC_DATE_TIME_PATTERN.includes("[+-]"),
@@ -1113,7 +1004,7 @@ describe("wire fixtures: SSE streams", () => {
         assert.equal(frame.dataCount, 1, `${where}: exactly one data: line, found ${frame.dataCount}`);
         assert.deepEqual(frame.otherFieldNames, [], `${where}: no fields beyond event and data`);
         assert.equal(frame.terminated, true, `${where}: closed by a blank line`);
-        assert.ok(frame.event in EVENT_SCHEMAS, `${where}: unknown event name`);
+        assert.ok(Object.hasOwn(EVENT_SCHEMAS, frame.event), `${where}: unknown event name`);
         assert.equal(frame.dataError, undefined, `${where}: ${frame.dataError}`);
         assert.ok(frame.dataJson !== undefined, `${where}: a contract event must carry a data payload`);
         expectValid(validateWire[EVENT_SCHEMAS[frame.event]], frame.dataJson, `${file} ${frame.event} data`);
@@ -1296,6 +1187,39 @@ describe("wire fixtures: SSE streams", () => {
       ["frame 0 (event: heartbeat): \"heartbeat\" is not a contract event name"],
       "a reader tolerates an unknown name for forward compatibility, but a contract fixture may not use one",
     );
+  });
+
+  it("event names Object.prototype would answer for are not contract events", () => {
+    // `name in EVENT_SCHEMAS` and `EVENT_SCHEMAS[name]` answer true / a value
+    // for the inherited members "constructor", "toString" and "__proto__", so
+    // the fixture checker looks names up with Object.hasOwn only (T-003b).
+    // Without that, these frames would pass the event-name check and then
+    // resolve to an inherited member instead of a wire schema. The accepted and
+    // lookup_error frames around them show the stream still satisfies every
+    // other rule: only the three prototype-named frames are violations.
+    const synthetic = [
+      "event: constructor",
+      "data: {}",
+      "",
+      "event: toString",
+      "data: {}",
+      "",
+      "event: __proto__",
+      "data: {}",
+      "",
+      "event: accepted",
+      "data: {\"requestId\":\"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f\"}",
+      "",
+      "event: lookup_error",
+      "data: {\"code\":\"unsupported_phrase\",\"message\":\"Phrase is not in the seed data — no provider output was available for it.\",\"retryable\":false}",
+      "",
+    ].join("\n") + "\n"; // the final blank line that closes the terminal frame
+    const result = analyzeStream(Buffer.from(synthetic, "utf8"));
+    assert.deepEqual(result.violations, [
+      'frame 0 (event: constructor): "constructor" is not a contract event name',
+      'frame 1 (event: toString): "toString" is not a contract event name',
+      'frame 2 (event: __proto__): "__proto__" is not a contract event name',
+    ]);
   });
 });
 

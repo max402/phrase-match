@@ -6,8 +6,8 @@
 // the checked-in schemas; the browser client's schema-driven validator must
 // agree with it on every input. This test:
 // 1. asserts the embedded copies in web/schemas.gen.mjs still match the
-//    sources — the two schema files, and the inline wireSchemas/EVENT_SCHEMAS
-//    of contract/tests/contract.test.mjs (extracted the same way
+//    sources — the two schema files, and the shared wire schemas of
+//    contract/wire-schemas.mjs (imported the same way
 //    web/generate-schemas.mjs embeds them) — so the differential result
 //    transfers to the copies the client actually loads;
 // 2. runs every JSON fixture in contract/fixtures through both validators at
@@ -39,7 +39,10 @@ import assert from "node:assert/strict";
 import AjvModule from "../contract/node_modules/ajv/dist/2020.js";
 import addFormatsModule from "../contract/node_modules/ajv-formats/dist/index.js";
 
-import { extractWireSchemas } from "./generate-schemas.mjs";
+import {
+  WIRE_SCHEMAS as sourceWireSchemas,
+  EVENT_SCHEMAS as sourceEventSchemas,
+} from "../contract/wire-schemas.mjs";
 import {
   CARD_SCHEMA,
   CARD_CONTENT_SCHEMA,
@@ -466,20 +469,13 @@ describe("round-4 probe outcomes are pinned explicitly", () => {
 
 // --- Wire event schemas (review round 5) ----------------------------------------------
 
-// The authoritative source of the event envelopes is the inline wireSchemas
-// object of contract/tests/contract.test.mjs — the schemas the contract
-// tests compile with Ajv. web/generate-schemas.mjs extracts them with
-// extractWireSchemas() and embeds them; the tests below assert the embedded
-// copies still equal the source, then run the differential against Ajv
-// compiled from the source.
-const contractTestSource = readFileSync(
-  path.join(contractDir, "tests", "contract.test.mjs"),
-  "utf8"
-);
-const { wireSchemas: sourceWireSchemas, EVENT_SCHEMAS: sourceEventSchemas } =
-  extractWireSchemas(contractTestSource);
+// The authoritative source of the event envelopes is the shared data module
+// contract/wire-schemas.mjs — the schemas the contract tests compile with
+// Ajv. web/generate-schemas.mjs imports the module and embeds it (T-003b);
+// the tests below assert the embedded copies still equal the module, then
+// run the differential against Ajv compiled from the module.
 
-// Ajv validators for the extracted wire schemas, on the same instance that
+// Ajv validators for the shared wire schemas, on the same instance that
 // already has card.schema.json and card-content.schema.json registered by
 // $id, so the $refs inside the wire schemas resolve offline.
 const ajvWire = Object.fromEntries(
@@ -660,16 +656,16 @@ function wireMutations() {
   return cases;
 }
 
-describe("embedded wire schemas match the contract test source", () => {
-  it("WIRE_SCHEMAS equals the wireSchemas extracted from contract.test.mjs", () => {
+describe("embedded wire schemas match the shared wire-schemas module", () => {
+  it("WIRE_SCHEMAS equals the WIRE_SCHEMAS of contract/wire-schemas.mjs", () => {
     assert.deepEqual(WIRE_SCHEMAS, sourceWireSchemas);
   });
 
-  it("EVENT_SCHEMAS equals the EVENT_SCHEMAS extracted from contract.test.mjs", () => {
+  it("EVENT_SCHEMAS equals the EVENT_SCHEMAS of contract/wire-schemas.mjs", () => {
     assert.deepEqual(EVENT_SCHEMAS, sourceEventSchemas);
   });
 
-  it("the extraction covers every contract event name", () => {
+  it("the shared module covers every contract event name", () => {
     assert.deepEqual(Object.keys(sourceEventSchemas).sort(), [
       "accepted",
       "complete",
