@@ -9,6 +9,10 @@
 // Contract behaviour:
 // - UTF-8 is decoded incrementally, so multi-byte characters (Cyrillic source
 //   text, German umlauts) may split across any chunk boundary.
+// - Malformed UTF-8 is not fatal: as in the browser, an invalid sequence
+//   decodes to U+FFFD replacement characters and decoding continues, so a
+//   frame carrying invalid bytes is still delivered (the contract fixture
+//   checker rejects such bytes with fatal decoding instead; review round 6).
 // - Lines are terminated by LF, CRLF or CR; a CRLF split across chunks (the
 //   CR ends one chunk, the LF starts the next) is one terminator, not two.
 // - Lines starting with ":" are comments and are ignored anywhere.

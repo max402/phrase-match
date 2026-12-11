@@ -1,5 +1,5 @@
 // Schema-driven validation of the shared PhraseMatch contract (T-021, review
-// rounds 4–5). Replaces the hand-written per-field card checks in
+// rounds 4–6). Replaces the hand-written per-field card checks in
 // web/lookup-client.mjs: instead of re-implementing each rule, this module
 // interprets the checked-in schema documents —
 // contract/card.schema.json, contract/card-content.schema.json and the
@@ -128,11 +128,16 @@ export function validateCardContent(content) {
  *
  * An event name outside the contract has no schema and validates as true
  * (forward compatibility, poc-plan §4); the caller decides whether to
- * deliver it.
+ * deliver it. The lookup considers own properties only (review round 6):
+ * an event literally named `constructor`, `toString` or `__proto__` would
+ * otherwise resolve to an inherited Object.prototype member instead of
+ * undefined and be treated as a schema-backed name whose wire schema does
+ * not exist (WIRE_SCHEMAS[<function>] → undefined → TypeError), turning
+ * every such frame into a ProtocolLookupError.
  */
 export function validateEvent(name, payload) {
+  if (!Object.hasOwn(EVENT_SCHEMAS, name)) return true;
   const key = EVENT_SCHEMAS[name];
-  if (key === undefined) return true;
   return validateAgainst(WIRE_SCHEMAS[key], payload);
 }
 

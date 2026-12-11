@@ -419,3 +419,115 @@ describe("SseParser end()", () => {
     assert.throws(() => new SseParser(), TypeError);
   });
 });
+
+// --- Malformed UTF-8 (review round 6) -----------------------------------------------
+
+describe("SseParser on malformed UTF-8", () => {
+  // The contract fixture checker decodes streams with fatal UTF-8, so a
+  // malformed sequence is a contract failure there and never reaches a
+  // payload (contract/tests/contract.test.mjs: "invalid UTF-8 bytes
+  // anywhere in the stream are a contract failure"). A browser's
+  // TextDecoder is not fatal: it substitutes U+FFFD and keeps decoding.
+  // These tests pin down that browser behaviour for the parser — a frame
+  // carrying invalid bytes is still delivered with replacement characters
+  // where the bytes were (one U+FFFD per invalid byte; three for a
+  // surrogate encoded as ED A0 80, per the WHATWG rule for a 3-byte
+  // sequence), the parser never throws, and the rest of the stream keeps
+  // parsing — so the client's handling of a malformed upstream is
+  // specified rather than accidental.
+
+  const concatBytes = (parts) => {
+    const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+    let at = 0;
+    for (const part of parts) {
+      out.set(part, at);
+      at += part.length;
+    }
+    return out;
+  };
+  const byte = (...values) => Uint8Array.from(values);
+
+  it("delivers a frame with a stray 0xFF byte as U+FFFD and keeps parsing the stream", () => {
+    const { parser, frames } = makeParser();
+    parser.push(
+      concatBytes([
+        utf8("event: accepted\ndata: {\"requestId\":\"r"),
+        byte(0xff),
+        utf8("1\"}\n\n"),
+        utf8("event: complete\ndata: {\"card\":{},\"servedFrom\":\"stored\"}\n\n"),
+      ])
+    );
+    parser.end();
+
+    assert.equal(frames.length, 2, "the malformed frame is delivered, not dropped");
+    assert.equal(frames[0].event, "accepted");
+    assert.equal(frames[0].data, "{\"requestId\":\"r\uFFFD1\"}", "one U+FFFD replaces the invalid byte");
+    assert.deepEqual(
+      JSON.parse(frames[0].data),
+      { requestId: "r\uFFFD1" },
+      "the payload still parses as JSON for the client"
+    );
+    assert.equal(frames[1].event, "complete", "the rest of the stream keeps parsing");
+    assert.deepEqual(JSON.parse(frames[1].data), { card: {}, servedFrom: "stored" });
+  });
+
+  it("replaces an encoded lone surrogate (ED A0 80) with three U+FFFDs, whole and byte-by-byte", () => {
+    // The WHATWG rule: a surrogate code point encoded as a 3-byte
+    // sequence is invalid, and the whole sequence is reported as errors —
+    // three U+FFFDs. The same frames must come out whether the bytes
+    // arrive in one chunk or one at a time.
+    const streamBytes = concatBytes([utf8("data: ["), byte(0xed, 0xa0, 0x80), utf8("]\n\n")]);
+
+    for (const feed of [
+      (parser) => parser.push(streamBytes),
+      (parser) => {
+        for (const value of streamBytes) parser.push(new Uint8Array([value]));
+      },
+    ]) {
+      const { parser, frames } = makeParser();
+      feed(parser);
+      parser.end();
+      assert.deepEqual(
+        frames,
+        [{ event: "message", data: "[\uFFFD\uFFFD\uFFFD]" }],
+        "three U+FFFDs replace the surrogate sequence, identically for every chunking"
+      );
+    }
+  });
+
+  it("replaces a multi-byte character cut off by a non-continuation byte with one U+FFFD", () => {
+    // D0 is the lead byte of "д" (D0 B4); the following quote is not a
+    // continuation byte, so the browser emits one U+FFFD for D0 and
+    // rescans the rest — the payload stays parseable JSON.
+    const { parser, frames } = makeParser();
+    parser.push(concatBytes([utf8("event: preview\ndata: {\"p\":\""), byte(0xd0, 0x22, 0x7d), utf8("\n\n")]));
+    parser.end();
+
+    assert.equal(frames.length, 1, "the frame is delivered, not dropped");
+    assert.equal(frames[0].data, "{\"p\":\"\uFFFD\"}");
+    assert.deepEqual(JSON.parse(frames[0].data), { p: "\uFFFD" });
+  });
+
+  it("keeps a comment with invalid bytes a comment and does not disturb frames", () => {
+    // The contract checker's fourth case: a stray 0xFF inside a comment
+    // line. The browser replaces it with U+FFFD, the line still starts
+    // with ":" and is ignored, and the following frames parse normally.
+    const { parser, frames } = makeParser();
+    parser.push(concatBytes([byte(0x3a, 0xff), utf8(" keep-alive\n\nevent: accepted\ndata: {\"requestId\":\"r\"}\n\n")]));
+    parser.end();
+
+    assert.deepEqual(frames, [{ event: "accepted", data: "{\"requestId\":\"r\"}" }]);
+  });
+
+  it("flushes a character truncated at end() without throwing and drops the frame", () => {
+    // end() flushes the decoder tail: a lead byte whose continuation never
+    // arrives becomes U+FFFD in the flushed text. The frame never got its
+    // blank line, so it is dropped like any other unterminated frame — the
+    // replacement character does not resurrect it.
+    const { parser, frames } = makeParser();
+    parser.push(concatBytes([utf8("event: preview\ndata: {\"p\":\""), byte(0xd0)]));
+    parser.end();
+
+    assert.deepEqual(frames, [], "an unterminated frame is not dispatched at end()");
+  });
+});

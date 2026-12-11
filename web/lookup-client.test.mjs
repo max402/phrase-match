@@ -29,6 +29,10 @@
 // UUID and a malformed preview all reject before onEvent — and a
 // blank-line-terminated terminal frame that omits its data: field rejects
 // with ProtocolLookupError instead of letting a later complete resolve.
+// Round 6 adds: events literally named constructor, toString or
+// __proto__ are delivered as unknown events (the event-schema lookup is
+// own-property only) and the lookup still reaches the stored fixture's
+// complete frame.
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -1262,6 +1266,42 @@ describe("lookup payload validation", () => {
       return true;
     });
     assert.deepEqual(okEvents.map(([name]) => name), ["accepted", "lookup_error"]);
+  });
+
+  it("delivers events named constructor, toString or __proto__ and reaches complete", async () => {
+    // Review round 6: validateEvent read EVENT_SCHEMAS[name] with a plain
+    // property read, so an event literally named "constructor" (or
+    // "toString", "__proto__") resolved to an inherited Object.prototype
+    // member instead of undefined. The frame was then looked up as a
+    // schema-backed name whose wire schema does not exist and rejected
+    // with ProtocolLookupError — inserted before the stored fixture's
+    // complete frame it killed the lookup. With the own-property lookup
+    // these names are unknown events: delivered unvalidated, and the
+    // lookup still resolves at complete.
+    const stored = decoder.decode(readBytes("wire/stored.sse"));
+    const [acceptedPart, completePart] = stored.split("\n\n");
+    assert.ok(acceptedPart.includes("event: accepted"), "test premise: stored.sse shape");
+    assert.ok(completePart.includes("event: complete"), "test premise: stored.sse shape");
+
+    const oddFrames = ["constructor", "toString", "__proto__"]
+      .map((name) => `event: ${name}\ndata: {"seen":true}\n\n`)
+      .join("");
+    const { done, events, calls } = await runWith(
+      acceptedPart + "\n\n" + oddFrames + completePart + "\n\n"
+    );
+
+    const result = await done;
+    assert.equal(result.servedFrom, "stored", "the lookup reaches the fixture's complete");
+    assert.deepEqual(result.card.content, readJson("fake/make-mountain.json"));
+    assert.deepEqual(
+      events.map(([name]) => name),
+      ["accepted", "constructor", "toString", "__proto__", "complete"],
+      "the Object.prototype-named events are delivered in wire order"
+    );
+    for (const [, payload] of events.slice(1, 4)) {
+      assert.deepEqual(payload, { seen: true });
+    }
+    assert.equal(calls.length, 1, "still exactly one POST");
   });
 
   it("delivers an unknown event name unvalidated and keeps looking up", async () => {
