@@ -8,7 +8,7 @@ export PHRASES_FILE=/path/to/phrase-match-llm-wiki/raw/example-phrases-max.md.md
 python3 coordination/eval/run_eval.py flash nothink /path/to/new-run/flash-nothink.jsonl   # resumable; never write into the graded snapshot
 export EVAL_RESULTS=/path/to/eval-private/results     # graded snapshot, private
 python3 coordination/eval/build_page_data.py          # writes $EVAL_RESULTS/page/ (data.json + a copy of index.html); refuses to write inside the repo
-python3 -m http.server --bind 127.0.0.1 -d coordination/eval/page 8765  # open http://127.0.0.1:8765/
+python3 -m http.server --bind 127.0.0.1 -d "$EVAL_RESULTS/page" 8765  # open http://127.0.0.1:8765/
 ```
 
 `$EVAL_RESULTS` holds the graded snapshot: `graded-inputs.json` pins the SHA-256 of every graded output and grade file, and the builder refuses to run if any is missing or changed. Fresh runs go to another directory (`EVAL_RESULTS=` to build from it once graded). `grades.json`, `grades-retry.json` and `grading-summary.md` are the architect's grades. "Parsed JSON" counts answers that parsed, not shape-checked ones. Qwen4-with-reasoning times for re-run phrases are cumulative (both attempts).
