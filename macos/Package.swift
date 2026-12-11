@@ -92,9 +92,13 @@ let package = Package(
         // App-level tests: the hotkey registration and its failure paths
         // live in PhraseMatchApp, so they are covered by their own target
         // instead of widening PhraseMatchCoreTests' dependencies (T-010).
+        // PhraseMatchCore is a direct dependency because the offscreen
+        // panel layout tests (T-012 review round 2) use
+        // `@testable import PhraseMatchCore` to build `LookupStream`s from
+        // a fake client.
         .testTarget(
             name: "PhraseMatchAppTests",
-            dependencies: ["PhraseMatchApp"],
+            dependencies: ["PhraseMatchApp", "PhraseMatchCore"],
             swiftSettings: testingPluginSearchPath()
         ),
     ]

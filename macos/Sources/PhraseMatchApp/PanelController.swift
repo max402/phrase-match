@@ -17,9 +17,14 @@ final class LookupPanel: NSPanel {
 /// `show()`; open/dismiss bookkeeping lives in `PanelVisibilityPolicy`
 /// (`PhraseMatchCore`) so it is covered by `PanelVisibilityTests` without a
 /// GUI. Showing activates the app and focuses the phrase field; Escape and
-/// the panel's close button both route through `dismiss()`, which hides the
-/// panel and hands keyboard focus back to the application that invoked the
-/// panel through AppKit's cooperative activation API.
+/// the panel's close button both route through `dismiss()`, which cancels
+/// any in-flight lookup, hides the panel, and hands keyboard focus back to
+/// the application that invoked the panel through AppKit's cooperative
+/// activation API.
+///
+/// Lookups run through `LookupViewModel` (`PhraseMatchCore`), which is
+/// covered by `LookupViewModelTests` without a GUI; the panel's views only
+/// mirror its state.
 ///
 /// See [Passing control from one app to another with cooperative
 /// activation](https://developer.apple.com/documentation/appkit/passing-control-from-one-app-to-another-with-cooperative-activation).
@@ -29,6 +34,26 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var panel: LookupPanel?
     private var rootView: RootView?
     private var escapeMonitor: Any?
+
+    /// Drives the lookup behind the panel's result surface.
+    private let viewModel: LookupViewModel
+
+    /// Create the controller with an explicit view model. The offscreen
+    /// layout regression tests (T-012 review round 2) inject a view model
+    /// backed by a fake client so a real card can be rendered without a
+    /// server.
+    init(viewModel: LookupViewModel) {
+        self.viewModel = viewModel
+        super.init()
+    }
+
+    override convenience init() {
+        // The client may fail to construct when `PHRASEMATCH_BASE_URL` is
+        // not a valid loopback URL; the view model then fails every submit
+        // with a configuration error instead of the panel crashing at
+        // launch.
+        self.init(viewModel: LookupViewModel(client: try? PhraseMatchClient()))
+    }
 
     /// The application to restore keyboard focus to on dismiss. Refreshed on
     /// every show, so a repeat invocation coming from a *different* editor
@@ -52,16 +77,22 @@ final class PanelController: NSObject, NSWindowDelegate {
         _ = policy.show()
         let panel = ensurePanel()
         panel.makeKeyAndOrderFront(nil)
+        // The panel may have been last sized on a different display;
+        // re-fit and re-clamp it to this screen's visible frame.
+        refitPanel()
         focusPhraseField()
         startEscapeMonitor()
     }
 
     /// Hide the panel and give keyboard focus back to the application that
     /// invoked the panel. The single dismissal path shared by the Escape
-    /// key and the panel's close button. No-op when the panel is hidden.
+    /// key and the panel's close button: it also cancels any in-flight
+    /// lookup, so a dismissed lookup stops delivering and cannot consume a
+    /// backend slot (plan §4). No-op when the panel is hidden.
     func dismiss() {
         guard policy.dismiss() else { return }
         stopEscapeMonitor()
+        viewModel.cancel()
 
         let previous = previousApplication
         previousApplication = nil
@@ -94,12 +125,17 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     /// Create the panel and its content view on first use. Later shows reuse
     /// both, so the typed phrase survives a repeat invocation.
-    private func ensurePanel() -> LookupPanel {
+    ///
+    /// Internal (not private) so the offscreen layout regression tests
+    /// (T-012 review round 2) can build and size the panel without showing
+    /// it on screen.
+    func ensurePanel() -> LookupPanel {
         if let panel { return panel }
 
-        let rootView = RootView()
+        let rootView = RootView(viewModel: viewModel)
         let panel = LookupPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 360, height: 120),
+            contentRect: NSRect(x: 0, y: 0,
+                                width: RootView.panelContentWidth, height: 120),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -110,12 +146,67 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.isReleasedWhenClosed = false
         panel.title = AppDefaults.displayName
         panel.contentView = rootView
-        panel.setContentSize(rootView.fittingSize)
         panel.delegate = self
-        panel.center()
         self.rootView = rootView
         self.panel = panel
+
+        // The result surface grows with the card content: re-fit the panel
+        // to the view's current fitting size after every render, capped at
+        // the current screen's visible frame (the result viewport scrolls
+        // whatever overflow remains).
+        rootView.onResize = { [weak self] in
+            self?.refitPanel()
+        }
+        refitPanel()
+        panel.center()
         return panel
+    }
+
+    /// Re-fit the panel to its content size, capped at the current
+    /// screen's visible frame so a tall card cannot push the panel off
+    /// screen, then clamp the origin so the resized panel stays fully
+    /// within that frame.
+    ///
+    /// Internal (not private) so the offscreen layout regression tests
+    /// (T-012 review round 2) can exercise the sizing without showing the
+    /// panel on screen.
+    func refitPanel() {
+        guard let panel, let rootView else { return }
+
+        let visibleFrame = panel.screen?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? panel.frame
+        // Window chrome (titlebar and border) above the content area.
+        let chromeHeight = panel
+            .frameRect(forContentRect: NSRect(x: 0, y: 0, width: 360, height: 0))
+            .height
+        let maxContentHeight = max(120, visibleFrame.height - chromeHeight)
+        // Bound the panel *width* before measuring: the wrapped result
+        // labels' intrinsic widths (single lines of long text) would
+        // otherwise inflate the fitting width past the screen — observed
+        // beyond 2,100 points for a long meaning — and clamping the window
+        // origin cannot recover content hanging off both sides. Bounding
+        // the width first also makes the labels wrap at the panel width,
+        // so the height measured below reflects the wrapped layout.
+        let maxContentWidth = min(RootView.panelContentWidth, visibleFrame.width)
+        let intermediateHeight = min(max(rootView.frame.height, 120), maxContentHeight)
+        panel.setContentSize(NSSize(width: maxContentWidth, height: intermediateHeight))
+        rootView.layoutSubtreeIfNeeded()
+
+        var size = rootView.fittingSize
+        size.width = min(size.width, maxContentWidth)
+        size.height = min(size.height, maxContentHeight)
+        panel.setContentSize(size)
+
+        // Keep the panel fully visible after the resize: `setContentSize`
+        // anchors the bottom-left, so a growing panel could otherwise
+        // extend past the top of the screen or off a smaller display.
+        let frame = panel.frame
+        let originX = min(max(frame.origin.x, visibleFrame.minX),
+                          max(visibleFrame.minX, visibleFrame.maxX - frame.width))
+        let originY = min(max(frame.origin.y, visibleFrame.minY),
+                          max(visibleFrame.minY, visibleFrame.maxY - frame.height))
+        panel.setFrameOrigin(NSPoint(x: originX, y: originY))
     }
 
     /// Focus the phrase field so a phrase can be typed immediately. Repeat
