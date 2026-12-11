@@ -13,9 +13,12 @@
 //   arrives, while the response is still open, with data parsed as JSON.
 //   Unknown event names are delivered too (forward compatibility). A frame
 //   is delivered only once its terminating blank line has arrived; event
-//   data must be one JSON object, and a `complete` payload must carry a card
-//   and a valid servedFrom, otherwise a ProtocolLookupError rejects before
-//   onEvent sees the frame.
+//   data must be one JSON object. Terminal payloads are validated against
+//   the contract before onEvent sees them (review round 2): `complete` must
+//   carry a card with the required {id, revision, updatedAt, provenance,
+//   content} envelope (poc-plan §3) and a valid servedFrom, and
+//   `lookup_error` must carry {code, message, retryable} fields of the
+//   contract's types (poc-plan §4). Otherwise a ProtocolLookupError rejects.
 // - The first terminal event ends the lookup: `complete` resolves the
 //   returned promise with the event payload ({card, servedFrom});
 //   `lookup_error` rejects with a typed StreamLookupError. Frames after the
@@ -24,9 +27,13 @@
 // - Failures reject with distinct LookupError subtypes (see `type` below),
 //   so callers can tell a typed HTTP error, a terminal stream error, EOF
 //   before terminal, abort and timeout apart. Every exit path releases the
-//   body reader and its lock and clears the deadline timer; each lookup
-//   performs at most one POST (no replay, no reconnect, and fetch redirects
-//   are not followed, so a 307/308 cannot issue a second POST).
+//   body reader and its lock and clears the deadline timer — including an
+//   HTTP error body, which is read through the same registered reader so a
+//   stalled or late 503 body is cancelled and released like any other (a
+//   response that arrives after the lookup already settled is cancelled
+//   too); each lookup performs at most one POST (no replay, no reconnect,
+//   and fetch redirects are not followed, so a 307/308 cannot issue a
+//   second POST).
 // - The twelve-second request deadline (poc-plan §6) is enforced with a
 //   timer across the whole exchange including body reads. The timer stays
 //   ref'd so the deadline fires even when the event loop has nothing else
@@ -67,8 +74,10 @@ function lookupRequest(phrase) {
  * - "abort"        AbortLookupError       — the caller's signal aborted.
  * - "timeout"      TimeoutLookupError     — the request deadline elapsed.
  * - "protocol"     ProtocolLookupError    — a frame's data was not one JSON
- *                                           object, a `complete` payload was
- *                                           malformed, or onEvent threw.
+ *                                           object, a terminal payload was
+ *                                           malformed (card envelope or
+ *                                           lookup_error fields), or
+ *                                           onEvent threw.
  */
 export class LookupError extends Error {
   constructor(type, message, options) {
@@ -136,8 +145,63 @@ const TERMINAL_EVENTS = new Set(["complete", "lookup_error"]);
 /** The only servedFrom values the contract allows on a complete event (poc-plan §4). */
 const SERVED_FROM_VALUES = new Set(["stored", "generated"]);
 
+/** The only provenance origins the contract allows on a Card (poc-plan §3). */
+const PROVENANCE_ORIGINS = new Set(["seed", "generated"]);
+
 function isJsonObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Required wire envelope of a `complete` card (poc-plan §3): a Card is
+ * {id, revision, updatedAt, provenance, content}. Field types are checked so
+ * a terminal can never resolve with an empty or half-formed card; the full
+ * CardContent schema belongs to the renderer (T-020), so `content` is only
+ * required to be one JSON object.
+ */
+function isCardEnvelope(card) {
+  return (
+    isJsonObject(card) &&
+    typeof card.id === "string" &&
+    card.id !== "" &&
+    Number.isInteger(card.revision) &&
+    card.revision >= 1 &&
+    typeof card.updatedAt === "string" &&
+    card.updatedAt !== "" &&
+    isJsonObject(card.provenance) &&
+    PROVENANCE_ORIGINS.has(card.provenance.origin) &&
+    isJsonObject(card.content)
+  );
+}
+
+/**
+ * A `lookup_error` terminal must carry the contract's error code, message
+ * and retryability flag (poc-plan §4), so callers always have a typed code
+ * and a boolean retryable — an empty {} is malformed, not a silent success.
+ */
+function isLookupErrorPayload(payload) {
+  return (
+    typeof payload.code === "string" &&
+    payload.code !== "" &&
+    typeof payload.message === "string" &&
+    typeof payload.retryable === "boolean"
+  );
+}
+
+/**
+ * Cancel a response body whose lookup already settled (review round 2), so
+ * a late 200/503 body is not left open. A response with no cancellable body
+ * is already gone; cancel() failures on an already-closed stream are noise.
+ */
+function cancelResponseBody(response) {
+  try {
+    const body = response?.body;
+    if (body != null && typeof body.cancel === "function") {
+      Promise.resolve(body.cancel()).catch(() => {});
+    }
+  } catch {
+    // Nothing cancellable left on this response.
+  }
 }
 
 /**
@@ -233,17 +297,22 @@ export function lookup(phrase, options = {}) {
       return;
     }
     // Validate the payload before onEvent sees it and before a terminal event
-    // can resolve or reject (review round 1): every frame carries one JSON
-    // object, and `complete` carries a card and a valid servedFrom.
+    // can resolve or reject (review rounds 1 and 2): every frame carries one
+    // JSON object; `complete` carries a card with the required envelope and a
+    // valid servedFrom; `lookup_error` carries {code, message, retryable}.
     if (!isJsonObject(payload)) {
       finish(new ProtocolLookupError("A lookup event carried JSON data that was not one object."));
       return;
     }
     if (
       event === "complete" &&
-      (!isJsonObject(payload.card) || !SERVED_FROM_VALUES.has(payload.servedFrom))
+      (!isCardEnvelope(payload.card) || !SERVED_FROM_VALUES.has(payload.servedFrom))
     ) {
       finish(new ProtocolLookupError("The complete event carried a malformed payload."));
+      return;
+    }
+    if (event === "lookup_error" && !isLookupErrorPayload(payload)) {
+      finish(new ProtocolLookupError("The lookup_error event carried a malformed payload."));
       return;
     }
     if (typeof onEvent === "function") {
@@ -288,17 +357,47 @@ export function lookup(phrase, options = {}) {
       );
       return;
     }
-    if (finished) return;
+    if (finished) {
+      // The lookup already settled (abort/timeout) while the POST was in
+      // flight: cancel the late response body so it is not left open
+      // (review round 2), then drop the response on the floor.
+      cancelResponseBody(response);
+      return;
+    }
 
     if (!response.ok) {
       // Pre-stream errors use the {code, message, retryable} JSON envelope
-      // (poc-plan §4); an unparseable body still yields a typed HTTP error.
+      // (poc-plan §4). The error body is read incrementally through the
+      // registered reader, so the shared cleanup in finish() cancels and
+      // releases it on every exit — a stalled 503 body cannot hold the lock
+      // or the stream open past the deadline (review round 2). An
+      // unparseable or failed error body still yields a typed HTTP error.
+      let text = "";
+      const errorBody = response.body;
+      if (errorBody != null && typeof errorBody.getReader === "function") {
+        reader = errorBody.getReader();
+        const errorDecoder = new TextDecoder();
+        for (;;) {
+          if (finished) break;
+          let read;
+          try {
+            read = await reader.read();
+          } catch {
+            break; // a failing error body still yields a typed HTTP error
+          }
+          if (read.done) break;
+          text += errorDecoder.decode(read.value, { stream: true });
+        }
+        text += errorDecoder.decode();
+      }
       let envelope;
       try {
-        envelope = JSON.parse(await response.text());
+        envelope = JSON.parse(text);
       } catch {
         envelope = undefined;
       }
+      // finish() cancels and releases the reader registered above on this
+      // exit, so the lock is freed even after a clean end-of-body.
       finish(
         new HttpLookupError({
           status: response.status,
