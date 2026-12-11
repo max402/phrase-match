@@ -28,7 +28,7 @@ def phrases():
     return out
 
 def ask(base, model, key, phrase, think):
-    body = {"model": model, "stream": True, "max_tokens": 4000 if think else 1500, "temperature": 0.3,
+    body = {"model": model, "stream": True, "max_tokens": int(os.environ.get("MAXTOK", 4000 if think else 1500)), "temperature": 0.3,
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": phrase}]}
     if not think:
         body["chat_template_kwargs"] = {"enable_thinking": False}
@@ -62,11 +62,15 @@ def main():
     base, model = SERVERS[who]
     key = open(os.path.expanduser(f"~/.cache/local-workers/{who}.key")).read().strip()
     done = set()
+    only = None
+    if os.environ.get("ONLY_FAILED_FROM"):
+        only = {json.loads(l)["phrase"] for l in open(os.environ["ONLY_FAILED_FROM"], encoding="utf-8") if not json.loads(l).get("json")}
     if os.path.exists(out):
         done = {json.loads(l)["phrase"] for l in open(out, encoding="utf-8")}
     with open(out, "a", encoding="utf-8") as f:
         for item in phrases():
             if item["phrase"] in done: continue
+            if only is not None and item["phrase"] not in only: continue
             try: res = ask(base, model, key, item["phrase"], mode == "think")
             except Exception as e: res = {"error": str(e)}
             f.write(json.dumps({"model": who, "mode": mode, "phrase": item["phrase"], **res}, ensure_ascii=False) + "\n"); f.flush()

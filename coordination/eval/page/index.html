@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Local models vs Gemini: PhraseMatch test</title>
+<meta name="claude:search" content="A results page comparing two local language models with Gemini reference answers on 50 idioms and proverbs. It shows average scores, invented-idiom counts and timing per model, then a searchable list of every phrase with the reference and each model's answer side by side. Also known as a model evaluation scorecard or benchmark report.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0a0d18);--ink:light-dark(#0b0f1a,#e8ecf8);--mute:light-dark(#4a5268,#a3abc4);--zone:light-dark(#eef2ff,#141a2e);--line:light-dark(#cfd8f5,#26304d);--cob:#1240e0;--good:light-dark(#0a7a3d,#4cd38a);--mid:light-dark(#9a6a00,#f1c04a);--bad:light-dark(#c0261c,#ff7a6e)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Space Grotesk",system-ui,sans-serif;line-height:1.08;margin:0}
+.strip{background:var(--cob);color:#fff;padding:28px 16px 30px}
+.wrap{max-width:1240px;margin:0 auto;padding:0 16px}
+.strip .wrap{padding:0}
+.strip p{margin:10px 0 0;max-width:70ch;color:#dfe6ff}
+h1{font-size:clamp(30px,4.6vw,48px);font-weight:700;max-width:22ch}
+.runs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:12px;margin:22px 0}
+.run{background:var(--zone);border:1px solid var(--line);padding:16px}
+.run h3{font-size:19px}
+.run .sub{color:var(--mute);font-size:14px;margin:2px 0 12px}
+.big{font:700 40px/1 "Space Grotesk",sans-serif}
+.big small{font-size:16px;color:var(--mute);font-weight:500}
+.bars{display:grid;gap:8px;margin-top:12px}
+.bar{display:grid;grid-template-columns:9.5em minmax(0,1fr) 3.4em;gap:8px;align-items:center;font-size:14px}
+.bar i{display:block;height:12px;background:var(--cob)}
+.bar i.r{background:var(--bad)}
+.bar b{font-weight:600;text-align:end}
+.track{background:light-dark(#dfe5fb,#1f2742);height:12px}
+.verdict{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:20px;margin:8px 0 28px}
+@media(max-width:800px){.verdict{grid-template-columns:minmax(0,1fr)}}
+.verdict h2{font-size:24px;margin-bottom:8px}
+.verdict ul{margin:0;padding-left:20px}
+.verdict li{margin:4px 0}
+.note{border-left:4px solid var(--cob);padding:4px 0 4px 14px;color:var(--mute);font-size:15px}
+.tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 12px}
+.tools input{font:16px Inter,sans-serif;padding:10px 12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);min-height:44px;flex:1 1 220px}
+.tools button{font:500 15px Inter,sans-serif;min-height:44px;padding:0 14px;border:1px solid var(--line);background:var(--zone);color:var(--ink);cursor:pointer}
+.tools button[aria-pressed=true]{background:var(--cob);color:#fff;border-color:var(--cob)}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid var(--cob);outline-offset:2px}
+.list{border-top:1px solid var(--line)}
+details{border-bottom:1px solid var(--line)}
+summary{display:grid;grid-template-columns:2.2em minmax(0,1fr) repeat(3,3.2em);gap:8px;align-items:center;padding:12px 4px;cursor:pointer;list-style:none;min-height:44px}
+summary::-webkit-details-marker{display:none}
+.n{color:var(--mute);font-size:14px}
+.ph{font-weight:600}
+.chip{font:700 15px/1 "Space Grotesk",sans-serif;text-align:center;padding:7px 0;border:1px solid var(--line)}
+.s5,.s4{color:var(--good)}.s3{color:var(--mid)}.s2,.s1,.s0{color:var(--bad)}
+.head{display:grid;grid-template-columns:2.2em minmax(0,1fr) repeat(3,3.2em);gap:8px;padding:6px 4px;font-size:12.5px;color:var(--mute)}
+.head span{text-align:center}
+.detail{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:12px;padding:4px 4px 18px}
+.col{background:var(--zone);border:1px solid var(--line);padding:12px;font-size:14.5px}
+.col h4{font:600 15px "Space Grotesk",sans-serif;margin:0 0 4px}
+.col .g{font-size:13.5px;color:var(--mute);margin:0 0 8px}
+.ref{white-space:pre-wrap;font-size:13.5px;max-height:420px;overflow:auto}
+.lang{font:600 13px Inter,sans-serif;color:var(--cob);margin:10px 0 2px;text-transform:none}
+:root[data-theme=dark] .lang{color:#8fa8ff}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]) .lang{color:#8fa8ff}}
+.v{margin:2px 0 6px}
+.v em{color:var(--mute);font-style:normal;font-size:13px}
+.ex{font-style:italic;color:var(--mute);font-size:13.5px}
+.empty{color:var(--bad)}
+footer{color:var(--mute);font-size:14px;padding:24px 0 40px}
+</style>
+</head>
+<body>
+<header class="strip"><div class="wrap">
+<h1>Flash Next drafts usable cards, but no local model is safe to answer on its own</h1>
+<p>Your 50 Gemini dictionary phrases were run through both local models, then graded 0–5 against Gemini's answers by the architect (Codex). A score of 5 means a correct meaning and real, natural idioms in the top variants.</p>
+</div></header>
+<main class="wrap">
+<section class="runs" id="runs"><p>Loading results…</p></section>
+<section class="verdict">
+<div>
+<h2>Recommendation</h2>
+<ul>
+<li><b>Use Mac Studio Flash Next (no reasoning) as a drafting engine</b>, not as a live answer source. 27 of 50 cards were good or excellent, and every answer was valid.</li>
+<li><b>Serve only stored, reviewed cards</b> to the Mac app, and queue unknown phrases for a draft and a quick review. That matches the store-before-generate design already in the plan.</li>
+<li><b>Drop M4 Qwen4 without reasoning.</b> It is fastest, but 36 of 50 answers presented an invented idiom as real.</li>
+<li>Qwen4 with reasoning is the most accurate when it finishes, but it takes about a minute per phrase.</li>
+</ul>
+</div>
+<div class="note" id="caveats">
+<p><b>How to read the timings.</b> The first words of an answer arrive in under a second when reasoning is off, but a full card takes 12–30 seconds on these machines. The workers were using the same servers during the test, so treat the times as upper bounds.</p>
+<p><b>Flash Next with reasoning</b> thought for 2–3 minutes per phrase and usually ran out of budget, so I stopped it after 8 phrases.</p>
+<p id="retrynote"></p>
+</div>
+</section>
+<h2 style="font-size:24px;margin:0 0 10px">Every phrase, side by side</h2>
+<div class="tools">
+<input id="q" type="search" placeholder="Search phrases" aria-label="Search phrases">
+<button id="fAll" aria-pressed="true">All</button>
+<button id="fSplit" aria-pressed="false">Models disagree</button>
+<button id="fBad" aria-pressed="false">Flash scored ≤2</button>
+</div>
+<div class="head"><span></span><span style="text-align:start">Phrase</span><span>Flash</span><span>Qwen</span><span>Qwen+R</span></div>
+<div class="list" id="list"></div>
+<footer>Flash = Mac Studio Qwen3.8 Flash Next, no reasoning. Qwen = M4 Qwen4 35B-A3B, no reasoning. Qwen+R = the same model with reasoning. Phrases and reference answers come from your Gemini dictionary in the project wiki. Scores are one grader's judgment, so open a phrase to check for yourself.</footer>
+</main>
+<script>
+{
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const RUNS=[['flash-nothink','Flash Next','Mac Studio · no reasoning'],['qwen-nothink','Qwen4','M4 · no reasoning'],['qwen-think','Qwen4 + reasoning','M4 · reasoning on']];
+const LN={de:'German',en:'English',ru:'Russian',uk:'Ukrainian'};
+let D=null,filter='all';
+const chip=s=>`<span class="chip s${s??0}">${s??'–'}</span>`;
+function card(r,key,label){
+  const x=r.runs[key];const c=x.card;
+  let h=`<div class="col"><h4>${esc(label)} · ${x.score??'–'}/5</h4><p class="g">${esc(x.note)}${x.total_s?` · ${esc(x.total_s)} s`:''}</p>`;
+  if(!c)return h+'<p class="empty">No valid answer.</p></div>';
+  h+=`<div>${esc(c.meaning)}</div>`;
+  const t=c.targets||{};
+  for(const l of Object.keys(t)){
+    const vs=Array.isArray(t[l])?t[l]:[];
+    h+=`<div class="lang">${esc(LN[l]||l)}</div>`+vs.map(v=>`<div class="v"><b>${esc(v.phrase)}</b> <em>${esc(v.closeness||'')}${v.register?' · '+esc(v.register):''}</em><div>${esc(v.note)}</div><div class="ex">${esc(v.example)}</div></div>`).join('');
+  }
+  const ff=c.false_friends||[];
+  if(ff.length)h+=`<div class="lang">False friends</div><div>${ff.map(esc).join('<br>')}</div>`;
+  if(c.origin)h+=`<div class="lang">Origin</div><div>${esc(c.origin)}</div>`;
+  return h+'</div>';
+}
+function rows(){
+  const q=document.getElementById('q').value.trim().toLowerCase();
+  const list=D.phrases.filter(p=>{
+    if(q&&!p.phrase.toLowerCase().includes(q))return false;
+    const s=RUNS.map(r=>p.runs[r[0]].score??0);
+    if(filter==='split')return Math.max(...s)-Math.min(...s)>=2;
+    if(filter==='bad')return (p.runs['flash-nothink'].score??0)<=2;
+    return true;
+  });
+  document.getElementById('list').innerHTML=list.map(p=>`<details data-id="${p.id}"><summary><span class="n">${p.id}</span><span class="ph">${esc(p.phrase)}</span>${RUNS.map(r=>chip(p.runs[r[0]].score)).join('')}</summary><div class="detail"><div class="col"><h4>Gemini reference</h4><div class="ref">${esc(p.gemini.replace(/[*#]/g,''))}</div></div>${RUNS.map(r=>card(p,r[0],r[1])).join('')}</div></details>`).join('')||'<p>No phrases match.</p>';
+}
+function tiles(){
+  const S=D.summary;
+  document.getElementById('runs').innerHTML=RUNS.map(([k,n,sub])=>{const s=S[k];return `<div class="run"><h3>${esc(n)}</h3><div class="sub">${esc(sub)}</div><div class="big">${esc(s.mean.toFixed(2))} <small>avg score of 5</small></div><div class="bars">
+<div class="bar"><span>Good (4–5)</span><span class="track"><i style="width:${s.good*2}%"></i></span><b>${s.good}/50</b></div>
+<div class="bar"><span>Invented idiom</span><span class="track"><i class="r" style="width:${s.flags*2}%"></i></span><b>${s.flags}/50</b></div>
+<div class="bar"><span>Valid answer</span><span class="track"><i style="width:${s.valid*2}%"></i></span><b>${s.valid}/50</b></div>
+<div class="bar"><span>Median full card</span><span class="track"><i style="width:${Math.min(100,(s.median_total_s||0)/0.6)}%"></i></span><b>${esc(s.median_total_s)} s</b></div></div></div>`}).join('');
+  if(D.retry)document.getElementById('retrynote').innerHTML=`<b>Qwen4 with reasoning</b> ${esc(D.retry)}`;
+}
+function setF(f,id){filter=f;for(const b of ['fAll','fSplit','fBad'])document.getElementById(b).setAttribute('aria-pressed',b===id);rows()}
+document.getElementById('q').addEventListener('input',rows);
+document.getElementById('fAll').addEventListener('click',()=>setF('all','fAll'));
+document.getElementById('fSplit').addEventListener('click',()=>setF('split','fSplit'));
+document.getElementById('fBad').addEventListener('click',()=>setF('bad','fBad'));
+fetch('data.json').then(r=>r.json()).then(d=>{D=d;tiles();rows()}).catch(()=>{document.getElementById('runs').textContent='Could not load the results file.'});
+}
+</script>
+</body>
+</html>
