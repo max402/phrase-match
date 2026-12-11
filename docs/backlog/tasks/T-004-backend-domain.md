@@ -40,3 +40,7 @@ Run from the worktree root on Maxim's Mac.
 
 - [ ] The listed tests and acceptance checks pass.
 - [ ] Commit the task on its branch with message `T-004: implement JVM lookup types and validation`.
+
+## Architect note (from T-003 review)
+
+Test normalized source equality for provider results and verbatim source equality for edits; use Unicode code-point length for JSON limits.

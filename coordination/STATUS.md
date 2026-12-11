@@ -20,3 +20,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 04:40 — T-010 round 2: CHANGES_REQUESTED (exclusive hotkey flag, cooperative activation yield, separate app test target). Sent back to qwen (fix round 2).
 - 05:15 — T-010 round 3: production fixes accepted; one test-hardening item left (cross-process hotkey conflict test). Fix round 3 → qwen.
 - 03:28 — Correction: the clock times on the previous few entries (after 02:10) were estimates and ran ahead; actual time now is 03:28. Entries are in the right order. From here on times come from `date`. Flash committed T-003 at 03:27 and is finishing its report; qwen on T-010 fix round 3.
+- 03:31 — T-003 done by flash (44 tests). Architect round 1: CHANGES_REQUESTED (dirty-laundry English variant wrong, UTC timestamps, strict SSE framing tests, Unicode whitespace). Fix round 1 → flash. Notes added to T-004, T-011.

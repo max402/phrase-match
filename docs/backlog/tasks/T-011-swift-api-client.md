@@ -40,3 +40,7 @@ swift test --package-path macos --filter 'SSEParserTests|PhraseMatchClientTests'
 
 - [ ] The listed tests and acceptance checks pass.
 - [ ] Commit the task on its branch with message `T-011: consume the PhraseMatch HTTP and SSE contract in Swift`.
+
+## Architect note (from T-003 review)
+
+Exercise a seed-provenance card through GET and decode UTC timestamps with and without fractional seconds (both SSE completion fixtures carry generated provenance).
