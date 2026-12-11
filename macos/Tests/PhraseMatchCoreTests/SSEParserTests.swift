@@ -215,22 +215,32 @@ private func feedByteByByte(
         #expect(p.variant.phrase == phrase)
     }
 
-    /// `finish()` flushes a frame that EOF cut off before its blank line, and
-    /// returns nothing when the stream already ended on a clean blank line.
-    @Test func eofFlushesPendingFrame() throws {
+    /// `finish()` (EOF) discards a pending frame per the SSE framing
+    /// algorithm: a frame is dispatched only on the blank line that
+    /// terminates it, so an unterminated trailing frame is not flushed.
+    @Test func eofDiscardsPendingFrame() throws {
         var parser = SSEParser()
         // A complete frame terminated by its blank line.
         let complete = parser.feed(Array("event: accepted\ndata: {}\n\n".utf8))
         #expect(complete.count == 1)
         // Nothing pending after the blank line.
-        #expect(parser.finish().isEmpty)
+        #expect(!parser.hasPendingFrame)
+        parser.finish()
+        #expect(parser.isIdle)
 
-        // A frame cut off before its blank line is flushed by finish().
+        // A frame cut off before its blank line stays pending — then EOF
+        // discards it instead of delivering it.
         var parser2 = SSEParser()
-        let partial = parser2.feed(Array("event: preview\ndata: {}\n".utf8))
+        let partial = parser2.feed(Array("event: complete\ndata: {}\n".utf8))
         #expect(partial.isEmpty)
-        let flushed = parser2.finish()
-        #expect(flushed.count == 1)
-        #expect(flushed[0].event == "preview")
+        #expect(parser2.hasPendingFrame)
+        parser2.finish()
+        #expect(!parser2.hasPendingFrame)
+        #expect(parser2.isIdle)
+
+        // Feeding after EOF starts clean again.
+        let afterEOF = parser2.feed(Array("event: accepted\ndata: {\"requestId\":\"a1e4c9b2-7f36-4d85-8a02-6c5f1e9b4d27\"}\n\n".utf8))
+        #expect(afterEOF.count == 1)
+        #expect(afterEOF[0].event == "accepted")
     }
 }

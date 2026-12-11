@@ -80,6 +80,17 @@ private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
         client?.urlProtocolDidFinishLoading(self)
     }
 
+    /// Fail the response mid-stream (broken transport, deadline expiry).
+    func fail(_ error: any Error) {
+        lock.lock()
+        let alreadyFinished = finished
+        finished = true
+        lock.unlock()
+        if !alreadyFinished {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
     /// The request body, whether URLSession handed it over as `httpBody` or
     /// as an input stream.
     static func body(of request: URLRequest) -> Data? {
@@ -243,7 +254,11 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
             }
         }
         for raw in ["http://example.com:8080", "ftp://127.0.0.1:8080",
-                    "http://192.168.1.10:8080", ""] {
+                    "http://192.168.1.10:8080", "",
+                    // A query or fragment on the override would otherwise
+                    // swallow the endpoint path appended to it.
+                    "http://127.0.0.1:8080/?debug=1",
+                    "http://localhost:8080/base#frag"] {
             do {
                 _ = try PhraseMatchClient.validatedBaseURL(raw)
                 Issue.record("expected invalidBaseURL for \(raw)")
@@ -253,6 +268,26 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
         }
         #expect(PhraseMatchClient.defaultBaseURLString == "http://127.0.0.1:8080")
         #expect(PhraseMatchClient.resourceDeadline == 12)
+    }
+
+    /// Endpoint paths are built through `URLComponents`: an override with a
+    /// path prefix keeps it, and the contract path always lands in the path.
+    @Test func endpointPathsAreBuiltThroughURLComponents() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let client = try PhraseMatchClient(baseURLString: "http://127.0.0.1:8080/prefix/",
+                                           session: session)
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 200,
+                          headers: ["Content-Type": "application/json"],
+                          body: Data("{}".utf8))
+        }
+        _ = try? await client.fetchCard(id: cardID)
+        let recorded = try #require(MockURLProtocol.recordedRequests.first)
+        #expect(recorded.url?.path == "/prefix/api/v1/cards/\(cardID.uuidString.lowercased())")
+        #expect(recorded.url?.query == nil)
+        #expect(recorded.url?.fragment == nil)
     }
 
     // MARK: Card GET
@@ -472,9 +507,51 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
                 Issue.record("expected .conflict, got \(error)")
                 return
             }
-            #expect(reRead.revision == 4)
-            #expect(reRead.updatedAt == utcDate(year: 2026, month: 12, day: 11,
+            let current = try #require(reRead)
+            #expect(current.revision == 4)
+            #expect(current.updatedAt == utcDate(year: 2026, month: 12, day: 11,
                                                  hour: 13, minute: 0, second: 0))
+        }
+        #expect(MockURLProtocol.recordedRequests.map(\.httpMethod) == ["PUT", "GET"])
+
+        // The re-read must not reuse a cached response: it has to reflect
+        // what is stored right now, not what the editor saw earlier.
+        let reReadRequest = try #require(MockURLProtocol.recordedRequests.last)
+        #expect(reReadRequest.cachePolicy == .reloadIgnoringLocalCacheData)
+    }
+
+    /// A 412 conflict survives a failed re-read: the typed conflict still
+    /// reaches the caller (with no current card attached) so the editor can
+    /// keep the draft, instead of the refresh error masking the conflict.
+    @Test func saveCardConflictSurvivesFailedRefresh() async throws {
+        let content = try JSONDecoder().decode(
+            CardContent.self, from: fixtureData("contract/fixtures/fake/make-mountain.json")
+        )
+        MockURLProtocol.handler = { request, proto in
+            if request.httpMethod == "PUT" {
+                proto.respond(status: 412,
+                              headers: ["Content-Type": "application/json"],
+                              body: Data("""
+                              {"code":"stale_revision","message":"The card changed since it was loaded.","retryable":true}
+                              """.utf8))
+            } else {
+                proto.respond(status: 503,
+                              headers: ["Content-Type": "application/json"],
+                              body: Data("""
+                              {"code":"storage_failure","message":"Try again.","retryable":true}
+                              """.utf8))
+            }
+        }
+        let client = try makeClient()
+        do {
+            _ = try await client.saveCard(id: cardID, revision: 1, content: content)
+            Issue.record("expected a conflict")
+        } catch let error as PhraseMatchClientError {
+            guard case .conflict(let reRead) = error else {
+                Issue.record("expected .conflict, got \(error)")
+                return
+            }
+            #expect(reRead == nil)
         }
         #expect(MockURLProtocol.recordedRequests.map(\.httpMethod) == ["PUT", "GET"])
     }
@@ -510,27 +587,29 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
 
         #expect(await waitUntil { box.value != nil })
         #expect(await waitUntil { events.all.count == 1 })
-        guard case .accepted = events.all[0] else {
+        guard case .accepted = try #require(events.all.first) else {
             Issue.record("expected accepted first, got \(events.all)")
             return
         }
 
         // The stream is still open: push the preview frame and observe it.
-        box.value!.write(chunks[1])
+        let proto = try #require(box.value)
+        proto.write(chunks[1])
         #expect(await waitUntil { events.all.count == 2 })
-        guard case .preview(let preview) = events.all[1] else {
+        guard case .preview(let preview) = try #require(events.all.dropFirst().first) else {
             Issue.record("expected preview, got \(events.all)"); return
         }
         #expect(preview.language == "de")
         #expect(preview.variant.phrase == "aus einer Mücke einen Elefanten machen")
 
         // Terminal event finishes the stream.
-        box.value!.write(chunks[2])
-        box.value!.end()
+        proto.write(chunks[2])
+        proto.end()
         await consumer.value
-        #expect(events.all.count == 3)
-        guard case .complete(let complete) = events.all[2] else {
-            Issue.record("expected complete, got \(events.all)"); return
+        let delivered = events.all
+        #expect(delivered.count == 3)
+        guard case .complete(let complete) = try #require(delivered.last) else {
+            Issue.record("expected complete, got \(delivered)"); return
         }
         #expect(complete.servedFrom == .generated)
         #expect(complete.card.revision == 1)
@@ -646,6 +725,179 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
         }
     }
 
+    /// A connection drop after a delivered preview is an interrupted lookup,
+    /// not a raw Foundation error (review round 1, item 1).
+    @Test func lookupConnectionDropAfterPreviewIsInterrupted() async throws {
+        let chunks = try fixtureFrameChunks("generated.sse")
+        let box = StreamBox()
+        MockURLProtocol.handler = { _, proto in
+            proto.beginResponse(status: 200, headers: [
+                "Content-Type": "text/event-stream",
+            ])
+            proto.write(chunks[0]) // accepted
+            proto.write(chunks[1]) // preview
+            box.store(proto)
+        }
+        let client = try makeClient()
+        let events = EventBox()
+        let consumer = Task {
+            do {
+                for try await event in client.lookup(phrase: "делать из мухи слона") {
+                    events.append(event)
+                }
+            } catch {
+                events.setError(error)
+            }
+        }
+        #expect(await waitUntil { events.all.count == 2 })
+        let delivered = events.all
+        #expect(delivered.count == 2)
+        guard case .preview = try #require(delivered.dropFirst().first) else {
+            Issue.record("expected preview second, got \(delivered)"); return
+        }
+
+        // The transport breaks mid-stream, before the terminal event.
+        try #require(box.value).fail(URLError(.networkConnectionLost))
+        await consumer.value
+
+        let failed = events.lastError
+        guard case .some(.interruptedStream) = failed as? PhraseMatchClientError else {
+            Issue.record("expected .interruptedStream, got \(String(describing: failed))")
+            return
+        }
+    }
+
+    /// Deadline expiry on the lookup stream is the typed `.timeout`
+    /// (review round 1, item 1), and every request carries the twelve-second
+    /// resource deadline whatever session the client was constructed with.
+    @Test func lookupDeadlineExpiryIsTypedTimeout() async throws {
+        let chunks = try fixtureFrameChunks("generated.sse")
+        let box = StreamBox()
+        MockURLProtocol.handler = { _, proto in
+            proto.beginResponse(status: 200, headers: [
+                "Content-Type": "text/event-stream",
+            ])
+            proto.write(chunks[0]) // accepted
+            box.store(proto)
+        }
+        let client = try makeClient()
+        let events = EventBox()
+        let consumer = Task {
+            do {
+                for try await event in client.lookup(phrase: "делать из мухи слона") {
+                    events.append(event)
+                }
+            } catch {
+                events.setError(error)
+            }
+        }
+        #expect(await waitUntil { events.all.count == 1 })
+
+        try #require(box.value).fail(URLError(.timedOut))
+        await consumer.value
+
+        let failed = events.lastError
+        guard case .some(.timeout) = failed as? PhraseMatchClientError else {
+            Issue.record("expected .timeout, got \(String(describing: failed))")
+            return
+        }
+
+        // The request handed to the transport carries the resource deadline.
+        let recorded = try #require(MockURLProtocol.recordedRequests.first)
+        #expect(recorded.timeoutInterval == PhraseMatchClient.resourceDeadline)
+    }
+
+    /// An unterminated `complete` frame at EOF is discarded, not flushed:
+    /// the SSE framing algorithm dispatches a frame only on its terminating
+    /// blank line, so the lookup is interrupted (review round 1, item 2).
+    @Test func lookupUnterminatedCompleteIsInterrupted() async throws {
+        let chunks = try fixtureFrameChunks("stored.sse")
+        #expect(chunks.count == 2)
+        let box = StreamBox()
+        MockURLProtocol.handler = { _, proto in
+            proto.beginResponse(status: 200, headers: [
+                "Content-Type": "text/event-stream",
+            ])
+            proto.write(chunks[0]) // accepted, terminated
+            // The complete frame's bytes arrive, but the stream ends before
+            // its blank line: strip the trailing blank line from the chunk.
+            proto.write(Data(chunks[1].dropLast(2)))
+            box.store(proto)
+        }
+        let client = try makeClient()
+        let events = EventBox()
+        let consumer = Task {
+            do {
+                for try await event in client.lookup(phrase: "делать из мухи слона") {
+                    events.append(event)
+                }
+            } catch {
+                events.setError(error)
+            }
+        }
+        #expect(await waitUntil { box.value != nil })
+        #expect(await waitUntil { events.all.count == 1 })
+        guard case .accepted = try #require(events.all.first) else {
+            Issue.record("expected accepted, got \(events.all)"); return
+        }
+
+        try #require(box.value).end()
+        await consumer.value
+
+        let delivered = events.all
+        #expect(delivered.count == 1) // the unterminated complete is discarded
+        let failed = events.lastError
+        guard case .some(.interruptedStream) = failed as? PhraseMatchClientError else {
+            Issue.record("expected .interruptedStream, got \(String(describing: failed))")
+            return
+        }
+    }
+
+    /// HTTP redirects are rejected for both the JSON and the lookup path:
+    /// requests stay on the configured loopback origin (review round 1,
+    /// item 3). A 3xx surfaces as a typed HTTP error and is never followed.
+    @Test func redirectsAreRejectedForJsonAndLookupCalls() async throws {
+        let client = try makeClient()
+
+        // JSON call: GET /cards/{id} -> 302.
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 302,
+                          headers: ["Location": "http://127.0.0.1:8080/elsewhere"],
+                          body: Data())
+        }
+        do {
+            _ = try await client.fetchCard(id: cardID)
+            Issue.record("expected the redirect to surface as a typed HTTP error")
+        } catch let error as PhraseMatchClientError {
+            guard case .http(302, _) = error else {
+                Issue.record("expected .http(302), got \(error)")
+                return
+            }
+        }
+        #expect(MockURLProtocol.recordedRequests.count == 1)
+        #expect(MockURLProtocol.recordedRequests.first?.url?.path
+                == "/api/v1/cards/\(cardID.uuidString.lowercased())")
+
+        // Lookup call: POST /lookups -> 307.
+        MockURLProtocol.reset()
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 307,
+                          headers: ["Location": "http://127.0.0.1:8080/elsewhere"],
+                          body: Data())
+        }
+        do {
+            for try await _ in client.lookup(phrase: "делать из мухи слона") {}
+            Issue.record("expected the redirect to surface as a typed HTTP error")
+        } catch let error as PhraseMatchClientError {
+            guard case .http(307, _) = error else {
+                Issue.record("expected .http(307), got \(error)")
+                return
+            }
+        }
+        #expect(MockURLProtocol.recordedRequests.count == 1)
+        #expect(MockURLProtocol.recordedRequests.first?.url?.path == "/api/v1/lookups")
+    }
+
     /// Cancelling the consumer cancels the network task and stops delivery:
     /// superseded work does not continue to emit events.
     @Test func lookupCancellationStopsDelivery() async throws {
@@ -680,9 +932,15 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
         proto.write(chunks[1])
         proto.write(chunks[2])
         proto.end()
-        try? await Task.sleep(nanoseconds: 300_000_000)
-        #expect(events.all.count == 1)
-        guard case .accepted = events.all[0] else { Issue.record("expected accepted"); return }
+        // Awaiting the cancelled consumer is deterministic: when it returns,
+        // every delivered event has already been appended.
+        await consumer.value
+        let delivered = events.all
+        #expect(delivered.count == 1)
+        #expect(events.lastError == nil)
+        guard case .accepted = try #require(delivered.first) else {
+            Issue.record("expected accepted"); return
+        }
     }
 
     /// A malformed frame for a known event is a typed SSE error.

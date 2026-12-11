@@ -21,65 +21,101 @@ public struct SSEFrame: Sendable, Equatable {
 /// `SSEParserTests`:
 /// - Arbitrary byte chunking, including multibyte UTF-8 characters split
 ///   across feeds: bytes are buffered until a complete line arrives, then
-///   decoded as UTF-8.
+///   decoded as UTF-8. Each fed byte is scanned for a line terminator at
+///   most once, so a long frame stays linear to parse.
 /// - LF and CRLF line endings, including a CRLF delimiter split across two
 ///   feeds (a trailing CR with no LF stays pending until the next byte).
 /// - `:` comment lines are ignored anywhere.
-/// - A frame is dispatched on the blank line that terminates it; `finish()`
-///   flushes a pending frame at EOF so a caller can distinguish "frame
-///   completed" from "stream ended mid-frame" (an interrupted lookup).
+/// - A frame is dispatched only on the blank line that terminates it. Per
+///   the SSE framing algorithm, `finish()` (EOF) discards a pending frame
+///   whose blank line never arrived; it does not flush one.
 public struct SSEParser: Sendable {
     private static let lineFeed: UInt8 = 0x0A
     private static let carriageReturn: UInt8 = 0x0D
 
-    private var pendingBytes: [UInt8] = []
+    private var buffer: [UInt8] = []
+    /// Start of the current (possibly partial) line within `buffer`.
+    private var lineStart: Int = 0
+    /// Index into `buffer` where the next line-terminator scan resumes.
+    /// Bytes before it were already scanned, so every fed byte is examined
+    /// at most once, whatever the chunking.
+    private var scanFrom: Int = 0
     private var eventName: String?
     private var dataLines: [String] = []
-    private var hasPendingFrame = false
+    private var frameOpen = false
+
+    /// Consumed-prefix length that triggers compaction of `buffer`.
+    private static let compactThreshold = 8192
 
     public init() {}
 
-    /// True when no bytes and no partial frame are buffered: the parser has
-    /// seen neither an unterminated line nor a frame awaiting its blank line.
+    /// True when no unprocessed bytes and no partial frame are buffered:
+    /// the parser has seen neither an unterminated line nor a frame awaiting
+    /// its blank line. Consumed bytes still parked in front of `lineStart`
+    /// (until compaction) do not make the parser busy.
     public var isIdle: Bool {
-        pendingBytes.isEmpty && !hasPendingFrame
+        lineStart == buffer.count && !frameOpen
+    }
+
+    /// True when a partial frame (fields seen, blank line not yet) is
+    /// buffered. After `finish()` such a frame is discarded, not delivered.
+    public var hasPendingFrame: Bool {
+        frameOpen
     }
 
     /// Feed raw bytes from the response body. Returns every frame completed
     /// by a blank line during this feed. Safe to call with any chunking.
     public mutating func feed(_ bytes: [UInt8]) -> [SSEFrame] {
-        pendingBytes.append(contentsOf: bytes)
+        buffer.append(contentsOf: bytes)
         var frames: [SSEFrame] = []
-        while let lineEnd = pendingBytes.firstIndex(of: Self.lineFeed) {
-            var lineBytes = Array(pendingBytes[..<lineEnd])
-            pendingBytes.removeFirst(lineEnd + 1)
+        while scanFrom < buffer.count {
+            guard let lineEnd = buffer[scanFrom...].firstIndex(of: Self.lineFeed) else {
+                // No terminator yet. Remember how far the scan reached so
+                // the next feed examines only the newly appended bytes.
+                scanFrom = buffer.count
+                break
+            }
+            var lineBytes = Array(buffer[lineStart..<lineEnd])
+            lineStart = lineEnd + 1
+            scanFrom = lineEnd + 1
             // Strip the CR of a CRLF terminator. A lone CR at the end of the
-            // buffer (CRLF split across feeds) stays pending: it is only ever
-            // stripped once its LF has arrived.
+            // buffer (CRLF split across feeds) stays buffered: it is only
+            // ever stripped once its LF has arrived.
             if lineBytes.last == Self.carriageReturn {
                 lineBytes.removeLast()
             }
             if let frame = consumeLine(String(decoding: lineBytes, as: UTF8.self)) {
                 frames.append(frame)
             }
+            // Drop the consumed prefix so a long stream does not grow the
+            // buffer without bound.
+            if lineStart >= Self.compactThreshold {
+                buffer.removeFirst(lineStart)
+                scanFrom -= lineStart
+                lineStart = 0
+            }
         }
         return frames
     }
 
-    /// Signal EOF. Flushes a pending frame if the stream ended without the
-    /// closing blank line; otherwise returns no frames. Callers treat a
-    /// stream that ends before its terminal event as interrupted.
-    public mutating func finish() -> [SSEFrame] {
-        guard hasPendingFrame else { return [] }
-        let frame = takePendingFrame()
-        return [frame]
+    /// Signal EOF. Per the SSE framing algorithm a frame is dispatched only
+    /// on the blank line that terminates it, so a trailing frame missing
+    /// that blank line is discarded, not flushed. Callers treat a stream
+    /// that ends before its terminal event as interrupted.
+    public mutating func finish() {
+        buffer = []
+        lineStart = 0
+        scanFrom = 0
+        eventName = nil
+        dataLines = []
+        frameOpen = false
     }
 
     // MARK: - Private
 
     private mutating func consumeLine(_ line: String) -> SSEFrame? {
         if line.isEmpty {
-            guard hasPendingFrame else { return nil }
+            guard frameOpen else { return nil }
             return takePendingFrame()
         }
         // SSE comment: a line starting with a colon. Ignored anywhere.
@@ -101,7 +137,7 @@ public struct SSEParser: Sendable {
             value = ""
         }
 
-        hasPendingFrame = true
+        frameOpen = true
         switch name {
         case "event":
             eventName = value
@@ -122,7 +158,7 @@ public struct SSEParser: Sendable {
         )
         eventName = nil
         dataLines = []
-        hasPendingFrame = false
+        frameOpen = false
         return frame
     }
 }

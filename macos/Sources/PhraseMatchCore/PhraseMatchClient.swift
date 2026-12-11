@@ -8,7 +8,8 @@ import Foundation
 /// Each is exposed as a distinct case so views can react without inspecting
 /// strings.
 public enum PhraseMatchClientError: Error, Equatable, Sendable {
-    /// The configured base URL is not a loopback http(s) URL.
+    /// The configured base URL is not a loopback http(s) URL, or carries a
+    /// query or fragment that endpoint paths would otherwise inherit.
     case invalidBaseURL(String)
     /// A history `limit` outside the contract range 1...100.
     case invalidLimit(Int)
@@ -16,9 +17,11 @@ public enum PhraseMatchClientError: Error, Equatable, Sendable {
     /// retryable}` envelope when the body carried one.
     case http(status: Int, error: ErrorEnvelope?)
     /// A card PUT hit a stale revision (412). `current` is the card
-    /// re-read after the conflict so the user's draft can be reconciled
-    /// against the stored revision.
-    case conflict(current: CardEnvelope)
+    /// re-read (without reusing a cached response) after the conflict, or
+    /// nil when that re-read itself failed. The conflict is typed either
+    /// way so the editor can keep the user's draft and reload deliberately
+    /// (plan §5.5).
+    case conflict(current: CardEnvelope?)
     /// A card response carried no `ETag` header.
     case missingETag
     /// The lookup stream ended (EOF or broken transport) before its
@@ -38,7 +41,8 @@ public enum PhraseMatchClientError: Error, Equatable, Sendable {
 
 /// Captures the data task behind `URLSession.bytes(for:delegate:)` so the
 /// stream can be cancelled as soon as a terminal event arrives or the
-/// consumer goes away.
+/// consumer goes away. Also rejects HTTP redirects so a lookup stays on
+/// the configured loopback origin.
 final class LookupStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var task: URLSessionTask?
@@ -52,6 +56,15 @@ final class LookupStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked S
         completionHandler(.allow)
     }
 
+    /// Never follow a redirect: the task completes with the 3xx response and
+    /// the caller surfaces it as a typed HTTP error.
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
     /// Cancel the underlying network task, if the response has arrived.
     func cancelTask() {
         lock.lock()
@@ -62,11 +75,23 @@ final class LookupStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked S
     }
 }
 
+/// Rejects every HTTP redirect for ordinary JSON calls so a request stays
+/// on the configured loopback origin (plan §2: no cross-origin access).
+final class RedirectRejectingDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 /// The typed client for the PhraseMatch loopback API (plan §4).
 ///
 /// - Base URL defaults to `http://127.0.0.1:8080` and accepts a validated
 ///   loopback `PHRASEMATCH_BASE_URL` override.
-/// - Every request carries a twelve-second resource deadline.
+/// - Every request carries the twelve-second resource deadline, whatever
+///   session the client was constructed with.
 /// - `lookup(phrase:)` streams semantic events as they arrive using
 ///   `URLSession.bytes(for:delegate:)`; cancelling the stream cancels the
 ///   network task, and a terminal event ends delivery.
@@ -86,6 +111,7 @@ public struct PhraseMatchClient: Sendable {
     public let baseURL: URL
 
     private let session: URLSession
+    private let redirectRejector = RedirectRejectingDelegate()
 
     /// Create a client.
     ///
@@ -95,6 +121,8 @@ public struct PhraseMatchClient: Sendable {
     ///     to `http://127.0.0.1:8080`.
     ///   - session: an injected session (tests register mock protocols);
     ///     a fresh session with the resource deadline is built otherwise.
+    ///     Either way, every request carries `resourceDeadline` as its
+    ///     timeout.
     public init(baseURLString: String? = nil, session: URLSession? = nil) throws {
         let raw = baseURLString
             ?? ProcessInfo.processInfo.environment[Self.baseURLEnvironmentKey]
@@ -110,7 +138,9 @@ public struct PhraseMatchClient: Sendable {
         }
     }
 
-    /// Validate a base URL: absolute, http(s), and loopback only. The
+    /// Validate a base URL: absolute, http(s), loopback only, and free of
+    /// query or fragment (endpoint paths are built through `URLComponents`
+    /// and must not land inside an inherited query or fragment). The
     /// service binds to `127.0.0.1` and there is no cross-origin access
     /// (plan §2), so a non-loopback override is a configuration error.
     public static func validatedBaseURL(_ raw: String) throws -> URL {
@@ -118,7 +148,9 @@ public struct PhraseMatchClient: Sendable {
               let scheme = url.scheme?.lowercased(),
               ["http", "https"].contains(scheme),
               let host = url.host.map({ $0.lowercased() }),
-              ["127.0.0.1", "::1", "[::1]", "localhost"].contains(host)
+              ["127.0.0.1", "::1", "[::1]", "localhost"].contains(host),
+              url.query == nil,
+              url.fragment == nil
         else {
             throw PhraseMatchClientError.invalidBaseURL(raw)
         }
@@ -173,9 +205,11 @@ public struct PhraseMatchClient: Sendable {
     /// `PUT /cards/{id}` with the complete content and the exact strong
     /// `If-Match: "<revision>"` precondition.
     ///
-    /// On a stale revision (412) the current card is re-read and surfaced as
-    /// `.conflict(current:)` so the caller can preserve the user's draft and
-    /// retry deliberately (plan §5.5).
+    /// On a stale revision (412) the current card is re-read — without
+    /// reusing a cached response — and the typed `.conflict` is thrown
+    /// either way: with the re-read card when it is available, or with
+    /// `nil` when the re-read itself fails, so the editor can still surface
+    /// the conflict and keep the user's draft (plan §5.5).
     public func saveCard(id: UUID, revision: Int, content: CardContent) async throws -> FetchedCard {
         var request = URLRequest(url: cardURL(id))
         request.httpMethod = "PUT"
@@ -187,9 +221,10 @@ public struct PhraseMatchClient: Sendable {
         let (data, http) = try await send(request)
         guard (200..<300).contains(http.statusCode) else {
             if http.statusCode == 412 {
-                // Re-read the current card on conflict (plan §4).
-                let current = try await fetchCard(id: id)
-                throw PhraseMatchClientError.conflict(current: current.card)
+                // Re-read the current card on conflict (plan §4/§5.5); a
+                // failed re-read still yields the typed conflict.
+                let current = await latestCardAfterConflict(id: id)
+                throw PhraseMatchClientError.conflict(current: current)
             }
             throw httpError(status: http.statusCode, body: data)
         }
@@ -197,6 +232,23 @@ public struct PhraseMatchClient: Sendable {
             card: decode(CardEnvelope.self, from: data),
             etag: try requireETag(http)
         )
+    }
+
+    /// The card as stored right now, after a 412 conflict. The re-read must
+    /// not be served from cache, and any failure (transport, status, or
+    /// decoding) yields nil: the caller still throws the typed conflict.
+    private func latestCardAfterConflict(id: UUID) async -> CardEnvelope? {
+        var request = URLRequest(url: cardURL(id))
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        do {
+            let (data, http) = try await send(request)
+            guard (200..<300).contains(http.statusCode) else { return nil }
+            return try decode(CardEnvelope.self, from: data)
+        } catch {
+            return nil
+        }
     }
 
     // MARK: - Lookup stream
@@ -209,8 +261,10 @@ public struct PhraseMatchClient: Sendable {
     ///   provisional `preview`, then exactly one terminal `complete` or
     ///   `lookup_error`. Unknown event names are ignored for forward
     ///   compatibility.
-    /// - A stream that ends before its terminal event throws
+    /// - A stream that ends before its terminal event — EOF, a broken
+    ///   transport, or an unterminated trailing frame — throws
     ///   `.interruptedStream`.
+    /// - Deadline expiry throws `.timeout`; consumer cancellation is quiet.
     /// - Cancelling the consumer (or the stream) cancels the network task;
     ///   reaching the terminal event also cancels it, so superseded or
     ///   dismissed lookups stop delivering and stop consuming a slot.
@@ -245,13 +299,38 @@ public struct PhraseMatchClient: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.httpBody = try WireCoding.makeEncoder().encode(LookupRequest(phrase: phrase))
+        request.timeoutInterval = Self.resourceDeadline
 
         let streamDelegate = LookupStreamDelegate()
-        let (bytes, response) = try await session.bytes(for: request, delegate: streamDelegate)
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.bytes(for: request, delegate: streamDelegate)
+        } catch {
+            // The stream never started: a transport failure is typed as
+            // such, deadline expiry as `.timeout`.
+            throw mapLookupFailure(error, streamStarted: false)
+        }
         // Release the connection on every exit path: terminal event, typed
         // error, cancellation, or broken transport.
         defer { streamDelegate.cancelTask() }
 
+        do {
+            try await consumeLookup(bytes: bytes, response: response, continuation: continuation)
+        } catch {
+            // After the headers arrived, a broken stream before the
+            // terminal event is an interrupted lookup.
+            throw mapLookupFailure(error, streamStarted: true)
+        }
+    }
+
+    /// Consume a 200 event-stream response: deliver frames as they complete,
+    /// finish on the terminal event, and treat anything else as interrupted.
+    private func consumeLookup(
+        bytes: URLSession.AsyncBytes,
+        response: URLResponse,
+        continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation
+    ) async throws {
         guard let http = response as? HTTPURLResponse else {
             throw PhraseMatchClientError.transport("lookup response has no HTTP header block")
         }
@@ -286,19 +365,45 @@ public struct PhraseMatchClient: Sendable {
                 }
             }
         }
-        if !sawTerminal {
-            // A frame cut off by EOF without its blank line still counts as
-            // delivery; anything short of a terminal event interrupts.
-            for frame in parser.finish() {
-                guard case .decoded(let event) = try decodeFrame(frame) else { continue }
-                continuation.yield(event)
-                sawTerminal = event.isTerminal
-                if sawTerminal { break }
-            }
-        }
-        if !sawTerminal {
+        // EOF: per the SSE framing algorithm a frame is dispatched only on
+        // its terminating blank line, so an unterminated trailing frame is
+        // discarded (not flushed). Anything short of a terminal event is an
+        // interrupted lookup.
+        parser.finish()
+        guard sawTerminal else {
             throw PhraseMatchClientError.interruptedStream
         }
+    }
+
+    /// Map a lookup failure onto the typed contract errors. Consumer
+    /// cancellation stays a `CancellationError` (quiet); deadline expiry
+    /// becomes `.timeout`; a broken stream after the response started
+    /// becomes `.interruptedStream`; a failure before it stays transport.
+    /// Errors that are already part of the typed contract pass through.
+    private func mapLookupFailure(_ error: any Error, streamStarted: Bool) -> any Error {
+        if let clientError = error as? PhraseMatchClientError {
+            return clientError
+        }
+        if error is CancellationError {
+            return error
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .cancelled:
+                return CancellationError()
+            case .timedOut:
+                return PhraseMatchClientError.timeout
+            default:
+                break
+            }
+        }
+        if streamStarted {
+            return PhraseMatchClientError.interruptedStream
+        }
+        if let urlError = error as? URLError {
+            return PhraseMatchClientError.transport(urlError.localizedDescription)
+        }
+        return PhraseMatchClientError.transport(String(describing: error))
     }
 
     private enum FrameDelivery {
@@ -325,15 +430,22 @@ public struct PhraseMatchClient: Sendable {
 
     // MARK: - Helpers
 
+    /// Build an endpoint URL from the base URL through `URLComponents`, so
+    /// the contract path is always a path — never inherited query or
+    /// fragment content of an accepted override.
     private func url(path: String, query: [URLQueryItem] = []) -> URL {
-        var base = baseURL.absoluteString
-        while base.hasSuffix("/") { base.removeLast() }
-        var components = URLComponents(string: base + path)
-        if !query.isEmpty { components?.queryItems = query }
+        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+            ?? URLComponents(string: baseURL.absoluteString)
+        var basePath = components?.path ?? ""
+        while basePath.hasSuffix("/") { basePath.removeLast() }
+        components?.path = basePath + path
+        if !query.isEmpty {
+            components?.queryItems = query
+        }
         guard let url = components?.url else {
             // `path` and the base are static contract constants; a failure
             // here is a programming error.
-            return URL(fileURLWithPath: base + path)
+            return URL(fileURLWithPath: baseURL.absoluteString + path)
         }
         return url
     }
@@ -347,8 +459,12 @@ public struct PhraseMatchClient: Sendable {
     }
 
     private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        // The resource deadline holds on every construction path, including
+        // an injected session whose configuration carries no timeout.
+        var request = request
+        request.timeoutInterval = Self.resourceDeadline
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await session.data(for: request, delegate: redirectRejector)
             guard let http = response as? HTTPURLResponse else {
                 throw PhraseMatchClientError.transport("response has no HTTP header block")
             }
