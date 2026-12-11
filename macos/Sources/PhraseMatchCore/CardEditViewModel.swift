@@ -188,9 +188,21 @@ public final class CardEditViewModel {
     /// see the form for (T-014 review round 1 MUST_FIX 4). True when no
     /// card is on review.
     public var structureMatchesPersisted: Bool {
-        guard let draft = state.draft,
-              let persisted = state.persistedForReview else { return true }
-        return Self.listStructure(draft) == Self.listStructure(persisted.content)
+        guard let draft = state.draft else { return true }
+        return Self.structureMatches(draft, persisted: state.persistedForReview)
+    }
+
+    /// Whether `candidate`'s editable list counts match the persisted card
+    /// offered for review (no comparison on review — always true).
+    /// `save` validates the *submitted* draft through this rather than
+    /// relying on `canSubmit` alone (T-014 review round 3 MUST_FIX 1):
+    /// `canSubmit` evaluates the *previous* `state.draft`, so the first
+    /// conflict retry could otherwise send a structurally changed draft
+    /// and overwrite the stored card with entries the form cannot show.
+    private static func structureMatches(_ candidate: CardContent,
+                                         persisted: CardEnvelope?) -> Bool {
+        guard let persisted else { return true }
+        return listStructure(candidate) == listStructure(persisted.content)
     }
 
     /// The editable list counts of one content document, in a comparable
@@ -288,11 +300,17 @@ public final class CardEditViewModel {
     /// revision (plan §5.5: the correction becomes the stored result for
     /// the key via a compare-and-set). A no-op while no submission is
     /// allowed — including a stale revision whose re-read failed, which
-    /// must be explicitly reloaded first.
+    /// must be explicitly reloaded first — and when the *submitted*
+    /// draft's list counts differ from the persisted card on review:
+    /// `canSubmit` alone checks the previous `state.draft`, so the first
+    /// conflict retry could otherwise send a structurally changed draft
+    /// and overwrite the stored card (T-014 review round 3 MUST_FIX 1).
     public func save(draft: CardContent) {
         guard canSubmit,
               let cardID = state.cardID,
-              let revision = state.submitRevision
+              let revision = state.submitRevision,
+              Self.structureMatches(draft,
+                                    persisted: state.persistedForReview)
         else { return }
 
         var next = state
@@ -506,10 +524,11 @@ public final class CardEditViewModel {
 /// Validation runs before any request, so an invalid draft is caught
 /// without a round trip — and, per the task, never discards the draft.
 public enum CardContentValidator {
-    /// Canonical phrase normalization per plan §3: Unicode whitespace
-    /// collapsed (NBSP included) by *Unicode scalars*, trimmed, root-
-    /// lowercased, and NFC-composed. Punctuation, accents, and
-    /// distinctions such as е/ё survive.
+    /// Canonical phrase normalization per plan §3 and the backend's
+    /// `PhraseNormalization`: Unicode NFC, Unicode whitespace collapsed
+    /// (NBSP included) by *Unicode scalars*, trimmed, root-lowercased,
+    /// then NFC again. Punctuation, accents, and distinctions such as е/ё
+    /// survive.
     ///
     /// The whitespace collapse runs on scalars, not `Character`s (T-014
     /// review round 2 MUST_FIX 3): a combining mark that follows a space
@@ -520,11 +539,17 @@ public enum CardContentValidator {
     /// collapses whitespace by scalars and preserves the mark. The final
     /// NFC is applied *after* lowercasing: lowercasing can produce
     /// decomposable sequences, and the canonical form is what duplicate
-    /// detection must compare.
+    /// detection must compare. The *initial* NFC pass matches the
+    /// backend's documented sequence (T-014 review round 3
+    /// NICE_TO_HAVE): uppercase `J` + U+030C has no composed uppercase
+    /// form, so the first pass leaves it decomposed and lowercasing
+    /// yields `j` + U+030C — only the final NFC composes it to U+01F0,
+    /// and the result re-normalizes to itself (idempotence).
     public static func normalize(_ text: String) -> String {
+        let precomposed = text.precomposedStringWithCanonicalMapping
         var collapsed = String.UnicodeScalarView()
         var pendingSeparator = false
-        for scalar in text.unicodeScalars {
+        for scalar in precomposed.unicodeScalars {
             if scalar.properties.isWhitespace {
                 // A separator only becomes pending *between* content
                 // scalars, so leading and trailing runs trim.

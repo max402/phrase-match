@@ -650,13 +650,16 @@ struct CardEditViewModelTests {
         await model.runningTask?.value
     }
 
-    /// Regression (T-014 review round 2 MUST_FIX 2): the list-count guard
-    /// stays active whenever a comparison is on review. A conflict whose
-    /// re-read matches the draft's structure allows a resubmission; when
-    /// that resubmission then *fails* (`.failed`), the comparison is still
-    /// on review and a structurally different draft must not slip past the
-    /// guard — the next PUT replaces the full content. A reload whose card
-    /// matches the draft's structure re-enables submission.
+    /// Regression (T-014 review round 2 MUST_FIX 2, extended by round 3
+    /// MUST_FIX 1): the list-count guard validates the *submitted* draft,
+    /// not the previous `state.draft` — `canSubmit` alone checks the
+    /// previous draft, so the first conflict retry could otherwise send a
+    /// structurally changed draft and overwrite the stored card. A
+    /// structurally different draft therefore issues **zero** additional
+    /// PUTs while a comparison is on review, in `.conflict` and in
+    /// `.failed` alike, while a text-only retry against the comparison's
+    /// revision still goes through. A reload whose card matches the
+    /// draft's structure re-enables submission against its revision.
     @Test func structureGuardStaysActiveAfterAFailedResubmission() async throws {
         let client = GatedCardEditClient()
         let model = CardEditViewModel(client: client)
@@ -667,8 +670,8 @@ struct CardEditViewModelTests {
         model.save(draft: draft)
         #expect(await waitForSaveCall(client, count: 1))
 
-        // The conflict's re-read matches the draft's structure: the
-        // resubmission is allowed against its revision.
+        // The conflict's re-read matches the draft's structure: a
+        // text-only resubmission is allowed against its revision.
         let current = makeFetchedCard(id: cardID, revision: 5)
         client.failSave(PhraseMatchClientError.conflict(current: current.card))
         #expect(await waitUntil { model.state.phase == .conflict })
@@ -676,9 +679,10 @@ struct CardEditViewModelTests {
         #expect(model.state.persistedForReview != nil)
         #expect(model.canSubmit)
 
-        // The resubmission carries a structurally different draft and
-        // loses connectivity: `.failed` with the comparison still on
-        // review.
+        // A structurally different draft is blocked *before* the PUT even
+        // though the previous `state.draft` matched the comparison
+        // (round 3 MUST_FIX 1): zero additional requests, and neither the
+        // draft nor the phase changes.
         var expanded = draft
         expanded.targets[0].variants.append(
             CardVariant(phrase: "eine Fliege zum Elefanten aufblasen",
@@ -686,35 +690,54 @@ struct CardEditViewModelTests {
                         closenessNote: "Vivid but regional.",
                         example: "Er blies eine Fliege auf."))
         model.save(draft: expanded)
+        #expect(client.saveCallCount == 1,
+                "a structurally changed draft must not issue a PUT")
+        #expect(model.state.draft == draft)
+        #expect(model.state.phase == .conflict)
+
+        // A text-only retry against the comparison's revision still works.
+        model.save(draft: draft)
         #expect(await waitForSaveCall(client, count: 2))
+        let retry = try #require(client.saveCalls.last)
+        #expect(retry.revision == 5)
+        #expect(retry.content == draft)
+
+        // The retry loses connectivity: `.failed` with the comparison
+        // still on review and the draft retained.
         client.failSave(PhraseMatchClientError.transport("boom"), call: 1)
         #expect(await waitUntil { model.state.phase == .failed })
         await model.runningTask?.value
-
-        // The comparison survived the failed retry and the guard is still
-        // active: the mismatched draft cannot be resubmitted.
         #expect(model.state.persistedForReview == current.card)
-        #expect(model.state.draft == expanded)
-        #expect(!model.structureMatchesPersisted)
-        #expect(!model.canSubmit)
-        model.save(draft: draft)
-        #expect(client.saveCallCount == 2,
-                "a blocked resubmission must not issue a request")
+        #expect(model.state.draft == draft)
+        #expect(model.canSubmit)
 
-        // A reload whose card matches the expanded draft's structure
-        // re-enables submission against its revision.
+        // The guard is still active in `.failed`: the structurally
+        // different draft issues no further PUT.
+        model.save(draft: expanded)
+        #expect(client.saveCallCount == 2,
+                "a structurally changed draft must not issue a PUT in .failed")
+
+        // A reload whose card matches the draft's structure re-enables
+        // submission against its revision.
         model.reloadCurrent()
         #expect(await waitForFetchCall(client, count: 2))
         client.completeFetch(
-            makeFetchedCard(id: cardID, revision: 6, content: expanded),
+            makeFetchedCard(id: cardID, revision: 6, content: draft),
             call: 1)
         #expect(await waitUntil { model.state.phase == .reloaded })
         await model.runningTask?.value
-        #expect(model.state.draft == expanded)
+        #expect(model.state.draft == draft)
         #expect(model.canSubmit)
 
+        model.save(draft: draft)
+        #expect(await waitForSaveCall(client, count: 3))
+        let resubmit = try #require(client.saveCalls.last)
+        #expect(resubmit.revision == 6)
+        #expect(resubmit.content == draft)
+
+        // Resolve the last gated request before the test exits.
         client.drainRemainingGates(
-            with: makeFetchedCard(id: cardID, revision: 7, content: expanded))
+            with: makeFetchedCard(id: cardID, revision: 7, content: draft))
         await model.runningTask?.value
     }
 
@@ -991,13 +1014,27 @@ struct CardEditViewModelTests {
                 "unexpected duplicate errors: \(errors)")
     }
 
-    /// The canonical normalization follows plan §3: NFC, trimmed, Unicode
-    /// whitespace collapsed (NBSP included), root-lowercased — while
-    /// accents and е/ё distinctions survive.
+    /// The canonical normalization follows plan §3 and the backend's
+    /// documented sequence — NFC, collapsed Unicode whitespace (NBSP
+    /// included), trimmed, root-lowercased, then NFC again: accents and
+    /// е/ё distinctions survive while case and incidental whitespace do
+    /// not.
     @Test func normalizationIsCanonical() {
         #expect(CardContentValidator.normalize("  Aus einer \u{00A0}Mücke  Elefanten machen ".precomposedStringWithCanonicalMapping)
                 == "aus einer mücke elefanten machen")
         // ё is not folded to е (plan §3: keep the е/ё distinction).
         #expect(CardContentValidator.normalize("ЁЖ") != CardContentValidator.normalize("ЕЖ"))
+
+        // T-014 review round 3 NICE_TO_HAVE: lowercasing `J` + combining
+        // caron leaves `j` + U+030C decomposed — there is no composed
+        // uppercase form — and only the final NFC pass composes it to
+        // U+01F0 `ǰ`, exactly as the backend's `PhraseNormalization`
+        // documents. Assert at the scalar level: one scalar, U+01F0.
+        let composed = CardContentValidator.normalize("J\u{030C}")
+        #expect(composed.unicodeScalars.map(\.value) == [0x01F0],
+                "J + caron must normalize to the composed ǰ (U+01F0)")
+        // Idempotence (the backend's documented property): the composed
+        // result re-normalizes to itself.
+        #expect(CardContentValidator.normalize(composed) == composed)
     }
 }

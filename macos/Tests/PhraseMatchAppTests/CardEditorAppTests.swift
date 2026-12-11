@@ -34,12 +34,13 @@ import Testing
 /// view-model task while the runner exited without reporting it (T-014
 /// review round 2, observed on the CLT swift-testing 2403 toolchain).
 ///
-/// `realEditAndSaveButtonsDriveTheCorrection` is declared **last** on
-/// purpose: driving the real in-sheet **Save** button (and opening the
-/// editor window from a click-dispatched action) leaves a residue on
-/// that toolchain under which the *next* test's view-model task awaits
-/// stall — the process exits without reporting it. Keep it last, or the
-/// test that follows it may silently not run.
+/// `realEditAndSaveButtonsDriveTheCorrection` no longer depends on its
+/// declaration order (T-014 review round 3 MUST_FIX 3): it dispatches
+/// the controls' configured AppKit actions with `sendAction(_:to:)`
+/// instead of `performClick` — no offscreen click loop, no residue
+/// that stalls the *next* test's view-model awaits — and releases the
+/// sheet on every exit path via `defer`, so an early `#require` return
+/// cannot leave one attached either.
 @MainActor
 @Suite(.serialized) struct CardEditorAppTests {
 
@@ -423,8 +424,13 @@ import Testing
     /// button submits the form's current values. The earlier tests drove
     /// the view model directly and bypassed both buttons.
     ///
-    /// Declared last in the suite: see the suite comment — the in-sheet
-    /// click residue stalls the test that follows it on this toolchain.
+    /// Order-independent (T-014 review round 3 MUST_FIX 3): the controls'
+    /// configured AppKit actions are dispatched with `sendAction(_:to:)`
+    /// — the offscreen `performClick` loop left
+    /// a residue on the CLT swift-testing 2403 toolchain under which the
+    /// *next* test's view-model awaits stalled and the process exited
+    /// without reporting it — and the sheet is released on every exit
+    /// path, so an early `#require` return cannot leave one attached.
     @Test func realEditAndSaveButtonsDriveTheCorrection() async throws {
         let cardIDA = UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!
         let cardIDB = UUID(uuidString: "8b7a6c5d-4e3f-2a1b-9c8d-7e6f5a4b3c2d")!
@@ -466,14 +472,23 @@ import Testing
             return
         }
 
-        // Open History and select the card B row.
+        // Open History and select the card B row. Every control is driven
+        // through its configured AppKit action (no offscreen click loop),
+        // and the sheet — once attached — is released on *every* exit
+        // path, so an early `#require` return cannot leave residue for
+        // the next test (T-014 review round 3 MUST_FIX 3).
         panel.contentView?.layoutSubtreeIfNeeded()
         let rootView = try #require(panel.contentView as? RootView)
-        rootView.historyButton.performClick(nil)
+        defer {
+            if panel.attachedSheet != nil {
+                rootView.dismissCardEditor()
+            }
+        }
+        #expect(Self.dispatchAction(of: rootView.historyButton))
         await historyVM.runningListTask?.value
         let row = try #require(
             rootView.historyView.rowStack.arrangedSubviews.first as? NSButton)
-        row.performClick(nil)
+        #expect(Self.dispatchAction(of: row))
         await historyVM.runningCardTask?.value
         guard case .loaded(let selectedID, let selectedCard) = historyVM.cardState
         else {
@@ -487,19 +502,22 @@ import Testing
         let editButton = try #require(
             Self.findButton(in: rootView.historyView.resultCardView, title: "Edit…"),
             "the history card page should expose an Edit… control")
-        editButton.performClick(nil)
+        #expect(Self.dispatchAction(of: editButton),
+                "the Edit… control should dispatch its configured action")
         await editVM.runningTask?.value
         #expect(editVM.state.phase == .editing)
         #expect(editVM.state.draft == selectedCard.content)
 
         // The editor's real **Save** button submits the form's current
-        // values: correct the meaning through the form field, then click.
+        // values: correct the meaning through the form field, then
+        // dispatch the button's configured action.
         let editorWindow = try #require(panel.attachedSheet)
         let editorView = try #require(editorWindow.contentView as? CardEditorView)
         let meaningField = try #require(editorView.meaningField)
         meaningField.stringValue = "Corrected meaning B."
         #expect(editorView.saveButton.isEnabled)
-        editorView.saveButton.performClick(nil)
+        #expect(Self.dispatchAction(of: editorView.saveButton),
+                "the Save control should dispatch its configured action")
         await editVM.runningTask?.value
         #expect(editVM.state.phase == .saved)
 
@@ -511,8 +529,132 @@ import Testing
         }
         #expect(historyCard == savedB)
 
-        editorView.cancelButton.performClick(nil)
+        // Done dismisses the sheet through its configured action; the
+        // `defer` above is the safety net for every other exit path.
+        #expect(Self.dispatchAction(of: editorView.cancelButton))
         #expect(panel.attachedSheet == nil)
+    }
+
+    // MARK: - T-014 review round 3 regressions
+
+    /// Regression (T-014 review round 3 MUST_FIX 2): the entry-count
+    /// warning appears only when the persisted comparison's list
+    /// structure *actually* mismatches the draft. A failed reload with
+    /// matching counts used to show it too — advising the user to close
+    /// the editor and abandon a draft that was fine — because the check
+    /// was `!canSubmit`, and `.reloadFailed` disables Save regardless of
+    /// structure.
+    @Test func failedReloadWithMatchingStructureDoesNotAdviseReopening()
+    async throws {
+        let cardID = UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!
+        let original = Self.makeCard(id: cardID, revision: 1,
+                                     meaning: "Original meaning.")
+        let current = Self.makeCard(id: cardID, revision: 2,
+                                    meaning: "Someone else's save.")
+
+        let editClient = ScriptedCardEditClient(
+            fetchResults: [
+                .success(FetchedCard(card: original, etag: "\"1\"")),
+                .failure(PhraseMatchClientError.transport("reload boom")),
+            ],
+            saveResults: [
+                .failure(PhraseMatchClientError.conflict(current: current)),
+            ])
+        let editVM = CardEditViewModel(client: editClient)
+        let panel = Self.makePanel(
+            with: RootView(viewModel: LookupViewModel(client: nil),
+                           historyViewModel: HistoryViewModel(client: nil),
+                           cardEditViewModel: editVM))
+        let rootView = try #require(panel.contentView as? RootView)
+        defer {
+            if panel.attachedSheet != nil {
+                rootView.dismissCardEditor()
+            }
+        }
+
+        rootView.openCardEditor(for: original)
+        await editVM.runningTask?.value
+        #expect(editVM.state.phase == .editing)
+        let editorWindow = try #require(panel.attachedSheet)
+        let editorView = try #require(editorWindow.contentView as? CardEditorView)
+
+        // A text-only edit hits a stale revision; the comparison is on
+        // review with counts that match the draft's.
+        var draft = try #require(editVM.state.draft)
+        draft.meaning = "My corrected meaning."
+        editVM.save(draft: draft)
+        await editVM.runningTask?.value
+        #expect(editVM.state.phase == .conflict)
+        #expect(editVM.structureMatchesPersisted)
+
+        // The explicit reload fails; the counts still match and Save is
+        // disabled by the *phase*, not by a structure mismatch.
+        editVM.reloadCurrent()
+        await editVM.runningTask?.value
+        #expect(editVM.state.phase == .reloadFailed)
+        #expect(editVM.structureMatchesPersisted)
+        #expect(!editVM.canSubmit)
+
+        // The failure is shown — without the entry-count warning, whose
+        // "close the editor and reopen" advice would be wrong here.
+        #expect(!editorView.errorLabel.isHidden)
+        #expect(editorView.errorLabel.stringValue
+                .contains("Could not reach the PhraseMatch backend"),
+                "the reload failure is not shown: \(editorView.errorLabel.stringValue)")
+        #expect(!editorView.errorLabel.stringValue
+                .contains(CardEditorView.structureMismatchNote),
+                "the mismatch warning must not appear when the counts match")
+
+        // Control: with a genuinely mismatched comparison, the same
+        // failure *does* carry the warning — the condition is the actual
+        // structure mismatch, not every `!canSubmit`.
+        var expanded = Self.makeCard(id: cardID, revision: 2,
+                                     meaning: "Someone else's expanded card.")
+        expanded.content.targets[0].variants.append(
+            CardVariant(phrase: "eine Fliege zum Elefanten aufblasen",
+                        register: "colloquial",
+                        closenessNote: "Vivid but regional.",
+                        example: "Er blies eine Fliege auf."))
+        let mismatchClient = ScriptedCardEditClient(
+            fetchResults: [
+                .success(FetchedCard(card: original, etag: "\"1\"")),
+                .failure(PhraseMatchClientError.transport("reload boom")),
+            ],
+            saveResults: [
+                .failure(PhraseMatchClientError.conflict(current: expanded)),
+            ])
+        let mismatchVM = CardEditViewModel(client: mismatchClient)
+        let mismatchPanel = Self.makePanel(
+            with: RootView(viewModel: LookupViewModel(client: nil),
+                           historyViewModel: HistoryViewModel(client: nil),
+                           cardEditViewModel: mismatchVM))
+        let mismatchRoot = try #require(mismatchPanel.contentView as? RootView)
+        defer {
+            if mismatchPanel.attachedSheet != nil {
+                mismatchRoot.dismissCardEditor()
+            }
+        }
+        mismatchRoot.openCardEditor(for: original)
+        await mismatchVM.runningTask?.value
+        #expect(mismatchVM.state.phase == .editing)
+        let mismatchWindow = try #require(mismatchPanel.attachedSheet)
+        let mismatchEditor = try #require(
+            mismatchWindow.contentView as? CardEditorView)
+
+        var mismatchDraft = try #require(mismatchVM.state.draft)
+        mismatchDraft.meaning = "My corrected meaning."
+        mismatchVM.save(draft: mismatchDraft)
+        await mismatchVM.runningTask?.value
+        #expect(mismatchVM.state.phase == .conflict)
+        #expect(!mismatchVM.structureMatchesPersisted)
+
+        mismatchVM.reloadCurrent()
+        await mismatchVM.runningTask?.value
+        #expect(mismatchVM.state.phase == .reloadFailed)
+        #expect(!mismatchEditor.errorLabel.isHidden)
+        #expect(mismatchEditor.errorLabel.stringValue
+                .contains(CardEditorView.structureMismatchNote),
+                "a genuine mismatch must still show the warning: \(mismatchEditor.errorLabel.stringValue)")
     }
 }
 
@@ -532,6 +674,17 @@ extension CardEditorAppTests {
             }
         }
         return nil
+    }
+
+    /// Dispatch a control's configured AppKit action directly (T-014
+    /// review round 3 MUST_FIX 3): `sendAction(_:to:)` delivers the
+    /// action to its target — with the control as the sender — without
+    /// the offscreen `performClick` loop, whose residue could stall the
+    /// *next* test's view-model awaits on the CLT swift-testing 2403
+    /// toolchain and leave the process exiting without reporting it. The
+    /// return value says whether the action was delivered.
+    static func dispatchAction(of button: NSButton) -> Bool {
+        button.sendAction(button.action, to: button.target)
     }
 
     /// An offscreen panel hosting `rootView`, the same construction

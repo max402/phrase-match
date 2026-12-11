@@ -473,12 +473,17 @@ final class CardEditorView: NSView {
         } ?? ""
 
         // Failure and validation surfaces. When a persisted comparison is
-        // on review and its structure blocks the resubmission (T-014
-        // review round 2 MUST_FIX 2: the guard stays active in `.invalid`
-        // and `.failed` too), the user needs to know why Save is disabled.
+        // on review and its list structure genuinely mismatches the draft
+        // (T-014 review round 2 MUST_FIX 2: the guard stays active in
+        // `.invalid` and `.failed` too), the user needs to know why Save
+        // is disabled. The condition is `structureMatchesPersisted`, not
+        // `!canSubmit` (T-014 review round 3 MUST_FIX 2): `canSubmit` is
+        // also false for phases like `.reloadFailed` whose counts *match*
+        // — and the mismatch note tells the user to close the editor and
+        // abandon the draft, which would be wrong advice there.
         let structureBlocked = state.persistedForReview != nil
             && state.draft != nil
-            && !viewModel.canSubmit
+            && !viewModel.structureMatchesPersisted
         let showsError: Bool
         switch state.phase {
         case .failed, .loadingFailed, .reloadFailed:
@@ -531,9 +536,11 @@ final class CardEditorView: NSView {
         // MUST_FIX 4): the next PUT replaces the full content and the
         // form cannot add, remove, or reorder entries, so the user needs
         // to know why Save is disabled — and that the draft survives for
-        // manual recovery.
+        // manual recovery. Keyed on the actual mismatch, not `!canSubmit`
+        // (T-014 review round 3 MUST_FIX 2), for the same reason as the
+        // error surfaces above.
         if showsBanner, state.persistedForReview != nil,
-           !viewModel.canSubmit {
+           !viewModel.structureMatchesPersisted {
             bannerLabel.stringValue += " " + Self.structureMismatchNote
         }
         bannerLabel.isHidden = !showsBanner
