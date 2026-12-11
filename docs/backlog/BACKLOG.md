@@ -7,18 +7,18 @@ Dependencies refer to tasks integrated into local `main`. Reassess blocked rows 
 | ID | Title | Worker | Depends on | Status | Description |
 |---|---|---|---|---|---|
 | [T-001](tasks/T-001-backend-skeleton.md) | Backend skeleton **(first wave)** | flash | — | done | Pin wrapper and JDK, boot Spring and test health. 2–3 h. |
-| [T-002](tasks/T-002-swiftpm-skeleton.md) | SwiftPM skeleton **(first wave)** | qwen | — | ready | Build/test with CLT and assemble a local app bundle. 2–3 h. |
+| [T-002](tasks/T-002-swiftpm-skeleton.md) | SwiftPM skeleton **(first wave)** | qwen | — | done | Build/test with CLT and assemble a local app bundle. 2–3 h. |
 | [T-003](tasks/T-003-contract-fixtures.md) | Contract and fixtures | flash | — | done | Validate schemas, reference cards, and wire examples. 3–4 h. |
 | [T-004](tasks/T-004-backend-domain.md) | JVM card types and validation | flash | T-001, T-003 | done | Implement wire/payload types, normalization and invariants. 2–4 h. |
-| [T-005](tasks/T-005-card-store.md) | PostgreSQL card store | flash | T-004 | ready | Migrate, seed, resolve and record history atomically. 3–4 h. |
+| [T-005](tasks/T-005-card-store.md) | PostgreSQL card store | flash | T-004 | done | Migrate, seed, resolve and record history atomically. 3–4 h. |
 | [T-006](tasks/T-006-fake-provider.md) | Provider port and fixture fake | qwen | T-004 | done | Emit a deterministic preview and final card on a known miss. 1–3 h. |
-| [T-007](tasks/T-007-lookup-service.md) | Cache-first lookup service | flash | T-005, T-006 | blocked | Bound generation and keep transactions and events consistent. 3–4 h. |
+| [T-007](tasks/T-007-lookup-service.md) | Cache-first lookup service | flash | T-005, T-006 | ready | Bound generation and keep transactions and events consistent. 3–4 h. |
 | [T-008](tasks/T-008-lookup-sse.md) | Lookup HTTP and SSE | flash | T-007 | blocked | Expose the streaming endpoint with typed failures and limits. 3–4 h. |
 | [T-009](tasks/T-009-card-history-api.md) | Card, history and edit API | qwen | T-005 | blocked | Implement read endpoints, cursor pagination and revisioned saves. 3–4 h. |
-| [T-010](tasks/T-010-macos-hotkey.md) | Mac hotkey and panel | flash | T-002 | blocked | Register a global shortcut and verify native focus and dismissal. 2–4 h. |
-| [T-011](tasks/T-011-swift-api-client.md) | Swift HTTP and SSE client | flash | T-002, T-003 | blocked | Decode the contract, stream SSE, and expose card/history methods. 3–4 h. |
-| [T-011b](tasks/T-011b-swift-timestamps.md) | Swift timestamp precision | qwen | T-011 | done (integration/mac) | Follow-up from T-004 review: accept 0–9 fractional digits. <1 h. |
-| [T-012](tasks/T-012-macos-lookup.md) | Mac lookup and result view | qwen | T-010, T-011 | blocked | Wire explicit submit, preview, complete and error states. 2–4 h. |
+| [T-010](tasks/T-010-macos-hotkey.md) | Mac hotkey and panel | flash | T-002 | done | Register a global shortcut and verify native focus and dismissal. 2–4 h. |
+| [T-011](tasks/T-011-swift-api-client.md) | Swift HTTP and SSE client | flash | T-002, T-003 | done | Decode the contract, stream SSE, and expose card/history methods. 3–4 h. |
+| [T-011b](tasks/T-011b-swift-timestamps.md) | Swift timestamp precision | qwen | T-011 | done | Follow-up from T-004 review: accept 0–9 fractional digits. <1 h. |
+| [T-012](tasks/T-012-macos-lookup.md) | Mac lookup and result view | qwen | T-010, T-011 | done | Wire explicit submit, preview, complete and error states. 2–4 h. |
 | [T-013](tasks/T-013-macos-history.md) | Mac lookup history | qwen | T-009, T-012 | blocked | Page through submissions and open their current cards. 2–3 h. |
 | [T-014](tasks/T-014-macos-corrections.md) | Mac card corrections | qwen | T-013 | blocked | Edit card text and handle stale saves without losing the draft. 3–4 h. |
 | [T-015](tasks/T-015-browser-companion.md) | Browser lookup companion | qwen | T-008, T-014 | blocked | Demonstrate web lookup against the same streaming contract. 3–4 h. |

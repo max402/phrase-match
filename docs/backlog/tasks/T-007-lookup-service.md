@@ -44,3 +44,7 @@ Run from the worktree root on Maxim's Mac.
 ## Architect note (from T-006 review)
 
 Recheck the same monotonic deadline before persisting, including when a provider returns a late success. Interruption surfaces across the provider port as `ProviderFailure.Timeout`.
+
+## Architect note (from T-005 review)
+
+Recheck storage after acquiring the generation slot and before calling the provider; use the card returned by the store as the canonical winner.

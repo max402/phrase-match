@@ -22,6 +22,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
@@ -57,7 +58,10 @@ import org.testcontainers.utility.DockerImageName
  * loads the seed fixtures the way a real start would. Each test then resets
  * to a freshly seeded baseline (`TRUNCATE ... RESTART IDENTITY CASCADE` plus
  * [SeedCards.seedAll]) so no test depends on another's rows, and history ids
- * restart deterministically at 1.
+ * restart deterministically at 1. Because that reset would otherwise hide a
+ * startup that stopped seeding, the very first reset inspects the as-started
+ * database — before truncating or reseeding — and fails the suite if the
+ * fixtures are not already there: see [resetToSeededState].
  *
  * The container's image is pinned to compose.yaml's PostgreSQL image —
  * `the compose database image is the image this suite runs` asserts the two
@@ -96,15 +100,50 @@ class CardStoreIntegrationTest {
             registry.add("spring.datasource.username") { postgres.username }
             registry.add("spring.datasource.password") { postgres.password }
         }
+
+        /**
+         * Whether the as-started database has been probed yet. Static on
+         * purpose: that state exists exactly once per container, while JUnit
+         * runs a fresh `@BeforeEach` for every test method — the probe belongs
+         * to the first reset and to no later one.
+         */
+        private val startupStateProbed = AtomicBoolean()
     }
 
     @BeforeEach
     fun resetToSeededState() {
+        // Before this method touches anything — and before any test can reach
+        // seedAll() — the first reset proves that startup itself stored both
+        // fixtures. Without the probe the truncate plus seedAll() below would
+        // reseed the database for every test, and the suite would still pass
+        // if the ApplicationRunner stopped seeding at startup.
+        if (startupStateProbed.compareAndSet(false, true)) {
+            assertStartupStoredBothFixtures()
+        }
         // CASCADE takes lookup_history with it (its only FK); RESTART IDENTITY
         // puts history's bigint ids back at 1 so row-identity assertions read
         // the same in every run and every order.
         jdbc.execute("TRUNCATE TABLE card_documents RESTART IDENTITY CASCADE")
         seedCards.seedAll()
+    }
+
+    /**
+     * Both seed fixtures are readable — stable id, revision 1, seed
+     * provenance — from context startup alone. This runs on the untouched
+     * database Flyway migrated and [SeedCards] seeded, before this suite
+     * truncates or calls [SeedCards.seedAll] directly, so what it measures is
+     * the `ApplicationRunner`'s work, not a reseed's.
+     */
+    private fun assertStartupStoredBothFixtures() {
+        assertEquals(2, totalCardCount()) { "startup did not seed exactly the two seed fixtures" }
+        for (fixtureName in listOf("tighten-screws.json", "dirty-laundry.json")) {
+            val content = contentOf("contract/fixtures/seed/$fixtureName")
+            val key = LookupKey.of(content.source.language, content.source.phrase)
+            val card = checkNotNull(store.findCard(key)) { "seed fixture $fixtureName was not stored by startup" }
+            assertEquals(expectedSeedId(key), card.id) { "startup filed $fixtureName under a non-stable id" }
+            assertEquals(1L, card.revision)
+            assertEquals(SeedProvenance, card.provenance)
+        }
     }
 
     @Test
@@ -137,9 +176,16 @@ class CardStoreIntegrationTest {
         ) { "V1 did not create lookup_history" }
     }
 
+    /**
+     * Whether startup stored the fixtures at all is proved by the probe in
+     * [resetToSeededState], on the untouched as-started database. This test
+     * then verifies in full what that same code path — [SeedCards.seedAll],
+     * which the `ApplicationRunner` calls — writes: the baseline here is one
+     * reseed of it, so every assertion below is about production seeding.
+     */
     @Test
     fun `startup loads both seed fixtures with stable ids and round-trip content`() {
-        assertEquals(2, totalCardCount()) { "startup seeded something other than exactly the two fixtures" }
+        assertEquals(2, totalCardCount()) { "seeding produced something other than exactly the two fixtures" }
 
         for (fixtureName in listOf("tighten-screws.json", "dirty-laundry.json")) {
             val fixturePath = "contract/fixtures/seed/$fixtureName"

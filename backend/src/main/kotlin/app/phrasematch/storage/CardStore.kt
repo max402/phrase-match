@@ -33,8 +33,9 @@ interface CardStore {
 
     /**
      * The card stored under [key], or `null` when the key has none. This reads
-     * and writes nothing else: it is the pre-slot check of §5 step 1, and a
-     * second call after a provider run is the recheck that step 2 requires.
+     * and writes nothing else: it is the pre-slot check of §5 step 1, and
+     * calling it again once the generation slot is acquired — before the
+     * provider of step 3 runs — is the recheck step 2 requires.
      */
     fun findCard(key: LookupKey): Card?
 

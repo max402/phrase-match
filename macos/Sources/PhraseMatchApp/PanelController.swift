@@ -1,0 +1,267 @@
+import AppKit
+import PhraseMatchCore
+
+/// Virtual key code for the Escape key (`kVK_Escape`).
+private let escapeKeyCode: UInt16 = 53
+
+/// An `NSPanel` that can always become key so the phrase field inside
+/// accepts keyboard focus even while another application is frontmost.
+final class LookupPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+/// Owns the single reusable lookup `NSPanel`.
+///
+/// Both the global hot key and the menu-bar "Look up" item route through
+/// `show()`; open/dismiss bookkeeping lives in `PanelVisibilityPolicy`
+/// (`PhraseMatchCore`) so it is covered by `PanelVisibilityTests` without a
+/// GUI. Showing activates the app and focuses the phrase field; Escape and
+/// the panel's close button both route through `dismiss()`, which cancels
+/// any in-flight lookup, hides the panel, and hands keyboard focus back to
+/// the application that invoked the panel through AppKit's cooperative
+/// activation API.
+///
+/// Lookups run through `LookupViewModel` (`PhraseMatchCore`), which is
+/// covered by `LookupViewModelTests` without a GUI; the panel's views only
+/// mirror its state.
+///
+/// See [Passing control from one app to another with cooperative
+/// activation](https://developer.apple.com/documentation/appkit/passing-control-from-one-app-to-another-with-cooperative-activation).
+@MainActor
+final class PanelController: NSObject, NSWindowDelegate {
+    private var policy = PanelVisibilityPolicy()
+    private var panel: LookupPanel?
+    private var rootView: RootView?
+    private var escapeMonitor: Any?
+
+    /// Drives the lookup behind the panel's result surface.
+    private let viewModel: LookupViewModel
+
+    /// Create the controller with an explicit view model. The offscreen
+    /// layout regression tests (T-012 review round 2) inject a view model
+    /// backed by a fake client so a real card can be rendered without a
+    /// server.
+    init(viewModel: LookupViewModel) {
+        self.viewModel = viewModel
+        super.init()
+    }
+
+    override convenience init() {
+        // The client may fail to construct when `PHRASEMATCH_BASE_URL` is
+        // not a valid loopback URL; the view model then fails every submit
+        // with a configuration error instead of the panel crashing at
+        // launch.
+        self.init(viewModel: LookupViewModel(client: try? PhraseMatchClient()))
+    }
+
+    /// The application to restore keyboard focus to on dismiss. Refreshed on
+    /// every show, so a repeat invocation coming from a *different* editor
+    /// retargets the handoff; a repeat while PhraseMatch itself is frontmost
+    /// keeps the recorded editor.
+    private var previousApplication: NSRunningApplication?
+
+    /// Whether the panel is currently visible (mirrors the policy).
+    var isShowing: Bool { policy.isShowing }
+
+    /// Test seam (T-011b review round 1): when set, `refitPanel` clamps to
+    /// this rect instead of the visible frame of whatever display the
+    /// process happens to be attached to, so the offscreen layout tests
+    /// are deterministic and independent of the screen configuration.
+    var visibleFrameOverride: NSRect?
+
+    /// Show the panel, activate this app, and focus the phrase field.
+    /// Showing an already-visible panel keeps its content (the typed phrase
+    /// survives) and re-focuses the field instead of rebuilding the view.
+    func show() {
+        updateHandoffTarget()
+        NSApp.activate()
+
+        // The controller owns a single panel (see `ensurePanel`), so a fresh
+        // open and a refocus of the already-visible panel take the same
+        // path; only the visibility bookkeeping differs.
+        _ = policy.show()
+        let panel = ensurePanel()
+        panel.makeKeyAndOrderFront(nil)
+        // The panel may have been last sized on a different display;
+        // re-fit and re-clamp it to this screen's visible frame.
+        refitPanel()
+        focusPhraseField()
+        startEscapeMonitor()
+    }
+
+    /// Hide the panel and give keyboard focus back to the application that
+    /// invoked the panel. The single dismissal path shared by the Escape
+    /// key and the panel's close button: it also cancels any in-flight
+    /// lookup, so a dismissed lookup stops delivering and cannot consume a
+    /// backend slot (plan §4). No-op when the panel is hidden.
+    func dismiss() {
+        guard policy.dismiss() else { return }
+        stopEscapeMonitor()
+        viewModel.cancel()
+
+        let previous = previousApplication
+        previousApplication = nil
+        panel?.orderOut(nil)
+
+        // Cooperative activation: hand control back to the invoking editor
+        // so it regains keyboard focus without stealing it unconditionally.
+        // Per Apple's cooperative-activation contract, when PhraseMatch is
+        // still the active app it must first explicitly yield activation to
+        // the editor; only then does the editor's activation request get
+        // granted by the system.
+        if let previous, !previous.isTerminated {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+                NSApp.yieldActivation(to: previous)
+            }
+            previous.activate(from: .current)
+        }
+    }
+
+    /// The panel's close button routes through `dismiss()` like Escape, so
+    /// the visibility policy, Escape monitor, and handoff reference are all
+    /// cleaned up on the same path. Returning `false` keeps the window alive
+    /// for reuse; `dismiss()` orders it out.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        dismiss()
+        return false
+    }
+
+    // MARK: - Panel management
+
+    /// Create the panel and its content view on first use. Later shows reuse
+    /// both, so the typed phrase survives a repeat invocation.
+    ///
+    /// Internal (not private) so the offscreen layout regression tests
+    /// (T-012 review round 2) can build and size the panel without showing
+    /// it on screen.
+    func ensurePanel() -> LookupPanel {
+        if let panel { return panel }
+
+        let rootView = RootView(viewModel: viewModel)
+        let panel = LookupPanel(
+            contentRect: NSRect(x: 0, y: 0,
+                                width: RootView.panelContentWidth, height: 120),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.title = AppDefaults.displayName
+        panel.contentView = rootView
+        panel.delegate = self
+        self.rootView = rootView
+        self.panel = panel
+
+        // The result surface grows with the card content: re-fit the panel
+        // to the view's current fitting size after every render, capped at
+        // the current screen's visible frame (the result viewport scrolls
+        // whatever overflow remains).
+        rootView.onResize = { [weak self] in
+            self?.refitPanel()
+        }
+        // Center first, then re-fit: `refitPanel` sizes and clamps the
+        // origin last, so the initial geometry — and with a
+        // `visibleFrameOverride`, the test geometry — does not depend on
+        // which display `center()` picked.
+        panel.center()
+        refitPanel()
+        return panel
+    }
+
+    /// Re-fit the panel to its content size, capped at the current
+    /// screen's visible frame so a tall card cannot push the panel off
+    /// screen, then clamp the origin so the resized panel stays fully
+    /// within that frame.
+    ///
+    /// Internal (not private) so the offscreen layout regression tests
+    /// (T-012 review round 2) can exercise the sizing without showing the
+    /// panel on screen.
+    func refitPanel() {
+        guard let panel, let rootView else { return }
+
+        let visibleFrame = visibleFrameOverride
+            ?? panel.screen?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? panel.frame
+        // Window chrome (titlebar and border) above the content area.
+        let chromeHeight = panel
+            .frameRect(forContentRect: NSRect(x: 0, y: 0, width: 360, height: 0))
+            .height
+        let maxContentHeight = max(120, visibleFrame.height - chromeHeight)
+        // Bound the panel *width* before measuring: the wrapped result
+        // labels' intrinsic widths (single lines of long text) would
+        // otherwise inflate the fitting width past the screen — observed
+        // beyond 2,100 points for a long meaning — and clamping the window
+        // origin cannot recover content hanging off both sides. Bounding
+        // the width first also makes the labels wrap at the panel width,
+        // so the height measured below reflects the wrapped layout.
+        let maxContentWidth = min(RootView.panelContentWidth, visibleFrame.width)
+        let intermediateHeight = min(max(rootView.frame.height, 120), maxContentHeight)
+        panel.setContentSize(NSSize(width: maxContentWidth, height: intermediateHeight))
+        rootView.layoutSubtreeIfNeeded()
+
+        var size = rootView.fittingSize
+        size.width = min(size.width, maxContentWidth)
+        size.height = min(size.height, maxContentHeight)
+        panel.setContentSize(size)
+
+        // Keep the panel fully visible after the resize: `setContentSize`
+        // anchors the bottom-left, so a growing panel could otherwise
+        // extend past the top of the screen or off a smaller display.
+        let frame = panel.frame
+        let originX = min(max(frame.origin.x, visibleFrame.minX),
+                          max(visibleFrame.minX, visibleFrame.maxX - frame.width))
+        let originY = min(max(frame.origin.y, visibleFrame.minY),
+                          max(visibleFrame.minY, visibleFrame.maxY - frame.height))
+        panel.setFrameOrigin(NSPoint(x: originX, y: originY))
+    }
+
+    /// Focus the phrase field so a phrase can be typed immediately. Repeat
+    /// invocations keep the existing text and select it, so the user can
+    /// replace or continue it.
+    private func focusPhraseField() {
+        guard let panel, let field = rootView?.phraseField else { return }
+        panel.makeFirstResponder(field)
+        field.currentEditor()?.selectAll(nil)
+    }
+
+    /// Remember the application to restore focus to on dismiss. Called on
+    /// every show: while another editor is frontmost it becomes (or stays)
+    /// the handoff target, so invoking the hotkey from a second editor
+    /// retargets the return path. While PhraseMatch itself is frontmost the
+    /// recorded editor is kept, so repeated presses cannot overwrite it with
+    /// PhraseMatch itself.
+    private func updateHandoffTarget() {
+        guard
+            let frontmost = NSWorkspace.shared.frontmostApplication,
+            frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier
+        else { return }
+        previousApplication = frontmost
+    }
+
+    // MARK: - Escape handling
+
+    /// Watch for Escape, scoped to this panel: keys delivered while some
+    /// other window or application is active are left untouched.
+    private func startEscapeMonitor() {
+        guard escapeMonitor == nil, let panel else { return }
+        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == escapeKeyCode, event.window === panel else { return event }
+            MainActor.assumeIsolated {
+                self?.dismiss()
+            }
+            return nil
+        }
+    }
+
+    private func stopEscapeMonitor() {
+        if let escapeMonitor {
+            NSEvent.removeMonitor(escapeMonitor)
+            self.escapeMonitor = nil
+        }
+    }
+}
