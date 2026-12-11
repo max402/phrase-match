@@ -40,3 +40,7 @@ swift test --package-path macos --filter CardEditViewModelTests
 
 - [ ] The listed tests and acceptance checks pass.
 - [ ] Commit the task on its branch with message `T-014: edit and save card corrections on macOS`.
+
+## Architect note (from T-011 review)
+
+Preserve the draft when `.conflict(current: nil)` occurs and offer an explicit reload before resubmission.

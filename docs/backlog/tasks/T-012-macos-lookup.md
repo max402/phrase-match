@@ -42,3 +42,9 @@ swift test --package-path macos --filter LookupViewModelTests
 
 - [ ] The listed tests and acceptance checks pass.
 - [ ] Commit the task on its branch with message `T-012: render streamed lookups in the Mac panel`.
+
+## Architect notes (from T-011 review)
+
+Guard UI updates with the active lookup identity as well as cancelling the previous task.
+
+Apply the lookup ID guard to error handling as well as event-driven UI updates.
