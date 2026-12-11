@@ -18,4 +18,4 @@ if [ -n "$EXTRA" ]; then PROMPT="$PROMPT
 $(cat "$EXTRA")"; fi
 cd "$ROOT"
 TOOLS="Read,Edit,Write,Glob,Grep,Bash(swift:*),Bash(git add:*),Bash(git commit:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git rm:*),Bash(git mv:*),Bash(./gradlew:*),Bash(./gradlew *),Bash(cd:*),Bash(java:*),Bash(chmod:*),Bash(mkdir:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(grep:*),Bash(find:*),Bash(plutil:*),Bash(./macos/scripts/*),Bash(bash:*),Bash(cp:*),Bash(mv:*),Bash(rm -rf ./*),Bash(codesign:*),Bash(curl:*),Bash(unzip:*),Bash(shasum:*),Bash(node:*),Bash(npm:*),Bash(npx:*),Bash(python3:*),Bash(psql:*),Bash(docker:*),Bash(echo:*),Bash(sed:*),Bash(wc:*),Bash(diff:*),Bash(touch:*),Bash(jq:*)"
-exec "work-$W" -w "task/$TASK" --base main "$PROMPT" --allowedTools "$TOOLS" --max-turns 200 > "$LOGS/$W-$TASK-$(date +%m%d-%H%M).log" 2>&1
+exec "work-$W" -w "task/$TASK" --base "${BASE:-main}" "$PROMPT" --allowedTools "$TOOLS" --max-turns 200 > "$LOGS/$W-$TASK-$(date +%m%d-%H%M).log" 2>&1
