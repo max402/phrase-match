@@ -11,8 +11,10 @@ def require_outside_git(path):
         if parent == probe: raise SystemExit(f"refusing to write {path}: no existing parent directory")
         probe = parent
     try:
+        # Clear inherited discovery limits and repository overrides so Git searches every parent directory.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         r = subprocess.run(["git", "-C", probe, "rev-parse", "--is-inside-work-tree", "--is-inside-git-dir"],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, timeout=30, env=env)
     except Exception as e:
         raise SystemExit(f"refusing to write {path}: cannot check whether it is in a Git checkout ({e})")
     if r.returncode == 0:

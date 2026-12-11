@@ -3,6 +3,7 @@
 Usage: run_eval.py <flash|qwen> <think|nothink> <out.jsonl>
 Streams each request to measure time to first answer token and total time."""
 import os
+import math, urllib.error
 import json, os, re, sys, time, urllib.request
 
 SRC = os.environ.get("PHRASES_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "phrase-match-llm-wiki", "raw", "example-phrases-max.md.md"))
@@ -30,6 +31,12 @@ def phrases():
         out.append({"phrase": title.strip(), "gemini_reference": body.strip().rstrip("-").strip()})
     return out
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused: the token and phrases go only to the configured endpoint", headers, fp)
+# LAN model endpoints only: no proxy discovery (env or system), no redirects.
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
 def ask(base, model, key, phrase, think):
     body = {"model": model, "stream": True, "max_tokens": int(os.environ.get("MAXTOK", 4000 if think else 1500)), "temperature": 0.3,
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": phrase}]}
@@ -38,7 +45,7 @@ def ask(base, model, key, phrase, think):
     req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
     t0 = time.monotonic(); ttft = None; content = []; reasoning = []
-    with urllib.request.urlopen(req, timeout=600) as r:
+    with OPENER.open(req, timeout=600) as r:
         for line in r:
             line = line.decode("utf-8", "replace").strip()
             if not line.startswith("data:"): continue
@@ -56,7 +63,12 @@ def ask(base, model, key, phrase, think):
     parsed = None
     if m:
         def _no_constants(c): raise ValueError(f"non-standard JSON constant {c}")
-        try: parsed = json.loads(m.group(0), parse_constant=_no_constants)
+        def _finite(x):
+            v = float(x)
+            if not math.isfinite(v): raise ValueError(f"non-finite number {x}")
+            return v
+        try: parsed = json.loads(m.group(0), parse_constant=_no_constants, parse_float=_finite,
+                                 parse_int=lambda x: int(x) if math.isfinite(float(x)) else _finite(x))
         except Exception: parsed = None
     # No content token means no first token: record null, never the total time.
     return {"ttft_s": round(ttft, 2) if ttft is not None else None, "total_s": round(total, 2), "raw": raw, "json": parsed,
@@ -80,7 +92,7 @@ def main():
             if only is not None and item["phrase"] not in only: continue
             try: res = ask(base, model, key, item["phrase"], mode == "think")
             except Exception as e: res = {"error": str(e)}
-            f.write(json.dumps({"model": who, "mode": mode, "phrase": item["phrase"], **res}, ensure_ascii=False) + "\n"); f.flush()
+            f.write(json.dumps({"model": who, "mode": mode, "phrase": item["phrase"], **res}, ensure_ascii=False, allow_nan=False) + "\n"); f.flush()
             print(who, mode, item["phrase"][:40], res.get("ttft_s"), res.get("total_s"), "ok" if res.get("json") else "NOJSON", flush=True)
 
 if __name__ == "__main__":

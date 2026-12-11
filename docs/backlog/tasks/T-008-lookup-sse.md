@@ -12,6 +12,7 @@ Read [§2](../../plan/poc-plan.md#2-system-and-components), [§4](../../plan/poc
 
 - Create `backend/src/main/kotlin/app/phrasematch/http/LookupController.kt`, SSE framing and error handlers, a bounded MVC async configuration, and a loopback request guard for `/api/v1/**` in the same package.
 - Apply strict JSON parsing and the 32 KiB cap to API bodies before decoding, including chunked requests, and reuse the envelope and codes when T-009 adds PUT. Configure stream timeout, four streaming workers and an eight-entry queue. Use a 503 envelope when refusing before the stream.
+- Review fixes also own `backend/src/main/kotlin/app/phrasematch/provider/FixtureLookupProvider.kt` (elapsed-time deadline check) with `backend/src/test/kotlin/app/phrasematch/provider/FixtureLookupProviderTest.kt`, and the hard timeout in `backend/src/test/kotlin/app/phrasematch/domain/CardValidationTest.kt`.
 - Add `backend/src/test/kotlin/app/phrasematch/http/LookupControllerTest.kt` and `ApiRequestGuardTest.kt`. Cover a real loopback response with a controlled provider or service double that pauses completion until the test observes a full preview.
 
 ## Out of scope
@@ -29,12 +30,12 @@ Card/history controllers, retained SSE IDs and replay, and provider token forwar
 Run from the worktree root on Maxim's Mac.
 
 ```bash
-(cd backend && ./gradlew test --tests '*LookupControllerTest' --tests '*ApiRequestGuardTest')
+(cd backend && ./gradlew test --tests '*LookupControllerTest' --tests '*ApiRequestGuardTest' --tests '*FixtureLookupProviderTest' --tests '*CardValidationTest')
 ```
 
 ## Branch name
 
-`task/T-008-lookup-sse` (legacy; predates the feat/<ID> convention)
+`feat/T-008`, stacked on PR 24's `feat/batch-backend-web` (T-007) until that merges, then rebased onto `main`. The original work was on `task/T-008-lookup-sse`, which also carries a private eval-data commit and must never be pushed. The coordinator rebuilds `feat/T-008` by cherry-picking only the T-008 commits and checks every commit on the branch (not just the final diff) for `coordination/eval/` files before pushing.
 
 ## Definition of done
 

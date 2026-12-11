@@ -14,15 +14,20 @@ _manifest = json.load(open(os.path.join(R, "graded-inputs.json"), encoding="utf-
 _files = _manifest.get("files", {})
 _absent = [n for n in REQUIRED if n not in _files]
 if _absent: raise SystemExit(f"graded-inputs.json does not pin required inputs: {_absent}")
+# Read each input once; verify and parse the same bytes, so a file replaced mid-build cannot slip in.
+BYTES = {}
 for _name in REQUIRED:
     _sha = _files[_name]
     _p = os.path.join(R, _name)
     if not os.path.exists(_p): raise SystemExit(f"graded input missing: {_name} (fresh runs go to a separate EVAL_RESULTS dir)")
-    if hashlib.sha256(open(_p, "rb").read()).hexdigest() != _sha: raise SystemExit(f"graded input changed since grading: {_name}")
+    with open(_p, "rb") as _f: BYTES[_name] = _f.read()
+    if hashlib.sha256(BYTES[_name]).hexdigest() != _sha: raise SystemExit(f"graded input changed since grading: {_name}")
+def text(name): return BYTES[name].decode("utf-8")
 def load(name):
     # Exactly one record per phrase: a duplicate would silently replace the graded answer.
     out = {}
-    for l in open(os.path.join(R, name + ".jsonl"), encoding="utf-8"):
+    for l in text(name + ".jsonl").splitlines():
+        if not l.strip(): continue
         rec = json.loads(l)
         if rec["phrase"] in out: raise SystemExit(f"{name}.jsonl has two records for {rec['phrase']!r}")
         out[rec["phrase"]] = rec
@@ -38,7 +43,7 @@ for k, v in retry.items():
     v["total_s"] = round((first.get("total_s") or 0) + (retry[k].get("total_s") or 0), 2)  # time to final outcome, both attempts
     runs["qwen-think"][k] = v
 # Grades are keyed P<n> but each entry in grades.json names its phrase; join on the phrase, never on row order.
-raw_grades = json.load(open(os.path.join(R, "grades.json"), encoding="utf-8"))
+raw_grades = json.loads(text("grades.json"))
 _seen = {}
 for _k, _v in raw_grades.items():
     if _v["phrase"] in _seen: raise SystemExit(f"grades.json has two entries ({_seen[_v['phrase']]}, {_k}) for {_v['phrase']!r}")
@@ -50,7 +55,7 @@ rg = os.path.join(R, "grades-retry.json")
 # must belong to a successful retry; otherwise the page would pair an answer with another attempt's score.
 retry_ok = {k for k, v in retry.items() if v.get("json")}
 regraded = set()
-for k, v in json.load(open(rg, encoding="utf-8")).items():
+for k, v in json.loads(text("grades-retry.json")).items():
     if k not in p_to_phrase: raise SystemExit(f"grades-retry.json key {k} has no phrase in grades.json")
     ph = p_to_phrase[k]
     if ph not in retry_ok or set(v) != {"qwen-think"}:
@@ -112,6 +117,10 @@ sys.path.insert(0, D); from private_path import require_outside_git
 OUT = require_outside_git(OUT)
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
 if not os.environ.get("EVAL_OUT"): shutil.copyfile(os.path.join(D, "page", "index.html"), require_outside_git(os.path.join(os.path.dirname(OUT), "index.html")))
-json.dump({"snapshot": _manifest.get("snapshot"), "original_2026_12_11": _fp == ORIGINAL_FINGERPRINT, "n": len(phr), "summary": summary, "phrases": phr}, open(OUT, "w", encoding="utf-8"), allow_nan=False, ensure_ascii=False)
+# Serialize fully first (strict JSON), then replace atomically, so a failed build keeps the previous page.
+_payload = json.dumps({"snapshot": _manifest.get("snapshot"), "original_2026_12_11": _fp == ORIGINAL_FINGERPRINT, "n": len(phr), "summary": summary, "phrases": phr}, allow_nan=False, ensure_ascii=False)
+_tmp = OUT + ".tmp"
+with open(_tmp, "w", encoding="utf-8") as _f: _f.write(_payload)
+os.replace(_tmp, OUT)
 print(json.dumps(summary, indent=1))
 print(f"page: {os.path.dirname(OUT)}  (serve with: python3 -m http.server --bind 127.0.0.1 -d {os.path.dirname(OUT)} 8765)", file=sys.stderr)

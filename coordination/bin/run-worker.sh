@@ -71,7 +71,7 @@ if ! git -C "$ROOT" rev-parse --verify -q "refs/heads/$BR" >/dev/null; then
   git -C "$ROOT" rev-parse --verify -q "$BASE^{commit}" >/dev/null || { echo "base $BASE does not exist" >&2; exit 2; }
 fi
 if [ -n "${DRY_RUN:-}" ]; then
-  [ -n "${DRY_RUN_PROMPT:-}" ] && printf '%s\n' "${PROMPT_ADD:-}" > "$DRY_RUN_PROMPT"   # tests: what the worker would get
+  if [ -n "${DRY_RUN_PROMPT:-}" ]; then printf '%s\n' "--- prompt addition ---" "${PROMPT_ADD:-}" "--- end ---"; fi   # tests: what the worker would get
   echo "ok: $W $ID on $BR${BASE:+ (new, from $BASE)} in $WT; design note: $([ -f "$NOTE" ] && echo included || echo none)${FETCH_NOTE:-}"; exit 0
 fi
 cd "$ROOT" || { echo "cannot cd to $ROOT" >&2; exit 2; }

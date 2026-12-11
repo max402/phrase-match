@@ -19,8 +19,8 @@ expect ok   "design note: none"           env BASE=main bash "$RW" qwen zz
 expect fail "not a git repository"        env PM_ROOT="$T/nope" bash "$RW" qwen zz
 expect fail "base nope does not exist"    env BASE=nope bash "$RW" qwen zz
 echo "uncommitted design" > "$R/docs/architect/zz.md"
-expect ok   "design note: included"       env BASE=main DRY_RUN_PROMPT="$T/prompt.txt" bash "$RW" qwen zz
-grep -qF "$(head -1 "$R/docs/architect/zz.md")" "$T/prompt.txt" && echo "ok: worker prompt carries the note text" || { echo "FAIL: note text not in prompt"; fail=1; }
+expect ok   "design note: included"       env BASE=main bash "$RW" qwen zz
+env BASE=main DRY_RUN_PROMPT=1 bash "$RW" qwen zz 2>/dev/null | grep -qF "$(head -1 "$R/docs/architect/zz.md")" && echo "ok: worker prompt carries the note text" || { echo "FAIL: note text not in prompt"; fail=1; }
 chmod 000 "$R/docs/architect/zz.md"
 expect fail "not a readable, non-empty file" env BASE=main bash "$RW" qwen zz
 chmod 644 "$R/docs/architect/zz.md"
