@@ -44,3 +44,7 @@ swift test --package-path macos --filter CardEditViewModelTests
 ## Architect note (from T-011 review)
 
 Preserve the draft when `.conflict(current: nil)` occurs and offer an explicit reload before resubmission.
+
+## Architect note (from T-013 review)
+
+Verify that opening an older history entry after a correction shows the newly saved revision.

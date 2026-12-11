@@ -52,3 +52,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 14:18 — T-009 architect round 1: CHANGES_REQUESTED (pre-decode byte limit, strict If-Match, revision overflow, transaction failure mapping). Merged main into branch; fix round 1 → qwen. Note to T-008.
 - 14:36 — T-009 round 2: one media-type fix. Fix round 2 → qwen.
 - 14:43 — T-009 APPROVE (round 3) → merged to main, pushed. T-013 Mac history → qwen.
+- 15:06 — T-013 done by qwen (88 tests). Architect round 1: CHANGES_REQUESTED (history footer layout, selection reset, lookup/history isolation, layout tests). Fix round 1 → qwen.
