@@ -14,3 +14,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 02:10 — T-001 done by flash (Gradle 8.14.9 wrapper, Spring Boot 3.5, /health). Coordinator re-ran `./gradlew test bootJar`: pass. Sent to architect review (round 1). Flash idle → took T-003 contract fixtures (was in qwen's queue; qwen still on T-002).
 - 02:25 — T-001 architect APPROVED round 1 → merged to main. Architect notes added to T-005, T-008, T-016.
 - 02:35 — T-002 done by qwen (SwiftPM app, menu bar item, swift-testing 3/3). Coordinator verified with CLT. Sent to architect review. Note: Xcode.app appeared at 02:07, license not accepted → plain `swift` fails; workers told to use DEVELOPER_DIR=CLT. Qwen idle until T-002/T-003 merge unblocks T-010/T-011.
+- 02:50 — T-002 review round 1: CHANGES_REQUESTED (Package.swift plugin path must follow selected toolchain; GUI menu check pending). Sent back to qwen (fix round 1).
