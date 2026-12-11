@@ -31,3 +31,12 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 05:58 — T-011 architect round 6: APPROVE → merged into integration/mac (goes to main together with T-002/T-010 after Maxim's GUI check). T-012 Mac lookup view → qwen on integration/mac.
 - 06:13 — T-012 done by qwen (62 tests). Architect round 1: CHANGES_REQUESTED (scrollable result viewport, blank-submit supersession, keep phrase as typed, cancel/interruption from preview, timing after render). Fix round 1 → qwen. Plan note: AppKit UI for CLT build.
 - 06:24 — T-012 round 2: CHANGES_REQUESTED (panel width bounds, scroll to top). Fix round 2 → qwen. Flash still on T-004 (started ~04:50).
+- 06:36 — T-012 architect round 3: APPROVE → merged into integration/mac. App for Maxim's GUI check prebuilt at phrase-match.worktrees/integration-mac/macos/.build/PhraseMatch.app. Qwen idle: its next tasks (T-006, T-009, T-013) wait on T-004 (flash).
+- 07:58 — Daily report posted (coordination/reports/2026-12-11.md). Waiting on Maxim: GUI check, Xcode license, D0–D3, push, review-round cap. Flash still on T-004.
+- 09:21 — T-004 done by flash (22 backend tests). Architect round 1: CHANGES_REQUESTED (block remote schema loading, idempotent normalization, exact language labels, strict wire field types). Fix round 1 → flash (also aligns contract normalization). Note added to T-005.
+- 10:21 — T-004 round 2: CHANGES_REQUESTED (non-integral revision, fractional-second precision). Coordinator decision: cap fractional seconds at 9 digits in the contract. Fix round 2 → flash. Plan §3 note added.
+- 10:21 — T-006 fake provider → qwen, stacked on task/T-004 to keep qwen busy.
+- 10:29 — T-006 done by qwen (35 backend tests). Architect round 1: CHANGES_REQUESTED (no preview callback after deadline/interrupt). Fix round 1 → qwen. Note added to T-007.
+- 10:32 — T-006 architect round 2: APPROVE; merges right after T-004. Qwen idle (T-009 waits on T-005).
+- 11:37 — T-004 round 3: one exact-decimal parsing fix. Fix round 3 → flash.
+- 11:38 — Added follow-up T-011b (Swift timestamp precision, from T-004 review) → qwen on integration/mac.

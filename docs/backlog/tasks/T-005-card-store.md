@@ -46,3 +46,7 @@ docker compose config -q
 ## Architect note (from T-001 review)
 
 Use `kotlin("plugin.spring")` at the pinned Kotlin version where Spring needs subclass proxies (configuration, `@Transactional` services).
+
+## Architect note (from T-004 review)
+
+Canonical lookup keys use normalization NFC → White_Space collapse → trim → lowercase(ROOT) → NFC (final NFC makes it idempotent). Settle read-side timestamp precision before reusing `CanonicalUtc.parse` elsewhere.

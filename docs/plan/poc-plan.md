@@ -230,3 +230,5 @@ The July baseline comes from the read-only architecture, product, knowledge, del
 | Private writing leaks into logs or an external provider | Bind services to loopback, redact content and credentials, default to the fake, and require an explicit provider/data decision before any live submission. |
 
 > **Coordinator note (2026-12-11, from T-010/T-012 reviews):** the PoC macOS UI uses AppKit views (panel, `RootView`, `ResultCardView`) so the app builds with Command Line Tools alone. SwiftUI property-wrapper macros need full Xcode and require Maxim's approval plus a plan update. T-013/T-014 build on the same AppKit result view.
+
+> **Coordinator note (2026-12-11, from T-004 review):** canonical lookup-key normalization is NFC → collapse Unicode White_Space → trim → lowercase(ROOT) → NFC (the final NFC makes it idempotent). Timestamps are UTC with uppercase `Z` and 0–9 fractional digits. T-008/T-009 use `DomainJson` at the HTTP boundary.
