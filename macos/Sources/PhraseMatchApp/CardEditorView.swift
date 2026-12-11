@@ -63,12 +63,11 @@ final class CardEditorView: NSView {
         var note: NSTextField
     }
 
-    /// The card ID the current form was built for, and the phase of the
-    /// last render: together they decide when the form must be rebuilt
-    /// (a fresh open — including a reopen of the same card after a cancel
-    /// — and every save).
+    /// The card ID the current form was built for: together with the
+    /// draft's presence it decides when the form is cleared (no draft) or
+    /// rebuilt (a fresh open, every save) — T-014 review round 1
+    /// MUST_FIX 3.
     private var formBuiltForCardID: UUID?
-    private var lastRenderedPhase: CardEditPhase?
 
     // MARK: - Chrome
 
@@ -91,8 +90,11 @@ final class CardEditorView: NSView {
         return label
     }()
 
-    /// The form and the status area scroll together: a full card with
-    /// warnings and usage notes is taller than the editor window.
+    /// The form and the read-only conflict review scroll together: a full
+    /// card with warnings and usage notes is taller than the editor
+    /// window. The status area (errors, banners, the recovery control)
+    /// lives *below* this viewport, next to the action buttons, so it
+    /// stays visible without scrolling.
     private let scrollView: NSScrollView = {
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
@@ -237,15 +239,21 @@ final class CardEditorView: NSView {
         addSubview(subtitleLabel)
         addSubview(scrollView)
         scrollView.documentView = contentContainer
+        // The form and the read-only review of the current card scroll
+        // together: both are long. The *status* area (loading, save
+        // errors, validation, conflict banners, success, and the recovery
+        // control) lives *below* the viewport, next to the action
+        // buttons, so a failure or a conflict stays visible on a card
+        // long enough to scroll (T-014 review round 1, nice-to-have).
         contentContainer.addSubview(formStack)
-        contentContainer.addSubview(statusStack)
+        contentContainer.addSubview(reviewStack)
+        addSubview(statusStack)
         statusStack.addArrangedSubview(loadingLabel)
         statusStack.addArrangedSubview(errorLabel)
         statusStack.addArrangedSubview(validationLabel)
         statusStack.addArrangedSubview(bannerLabel)
         statusStack.addArrangedSubview(successLabel)
         statusStack.addArrangedSubview(reloadButton)
-        statusStack.addArrangedSubview(reviewStack)
         addSubview(saveButton)
         addSubview(cancelButton)
 
@@ -291,17 +299,30 @@ final class CardEditorView: NSView {
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             scrollView.topAnchor.constraint(equalTo: subtitleLabel.bottomAnchor, constant: 8),
-            scrollView.bottomAnchor.constraint(equalTo: cancelButton.topAnchor, constant: -12),
+            // The viewport stops at the status area: the save errors,
+            // conflict banners, and the recovery control sit between the
+            // viewport and the action buttons, outside the scroll, so
+            // they stay visible on a long card.
+            scrollView.bottomAnchor.constraint(equalTo: statusStack.topAnchor, constant: -8),
 
             formStack.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
             formStack.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
             formStack.topAnchor.constraint(equalTo: contentContainer.topAnchor),
             contentWidth,
 
-            statusStack.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
-            statusStack.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
-            statusStack.topAnchor.constraint(equalTo: formStack.bottomAnchor, constant: 10),
-            statusStack.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
+            // The read-only review of the current card scrolls with the
+            // form (it is long by nature) and closes the document's
+            // height chain.
+            reviewStack.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+            reviewStack.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
+            reviewStack.topAnchor.constraint(equalTo: formStack.bottomAnchor, constant: 10),
+            reviewStack.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
+
+            // The status area is pinned to the panel's margins and
+            // closes the height chain above the action buttons.
+            statusStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            statusStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            statusStack.bottomAnchor.constraint(equalTo: cancelButton.topAnchor, constant: -12),
 
             saveButton.trailingAnchor.constraint(equalTo: cancelButton.leadingAnchor, constant: -8),
             saveButton.centerYAnchor.constraint(equalTo: cancelButton.centerYAnchor),
@@ -340,33 +361,56 @@ final class CardEditorView: NSView {
     }
 
     @objc private func cancelTapped() {
+        // Dismissal is blocked while a PUT is in flight (T-014 review
+        // round 1 MUST_FIX 2): the request can commit after Cancel, so
+        // the user must not believe they rejected a save that is already
+        // on its way to the backend. The fields and the close button are
+        // disabled/blocked on the same condition.
+        guard viewModel.state.phase != .saving else { return }
         viewModel.cancel()
         onCancel?()
     }
 
     @objc private func reloadTapped() {
-        viewModel.reloadCurrent()
+        // A failed *initial* fetch retries through the open path (T-014
+        // review round 1 MUST_FIX 3): `retryOpen` re-runs the fetch that
+        // populates the draft, so the success lands in `.editing` with
+        // the requested card's content. The reload path is for a draft
+        // that already exists.
+        if viewModel.state.phase == .loadingFailed {
+            viewModel.retryOpen()
+        } else {
+            viewModel.reloadCurrent()
+        }
     }
 
     // MARK: - Rendering
 
     private func render(_ state: CardEditState) {
-        let previousPhase = lastRenderedPhase
-        lastRenderedPhase = state.phase
-
-        // Rebuild the form on a fresh open (including a reopen of the same
-        // card after a cancel) and after every save, so the current view
-        // shows the saved text at the new revision. Every other phase
-        // keeps the form untouched: the unsaved input stays visible and
-        // editable (T-014 acceptance).
-        let freshOpen = state.phase == .editing
-            && (formBuiltForCardID != state.cardID
-                || previousPhase == .idle
-                || previousPhase == .loading
-                || previousPhase == .loadingFailed)
-        if state.phase == .saved || freshOpen, let draft = state.draft {
-            buildForm(from: draft, cardID: state.cardID)
+        // The form mirrors the draft (T-014 review round 1 MUST_FIX 3):
+        // - any state without a draft — a fresh open's loading phase and
+        //   a failed initial fetch included — clears the form, so the
+        //   reused editor never shows the previous card's fields;
+        // - `.editing` and `.saved` rebuild it from the draft, so the
+        //   opened card and the saved revision appear;
+        // - every other phase keeps the form untouched: the unsaved input
+        //   stays visible and editable (T-014 acceptance).
+        if let draft = state.draft {
+            if state.phase == .editing || state.phase == .saved
+                || formBuiltForCardID != state.cardID {
+                buildForm(from: draft, cardID: state.cardID)
+            }
+        } else {
+            clearForm()
         }
+
+        // A PUT in flight owns the form (T-014 review round 1 MUST_FIX
+        // 2): typing during a save would be silently lost when the
+        // success rebuilds the form from the saved content, so the
+        // editable fields, the dismissal controls, and the reload control
+        // are all disabled until the request commits or fails.
+        let isSaving = state.phase == .saving
+        setFormFieldsEnabled(!isSaving)
 
         let isLoading = state.phase == .loading && state.draft == nil
         loadingLabel.isHidden = !isLoading
@@ -416,6 +460,19 @@ final class CardEditorView: NSView {
         default:
             showsBanner = false
         }
+        // A structure change blocks resubmission (T-014 review round 1
+        // MUST_FIX 4): the next PUT replaces the full content and the
+        // form cannot add, remove, or reorder entries, so the user needs
+        // to know why Save is disabled — and that the draft survives for
+        // manual recovery.
+        if showsBanner, state.persistedForReview != nil,
+           !viewModel.canSubmit {
+            bannerLabel.stringValue +=
+                " The current card's entries differ in count from your "
+                + "draft's, so Save is blocked until you close the "
+                + "editor and reopen the card. Your draft stays visible "
+                + "for manual recovery."
+        }
         bannerLabel.isHidden = !showsBanner
 
         successLabel.isHidden = state.phase != .saved
@@ -432,22 +489,34 @@ final class CardEditorView: NSView {
             clearReview()
         }
 
-        // The explicit reload is the only way forward when a stale
-        // revision blocked submission or the reload itself failed.
-        let needsExplicitReload: Bool
+        // The recovery control is offered when a failed *initial* fetch
+        // retries through the open path (T-014 review round 1 MUST_FIX
+        // 3) or when a stale revision blocked submission and an explicit
+        // reload — or a retry of a failed reload — is the only way
+        // forward.
+        let needsRecoveryAction: Bool
         switch state.phase {
-        case .conflict where state.persistedForReview == nil,
-             .reloadFailed, .loadingFailed:
-            needsExplicitReload = true
+        case .loadingFailed, .reloadFailed:
+            needsRecoveryAction = true
+        case .conflict where state.persistedForReview == nil:
+            needsRecoveryAction = true
         default:
-            needsExplicitReload = false
+            needsRecoveryAction = false
         }
-        reloadButton.isHidden = !needsExplicitReload
-        reloadButton.isEnabled = state.phase != .loading
+        reloadButton.isHidden = !needsRecoveryAction
+        reloadButton.title = state.phase == .loadingFailed
+            ? "Try again"
+            : "Reload current values"
+        reloadButton.isEnabled = state.cardID != nil
+            && state.phase != .loading && state.phase != .saving
 
         saveButton.isEnabled = viewModel.canSubmit
         saveButton.title = state.phase == .saving ? "Saving…" : "Save"
         cancelButton.title = state.phase == .saved ? "Done" : "Cancel"
+        // Dismissal is blocked while a PUT is in flight (MUST_FIX 2);
+        // the window close button is blocked on the same condition by
+        // `RootView.dismissCardEditor`.
+        cancelButton.isEnabled = !isSaving
 
         if state.phase == .saved, let saved = state.saved {
             onSaved?(saved)
@@ -456,23 +525,59 @@ final class CardEditorView: NSView {
 
     // MARK: - Form building
 
-    /// Rebuild the editable form from `content`. The source line and the
-    /// target languages are displayed read-only; every existing variant,
-    /// warning, and usage note gets its fields (no entries are added,
-    /// removed, or reordered — deferred).
-    private func buildForm(from content: CardContent, cardID: UUID?) {
-        formBuiltForCardID = cardID
+    /// Empty the form and forget every field reference. Used on a fresh
+    /// open (including a reopen of the same card after a cancel) and on
+    /// any state without a draft — a failed initial fetch included — so
+    /// the reused editor never shows the previous card's fields
+    /// (T-014 review round 1 MUST_FIX 3).
+    private func clearForm() {
+        formBuiltForCardID = nil
         for subview in formStack.arrangedSubviews {
             formStack.removeArrangedSubview(subview)
             subview.removeFromSuperview()
         }
         targetGroups = []
         usageNoteFields = []
-        formSource = content.source
+        formSource = nil
         sourceLabel = nil
         meaningField = nil
         originStatusPopup = nil
         originNoteField = nil
+    }
+
+    /// Enable or disable every editable field. A PUT in flight owns the
+    /// form (T-014 review round 1 MUST_FIX 2): edits typed during a save
+    /// would be silently lost when the success rebuilds the form from the
+    /// saved content.
+    private func setFormFieldsEnabled(_ enabled: Bool) {
+        meaningField?.isEnabled = enabled
+        originNoteField?.isEnabled = enabled
+        originStatusPopup?.isEnabled = enabled
+        for group in targetGroups {
+            for fields in group.variantFields {
+                fields.phrase.isEnabled = enabled
+                fields.register.isEnabled = enabled
+                fields.closenessNote.isEnabled = enabled
+                fields.example.isEnabled = enabled
+            }
+            for fields in group.warningFields {
+                fields.phrase.isEnabled = enabled
+                fields.note.isEnabled = enabled
+            }
+        }
+        for field in usageNoteFields {
+            field.isEnabled = enabled
+        }
+    }
+
+    /// Rebuild the editable form from `content`. The source line and the
+    /// target languages are displayed read-only; every existing variant,
+    /// warning, and usage note gets its fields (no entries are added,
+    /// removed, or reordered — deferred).
+    private func buildForm(from content: CardContent, cardID: UUID?) {
+        clearForm()
+        formBuiltForCardID = cardID
+        formSource = content.source
 
         attach(sectionLabel("Source (read-only)"))
         let source = editableDisplayLabel(
@@ -589,25 +694,45 @@ final class CardEditorView: NSView {
 
     // MARK: - Review building
 
+    /// The review of the latest persisted card, shown below the form
+    /// after a conflict or an explicit reload (T-014 acceptance: the
+    /// draft stays visible while the user reloads and reviews the current
+    /// values).
+    ///
+    /// Every value the next PUT can overwrite is shown (T-014 review
+    /// round 1 MUST_FIX 4): the meaning; each variant's phrase, register,
+    /// closeness note, and example; each warning's phrase and note; the
+    /// usage notes; and the origin status and note. The PUT replaces the
+    /// *full* content, so reviewing only the meaning and the ranked
+    /// phrases hid the fields it silently overwrote.
     private func buildReview(of card: CardEnvelope) {
         clearReview()
-        reviewStack.addArrangedSubview(label(
-            "Current saved values (revision \(card.revision)) — read-only",
-            font: NSFont.systemFont(ofSize: 11, weight: .bold),
-            color: .secondaryLabelColor))
-        reviewStack.addArrangedSubview(label(
-            "Meaning: \(card.content.meaning)",
-            font: NSFont.systemFont(ofSize: 11),
-            color: .labelColor))
+        func add(_ text: String, bold: Bool = false) {
+            reviewStack.addArrangedSubview(label(
+                text,
+                font: NSFont.systemFont(ofSize: 11, weight: bold ? .bold : .regular),
+                color: bold ? .secondaryLabelColor : .labelColor))
+        }
+        add("Current saved values (revision \(card.revision)) — read-only",
+            bold: true)
+        add("Meaning: \(card.content.meaning)")
         for target in card.content.targets {
             let heading = target.language == "de" ? "German" : "English"
+            add("\(heading) — read-only", bold: true)
             for (index, variant) in target.variants.enumerated() {
-                reviewStack.addArrangedSubview(label(
-                    "\(heading) \(index + 1): \(variant.phrase) — \(variant.register)",
-                    font: NSFont.systemFont(ofSize: 11),
-                    color: .labelColor))
+                add("\(index + 1). \(variant.phrase) — \(variant.register)")
+                add("   Closeness note: \(variant.closenessNote)")
+                add("   Example: \(variant.example)")
+            }
+            for warning in target.warnings {
+                add("⚠︎ \(warning.phrase): \(warning.note)")
             }
         }
+        for note in card.content.usageNotes {
+            add("Usage note: • \(note)")
+        }
+        add("Origin (\(card.content.origin.status)): "
+            + "\(card.content.origin.note)")
         for view in reviewStack.arrangedSubviews {
             view.widthAnchor.constraint(
                 lessThanOrEqualTo: reviewStack.widthAnchor

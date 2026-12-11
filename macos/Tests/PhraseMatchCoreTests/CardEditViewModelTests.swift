@@ -107,6 +107,33 @@ private final class GatedCardEditClient: CardEditClient, @unchecked Sendable {
         resumedSaves.insert(index)
         return saveContinuations[index]
     }
+
+    /// Resume every continuation that is still gated, with `card`
+    /// (T-014 review round 1, nice-to-have): no fake request outlives its
+    /// test, so a test that ends with a fetch or save still suspended
+    /// cannot leak the view model's task into the next one. Callers
+    /// still `await model.runningTask?.value` afterwards — awaiting the
+    /// operation provides the synchronization instead of a fixed sleep.
+    func drainRemainingGates(with card: FetchedCard) {
+        lock.lock()
+        var pending: [CheckedContinuation<FetchedCard, any Error>] = []
+        for (index, continuation) in fetchContinuations.enumerated()
+        where !resumedFetches.contains(index) {
+            resumedFetches.insert(index)
+            pending.append(continuation)
+        }
+        for (index, continuation) in saveContinuations.enumerated()
+        where !resumedSaves.contains(index) {
+            resumedSaves.insert(index)
+            pending.append(continuation)
+        }
+        lock.unlock()
+        // Resume outside the lock: a resumed task must not re-enter the
+        // fake while it is held.
+        for continuation in pending {
+            continuation.resume(returning: card)
+        }
+    }
 }
 
 // MARK: - Fixture helpers
@@ -263,6 +290,48 @@ struct CardEditViewModelTests {
         #expect(!model.canSubmit)
     }
 
+    /// Regression (T-014 review round 1 MUST_FIX 3): a failed *initial*
+    /// fetch retries through the open path. `retryOpen` re-runs the fetch
+    /// that populates the draft, so the success lands in `.editing` with
+    /// the requested card's content — and Save stays disabled until then.
+    /// The reload path is not offered for a failed initial open: there is
+    /// no draft to retain, and it used to land in `.reloaded` with a nil
+    /// draft while the reused view could still show the previous card.
+    @Test func failedInitialFetchRetriesThroughTheOpenPath() async throws {
+        let client = GatedCardEditClient()
+        let model = CardEditViewModel(client: client)
+
+        model.open(cardID: cardID)
+        #expect(await waitForFetchCall(client, count: 1))
+        client.failFetch(PhraseMatchClientError.timeout)
+        #expect(await waitUntil { model.state.phase == .loadingFailed })
+        await model.runningTask?.value
+
+        // No draft, so Save is disabled — and the reload path is not
+        // offered: a reload would retain no draft and review nothing.
+        #expect(model.state.draft == nil)
+        #expect(!model.canSubmit)
+        #expect(!model.canReload)
+        model.reloadCurrent()
+        #expect(model.state.phase == .loadingFailed)
+        #expect(client.fetchCallCount == 1)
+
+        // The retry re-enters the open path: a second fetch for the same
+        // card, and the success populates the draft at its revision.
+        model.retryOpen()
+        #expect(model.state.phase == .loading)
+        #expect(await waitForFetchCall(client, count: 2))
+        #expect(client.fetchCalls == [cardID, cardID])
+        client.completeFetch(makeFetchedCard(id: cardID, revision: 8),
+                             call: 1)
+        #expect(await waitUntil { model.state.phase == .editing })
+        await model.runningTask?.value
+
+        #expect(model.state.draft == makeContent())
+        #expect(model.state.submitRevision == 8)
+        #expect(model.canSubmit)
+    }
+
     /// An invalid backend base URL (nil client) fails the open with a
     /// configuration error instead of crashing the editor.
     @Test func missingClientFailsWithConfigurationError() async throws {
@@ -323,6 +392,12 @@ struct CardEditViewModelTests {
         let secondCall = try #require(client.saveCalls.last)
         #expect(secondCall.revision == 4)
         #expect(secondCall.content == nextDraft)
+
+        // Resolve the last gated request before the test exits and await
+        // the operation's exit (T-014 review round 1, nice-to-have).
+        client.drainRemainingGates(
+            with: makeFetchedCard(id: cardID, revision: 5, content: nextDraft))
+        await model.runningTask?.value
     }
 
     /// Validation errors preserve the unsaved input and issue no request;
@@ -356,6 +431,12 @@ struct CardEditViewModelTests {
         let call = try #require(client.saveCalls.first)
         #expect(call.revision == 2)
         #expect(call.content == fixed)
+
+        // Resolve the last gated request before the test exits and await
+        // the operation's exit (T-014 review round 1, nice-to-have).
+        client.drainRemainingGates(
+            with: makeFetchedCard(id: cardID, revision: 3, content: fixed))
+        await model.runningTask?.value
     }
 
     /// Duplicate normalized phrases within a target's variants are
@@ -483,6 +564,92 @@ struct CardEditViewModelTests {
         #expect(model.state.submitRevision == 6)
     }
 
+    /// Regression (T-014 review round 1 MUST_FIX 4): a conflict whose
+    /// re-read current card has *different list counts* (here: an extra
+    /// German variant, then an extra usage note) blocks resubmission —
+    /// the next PUT replaces the full content and the form cannot add,
+    /// remove, or reorder entries — while the draft stays intact for
+    /// manual recovery. A reload whose card matches the draft's structure
+    /// unblocks the resubmission against its revision.
+    @Test func conflictWithChangedListCountsBlocksResubmissionAndKeepsDraft()
+    async throws {
+        let client = GatedCardEditClient()
+        let model = CardEditViewModel(client: client)
+        let original = try await openAndAwait(model, client: client,
+                                               cardID: cardID, revision: 3)
+
+        let draft = edited(original, meaning: "My draft meaning.")
+        model.save(draft: draft)
+        #expect(await waitForSaveCall(client, count: 1))
+
+        // The re-read current card carries a second German variant.
+        var expanded = makeContent(meaning: "Someone else's expanded card.")
+        expanded.targets[0].variants.append(
+            CardVariant(phrase: "eine Fliege zum Elefanten aufblasen",
+                        register: "colloquial",
+                        closenessNote: "Vivid but regional.",
+                        example: "Er blies eine Fliege auf."))
+        client.failSave(PhraseMatchClientError.conflict(
+            current: makeFetchedCard(id: cardID, revision: 5,
+                                     content: expanded).card))
+        #expect(await waitUntil { model.state.phase == .conflict })
+        await model.runningTask?.value
+
+        // The draft is preserved for manual recovery and the changed card
+        // is offered for review, but resubmission is blocked.
+        #expect(model.state.draft == draft)
+        #expect(model.state.persistedForReview?.revision == 5)
+        #expect(model.state.submitRevision == 5)
+        #expect(!model.structureMatchesPersisted)
+        #expect(!model.canSubmit)
+
+        // A blocked resubmission issues no request. The guard is
+        // synchronous, so the call count is deterministic.
+        model.save(draft: draft)
+        #expect(client.saveCallCount == 1)
+
+        // A reload whose card differs in *usage-note* count also blocks.
+        model.reloadCurrent()
+        #expect(await waitForFetchCall(client, count: 2))
+        var extraNote = edited(original, meaning: "Current text.")
+        extraNote.usageNotes.append("A second usage note appeared.")
+        client.completeFetch(makeFetchedCard(id: cardID, revision: 6,
+                                             content: extraNote),
+                             call: 1)
+        #expect(await waitUntil { model.state.phase == .reloaded })
+        await model.runningTask?.value
+        #expect(!model.structureMatchesPersisted)
+        #expect(!model.canSubmit)
+        model.save(draft: draft)
+        #expect(client.saveCallCount == 1)
+
+        // A reload whose structure matches the draft's unblocks the
+        // resubmission against the reloaded revision.
+        model.reloadCurrent()
+        #expect(await waitForFetchCall(client, count: 3))
+        client.completeFetch(
+            makeFetchedCard(id: cardID, revision: 7,
+                            content: edited(original,
+                                            meaning: "Current text.")),
+            call: 2)
+        #expect(await waitUntil { model.state.phase == .reloaded })
+        await model.runningTask?.value
+        #expect(model.state.draft == draft)
+        #expect(model.structureMatchesPersisted)
+        #expect(model.canSubmit)
+
+        model.save(draft: draft)
+        #expect(await waitForSaveCall(client, count: 2))
+        let resubmit = try #require(client.saveCalls.last)
+        #expect(resubmit.revision == 7)
+        #expect(resubmit.content == draft)
+
+        // Resolve the last gated request before the test exits.
+        client.drainRemainingGates(
+            with: makeFetchedCard(id: cardID, revision: 8, content: draft))
+        await model.runningTask?.value
+    }
+
     /// `.conflict(current: nil)` (the re-read itself failed) keeps the
     /// draft but blocks submission until an *explicit* reload succeeds;
     /// the reloaded revision then carries the resubmission while the draft
@@ -507,9 +674,11 @@ struct CardEditViewModelTests {
         #expect(!model.canSubmit)
         #expect(model.canReload)
 
-        // A save attempt while blocked issues no request.
+        // A save attempt while blocked issues no request. The guard is
+        // synchronous — `save` returns without creating a task — so the
+        // call count is deterministic without a fixed sleep (T-014
+        // review round 1, nice-to-have).
         model.save(draft: draft)
-        try? await Task.sleep(nanoseconds: 20_000_000)
         #expect(client.saveCallCount == 1)
 
         // The explicit reload fetches the current card (card and ETag
@@ -535,6 +704,12 @@ struct CardEditViewModelTests {
         let resubmit = try #require(client.saveCalls.last)
         #expect(resubmit.revision == 7)
         #expect(resubmit.content == draft)
+
+        // Resolve the last gated request before the test exits and await
+        // the operation's exit (T-014 review round 1, nice-to-have).
+        client.drainRemainingGates(
+            with: makeFetchedCard(id: cardID, revision: 8, content: draft))
+        await model.runningTask?.value
     }
 
     /// A failed explicit reload keeps the draft and offers the reload
@@ -598,11 +773,13 @@ struct CardEditViewModelTests {
         // The gated save's late *success* lands after the cancel (the fake
         // does not observe Task cancellation) and must not repaint: the
         // state stays idle and no further request was made. Resume the
-        // continuation first, then await the task's exit.
+        // continuation first, then await the task's exit — awaiting the
+        // operation provides the synchronization; `runSave`'s cancellation
+        // guard runs before the task finishes (T-014 review round 1,
+        // nice-to-have: no fixed sleep).
         client.completeSave(makeFetchedCard(id: cardID, revision: 5,
                                             content: draft))
         await inFlight?.value
-        try? await Task.sleep(nanoseconds: 50_000_000)
         #expect(model.state.phase == .idle)
         #expect(client.saveCallCount == 1)
     }
@@ -656,6 +833,66 @@ struct CardEditViewModelTests {
         #expect(CardContentValidator.validate(makeContent(),
                                               originalSource: makeContent().source)
                 .isEmpty)
+    }
+
+    /// Regression (T-014 review round 1 MUST_FIX 5): length limits count
+    /// Unicode code points, not grapheme clusters. 160 combining sequences
+    /// are 320 code points — the backend's unit ("above 160 Unicode
+    /// characters", §4) — and exceed the 160-code-point phrase cap even
+    /// though `String.count` would call them 160 characters.
+    @Test func lengthLimitsCountCodePointsNotGraphemeClusters() {
+        let phrase = String(repeating: "e\u{0301}", count: 160)
+        #expect(phrase.count == 160) // grapheme clusters
+        #expect(phrase.unicodeScalars.count == 320) // code points
+
+        var overCap = makeContent()
+        overCap.targets[1].variants[0].phrase = phrase
+        let errors = CardContentValidator.validate(overCap,
+                                                   originalSource: overCap.source)
+        #expect(errors.contains {
+            $0.contains("English variant 1 phrase") && $0.contains("at most 160")
+        })
+
+        // Exactly 160 code points is within the cap.
+        var atCap = makeContent()
+        atCap.targets[1].variants[0].phrase = String(repeating: "a", count: 160)
+        #expect(!CardContentValidator.validate(atCap,
+                                               originalSource: atCap.source)
+            .contains { $0.contains("at most 160") })
+    }
+
+    /// Regression (T-014 review round 1 MUST_FIX 5): notes and examples
+    /// are single-line fields for the backend too, and a control character
+    /// in them is rejected locally instead of failing an identical round
+    /// trip. U+0085 NEL is category Cc *and* White_Space, so the
+    /// empty-after-normalization check alone would miss it in otherwise
+    /// valid text.
+    @Test func notesAndExamplesRejectControlCharacters() {
+        var content = makeContent()
+        content.meaning = "To blow up\u{0085} a trivial matter."
+        content.targets[0].variants[0].example = "Ein Beispiel.\u{0007}"
+        let errors = CardContentValidator.validate(content,
+                                                   originalSource: content.source)
+        #expect(errors.contains {
+            $0.contains("Meaning") && $0.contains("control")
+        })
+        #expect(errors.contains {
+            $0.contains("German variant 1 example") && $0.contains("control")
+        })
+    }
+
+    /// Regression (T-014 review round 1 MUST_FIX 5): a stored source may
+    /// legitimately carry a format character (Cf). The backend rejects
+    /// only category Cc, so the verbatim-source check must not reject a
+    /// valid stored source as uneditable.
+    @Test func storedSourceWithFormatCharacterIsAccepted() {
+        var content = makeContent()
+        // ZWSP (U+200B), category Cf: allowed by the backend, and the
+        // draft carries the stored source verbatim.
+        content.source.phrase = "делать\u{200B} из мухи слона"
+        let errors = CardContentValidator.validate(content,
+                                                   originalSource: content.source)
+        #expect(errors.isEmpty, "unexpected validation errors: \(errors)")
     }
 
     /// The canonical normalization follows plan §3: NFC, trimmed, Unicode

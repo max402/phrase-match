@@ -151,28 +151,64 @@ public final class CardEditViewModel {
         self.client = client
     }
 
-    /// Whether a save can be submitted right now. A stale revision without
-    /// a re-read current card (`.conflict` with nil) blocks submission
-    /// until the user explicitly reloads (T-011 architect note).
+    /// Whether a save can be submitted right now. Two conditions beyond
+    /// the phase guard (T-014 review round 1 MUST_FIX 3 + 4):
+    /// - the requested card must have populated the draft — a failed
+    ///   initial open carries none, and Save must not be enabled against
+    ///   a form the reused editor never filled;
+    /// - when a re-read current card is on review (`.conflict` with a
+    ///   card, `.reloaded`), its list structure must match the draft's:
+    ///   the form cannot add, remove, or reorder entries (T-014 out of
+    ///   scope), so a changed structure blocks submission and the draft
+    ///   is preserved for manual recovery.
     public var canSubmit: Bool {
+        guard state.draft != nil else { return false }
         switch state.phase {
-        case .editing, .saved, .invalid, .failed, .reloaded:
+        case .editing, .saved, .invalid, .failed:
             return true
-        case .conflict:
+        case .conflict, .reloaded:
             return state.persistedForReview != nil
+                && structureMatchesPersisted
         case .idle, .loading, .saving, .loadingFailed, .reloadFailed:
             return false
         }
     }
 
+    /// Whether the latest persisted card offered for review carries the
+    /// same list structure as the draft: the target count, each target's
+    /// variant and warning counts, and the usage-note count. The next PUT
+    /// replaces the *full* content, and the form cannot represent entries
+    /// the re-read card has (or lacks), so a structure change blocks
+    /// resubmission instead of silently overwriting lists the user cannot
+    /// see the form for (T-014 review round 1 MUST_FIX 4). True when no
+    /// card is on review.
+    public var structureMatchesPersisted: Bool {
+        guard let draft = state.draft,
+              let persisted = state.persistedForReview else { return true }
+        return Self.listStructure(draft) == Self.listStructure(persisted.content)
+    }
+
+    /// The editable list counts of one content document, in a comparable
+    /// order: usage notes, then each target's variants and warnings.
+    private static func listStructure(_ content: CardContent) -> [Int] {
+        var counts = [content.usageNotes.count]
+        for target in content.targets {
+            counts.append(target.variants.count)
+            counts.append(target.warnings.count)
+        }
+        return counts
+    }
+
     /// Whether an explicit reload of the current card can be requested.
+    /// A failed *initial* fetch is not here: there is no draft to retain
+    /// and nothing to review, so its retry goes through the open path
+    /// (`retryOpen()`) instead (T-014 review round 1 MUST_FIX 3).
     public var canReload: Bool {
         guard state.cardID != nil else { return false }
         switch state.phase {
-        case .editing, .conflict, .reloaded, .reloadFailed, .failed,
-             .loadingFailed:
+        case .editing, .conflict, .reloaded, .reloadFailed, .failed:
             return true
-        case .idle, .loading, .saving, .saved, .invalid:
+        case .idle, .loading, .saving, .saved, .invalid, .loadingFailed:
             return false
         }
     }
@@ -227,6 +263,18 @@ public final class CardEditViewModel {
             next.failure = Self.failure(from: error)
             setState(&next)
         }
+    }
+
+    /// Retry a failed *initial* fetch through the open path (T-014 review
+    /// round 1 MUST_FIX 3): re-runs `open`, so a successful retry enters
+    /// `.editing` with the requested card's content as the draft at its
+    /// current revision, and the view rebuilds its form from it. The
+    /// explicit-reload path is not used here — it retains whatever draft
+    /// exists (none on a failed open) and would land in `.reloaded`
+    /// against a form the reused editor never populated.
+    public func retryOpen() {
+        guard let cardID = state.cardID else { return }
+        open(cardID: cardID)
     }
 
     // MARK: - Save
@@ -284,6 +332,8 @@ public final class CardEditViewModel {
             next.saved = fetched
             next.draft = fetched.card.content
             next.submitRevision = fetched.card.revision
+            // The saved card supersedes any conflict/reload review.
+            next.persistedForReview = nil
             setState(&next)
         } catch {
             guard !Task.isCancelled else { return }
@@ -463,18 +513,25 @@ public enum CardContentValidator {
         return collapsed.lowercased(with: Locale(identifier: "en_POSIX"))
     }
 
-    /// Whether `text` carries control characters (Cc), format characters
-    /// (Cf), or the line/paragraph separators — rejected in single-line
-    /// fields (plan §3).
+    /// Whether `text` carries a Unicode control character — category `Cc`
+    /// (C0, DEL, and C1, including U+0085 NEL) — mirroring the backend's
+    /// single-line field rule (plan §3). Format characters (Cf) and the
+    /// line/paragraph separators are *allowed*: the backend rejects only
+    /// `Cc`, so a stored source that legitimately carries a format
+    /// character must survive the verbatim-source check instead of being
+    /// rejected as uneditable (T-014 review round 1 MUST_FIX 5).
     public static func containsControlCharacters(_ text: String) -> Bool {
         text.unicodeScalars.contains { scalar in
-            switch scalar.properties.generalCategory {
-            case .control, .format, .lineSeparator, .paragraphSeparator:
-                return true
-            default:
-                return false
-            }
+            scalar.properties.generalCategory == .control
         }
+    }
+
+    /// The length in Unicode code points — the unit the schema's length
+    /// keywords and the backend use ("above 160 Unicode characters",
+    /// §4). `String.count` counts grapheme clusters and under-counts any
+    /// text with combining sequences (T-014 review round 1 MUST_FIX 5).
+    static func codePointCount(_ text: String) -> Int {
+        text.unicodeScalars.count
     }
 
     /// Validate `content` as a complete PUT body. `originalSource` is the
@@ -574,14 +631,14 @@ public enum CardContentValidator {
         return errors
     }
 
-    /// A single-line field: required (non-whitespace), within `maxLength`,
-    /// and free of control characters.
+    /// A single-line field: required (non-whitespace), within `maxLength`
+    /// Unicode code points, and free of control characters.
     private static func checkSingleLine(_ text: String, field: String,
                                         maxLength: Int,
                                         errors: inout [String]) {
         if normalize(text).isEmpty {
             errors.append("\(field) is required.")
-        } else if text.count > maxLength {
+        } else if codePointCount(text) > maxLength {
             errors.append("\(field) must be at most \(maxLength) characters.")
         } else if containsControlCharacters(text) {
             errors.append("\(field) must not contain control characters.")
@@ -589,13 +646,20 @@ public enum CardContentValidator {
     }
 
     /// A note field (meaning, closeness note, example, usage note, warning
-    /// note, origin note): required and within 400 characters.
+    /// note, origin note): required, within 400 Unicode code points, and
+    /// free of control characters. The backend treats *every* card text
+    /// field as single-line — notes and examples included — and rejects
+    /// control characters there, so the local check rejects them too
+    /// rather than deferring to a round trip that would fail identically
+    /// (T-014 review round 1 MUST_FIX 5).
     private static func checkNote(_ text: String, field: String,
                                   errors: inout [String]) {
         if normalize(text).isEmpty {
             errors.append("\(field) is required.")
-        } else if text.count > 400 {
+        } else if codePointCount(text) > 400 {
             errors.append("\(field) must be at most 400 characters.")
+        } else if containsControlCharacters(text) {
+            errors.append("\(field) must not contain control characters.")
         }
     }
 }
