@@ -1345,6 +1345,13 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
                 events.setError(error)
             }
         }
+        // Release the consumer on every exit path — an assertion failure
+        // before the explicit cancel/resume below must not leave the task
+        // suspended at the gate.
+        defer {
+            consumer.cancel()
+            gate.open()
+        }
         #expect(await waitUntil { events.all.count == 1 })
 
         // Queue the rest of the stream while the consumer is paused. The
@@ -1357,6 +1364,70 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
 
         // Cancel the superseded lookup, then resume the consumer: the queued
         // preview and complete must not reach the caller.
+        consumer.cancel()
+        gate.open()
+        await consumer.value
+
+        let delivered = events.all
+        #expect(delivered.count == 1)
+        #expect(events.lastError == nil)
+        guard case .accepted = try #require(delivered.first) else {
+            Issue.record("expected accepted, got \(delivered)"); return
+        }
+    }
+
+    /// A failure queued across a cancellation must not outrank it either:
+    /// the stream dies before its terminal event (EOF short of `complete`
+    /// is `.interruptedStream`) while the consumer is paused, the failure is
+    /// retained by the runtime, and the cancelled consumer's resumption must
+    /// end the iteration quietly instead of rethrowing it. The value-side
+    /// counterpart is `cancelledConsumerDoesNotReceiveQueuedEvents`.
+    @Test func cancelledConsumerDoesNotReceiveQueuedFailure() async throws {
+        let chunks = try fixtureFrameChunks("generated.sse")
+        let box = StreamBox()
+        MockURLProtocol.handler = { _, proto in
+            proto.beginResponse(status: 200, headers: [
+                "Content-Type": "text/event-stream",
+            ])
+            proto.write(chunks[0]) // accepted
+            box.store(proto)
+        }
+        let client = try makeClient()
+        let events = EventBox()
+        let gate = Gate()
+        let consumer = Task {
+            do {
+                for try await event in client.lookup(phrase: "делать из мухи слона") {
+                    events.append(event)
+                    if events.all.count == 1 {
+                        // Pause after `accepted`: the failure below is
+                        // queued while this consumer is not reading.
+                        await gate.wait()
+                    }
+                }
+            } catch {
+                events.setError(error)
+            }
+        }
+        // Release the consumer on every exit path — an assertion failure
+        // before the explicit cancel/resume below must not leave the task
+        // suspended at the gate.
+        defer {
+            consumer.cancel()
+            gate.open()
+        }
+        #expect(await waitUntil { events.all.count == 1 })
+
+        // End the stream without a terminal event: the lookup fails with
+        // `.interruptedStream`, and the failure is buffered while the
+        // consumer is paused. The transfer teardown proves the stream side
+        // unwound into the failure that is about to be buffered.
+        let proto = try #require(box.value)
+        proto.end()
+        #expect(await waitUntil({ proto.didStop }, timeout: .seconds(5)))
+
+        // Cancel the superseded lookup, then resume the consumer: the queued
+        // failure must end the iteration quietly, not be rethrown.
         consumer.cancel()
         gate.open()
         await consumer.value

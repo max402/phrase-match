@@ -66,12 +66,14 @@ final class RedirectRejectingDelegate: NSObject, URLSessionDataDelegate, @unchec
 /// The event sequence returned by `lookup(phrase:)`.
 ///
 /// A thin `AsyncSequence` wrapper around the `AsyncThrowingStream` that
-/// carries the events. Its iterator checks cancellation at every element
-/// boundary: the stream's own iterator hands already-buffered elements to a
-/// cancelled consumer without re-checking cancellation — the buffered fast
-/// path never suspends — so a superseded lookup could otherwise still deliver
-/// a queued `preview` or `complete` to a caller that has moved on. A
-/// cancelled consumer ends the lookup quietly at the next element instead.
+/// carries the events. Its iterator checks cancellation at every boundary —
+/// before suspending, on the value path, and on the throwing path: the
+/// stream's own iterator hands already-buffered elements *and* retained
+/// failures to a cancelled consumer without re-checking cancellation (the
+/// buffered fast path never suspends), so a superseded lookup could
+/// otherwise still deliver a queued `preview` or `complete`, or rethrow a
+/// queued `.interruptedStream`, to a caller that has moved on. A cancelled
+/// consumer ends the lookup quietly at the next boundary instead.
 public struct LookupStream: AsyncSequence, Sendable {
     public typealias Element = ServerEvent
 
@@ -94,8 +96,8 @@ public struct LookupStream: AsyncSequence, Sendable {
         Iterator(stream: stream, continuation: continuation)
     }
 
-    /// The iterator: drops events that were queued across a cancellation and
-    /// ends the lookup quietly instead of delivering them.
+    /// The iterator: drops events *and* failures that were queued across a
+    /// cancellation and ends the lookup quietly instead of delivering them.
     public struct Iterator: AsyncIteratorProtocol {
         private let continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation
         private var base: AsyncThrowingStream<ServerEvent, any Error>.AsyncIterator
@@ -107,15 +109,34 @@ public struct LookupStream: AsyncSequence, Sendable {
         }
 
         public mutating func next() async throws -> Element? {
-            guard let event = try await base.next() else { return nil }
-            // The consumer moved on while this event sat in the buffer: drop
-            // it and finish the stream — which cancels the network task —
-            // rather than deliver a stale event.
+            // Cancellation wins over anything queued — value *or* failure —
+            // and the check must run before suspending: a failure buffered
+            // while the consumer was paused (a stream that died before its
+            // terminal event, say) is retained by the runtime and rethrown
+            // by `base.next()` without consulting `Task.isCancelled`.
             guard !Task.isCancelled else {
                 continuation.finish()
                 return nil
             }
-            return event
+            do {
+                guard let event = try await base.next() else { return nil }
+                // The consumer moved on while this event sat in the buffer:
+                // drop it and finish the stream — which cancels the network
+                // task — rather than deliver a stale event.
+                guard !Task.isCancelled else {
+                    continuation.finish()
+                    return nil
+                }
+                return event
+            } catch {
+                // The same guard applies to the throwing path: a queued
+                // failure must not outrank a cancellation that arrived while
+                // the consumer was paused. The failure has already finished
+                // the stream (that is the only way `base.next()` throws), so
+                // ending the iteration here needs no further teardown.
+                guard !Task.isCancelled else { return nil }
+                throw error
+            }
         }
     }
 }
