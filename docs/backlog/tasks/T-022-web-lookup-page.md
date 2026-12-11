@@ -41,3 +41,5 @@ With the local backend running, use the page with keyboard only and at 360 px an
 
 - [ ] The listed tests and browser checks pass.
 - [ ] Commit the task on its branch with message `T-022: make the web lookup usable for writers`.
+
+Keep the result container in an English page context so headings, labels and explanations inherit `en` (T-020 note).

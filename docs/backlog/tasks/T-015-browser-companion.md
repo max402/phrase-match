@@ -49,3 +49,5 @@ With the fake-provider backend and browser server running, open `http://127.0.0.
 ## Architect note (from T-020 review)
 
 Set the page language to English and verify the language changes for Russian source text and German examples during the browser smoke check.
+
+Keep the result container in an English page context so headings, labels and explanations inherit `en` (T-020 note).
