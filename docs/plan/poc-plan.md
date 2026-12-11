@@ -228,3 +228,5 @@ The July baseline comes from the read-only architecture, product, knowledge, del
 | Stale edits, duplicate misses, or stream interruption | Unique key, revision compare-and-set, bounded in-process reservations, transactional history, and explicit retry behavior. |
 | Model output overstates origins or gives a literal translation | Require structured examples and warnings, keep uncertain origin language, and review cards with a fluent reader. |
 | Private writing leaks into logs or an external provider | Bind services to loopback, redact content and credentials, default to the fake, and require an explicit provider/data decision before any live submission. |
+
+> **Coordinator note (2026-12-11, from T-010/T-012 reviews):** the PoC macOS UI uses AppKit views (panel, `RootView`, `ResultCardView`) so the app builds with Command Line Tools alone. SwiftUI property-wrapper macros need full Xcode and require Maxim's approval plus a plan update. T-013/T-014 build on the same AppKit result view.

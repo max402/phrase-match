@@ -28,3 +28,6 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 05:29 — T-011 round 3: CHANGES_REQUESTED (cancellation must not become timeout/conflict). Fix round 3 → qwen.
 - 05:40 — T-011 round 4: one more cancellation edge case (buffered events after cancel). Fix round 4 → qwen.
 - 05:50 — T-011 round 5: another cancellation edge (queued failure). Fix round 5 → qwen with instruction to audit all cancel paths.
+- 05:58 — T-011 architect round 6: APPROVE → merged into integration/mac (goes to main together with T-002/T-010 after Maxim's GUI check). T-012 Mac lookup view → qwen on integration/mac.
+- 06:13 — T-012 done by qwen (62 tests). Architect round 1: CHANGES_REQUESTED (scrollable result viewport, blank-submit supersession, keep phrase as typed, cancel/interruption from preview, timing after render). Fix round 1 → qwen. Plan note: AppKit UI for CLT build.
+- 06:24 — T-012 round 2: CHANGES_REQUESTED (panel width bounds, scroll to top). Fix round 2 → qwen. Flash still on T-004 (started ~04:50).
