@@ -160,6 +160,8 @@ Each event is `event: <name>` and `data: <one UTF-8 JSON object>`, followed by a
 
 Stream errors use `unsupported_phrase` and `invalid_provider_output` (non-retryable), and `lookup_in_progress`, `busy`, `provider_timeout`, `provider_unavailable`, `storage_failure` (retryable). Use exactly one terminal event on an open stream. Unknown event names may be ignored for forward compatibility. Broken transport or EOF before terminal is an interrupted lookup. The clients cancel superseded or dismissed lookups, ignore stale events, and allow explicit resubmission. No automatic replay. If the server continues after disconnect and commits, the completed lookup is visible in history. If a failed send aborts the request before persistence, there is no history entry. Neither outcome may leave a partially saved card or a held slot.
 
+**`servedFrom` on a lost key conflict.** When a generation commits but loses the key conflict, `servedFrom` stays `generated` because it names the path that ran. The `complete` card and the history row use the canonical winner `CardStore` returns. T-008 and T-017 rely on this.
+
 ## 5. Lookup, persistence, and correction
 
 1. Validate the submitted request and derive the canonical key. Check PostgreSQL before acquiring a generation slot. On hit, record history and return the stored card.

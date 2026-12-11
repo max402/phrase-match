@@ -12,8 +12,8 @@ Dependencies refer to tasks integrated into local `main`. Reassess blocked rows 
 | [T-004](tasks/T-004-backend-domain.md) | JVM card types and validation | flash | T-001, T-003 | done | Implement wire/payload types, normalization and invariants. 2–4 h. |
 | [T-005](tasks/T-005-card-store.md) | PostgreSQL card store | flash | T-004 | done | Migrate, seed, resolve and record history atomically. 3–4 h. |
 | [T-006](tasks/T-006-fake-provider.md) | Provider port and fixture fake | qwen | T-004 | done | Emit a deterministic preview and final card on a known miss. 1–3 h. |
-| [T-007](tasks/T-007-lookup-service.md) | Cache-first lookup service | flash | T-005, T-006 | ready | Bound generation and keep transactions and events consistent. 3–4 h. |
-| [T-008](tasks/T-008-lookup-sse.md) | Lookup HTTP and SSE | flash | T-007 | blocked | Expose the streaming endpoint with typed failures and limits. 3–4 h. |
+| [T-007](tasks/T-007-lookup-service.md) | Cache-first lookup service | flash | T-005, T-006 | done | Bound generation and keep transactions and events consistent. 3–4 h. |
+| [T-008](tasks/T-008-lookup-sse.md) | Lookup HTTP and SSE | flash | T-007 | ready | Expose the streaming endpoint with typed failures and limits. 3–4 h. |
 | [T-009](tasks/T-009-card-history-api.md) | Card, history and edit API | qwen | T-005 | done | Implement read endpoints, cursor pagination and revisioned saves. 3–4 h. |
 | [T-010](tasks/T-010-macos-hotkey.md) | Mac hotkey and panel | flash | T-002 | done | Register a global shortcut and verify native focus and dismissal. 2–4 h. |
 | [T-011](tasks/T-011-swift-api-client.md) | Swift HTTP and SSE client | flash | T-002, T-003 | done | Decode the contract, stream SSE, and expose card/history methods. 3–4 h. |

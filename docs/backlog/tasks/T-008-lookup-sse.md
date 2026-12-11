@@ -58,3 +58,7 @@ Provide one shared pre-decode body limit and Host/Origin guard for all `/api/v1/
 ## Architect note (from T-007 review)
 
 Keep `servedFrom=generated` when an insert loses the key conflict (it names the lookup path that ran). `complete.card` and history use the canonical winner the store returns. T-008 and T-017 rely on this.
+
+## Architect note (from T-007 review)
+
+Provider adapters must check deadlines by subtraction (elapsed time), not by comparing absolute `nanoTime` values, so they agree with the service across signed wraparound. `FixtureLookupProvider.kt` still compares absolute values: fix it here or in T-018.

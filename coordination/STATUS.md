@@ -65,3 +65,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 17:22 — Re-grade of the Qwen4+reasoning retry had hung on stdin for 90 min; restarted with stdin closed (run-review.sh hardened the same way).
 - 17:23 — Maxim chose pull requests. Opened PR #22 (catch-up: T-013, T-011c, coordination). Blocked: main needs 1 approving review (author can't self-approve) and is locked. Asked Maxim how merges should go.
 - 17:26 — D1 local-model eval done and published for Maxim (Flash Next no-reasoning 3.42/5, Qwen4 2.46, Qwen4+reasoning 2.66 after retry). Architect verdict: Flash Next as draft engine behind a reviewed card cache; no model safe standalone. T-018/T-019 wait on Maxim's call.
+- 18:00 — T-007 APPROVE (round 2) → merged to local main (backend pass). servedFrom rule added to poc-plan §4. T-008 lookup HTTP/SSE → flash.
