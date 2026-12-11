@@ -35,13 +35,25 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var rootView: RootView?
     private var escapeMonitor: Any?
 
-    /// Drives the lookup behind the panel's result surface. The client may
-    /// fail to construct when `PHRASEMATCH_BASE_URL` is not a valid
-    /// loopback URL; the view model then fails every submit with a
-    /// configuration error instead of the panel crashing at launch.
-    private let viewModel: LookupViewModel = {
-        LookupViewModel(client: try? PhraseMatchClient())
-    }()
+    /// Drives the lookup behind the panel's result surface.
+    private let viewModel: LookupViewModel
+
+    /// Create the controller with an explicit view model. The offscreen
+    /// layout regression tests (T-012 review round 2) inject a view model
+    /// backed by a fake client so a real card can be rendered without a
+    /// server.
+    init(viewModel: LookupViewModel) {
+        self.viewModel = viewModel
+        super.init()
+    }
+
+    override convenience init() {
+        // The client may fail to construct when `PHRASEMATCH_BASE_URL` is
+        // not a valid loopback URL; the view model then fails every submit
+        // with a configuration error instead of the panel crashing at
+        // launch.
+        self.init(viewModel: LookupViewModel(client: try? PhraseMatchClient()))
+    }
 
     /// The application to restore keyboard focus to on dismiss. Refreshed on
     /// every show, so a repeat invocation coming from a *different* editor
@@ -113,12 +125,17 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     /// Create the panel and its content view on first use. Later shows reuse
     /// both, so the typed phrase survives a repeat invocation.
-    private func ensurePanel() -> LookupPanel {
+    ///
+    /// Internal (not private) so the offscreen layout regression tests
+    /// (T-012 review round 2) can build and size the panel without showing
+    /// it on screen.
+    func ensurePanel() -> LookupPanel {
         if let panel { return panel }
 
         let rootView = RootView(viewModel: viewModel)
         let panel = LookupPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 360, height: 120),
+            contentRect: NSRect(x: 0, y: 0,
+                                width: RootView.panelContentWidth, height: 120),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -145,13 +162,16 @@ final class PanelController: NSObject, NSWindowDelegate {
         return panel
     }
 
-    /// Re-fit the panel to its content height, capped at the current
+    /// Re-fit the panel to its content size, capped at the current
     /// screen's visible frame so a tall card cannot push the panel off
     /// screen, then clamp the origin so the resized panel stays fully
     /// within that frame.
-    private func refitPanel() {
+    ///
+    /// Internal (not private) so the offscreen layout regression tests
+    /// (T-012 review round 2) can exercise the sizing without showing the
+    /// panel on screen.
+    func refitPanel() {
         guard let panel, let rootView else { return }
-        rootView.layoutSubtreeIfNeeded()
 
         let visibleFrame = panel.screen?.visibleFrame
             ?? NSScreen.main?.visibleFrame
@@ -161,8 +181,20 @@ final class PanelController: NSObject, NSWindowDelegate {
             .frameRect(forContentRect: NSRect(x: 0, y: 0, width: 360, height: 0))
             .height
         let maxContentHeight = max(120, visibleFrame.height - chromeHeight)
+        // Bound the panel *width* before measuring: the wrapped result
+        // labels' intrinsic widths (single lines of long text) would
+        // otherwise inflate the fitting width past the screen — observed
+        // beyond 2,100 points for a long meaning — and clamping the window
+        // origin cannot recover content hanging off both sides. Bounding
+        // the width first also makes the labels wrap at the panel width,
+        // so the height measured below reflects the wrapped layout.
+        let maxContentWidth = min(RootView.panelContentWidth, visibleFrame.width)
+        let intermediateHeight = min(max(rootView.frame.height, 120), maxContentHeight)
+        panel.setContentSize(NSSize(width: maxContentWidth, height: intermediateHeight))
+        rootView.layoutSubtreeIfNeeded()
 
         var size = rootView.fittingSize
+        size.width = min(size.width, maxContentWidth)
         size.height = min(size.height, maxContentHeight)
         panel.setContentSize(size)
 

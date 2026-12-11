@@ -16,11 +16,19 @@ import PhraseMatchCore
 /// repeat invocations because the view is created once per panel.
 @MainActor
 final class RootView: NSView {
-    /// Minimum width of the phrase field. The panel is created at 360 points
-    /// wide and sized from `fittingSize`; without a floor, the empty field's
-    /// own minimum can shrink the panel below its intended width. 328 = 360
-    /// minus the 16-point leading and trailing margins.
-    static let minimumPhraseFieldWidth: CGFloat = 328
+    /// The panel's fixed content width in points. The panel is created at
+    /// this width and `PanelController` keeps it (bounded by the screen's
+    /// visible frame) so the result surface wraps at a known width.
+    static let panelContentWidth: CGFloat = 360
+
+    /// The width available between the panel's 16-point leading and
+    /// trailing margins: 360 − 2 × 16. The phrase field is pinned to both
+    /// margins; the same width floors the field so `fittingSize` cannot
+    /// shrink the panel below its intended width, and the result surface
+    /// is measured at it so the wrapped labels have a deterministic layout
+    /// source instead of inflating to their single-line intrinsic widths
+    /// (review round 2: a long meaning pushed the panel past 2,100 points).
+    static let contentWidth: CGFloat = panelContentWidth - 32
 
     /// The phrase input. Focused by `PanelController` on each show.
     let phraseField: NSTextField = {
@@ -121,6 +129,25 @@ final class RootView: NSView {
         resultViewportHeight = resultScrollView.heightAnchor.constraint(equalToConstant: 0)
         resultViewportHeight.priority = .defaultHigh
 
+        // The field no longer shrinks the panel below its intended width
+        // through `fittingSize`, but the floor must yield on a panel that
+        // is genuinely narrower than 360 points (a small screen), so it
+        // is not a hard constraint.
+        let phraseWidthFloor = phraseField.widthAnchor.constraint(
+            greaterThanOrEqualToConstant: Self.contentWidth
+        )
+        phraseWidthFloor.priority = .defaultHigh
+
+        // Measure the wrapped result content at the panel's content width:
+        // without an explicit width source, the labels' single-line
+        // intrinsic widths inflate both the measured height and the
+        // panel's fitting width. Pinned below the viewport's own required
+        // edge pins so a narrower panel still shrinks the surface.
+        let resultWidth = resultCardView.widthAnchor.constraint(
+            equalToConstant: Self.contentWidth
+        )
+        resultWidth.priority = .defaultHigh
+
         submitButton.target = self
         submitButton.action = #selector(submitTapped)
         cancelButton.target = self
@@ -132,11 +159,15 @@ final class RootView: NSView {
         NSLayoutConstraint.activate([
             titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 16),
+            // Pin the phrase field to *both* panel margins: with only a
+            // leading pin and a minimum width, a panel narrower than the
+            // field's floor clipped the field at the trailing edge (review
+            // round 2, offscreen layout check).
             phraseField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            phraseField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             phraseField.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 8),
-            phraseField.widthAnchor.constraint(
-                greaterThanOrEqualToConstant: Self.minimumPhraseFieldWidth
-            ),
+            phraseWidthFloor,
+            resultWidth,
 
             submitButton.leadingAnchor.constraint(equalTo: phraseField.leadingAnchor),
             submitButton.topAnchor.constraint(equalTo: phraseField.bottomAnchor, constant: 8),
@@ -233,6 +264,13 @@ final class RootView: NSView {
         let contentHeight = resultCardView.fittingSize.height
         resultViewportHeight.constant = min(max(contentHeight, 0),
                                            Self.maximumResultViewportHeight)
+
+        // Reset the viewport to the top for the new content: the scroll
+        // view keeps its offset across renders, so a new preview or
+        // completed card would otherwise open below its meaning and
+        // top-ranked variant (review round 2). The card view is flipped,
+        // so the top of the content is the document origin.
+        resultScrollView.contentView.scroll(to: NSPoint(x: 0, y: 0))
 
         // Cancel stays available while the lookup can still be in flight:
         // during `submitting` and while a provisional preview is showing

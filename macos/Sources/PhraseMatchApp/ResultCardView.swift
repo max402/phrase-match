@@ -48,6 +48,13 @@ final class ResultCardView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    /// Flipped so the content stack starts at the document view's origin:
+    /// as the scroll view's document, an unflipped view opens at its
+    /// *bottom*, which showed a long completed card below its meaning and
+    /// top-ranked variant (review round 2). With the flip, the viewport
+    /// origin `(0, 0)` is the top of the card.
+    override var isFlipped: Bool { true }
+
     // MARK: - Render entry points
 
     /// Empty the surface (a new submit, a dismissal reset, or a failure).
