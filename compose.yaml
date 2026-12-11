@@ -1,0 +1,34 @@
+# Local PostgreSQL for PhraseMatch (poc-plan §2, §7). Loopback-only, single
+# workspace, disposable. The image tag must stay equal to the image the backend
+# integration tests run (CardStoreIntegrationTest asserts this from this file).
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: phrasematch
+      POSTGRES_USER: phrasematch
+      POSTGRES_PASSWORD: phrasematch
+    ports:
+      - "127.0.0.1:${PHRASEMATCH_DB_PORT:-55432}:5432"
+    healthcheck:
+      # -h 127.0.0.1 forces the probe over TCP. On a fresh volume the image
+      # entrypoint first runs a temporary server that listens only on the
+      # Unix socket (for initdb and the initial bootstrap); a socket-only
+      # pg_isready can report healthy during that phase, and `docker compose
+      # up --wait db` would release a backend that connects over TCP before
+      # that server is gone. Against 127.0.0.1 the probe can only go green
+      # once the real, TCP-listening server is up.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U phrasematch -d phrasematch"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    volumes:
+      # The 18+ images keep cluster data under a major-version subdirectory of
+      # /var/lib/postgresql (pg_upgrade-friendly); mounting the whole directory
+      # is what those images expect — mounting .../data directly is rejected at
+      # startup.
+      - phrasematch-db:/var/lib/postgresql
+
+volumes:
+  phrasematch-db:
