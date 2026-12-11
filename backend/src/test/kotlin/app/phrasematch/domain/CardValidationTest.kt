@@ -67,6 +67,10 @@ class CardValidationTest {
     private fun decodeCard(envelope: JsonNode): Card =
         mapper.readValue(mapper.writeValueAsString(envelope), Card::class.java)
 
+    /** Every message in the thrown exception's cause chain, so a refusal can be read by name. */
+    private fun causeChain(thrown: Throwable): String =
+        generateSequence<Throwable>(thrown) { it.cause }.joinToString("; ") { it.message ?: it.javaClass.simpleName }
+
     /** One (target index, duplicate index, mutation) triple, as the contract test numbers them. */
     private data class DuplicateCase(val label: String, val targetIndex: Int, val dupIndex: Int, val makeDuplicate: (String) -> String)
 
@@ -187,20 +191,20 @@ class CardValidationTest {
      * that looked like an integer": `1`, `1.0` and `2e1` are valid revisions
      * there, `1.5` is not. Jackson's stock `long` reader accepted `1.5` and
      * truncated it to `1`, so the JVM took a document the shared contract
-     * rejected *and* changed its value while reading it. These cases go in as
-     * raw wire text rather than through a mutated tree, because a tree already
-     * holds the number as a binary float, which is the rounding being tested
-     * against.
+     * rejected *and* changed its value while reading it. These cases go in as raw
+     * wire text because that is the path a request body takes straight into [Card]
+     * — and the submitted spelling is what decides here: the same documents run
+     * through the tree path below, where [DomainJson] has already made every
+     * number the exact decimal its text spelled rather than the nearest double,
+     * so both paths are held to the same answers.
      */
     @Test
     fun revisionMustBeAWholeNumberAndIsNeverTruncatedFromAFraction() {
         val contentJson = mapper.writeValueAsString(fixture("fake/make-mountain.json"))
-        fun cardWithRevision(revisionJson: String): Card =
-            mapper.readValue(
-                """{"id":"6f7a2b1c-9d8e-4f0a-8b6c-2d1e0f9a8b7c","revision":$revisionJson,""" +
-                    """"updatedAt":"2026-12-11T09:00:00Z","provenance":{"origin":"seed"},"content":$contentJson}""",
-                Card::class.java,
-            )
+        fun envelope(revisionJson: String) =
+            """{"id":"6f7a2b1c-9d8e-4f0a-8b6c-2d1e0f9a8b7c","revision":$revisionJson,""" +
+                """"updatedAt":"2026-12-11T09:00:00Z","provenance":{"origin":"seed"},"content":$contentJson}"""
+        fun cardWithRevision(revisionJson: String): Card = mapper.readValue(envelope(revisionJson), Card::class.java)
 
         for ((text, expected) in listOf(
             "1" to 1L,
@@ -208,7 +212,8 @@ class CardValidationTest {
             "1.000" to 1L,
             "2e1" to 20L,
             "2E+1" to 20L,
-            "9007199254740993" to 9007199254740993L, // above 2^53: a float would have lost the last digit
+            "1e18" to 1000000000000000000L, // an exponent inside the Long range converts exactly as well
+            "9007199254740993" to 9007199254740993L, // above 2^53: reading it as a double would have dropped the last digit
             "9223372036854775807" to Long.MAX_VALUE,
         )) {
             assertEquals(expected, cardWithRevision(text).revision, "revision $text must decode as $expected")
@@ -216,11 +221,17 @@ class CardValidationTest {
 
         // 1.0000000000000001 is the truncation the fix removes read at its
         // finest: as a double it *is* 1.0, so only the submitted decimal text can
-        // tell it apart from 1.0.
+        // tell it apart from 1.0. Each is refused by name as a fraction — a
+        // revision that is merely too wide for a `Long` is a different complaint,
+        // and the two must not be confused for one another.
         for (text in listOf("1.5", "1.9", "0.5", "-0.5", "1.0000000000000001", "1.5e0", "0.0000000001")) {
-            assertThrows(JacksonException::class.java, {
+            val thrown = assertThrows(JacksonException::class.java, {
                 cardWithRevision(text)
             }, "a fractional revision ($text) must be rejected, not truncated")
+            assertTrue(
+                "is not an integer" in causeChain(thrown),
+                "$text must be refused by name as a fraction, got ${causeChain(thrown)}",
+            )
         }
 
         // wrong JSON types are rejections too, and so is a whole number the JVM
@@ -230,6 +241,35 @@ class CardValidationTest {
                 cardWithRevision(text)
             }, "revision $text is not a contract integer the JVM can represent")
         }
+
+        // An exponent is a spelling, not a licence to write the number out.
+        // `1e1000000000` names a whole number of a billion digits, and `BigDecimal`
+        // holds it as the digit `1` at scale `-1000000000`; a reader that asked the
+        // value for its fraction or its digits before its magnitude would expand
+        // those digits to learn the revision cannot be a `Long` — measured on this
+        // Mac, asking `1e10000` for its fraction takes 41 ms, `1e100000` takes 3 s,
+        // and `1e1000000` takes nearly 5 min. So the magnitude is compared, and these
+        // refusals are timed and read by message: expanding the digits is what they
+        // must not do, and an out-of-range revision must be named as one.
+        val overflowStart = System.nanoTime()
+        for (text in listOf("1e1000000", "1e1000000000", "-1e1000000000")) {
+            val thrown = assertThrows(JacksonException::class.java, {
+                cardWithRevision(text)
+            }, "revision $text is a whole number past the range a Long revision can hold")
+            // the reader's own wording, wherever Jackson wrapped it: the refusal came
+            // from the magnitude comparison, not from a parser refusing the token
+            val chain = causeChain(thrown)
+            assertTrue(
+                "too wide for a Long revision" in chain,
+                "$text must be refused by name as a number too wide for a Long, got $chain",
+            )
+        }
+        val overflowMillis = (System.nanoTime() - overflowStart) / 1_000_000L
+        assertTrue(
+            overflowMillis < 2_000,
+            "refusing three whole numbers no Long can hold took ${overflowMillis} ms, which means reading " +
+                "them wrote out the digits they stand for instead of comparing their magnitude",
+        )
 
         // the range rule stays the type's own, not this reader's: a whole 0 is a
         // contract integer, so it reaches [Card] and is refused there — Jackson
@@ -255,7 +295,11 @@ class CardValidationTest {
      * than the document's), while reading the same text straight into [Card] kept
      * both exact. These are the same documents the test above uses, run through
      * the tree path, because that disagreement is the silent value change
-     * [DomainJson] has to refuse on every path and not only the direct one.
+     * [DomainJson] has to refuse on every path and not only the direct one. The
+     * last entry is a range refusal instead of a rounding one: a tree may hold a
+     * whole number no `Long` can, and both decodes from it must answer as the
+     * direct read does — by comparing the magnitude, not by expanding the digits
+     * the number stands for.
      */
     @Test
     fun readDocumentTreesCarryTheNumbersTheirTextSpelled() {
@@ -271,6 +315,7 @@ class CardValidationTest {
             "1.0" to 1L,
             "1.000" to 1L,
             "2e1" to 20L,
+            "1e1000000000" to null, // a billion digits in ten characters of text: the tree holds it exactly, no Long can hold it, and neither decode expands it
         )) {
             val tree = DomainJson.readDocument(envelope(text))
             val node = tree.get("revision")

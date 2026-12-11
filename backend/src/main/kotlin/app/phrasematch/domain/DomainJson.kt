@@ -153,8 +153,23 @@ object DomainJson {
      * wrapped into a wrong long by truncation. Magnitude is therefore capped by
      * the JVM, not by the contract: the schema puts no maximum on `revision`, so
      * a value too wide for a `Long` is a JVM-side rejection.
+     *
+     * Magnitude is settled by comparison and only then by conversion, because a
+     * `BigDecimal` comparison reads the precision and scale a number already
+     * carries while decimal arithmetic on it writes its digits out. A document
+     * may spell a revision with an exponent — `1e1000000000`, which `BigDecimal`
+     * keeps compactly as the digit `1` at scale `-1000000000` — and a decimal
+     * test on it would materialise a billion digits before discovering the
+     * revision does not fit a `Long`. [longValueExact] then does the conversion
+     * and the fractional test in one step: it throws for a nonzero fraction as
+     * well as for an out-of-range magnitude, and the comparison has already
+     * refused the out-of-range case, so a throw here can only mean the number
+     * carried a fraction.
      */
     private object ContractIntegerDeserializer : JsonDeserializer<Long>() {
+        private val LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE)
+        private val LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE)
+
         override fun deserialize(p: JsonParser, ctxt: DeserializationContext): Long {
             val token = p.currentToken()
             if (token != JsonToken.VALUE_NUMBER_INT && token != JsonToken.VALUE_NUMBER_FLOAT) {
@@ -165,21 +180,23 @@ object DomainJson {
                 )
             }
             val value = p.decimalValue
-            if (value.remainder(BigDecimal.ONE).signum() != 0) {
+            // A magnitude a `Long` cannot hold, refused from its precision and
+            // scale — no digit of it is ever written out.
+            if (value.compareTo(LONG_MIN) < 0 || value.compareTo(LONG_MAX) > 0) {
+                throw MismatchedInputException.from(
+                    p,
+                    java.lang.Long::class.java,
+                    "${p.text} is a number too wide for a Long revision",
+                )
+            }
+            return try {
+                value.longValueExact()
+            } catch (fraction: ArithmeticException) {
                 throw MismatchedInputException.from(
                     p,
                     java.lang.Long::class.java,
                     "${p.text} is not an integer: the contract's integer type accepts a number " +
                         "with no fractional part and never truncates one",
-                )
-            }
-            return try {
-                value.longValueExact()
-            } catch (outOfRange: ArithmeticException) {
-                throw MismatchedInputException.from(
-                    p,
-                    java.lang.Long::class.java,
-                    "${p.text} is a whole number too wide for a Long revision",
                 )
             }
         }
