@@ -11,6 +11,11 @@ import PhraseMatchCore
 /// target sections are filled independently from the card's `de` and `en`
 /// blocks, so a section appears exactly when its target does and never
 /// borrows the other's content.
+///
+/// The view is laid out entirely by constraints (`RootView` embeds it as
+/// the document view of a scrollable viewport), so autoresizing-mask
+/// translation is disabled: with the mask on, the zero-height start frame
+/// fights the content constraints and the surface never grows.
 @MainActor
 final class ResultCardView: NSView {
     /// The preview must read as unfinished, never as the final card
@@ -29,6 +34,7 @@ final class ResultCardView: NSView {
 
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: 328, height: 0))
+        translatesAutoresizingMaskIntoConstraints = false
         addSubview(contentStack)
         NSLayoutConstraint.activate([
             contentStack.leadingAnchor.constraint(equalTo: leadingAnchor),

@@ -69,7 +69,28 @@ final class RootView: NSView {
     }()
 
     /// The result surface: provisional preview, completed card, failures.
+    /// Embedded as the document view of `resultScrollView`; laid out by
+    /// constraints only.
     let resultCardView = ResultCardView()
+
+    /// The result surface's scrollable viewport: a long card scrolls inside
+    /// it instead of pushing the panel past the screen (the controller caps
+    /// the panel at the visible frame on top of this).
+    private let resultScrollView: NSScrollView = {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        return scroll
+    }()
+
+    /// Caps the result viewport height. `render(with:)` keeps the viewport
+    /// content-sized up to this cap; beyond it, the content scrolls.
+    static let maximumResultViewportHeight: CGFloat = 480
+
+    private var resultViewportHeight: NSLayoutConstraint!
 
     private let viewModel: LookupViewModel
 
@@ -91,7 +112,14 @@ final class RootView: NSView {
         addSubview(cancelButton)
         addSubview(progressIndicator)
         addSubview(progressLabel)
-        addSubview(resultCardView)
+        addSubview(resultScrollView)
+
+        // The result surface is the scroll view's document view: pinned to
+        // the content area's top and sides so its height stays content-
+        // driven, with vertical overflow scrolling instead of growing.
+        resultScrollView.documentView = resultCardView
+        resultViewportHeight = resultScrollView.heightAnchor.constraint(equalToConstant: 0)
+        resultViewportHeight.priority = .defaultHigh
 
         submitButton.target = self
         submitButton.action = #selector(submitTapped)
@@ -135,12 +163,17 @@ final class RootView: NSView {
                 lessThanOrEqualTo: trailingAnchor, constant: -16
             ),
 
-            resultCardView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            resultCardView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            resultCardView.topAnchor.constraint(
+            resultCardView.topAnchor.constraint(equalTo: resultScrollView.contentView.topAnchor),
+            resultCardView.leadingAnchor.constraint(equalTo: resultScrollView.contentView.leadingAnchor),
+            resultCardView.trailingAnchor.constraint(equalTo: resultScrollView.contentView.trailingAnchor),
+
+            resultScrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            resultScrollView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            resultScrollView.topAnchor.constraint(
                 equalTo: submitButton.bottomAnchor, constant: 10
             ),
-            resultCardView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16),
+            resultScrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16),
+            resultViewportHeight,
         ])
 
         viewModel.onStateChange = { [weak self] state in
@@ -169,7 +202,8 @@ final class RootView: NSView {
     // MARK: - Rendering
 
     /// Mirror the current lookup state onto the panel: the submitting
-    /// state shows progress and Cancel and disables editing; the useful
+    /// state shows progress and disables editing; a provisional preview
+    /// keeps Cancel available while the stream is still open; the useful
     /// states render into the result surface; failure replaces any
     /// provisional display.
     private func render(with state: LookupState) {
@@ -191,7 +225,27 @@ final class RootView: NSView {
             isSubmitting = false
         }
 
-        cancelButton.isHidden = !isSubmitting
+        // Size the result viewport to the rendered content: content-driven
+        // up to the cap, beyond which the content scrolls. Done before the
+        // resize callback so the controller re-fits once, to the final
+        // geometry.
+        resultCardView.layoutSubtreeIfNeeded()
+        let contentHeight = resultCardView.fittingSize.height
+        resultViewportHeight.constant = min(max(contentHeight, 0),
+                                           Self.maximumResultViewportHeight)
+
+        // Cancel stays available while the lookup can still be in flight:
+        // during `submitting` and while a provisional preview is showing
+        // (its stream may still deliver `complete` or `lookup_error`).
+        let showCancel: Bool
+        switch state {
+        case .submitting, .provisional:
+            showCancel = true
+        case .idle, .complete, .failed:
+            showCancel = false
+        }
+
+        cancelButton.isHidden = !showCancel
         progressIndicator.isHidden = !isSubmitting
         progressLabel.isHidden = !isSubmitting
         if isSubmitting {

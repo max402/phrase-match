@@ -188,9 +188,10 @@ struct LookupViewModelTests {
         #expect(model.state == .submitting)
         #expect(model.timeToFirstUsefulNanos == nil)
         #expect(await waitForStream(client))
-        // The submitted spelling is trimmed for the request; the server
-        // keeps the display form (plan §3).
-        #expect(client.submittedPhrases == ["закручивание гаек"])
+        // The phrase is sent exactly as submitted — trimming only detects
+        // blank input — because the history keeps the query text as
+        // submitted (plan §3).
+        #expect(client.submittedPhrases == ["  закручивание гаек  "])
 
         client.yield(.accepted(AcceptedEvent(requestId: UUID())))
         // Give the consumer a chance to (wrongly) treat `accepted` as
@@ -279,6 +280,44 @@ struct LookupViewModelTests {
         await model2.lookupTask?.value
     }
 
+    /// A blank submit after a provisional preview retires the previous
+    /// lookup before validating: the validation error is shown, and the
+    /// retired lookup's later completion or failure cannot overwrite it.
+    @Test func blankSubmitRetiresPreviousLookupBeforeValidating() async throws {
+        let client = GatedLookupClient()
+        let model = LookupViewModel(client: client, clockNanos: { 0 },
+                                    emitLog: { _ in })
+        model.submit(phrase: "делать из мухи слона")
+        #expect(await waitForStream(client))
+
+        client.yield(.preview(makePreview()))
+        #expect(await waitUntil {
+            if case .provisional = model.state { return true }
+            return false
+        })
+
+        // A blank submit while the preview is on screen: the old lookup is
+        // cancelled and its identity retired, and the validation error is
+        // shown.
+        model.submit(phrase: "   ")
+        let expected = LookupFailure(
+            code: "invalid_request",
+            message: "Type a phrase to look up.",
+            retryable: false
+        )
+        #expect(model.state == .failed(expected))
+
+        // The retired lookup's terminal events still arrive. None may
+        // repaint the validation error — not the completion, not the
+        // failure, not a quiet stream end.
+        client.yield(.complete(makeComplete(sourcePhrase: "делать из мухи слона")),
+                     toStream: 0)
+        client.fail(PhraseMatchClientError.interruptedStream, toStream: 0)
+        client.finish(toStream: 0)
+        await model.supersededTask?.value
+        #expect(model.state == .failed(expected))
+    }
+
     /// Whitespace-only text fails before any request is made (plan §3
     /// rejects it server-side; the client spares the round trip).
     @Test func whitespaceOnlySubmitFailsBeforeRequesting() async throws {
@@ -334,6 +373,62 @@ struct LookupViewModelTests {
         #expect(model.state == .idle)
     }
 
+    /// Cancelling from the *provisional* state — the Cancel control stays
+    /// available while a preview is showing — resets the display to `idle`,
+    /// and the cancelled lookup's late events cannot repaint anything.
+    @Test func cancelFromProvisionalResetsToIdle() async throws {
+        let client = GatedLookupClient()
+        let model = LookupViewModel(client: client, clockNanos: { 0 },
+                                    emitLog: { _ in })
+        model.submit(phrase: "копаться в грязном белье")
+        #expect(await waitForStream(client))
+
+        let preview = makePreview()
+        client.yield(.preview(preview))
+        #expect(await waitUntil { model.state == .provisional(preview) })
+
+        model.cancel()
+        #expect(model.state == .idle)
+
+        // The cancelled stream is still open in the fake: deliver its
+        // events anyway. None may repaint the reset display.
+        client.yield(.complete(makeComplete()))
+        client.finish()
+        await model.lookupTask?.value
+        #expect(model.state == .idle)
+    }
+
+    /// A quiet stream end while a provisional preview is showing clears the
+    /// preview and shows a retryable interruption: the preview must not
+    /// stay on screen indefinitely without a terminal event.
+    @Test func quietStreamEndFromProvisionalIsRetryableInterruption() async throws {
+        let client = GatedLookupClient()
+        let model = LookupViewModel(client: client, clockNanos: { 0 },
+                                    emitLog: { _ in })
+        model.submit(phrase: "делать из мухи слона")
+        #expect(await waitForStream(client))
+
+        let preview = makePreview()
+        client.yield(.preview(preview))
+        #expect(await waitUntil { model.state == .provisional(preview) })
+
+        // The stream ends quietly without `complete` or `lookup_error`.
+        client.finish()
+        #expect(await waitUntil {
+            model.state == .failed(LookupFailure(
+                code: "interrupted",
+                message: "The lookup stream ended before its result. Try again.",
+                retryable: true
+            ))
+        })
+        await model.lookupTask?.value
+        #expect(model.state == .failed(LookupFailure(
+            code: "interrupted",
+            message: "The lookup stream ended before its result. Try again.",
+            retryable: true
+        )))
+    }
+
     /// Cancelling a *completed* lookup keeps the card; the Cancel control
     /// and dismissal only retire in-flight and provisional displays.
     @Test func cancelKeepsCompletedCard() async throws {
@@ -354,11 +449,16 @@ struct LookupViewModelTests {
 
     /// A new submit supersedes the previous lookup: its events — preview,
     /// complete, and its failure path — can no longer repaint the newer
-    /// request's state (architect notes, T-011 review).
+    /// request's state (architect notes, T-011 review). The superseded
+    /// consumer is awaited and the full sequence of state changes
+    /// asserted, so a transient repaint cannot slip between a fixed sleep
+    /// and a single state check.
     @Test func supersededLookupCannotRepaintNewerState() async throws {
         let client = GatedLookupClient()
         let model = LookupViewModel(client: client, clockNanos: { 0 },
                                     emitLog: { _ in })
+        var observed: [LookupState] = []
+        model.onStateChange = { observed.append($0) }
 
         model.submit(phrase: "первая фраза")
         #expect(await waitForStream(client, count: 1))
@@ -369,14 +469,14 @@ struct LookupViewModelTests {
 
         // The first stream is still open in the fake. Deliver its whole
         // lifecycle — preview, complete, and a failure — after the newer
-        // submit took over.
+        // submit took over, then await the superseded consumer's exit so
+        // every chance to repaint wrongly has passed.
         client.yield(.preview(makePreview(phrase: "первый вариант")), toStream: 0)
         client.yield(.complete(makeComplete(sourcePhrase: "первая фраза")), toStream: 0)
         client.fail(PhraseMatchClientError.interruptedStream, toStream: 0)
         client.finish(toStream: 0)
-        // Give the superseded consumer every chance to repaint wrongly.
-        try? await Task.sleep(nanoseconds: 80_000_000)
-        #expect(model.state == .submitting)
+        await model.supersededTask?.value
+        #expect(observed == [.submitting, .submitting])
 
         // The newer lookup proceeds normally.
         let previewB = makePreview(phrase: "to make a mountain out of a molehill")
@@ -389,6 +489,9 @@ struct LookupViewModelTests {
         #expect(await waitUntil { model.state == .complete(completeB) })
         await model.lookupTask?.value
         #expect(model.state == .complete(completeB))
+        #expect(observed == [
+            .submitting, .submitting, .provisional(previewB), .complete(completeB),
+        ])
     }
 
     // MARK: First useful timing (plan §6)
@@ -438,6 +541,51 @@ struct LookupViewModelTests {
         await model.lookupTask?.value
         #expect(logs.lines.count == 1)
         #expect(model.timeToFirstUsefulNanos == 120_000_000)
+    }
+
+    /// The first-useful timestamp is taken *after* the panel has rendered
+    /// and laid out the useful state, not before: display work performed
+    /// inside the state-change callback (plan §6: the metric covers the
+    /// first *visible* useful state) is included in the duration, and the
+    /// one-record-per-lookup behavior is unchanged.
+    @Test func firstUsefulTimingIsRecordedAfterRender() async throws {
+        let client = GatedLookupClient()
+        let clock = ClockBox()
+        let logs = LogBox()
+        let model = LookupViewModel(client: client,
+                                    clockNanos: { clock.nanos },
+                                    emitLog: { logs.append($0) })
+
+        // 120 ms of network/backend time, then 30 ms of "display work"
+        // performed while the state-change callback renders the preview.
+        clock.nanos = 5_000_000_000
+        model.onStateChange = { [weak clock] state in
+            if case .provisional = state {
+                clock?.nanos += 30_000_000
+            }
+        }
+        model.submit(phrase: "делать из мухи слона")
+        #expect(await waitForStream(client))
+
+        clock.nanos = 5_120_000_000
+        client.yield(.preview(makePreview()))
+        // Recorded after the render callback: 150 ms, not 120 ms.
+        #expect(await waitUntil { model.timeToFirstUsefulNanos == 150_000_000 })
+
+        let line = try #require(logs.lines.first)
+        #expect(line.contains("150.0"))
+
+        // The later complete card neither re-logs nor re-times.
+        clock.nanos = 8_000_000_000
+        client.yield(.complete(makeComplete()))
+        client.finish()
+        #expect(await waitUntil {
+            if case .complete = model.state { return true }
+            return false
+        })
+        await model.lookupTask?.value
+        #expect(logs.lines.count == 1)
+        #expect(model.timeToFirstUsefulNanos == 150_000_000)
     }
 
     /// A stored hit goes straight from `accepted` to `complete`: the

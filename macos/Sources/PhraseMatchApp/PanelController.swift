@@ -65,6 +65,9 @@ final class PanelController: NSObject, NSWindowDelegate {
         _ = policy.show()
         let panel = ensurePanel()
         panel.makeKeyAndOrderFront(nil)
+        // The panel may have been last sized on a different display;
+        // re-fit and re-clamp it to this screen's visible frame.
+        refitPanel()
         focusPhraseField()
         startEscapeMonitor()
     }
@@ -131,15 +134,47 @@ final class PanelController: NSObject, NSWindowDelegate {
         self.panel = panel
 
         // The result surface grows with the card content: re-fit the panel
-        // to the view's current fitting size after every render.
-        rootView.onResize = { [weak panel, weak rootView] in
-            guard let panel, let rootView else { return }
-            rootView.layoutSubtreeIfNeeded()
-            panel.setContentSize(rootView.fittingSize)
+        // to the view's current fitting size after every render, capped at
+        // the current screen's visible frame (the result viewport scrolls
+        // whatever overflow remains).
+        rootView.onResize = { [weak self] in
+            self?.refitPanel()
         }
-        panel.setContentSize(rootView.fittingSize)
+        refitPanel()
         panel.center()
         return panel
+    }
+
+    /// Re-fit the panel to its content height, capped at the current
+    /// screen's visible frame so a tall card cannot push the panel off
+    /// screen, then clamp the origin so the resized panel stays fully
+    /// within that frame.
+    private func refitPanel() {
+        guard let panel, let rootView else { return }
+        rootView.layoutSubtreeIfNeeded()
+
+        let visibleFrame = panel.screen?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? panel.frame
+        // Window chrome (titlebar and border) above the content area.
+        let chromeHeight = panel
+            .frameRect(forContentRect: NSRect(x: 0, y: 0, width: 360, height: 0))
+            .height
+        let maxContentHeight = max(120, visibleFrame.height - chromeHeight)
+
+        var size = rootView.fittingSize
+        size.height = min(size.height, maxContentHeight)
+        panel.setContentSize(size)
+
+        // Keep the panel fully visible after the resize: `setContentSize`
+        // anchors the bottom-left, so a growing panel could otherwise
+        // extend past the top of the screen or off a smaller display.
+        let frame = panel.frame
+        let originX = min(max(frame.origin.x, visibleFrame.minX),
+                          max(visibleFrame.minX, visibleFrame.maxX - frame.width))
+        let originY = min(max(frame.origin.y, visibleFrame.minY),
+                          max(visibleFrame.minY, visibleFrame.maxY - frame.height))
+        panel.setFrameOrigin(NSPoint(x: originX, y: originY))
     }
 
     /// Focus the phrase field so a phrase can be typed immediately. Repeat

@@ -79,6 +79,7 @@ public final class LookupViewModel {
     private let emitLog: @Sendable (String) -> Void
 
     private var activeTask: Task<Void, Never>?
+    private var lastSupersededTask: Task<Void, Never>?
     /// The identity of the lookup whose events may still repaint state.
     /// Bumped on every submit and cleared on cancel, so a superseded or
     /// dismissed lookup — including its failure path — is ignored.
@@ -90,6 +91,11 @@ public final class LookupViewModel {
     /// Test seam: the in-flight consumer task, so tests can await its exit
     /// instead of guessing when a cancelled lookup has finished.
     var lookupTask: Task<Void, Never>? { activeTask }
+
+    /// Test seam: the consumer task retired by the most recent submit, so
+    /// tests can await the superseded lookup's exit and assert that no
+    /// transient repaint slipped through instead of sleeping a fixed time.
+    var supersededTask: Task<Void, Never>? { lastSupersededTask }
 
     /// Create the view model.
     ///
@@ -115,10 +121,28 @@ public final class LookupViewModel {
         self.emitLog = emitLog
     }
 
-    /// Submit a phrase: cancels any in-flight lookup, resets the display to
-    /// `submitting`, and starts the stream. Whitespace-only text fails
-    /// before a request is made (plan §3 rejects it server-side anyway).
+    /// Submit a phrase: retires any in-flight lookup, resets the timing,
+    /// then either fails whitespace-only text before a request is made
+    /// (plan §3 rejects it server-side anyway) or starts the stream.
+    ///
+    /// The previous task is cancelled and its lookup identity retired
+    /// *before* validation, so a blank submit that shows a validation
+    /// error also silences the lookup it replaced: that lookup's later
+    /// completion or failure cannot overwrite the error.
+    ///
+    /// The trimmed text is only used to detect blank input. The original
+    /// submitted phrase goes to the client unchanged, because the history
+    /// keeps the query text as submitted (plan §3).
     public func submit(phrase: String) {
+        lastSupersededTask = activeTask
+        activeTask?.cancel()
+        nextLookupID += 1
+        let id = nextLookupID
+        activeLookupID = id
+        submitStartedAtNanos = clockNanos()
+        recordedFirstUseful = false
+        timeToFirstUsefulNanos = nil
+
         let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             setState(.failed(LookupFailure(
@@ -128,16 +152,9 @@ public final class LookupViewModel {
             )))
             return
         }
-        activeTask?.cancel()
-        nextLookupID += 1
-        let id = nextLookupID
-        activeLookupID = id
-        submitStartedAtNanos = clockNanos()
-        recordedFirstUseful = false
-        timeToFirstUsefulNanos = nil
         setState(.submitting)
         activeTask = Task { [weak self] in
-            await self?.runLookup(id: id, phrase: trimmed)
+            await self?.runLookup(id: id, phrase: phrase)
         }
     }
 
@@ -198,15 +215,20 @@ public final class LookupViewModel {
             }
             // The stream ended. A typed client throws instead of ending
             // quietly short of a terminal event, but a quiet end while the
-            // display still says "submitting" would otherwise hang the
-            // panel: treat it as an interrupted lookup.
+            // display still says "submitting" — or still shows a provisional
+            // preview — would otherwise leave the panel hanging on content
+            // that will never complete: treat it as an interrupted,
+            // retryable lookup and clear the display.
             guard activeLookupID == id else { return }
-            if case .submitting = state {
+            switch state {
+            case .submitting, .provisional:
                 apply(id, .failed(LookupFailure(
                     code: "interrupted",
                     message: "The lookup stream ended before its result. Try again.",
                     retryable: true
                 )))
+            case .idle, .complete, .failed:
+                break
             }
         } catch {
             // The identity guard applies to the error path as well: a
@@ -227,14 +249,20 @@ public final class LookupViewModel {
 
     private func setState(_ newState: LookupState) {
         state = newState
-        recordFirstUsefulIfNeeded(newState)
+        // The view layer renders and lays out the new state synchronously
+        // inside this callback (plan §6: the metric covers the display
+        // work up to the first *visible* useful state), so the timestamp
+        // must be taken after the callback, not before it.
         onStateChange?(newState)
+        recordFirstUsefulIfNeeded(newState)
     }
 
     /// Time the first *useful* display state — a provisional preview or a
-    /// complete card — from the explicit submit, and log that one duration
-    /// without the phrase text. `accepted` and header arrival do not count
-    /// (plan §6).
+    /// complete card — from the explicit submit to the point the panel has
+    /// rendered and laid it out, and log that one duration without the
+    /// phrase text. `accepted` and header arrival do not count (plan §6).
+    /// Exactly one duration per lookup: the later `complete` neither
+    /// re-logs nor overwrites the preview's timing.
     private func recordFirstUsefulIfNeeded(_ newState: LookupState) {
         guard !recordedFirstUseful else { return }
         switch newState {
