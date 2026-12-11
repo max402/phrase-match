@@ -52,3 +52,7 @@ npm --prefix contract test
 Select the executable Boot JAR explicitly; `backend/build/libs` may also contain a `-plain.jar`.
 
 Exercise the packaged backend against a fresh Compose volume (T-005 note).
+
+## Architect note (from T-014 review)
+
+Verify a correction is visible immediately in History, when reopening an older history entry, and on a same-key lookup after a backend restart.
