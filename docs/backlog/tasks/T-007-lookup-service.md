@@ -40,3 +40,7 @@ Run from the worktree root on Maxim's Mac.
 
 - [ ] The listed tests and acceptance checks pass.
 - [ ] Commit the task on its branch with message `T-007: resolve cached lookups and bound generation`.
+
+## Architect note (from T-006 review)
+
+Recheck the same monotonic deadline before persisting, including when a provider returns a late success. Interruption surfaces across the provider port as `ProviderFailure.Timeout`.
