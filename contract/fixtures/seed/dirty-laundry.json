@@ -29,8 +29,8 @@
       ],
       "warnings": [
         {
-          "phrase": "seine schmutzige Wäsche waschen",
-          "note": "Different idiom: openly washing one's own dirty laundry in public — self-exposure, not prying into others' affairs."
+          "phrase": "schmutzige Wäsche in der Öffentlichkeit waschen",
+          "note": "Different idiom: making one's own private problems or disputes public — self-exposure by the people involved, not prying into somebody else's affairs."
         }
       ]
     },
@@ -44,10 +44,10 @@
           "example": "The documentary dug into the family's dirty laundry."
         },
         {
-          "phrase": "to air grievances",
-          "register": "neutral",
-          "closenessNote": "Different angle: complaints brought into the open by their owners, not pried out by others.",
-          "example": "Union members aired grievances at the meeting."
+          "phrase": "to dig up dirt on someone",
+          "register": "idiomatic, informal",
+          "closenessNote": "Genuine equivalent: digging out somebody's shameful private matter in order to expose it. The dirt metaphor replaces the laundry one, and the intent to publish is stronger than the Russian fiddling.",
+          "example": "Opposition reporters dug up dirt on the candidate for a week."
         },
         {
           "phrase": "to pry into private affairs",
@@ -59,14 +59,14 @@
       "warnings": [
         {
           "phrase": "to air one's dirty laundry",
-          "note": "Means discussing one's own problems openly — confession or damage control. It fits a different situation: outward prying, as in this idiom, needs dig into someone's dirty laundry."
+          "note": "Airing dirty laundry means making private problems or disputes public, willingly: the people involved expose their own business. It fits a different situation from this idiom, where outsiders do the prying — use dig into someone's dirty laundry."
         }
       ]
     }
   ],
   "usageNotes": [
     "Russian «копаться» stresses repeated, fiddling, nosy digging; the German and English idioms carry the same disapproval, aimed at the meddler.",
-    "Airing one's own dirty laundry is self-exposure — the speaker reveals their own business; копаться в грязном белье always points at somebody else's.",
+    "Airing dirty laundry — German «schmutzige Wäsche in der Öffentlichkeit waschen», English «to air one's dirty laundry» — means making private problems or disputes public, by the owners themselves; копаться в грязном белье always points at somebody else's.",
     "Opposite direction, minding one's own business: «не лезть в чужие дела», \"sich nicht einmischen\", \"to mind one's own business\"."
   ],
   "origin": {
