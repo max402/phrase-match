@@ -51,3 +51,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 14:17 — T-005 APPROVE (round 2) → merged to main. T-007 lookup service → flash. T-009 (qwen, done) in architect review. Local-model eval running on both servers (coordination/eval).
 - 14:18 — T-009 architect round 1: CHANGES_REQUESTED (pre-decode byte limit, strict If-Match, revision overflow, transaction failure mapping). Merged main into branch; fix round 1 → qwen. Note to T-008.
 - 14:36 — T-009 round 2: one media-type fix. Fix round 2 → qwen.
+- 14:43 — T-009 APPROVE (round 3) → merged to main, pushed. T-013 Mac history → qwen.
