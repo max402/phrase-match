@@ -73,3 +73,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 18:44 — T-020 done by qwen (9 tests). Architect round 1: CHANGES_REQUESTED (lang attributes on labels vs German text, tests). Fix round 1 → qwen.
 - 18:48 — T-020 round 2: CHANGES_REQUESTED (warning list markup, English-context language assertions). Fix round 2 → qwen.
 - 18:51 — T-020 APPROVE (round 3) → merged to local main. T-021 browser SSE lookup client → qwen.
+- 19:08 — T-021 done by qwen (42 tests). Architect round 1: CHANGES_REQUESTED (frame dispatch on blank line, reader lock release, CR handling, no redirects, payload validation). Fix round 1 → qwen.

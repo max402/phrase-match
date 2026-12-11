@@ -51,3 +51,7 @@ With the fake-provider backend and browser server running, open `http://127.0.0.
 Set the page language to English and verify the language changes for Russian source text and German examples during the browser smoke check.
 
 Keep the result container in an English page context so headings, labels and explanations inherit `en` (T-020 note).
+
+## Architect note (from T-021 review)
+
+Keep the single-POST policy at the upstream proxy and verify that aborting a superseded lookup closes the upstream stream.
