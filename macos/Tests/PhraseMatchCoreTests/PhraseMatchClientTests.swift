@@ -775,8 +775,15 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
             Issue.record("expected CancellationError, got \(outcomeError)")
             return
         }
+        // Cancellation reaches the caller before the transport teardown is
+        // necessarily observable by the mock: `stopLoading` is delivered to
+        // the `URLProtocol` asynchronously, and under load that delivery can
+        // lag the caller's resumption. Poll for the stop (as the other
+        // teardown checks here do, T-011c) instead of asserting it the
+        // instant the call returns; a fetch that is never stopped still
+        // fails after the timeout.
         let proto = try #require(box.value)
-        #expect(proto.didStop)
+        #expect(await waitUntil({ proto.didStop }, timeout: .seconds(5)))
     }
 
     /// Cancelling during the 412 conflict re-read surfaces cancellation, not
