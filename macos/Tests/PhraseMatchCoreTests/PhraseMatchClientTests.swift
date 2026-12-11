@@ -317,14 +317,16 @@ private func utcDate(year: Int, month: Int, day: Int, hour: Int, minute: Int,
     return Calendar(identifier: .gregorian).date(from: components)!
 }
 
-/// Fractional-second timestamps are compared with a millisecond tolerance.
+/// Fractional-second timestamps are compared with a microsecond tolerance.
 ///
 /// `WireDate.parse` keeps the full 0–9-digit fraction (T-011b), so a
 /// six-digit fixture fraction such as `.412377` decodes exactly; the
-/// tolerance only absorbs the `Double` representation of the instant and
-/// still catches a wrong second or a truncated fraction.
+/// tolerance only absorbs the `Double` representation of the instant (a
+/// few ulps at ~1.8e9 s is under 1e-6). A millisecond tolerance would
+/// have passed a fraction truncated to `.412` (3.8e-4 off); 1e-6 still
+/// catches that and any wrong second.
 private func datesEqual(_ a: Date, _ b: Date) -> Bool {
-    abs(a.timeIntervalSince1970 - b.timeIntervalSince1970) < 0.001
+    abs(a.timeIntervalSince1970 - b.timeIntervalSince1970) < 1e-6
 }
 
 // MARK: - Tests

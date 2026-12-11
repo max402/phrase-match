@@ -64,6 +64,12 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// Whether the panel is currently visible (mirrors the policy).
     var isShowing: Bool { policy.isShowing }
 
+    /// Test seam (T-011b review round 1): when set, `refitPanel` clamps to
+    /// this rect instead of the visible frame of whatever display the
+    /// process happens to be attached to, so the offscreen layout tests
+    /// are deterministic and independent of the screen configuration.
+    var visibleFrameOverride: NSRect?
+
     /// Show the panel, activate this app, and focus the phrase field.
     /// Showing an already-visible panel keeps its content (the typed phrase
     /// survives) and re-focuses the field instead of rebuilding the view.
@@ -157,8 +163,12 @@ final class PanelController: NSObject, NSWindowDelegate {
         rootView.onResize = { [weak self] in
             self?.refitPanel()
         }
-        refitPanel()
+        // Center first, then re-fit: `refitPanel` sizes and clamps the
+        // origin last, so the initial geometry — and with a
+        // `visibleFrameOverride`, the test geometry — does not depend on
+        // which display `center()` picked.
         panel.center()
+        refitPanel()
         return panel
     }
 
@@ -173,7 +183,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     func refitPanel() {
         guard let panel, let rootView else { return }
 
-        let visibleFrame = panel.screen?.visibleFrame
+        let visibleFrame = visibleFrameOverride
+            ?? panel.screen?.visibleFrame
             ?? NSScreen.main?.visibleFrame
             ?? panel.frame
         // Window chrome (titlebar and border) above the content area.

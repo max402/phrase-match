@@ -40,7 +40,9 @@ public enum WireDate {
     /// missing zone, a 10-digit fraction — returns nil. Calendar validity
     /// (month 1–12, a day that exists in the month, hour ≤ 23,
     /// minute/second ≤ 59) is checked here rather than by the calendar,
-    /// which would silently normalize out-of-range components.
+    /// which would silently normalize out-of-range components. The
+    /// resolved instant uses proleptic Gregorian day counting, so dates
+    /// before the 1582 calendar cutover are not shifted.
     public static func parse(_ text: String) -> Date? {
         let bytes = Array(text.utf8)
         // The shortest canonical timestamp is 20 bytes and must end in `Z`.
@@ -83,17 +85,36 @@ public enum WireDate {
             guard bytes.count == 20 else { return nil }
         }
 
-        var components = DateComponents()
-        components.year = year
-        components.month = month
-        components.day = day
-        components.hour = hour
-        components.minute = minute
-        components.second = second
-        components.nanosecond = nanoseconds
-        components.timeZone = TimeZone(identifier: "UTC")
-        let calendar = Calendar(identifier: .gregorian)
-        return calendar.date(from: components)
+        // Proleptic Gregorian conversion (T-011b review round 1):
+        // `Calendar(identifier: .gregorian)` uses the Julian/Gregorian
+        // cutover, so it shifts valid timestamps before 1582-10-15 — e.g.
+        // `1500-03-01T00:00:00Z` would resolve ten days late. The instant
+        // is computed from a day count instead, which is proleptic
+        // Gregorian by construction and matches `daysInMonth` above.
+        let days = WireDate.days(fromEpoch: year, month: month, day: day)
+        let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second
+        return Date(timeIntervalSince1970:
+                        TimeInterval(seconds)
+                        + TimeInterval(nanoseconds) / 1_000_000_000)
+    }
+
+    /// Days from the Unix epoch (1970-01-01) to `year-month-day` in the
+    /// proleptic Gregorian calendar — Howard Hinnant's `days_from_civil`.
+    /// Negative for earlier dates. Leap years follow the proleptic rule
+    /// (divisible by 4, not by 100 unless by 400), matching
+    /// `daysInMonth(year:month:)`.
+    private static func days(fromEpoch year: Int, month: Int, day: Int) -> Int {
+        // March-based year: January and February belong to the previous
+        // year, which makes the day-of-year arithmetic uniform.
+        let shiftedYear = year - (month <= 2 ? 1 : 0)
+        // Floor division by 400 for negative years: the standard trick is
+        // to subtract 399 before the (truncating) division.
+        let era = (shiftedYear >= 0 ? shiftedYear : shiftedYear - 399) / 400
+        let yearOfEra = shiftedYear - era * 400 // 0...399
+        // Day of year from March 1 (0...365) under the proleptic calendar.
+        let dayOfYear = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+        return era * 146_097 + dayOfEra - 719_468
     }
 
     /// Format a date as an RFC 3339 UTC timestamp with fractional seconds.

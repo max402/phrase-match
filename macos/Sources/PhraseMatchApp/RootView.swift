@@ -143,8 +143,16 @@ final class RootView: NSView {
         // intrinsic widths inflate both the measured height and the
         // panel's fitting width. Pinned below the viewport's own required
         // edge pins so a narrower panel still shrinks the surface.
+        //
+        // An *upper bound*, not an equality (T-011b review round 1): a
+        // legacy 17-point scroller makes the clip view 17 points narrower
+        // than `contentWidth` while a long card scrolls, and the equality
+        // let the constraint engine widen the whole window to satisfy it
+        // (360 → 377) on the next display cycle. Bounded, the surface
+        // simply wraps at whatever width the clip view offers and the
+        // window stays at the width the controller set.
         let resultWidth = resultCardView.widthAnchor.constraint(
-            equalToConstant: Self.contentWidth
+            lessThanOrEqualToConstant: Self.contentWidth
         )
         resultWidth.priority = .defaultHigh
 

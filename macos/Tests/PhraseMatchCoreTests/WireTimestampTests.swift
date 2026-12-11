@@ -116,6 +116,44 @@ struct WireTimestampTests {
         }
     }
 
+    /// Proleptic-Gregorian regression (T-011b review round 1): valid
+    /// timestamps before the 1582-10-15 calendar cutover must resolve to
+    /// the proleptic instant, not the one `Calendar(identifier:
+    /// .gregorian)` produces by treating the pre-cutover date as Julian.
+    ///
+    /// The expected instants are computed independently of the parser:
+    /// 1500-03-01 is 171,605 days before 1970-01-01 in the proleptic
+    /// Gregorian calendar (470 years × 365 days + 114 leap days − 59 days
+    /// from January 1 to March 1), so midnight UTC is
+    /// −171,605 × 86,400 = −14,826,672,000 seconds since the epoch.
+    @Test func resolvesPreCutoverDatesAsProlepticGregorian() throws {
+        let epochSeconds: Double = -14_826_672_000
+
+        // The regression is not vacuous: Foundation's default Gregorian
+        // calendar resolves the same components ten days late, which is
+        // exactly the shift the proleptic conversion removes.
+        var shifted = DateComponents()
+        shifted.year = 1500
+        shifted.month = 3
+        shifted.day = 1
+        shifted.timeZone = TimeZone(identifier: "UTC")
+        let foundationDate = try #require(
+            Calendar(identifier: .gregorian).date(from: shifted))
+        #expect(foundationDate.timeIntervalSince1970 - epochSeconds == 10 * 86_400,
+                "expected the Foundation calendar to be ten days late as a baseline")
+
+        for (stamp, fraction) in [("1500-03-01T00:00:00Z", 0.0),
+                                  ("1500-03-01T00:00:00.25Z", 0.25)] {
+            let expected = epochSeconds + fraction
+            assertSameInstant(try decodeUpdatedAt(stamp),
+                              Date(timeIntervalSince1970: expected),
+                              "updatedAt \(stamp)")
+            assertSameInstant(try decodeLookedUpAt(stamp),
+                              Date(timeIntervalSince1970: expected),
+                              "lookedUpAt \(stamp)")
+        }
+    }
+
     /// Calendar validity still holds: an impossible date is rejected rather
     /// than normalized (the `format: date-time` half of the contract check).
     @Test func rejectsImpossibleCalendarDates() throws {
