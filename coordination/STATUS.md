@@ -57,3 +57,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 16:04 — T-013 APPROVE (round 3) → merged to main, pushed. One PhraseMatchClientTests failure seen once under heavy machine load (eval running); 9 reruns clean — watching for a flake. T-014 Mac corrections → qwen.
 - 16:04 — GitHub main has rules (PRs required, no merge commits, locked); my 3 pushes went through only as admin bypasses. Paused direct pushes until Maxim decides.
 - 16:10 — T-007 flash run died with a 5-min stream timeout (flash server was busy with the eval), nothing committed. Relaunched on flash with longer stream timeouts.
+- 16:48 — T-014 done by qwen (98+9 tests; the known client flake hit once). Architect review round 1 started. New T-011c (flaky cancellation test, ~1 in 4 full runs) → qwen.
