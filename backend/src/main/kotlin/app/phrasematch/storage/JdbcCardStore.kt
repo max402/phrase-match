@@ -1,18 +1,11 @@
 package app.phrasematch.storage
 
 import app.phrasematch.domain.Card
-import app.phrasematch.domain.CardContent
-import app.phrasematch.domain.CardProvenance
 import app.phrasematch.domain.DomainJson
-import app.phrasematch.domain.GeneratedProvenance
 import app.phrasematch.domain.LookupKey
-import app.phrasematch.domain.SeedProvenance
-import java.sql.ResultSet
 import java.time.Instant
-import java.time.OffsetDateTime
 import java.util.UUID
 import org.springframework.jdbc.core.JdbcTemplate
-import org.springframework.jdbc.core.RowMapper
 import org.springframework.stereotype.Repository
 import org.springframework.transaction.support.TransactionTemplate
 
@@ -82,53 +75,18 @@ class JdbcCardStore(
     }
 
     private fun selectByKey(key: LookupKey): Card? =
-        jdbc.query(SELECT_CARD_SQL + " WHERE source_language = ? AND normalized_phrase = ?", cardRowMapper, key.sourceLanguage.wireValue, key.normalizedPhrase)
+        jdbc.query(CardRows.SELECT_CARD_SQL + " WHERE source_language = ? AND normalized_phrase = ?", CardRows.rowMapper, key.sourceLanguage.wireValue, key.normalizedPhrase)
             .firstOrNull()
 
     private fun selectById(id: UUID): Card? =
-        jdbc.query(SELECT_CARD_SQL + " WHERE id = ?", cardRowMapper, id)
+        jdbc.query(CardRows.SELECT_CARD_SQL + " WHERE id = ?", CardRows.rowMapper, id)
             .firstOrNull()
 
     private fun insertHistory(cardId: UUID, sourceLanguage: String, submittedPhrase: String, lookedUpAt: Instant) {
         jdbc.update(INSERT_HISTORY_SQL, cardId, submittedPhrase, sourceLanguage, lookedUpAt.forPostgres())
     }
 
-    /**
-     * One stored row to one [Card]. The content JSONB is selected cast to
-     * text and decoded through [DomainJson], so stored cards face the same
-     * strict wire rules as submitted ones — a stored document with a field the
-     * contract does not know is a failure here, not a quietly defaulted value.
-     * jsonb reorders keys and normalizes whitespace on storage; value identity
-     * survives, which is what a JSON-object round-trip promises.
-     */
-    private val cardRowMapper = RowMapper { rs, _ ->
-        Card(
-            id = rs.getObject("id", UUID::class.java),
-            revision = rs.getLong("revision"),
-            updatedAt = rs.getObject("updated_at", OffsetDateTime::class.java).toInstant(),
-            provenance = readProvenance(rs),
-            content = DomainJson.mapper.readValue(rs.getString("content"), CardContent::class.java),
-        )
-    }
-
-    private fun readProvenance(rs: ResultSet): CardProvenance =
-        when (val origin = rs.getString("origin")) {
-            SeedProvenance.ORIGIN -> SeedProvenance
-            GeneratedProvenance.ORIGIN ->
-                GeneratedProvenance(
-                    provider = rs.getString("provider"),
-                    model = rs.getString("model"),
-                    promptVersion = rs.getString("prompt_version"),
-                )
-            else -> error("stored row carries unknown card origin \"$origin\"")
-        }
-
     private companion object {
-        const val SELECT_CARD_SQL = """
-            SELECT id, revision, updated_at, origin, provider, model, prompt_version, content::text AS content
-            FROM card_documents
-        """
-
         const val INSERT_GENERATED_CARD_SQL = """
             INSERT INTO card_documents
                 (id, source_language, normalized_phrase, content, revision, origin, provider, model, prompt_version, updated_at)
