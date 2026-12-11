@@ -57,7 +57,7 @@ git -C "$R" branch -q task/zz-br main
 for round in 1 2; do
   env -u DRY_RUN PATH="$T/bin:$PATH" BRANCH=task/zz-br BASE=main bash "$RW" qwen zz "$T/bullet.md" >/dev/null 2>&1 || { echo "FAIL: real launch round $round"; fail=1; }
 done
-grep -qxF "PWD=$WTR/task-zz-br" "$T/args.txt" && ! grep -qxF -- "-w" "$T/args.txt" && grep -qxF "## Fix instructions (bullet.md)" "$T/args.txt" \
+grep -qxF "PWD=$WTR/task-zz-br" "$T/args.txt" && ! grep -qxF -- "-w" "$T/args.txt" && grep -qxF "## Fix instructions (bullet.md)" "$T/args.txt" && grep -qF "override the ticket wherever they specify scope, tests or the commit message" "$T/args.txt" \
   && echo "ok: worker ran inside the bracketed worktree twice, no -w, fix prompt starts with a heading" || { echo "FAIL: stub args: $(cat "$T/args.txt")"; fail=1; }
 awk 'NR>1 && /^-/ && prev=="-f"{bad=1} {prev=$0} END{exit bad}' "$T/args.txt" || { echo "FAIL: an argument after -f starts with -"; fail=1; }
 # another checkout's GIT_DIR / GIT_INDEX_FILE must not redirect the launcher or the worker
@@ -65,13 +65,16 @@ O="$T/other"; git init -q -b main "$O" && git -C "$O" commit -q --allow-empty -m
 printf '#!/bin/bash\nprintf "%%s\\n" "HEAD=$(git symbolic-ref --short HEAD)" "GIT_DIR=${GIT_DIR:-}" > "%s/genv.txt"\n' "$T" > "$T/bin/work-qwen"
 env -u DRY_RUN PATH="$T/bin:$PATH" GIT_DIR="$O/.git" GIT_INDEX_FILE="$O/.git/index" BRANCH=task/zz-br BASE=main bash "$RW" qwen zz "$T/bullet.md" >/dev/null 2>&1
 grep -qxF "HEAD=task/zz-br" "$T/genv.txt" && grep -qxF "GIT_DIR=" "$T/genv.txt" && echo "ok: inherited GIT_DIR/GIT_INDEX_FILE cleared for launcher and worker" || { echo "FAIL: git env leaked: $(cat "$T/genv.txt" 2>&1)"; fail=1; }
-# a second launch on a busy worktree is rejected; each run gets its own log
-printf '#!/bin/bash\nhead -1 "$4" > "%s/ticket-seen.txt"; sleep 3\n' "$T" > "$T/bin/work-qwen"
-env -u DRY_RUN PATH="$T/bin:$PATH" BRANCH=task/zz-br BASE=main bash "$RW" qwen zz "$T/bullet.md" >/dev/null 2>&1 &
-sleep 1
-expect fail "a worker is already running" env -u DRY_RUN PATH="$T/bin:$PATH" BRANCH=task/zz-br BASE=main bash "$RW" qwen zz "$T/bullet.md"
-wait
-expect ok "log: $T/logs/qwen-zz-" env -u DRY_RUN PATH="$T/bin:$PATH" BRANCH=task/zz-br BASE=main bash "$RW" qwen zz "$T/bullet.md"
+# a second launch on a busy worktree is rejected (simultaneous start too); a launch after exit succeeds; each run gets its own log
+printf '#!/bin/bash\nhead -1 "$4" > "%s/ticket-seen.txt"; touch "%s/started"; while [ ! -e "%s/release" ]; do sleep 0.1; done\n' "$T" "$T" "$T" > "$T/bin/work-qwen"
+L(){ env -u DRY_RUN PATH="$T/bin:$PATH" BRANCH=task/zz-br BASE=main bash "$RW" qwen zz "$T/bullet.md"; }
+rm -f "$T/started" "$T/release"
+L > "$T/l1.out" 2>&1 & p1=$!; L > "$T/l2.out" 2>&1 & p2=$!
+while [ ! -e "$T/started" ]; do sleep 0.1; done
+expect fail "a worker is already running" L
+touch "$T/release"; wait $p1; r1=$?; wait $p2; r2=$?
+[ $(( (r1==0) + (r2==0) )) -eq 1 ] && grep -q "already running" "$T/l1.out" "$T/l2.out" && echo "ok: simultaneous launches: exactly one ran" || { echo "FAIL: simultaneous launches r1=$r1 r2=$r2"; fail=1; }
+expect ok "log: $T/logs/qwen-zz-" L
 [ "$(ls "$T/logs" | grep -c '^qwen-zz-')" -ge 2 ] && echo "ok: separate log per run" || { echo "FAIL: logs reused: $(ls "$T/logs")"; fail=1; }
 # relative overrides still work after the launcher moves into the worktree
 ( cd "$T" && env -u DRY_RUN PATH="$T/bin:$PATH" PM_MAIN=repo PM_ROOT=repo PM_LOGS=rel-logs BRANCH=task/zz-br BASE=main bash "$RW" qwen zz "$T/bullet.md" >/dev/null 2>&1 )

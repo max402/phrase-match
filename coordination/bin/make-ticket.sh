@@ -16,6 +16,7 @@ trap 'rm -f "$TMP"' EXIT
 - The task's "Exact scope" is authoritative: edit only the paths it names. Outside that scope, do not edit docs/, tickets/ or coordination/.
 - Write the tests the task asks for, run every command under "How to test" (skip only GUI 'open' steps, and say so), fix failures until they pass.
 - Do not push, merge, rebase, or switch branches.
+- In a fix round, the fix instructions appended to your prompt override this ticket wherever they specify scope, tests or the commit message.
 - Commit on the current branch with the exact message from the Definition of done.
 - End with a short report: files changed, test commands and results, anything you could not do and why.
 RULES

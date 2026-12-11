@@ -1,17 +1,27 @@
 #!/bin/bash
-# Pre-push check for the public repo: refuse a ref whose tip, or any commit not yet on BASE, contains private eval data.
+# Pre-push check for the public repo: refuse a ref whose tip, or any commit not yet on BASE (merges included,
+# against each parent), adds or changes private eval data. Deletions are allowed. Any Git failure fails the check.
 # Usage: check-public-branch.sh <ref> [base, default origin/main]
-set -u
+set -u -o pipefail
 REF="${1:?ref}"; BASE="${2:-origin/main}"
 # Files that quote the private wiki corpus (phrase titles, Gemini references, model answers, grades).
-PRIVATE='^coordination/eval/(results/|page/data\.json)'
+PATHS=(':(top)coordination/eval/results' ':(top)coordination/eval/page/data.json')
+die(){ echo "check failed: $*" >&2; exit 2; }
+TIP="$(git rev-parse --verify -q "$REF^{commit}")" || die "unknown ref $REF"
+B="$(git rev-parse --verify -q "$BASE^{commit}")" || die "unknown base $BASE"
 bad=0
-if git ls-tree -r --name-only "$REF" | grep -E "$PRIVATE"; then echo "tip of $REF contains private eval files (listed above)" >&2; bad=1; fi
-for c in $(git rev-list "$BASE..$REF"); do
-  # name-status lines are "<status>\t<path>"; only additions and modifications publish data (deletions are fine).
-  if git diff-tree --no-commit-id --name-status -r --root "$c" | awk -F'\t' '$1 !~ /^D/ {print $NF}' | grep -qE "$PRIVATE"; then
-    echo "commit $(git log --oneline -1 "$c") adds or changes private eval files" >&2; bad=1
-  fi
+inside="$(git ls-tree -r -z --name-only "$TIP" -- "${PATHS[@]}" | tr '\0' '\n')" || die "cannot list the tree of $REF"
+if [ -n "$inside" ]; then printf '%s\n' "$inside" >&2; echo "tip of $REF contains private eval files (listed above)" >&2; bad=1; fi
+commits="$(git rev-list "$B..$TIP")" || die "cannot list commits $BASE..$REF"
+for c in $commits; do
+  parents="$(git rev-list --parents -n 1 "$c")" || die "cannot read parents of $c"
+  set -- $parents; shift
+  [ $# -eq 0 ] && set -- "$(git hash-object -t tree /dev/null)"   # root commit: compare with the empty tree
+  for p in "$@"; do
+    # --diff-filter=d: every change except deletions; -z avoids pathname quoting.
+    changed="$(git diff --name-only -z --diff-filter=d "$p" "$c" -- "${PATHS[@]}" | tr '\0' '\n')" || die "cannot diff $c against $p"
+    if [ -n "$changed" ]; then echo "commit $(git log --oneline -1 "$c") adds or changes private eval files (vs parent ${p:0:7})" >&2; bad=1; break; fi
+  done
 done
 [ $bad -eq 0 ] && echo "ok: $REF carries no private eval files (tip and commits since $BASE)"
 exit $bad

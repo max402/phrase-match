@@ -46,6 +46,8 @@ if [ -n "$EXTRA" ]; then
   PROMPT_ADD="${PROMPT_ADD:+$PROMPT_ADD
 
 }## Fix instructions ($(basename "$EXTRA"))
+These fix instructions override the ticket wherever they specify scope, tests or the commit message.
+
 $FIX"   # fixed heading first: the prompt can never start with "-" and be read as a CLI flag
 fi
 # The worker puts its worktree at <WORKER_WORKTREE_ROOT>/<branch with / and space -> ->; we pass that root explicitly.
@@ -94,14 +96,12 @@ fi
 cd "$WT" || { echo "cannot cd to $WT" >&2; exit 2; }
 TOOLS="Read,Edit,Write,Glob,Grep,Bash(swift:*),Bash(git add:*),Bash(git commit:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git rm:*),Bash(git mv:*),Bash(./gradlew:*),Bash(./gradlew *),Bash(cd:*),Bash(java:*),Bash(chmod:*),Bash(mkdir:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(grep:*),Bash(find:*),Bash(plutil:*),Bash(./macos/scripts/*),Bash(bash:*),Bash(cp:*),Bash(mv:*),Bash(rm -rf ./*),Bash(codesign:*),Bash(curl:*),Bash(unzip:*),Bash(shasum:*),Bash(node:*),Bash(npm:*),Bash(npx:*),Bash(python3:*),Bash(psql:*),Bash(docker:*),Bash(echo:*),Bash(sed:*),Bash(wc:*),Bash(diff:*),Bash(touch:*),Bash(jq:*)"
 mkdir -p "$LOGS" || { echo "cannot create log dir $LOGS" >&2; exit 2; }
-# One worker per worktree: hold a lock (atomic mkdir) until the worker exits; a stale lock names its pid.
-LOCK="$(git -C "$WT" rev-parse --path-format=absolute --git-dir)/run-worker.lock"
-if ! mkdir "$LOCK" 2>/dev/null; then
-  OLD="$(cat "$LOCK/pid" 2>/dev/null)"
-  if [ -n "$OLD" ] && kill -0 "$OLD" 2>/dev/null; then echo "a worker is already running in $WT (pid $OLD)" >&2; exit 2; fi
-  rm -rf "$LOCK"; mkdir "$LOCK" || { echo "cannot lock $WT" >&2; exit 2; }
-fi
-echo $$ > "$LOCK/pid"; trap 'rm -rf "$LOCK"' EXIT
+# One worker per worktree: an advisory flock on a stable file, held on fd 9 by this launcher and inherited by the
+# worker, so it lasts for the worker's lifetime and is released by the kernel when both exit (no stale-lock guessing).
+LOCKFILE="$(git -C "$WT" rev-parse --path-format=absolute --git-dir)/run-worker.lock"
+exec 9>>"$LOCKFILE" || { echo "cannot open lock file $LOCKFILE" >&2; exit 2; }
+perl -e 'open(my $f, ">&=", 9) or exit 2; use Fcntl qw(:flock); flock($f, LOCK_EX | LOCK_NB) or exit 1' \
+  || { echo "a worker is already running in $WT" >&2; exit 2; }
 LOG="$(mktemp "$LOGS/$W-$ID-$(date +%m%d-%H%M)-XXXXXX")" && mv "$LOG" "$LOG.log" && LOG="$LOG.log" || { echo "cannot create a log file in $LOGS" >&2; exit 2; }
 echo "log: $LOG"
 if [ -n "$PROMPT_ADD" ]; then
