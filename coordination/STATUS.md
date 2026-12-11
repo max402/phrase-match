@@ -49,3 +49,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 14:01 — T-009 card/history/edit API → qwen, stacked on task/T-005.
 - 14:13 — Maxim: GUI ok; D0 macOS→web→Android; D1 evaluate local models on example phrases; D2 Mac only; D3 agreed; P1 push main; P2 unlimited rounds. Merged integration/mac into main (all suites green). Pushing main.
 - 14:17 — T-005 APPROVE (round 2) → merged to main. T-007 lookup service → flash. T-009 (qwen, done) in architect review. Local-model eval running on both servers (coordination/eval).
+- 14:18 — T-009 architect round 1: CHANGES_REQUESTED (pre-decode byte limit, strict If-Match, revision overflow, transaction failure mapping). Merged main into branch; fix round 1 → qwen. Note to T-008.

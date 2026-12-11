@@ -50,3 +50,7 @@ Use `kotlin("plugin.spring")` at the pinned Kotlin version where Spring needs su
 Use `DomainJson` at the HTTP boundary so strict wire rules apply to requests and responses.
 
 Give the large-exponent revision regression test a hard timeout (T-004 note).
+
+## Architect note (from T-009 review)
+
+Provide one shared pre-decode body limit and Host/Origin guard for all `/api/v1/**` routes; reuse the error envelope and cover card PUT when integrated.
