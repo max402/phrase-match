@@ -11,6 +11,7 @@ Dependencies refer to tasks integrated into local `main`. Reassess blocked rows 
 | [T-001](tasks/T-001-backend-skeleton.md) | Backend skeleton **(first wave)** | flash | — | done | Pin wrapper and JDK, boot Spring and test health. 2–3 h. |
 | [T-002](tasks/T-002-swiftpm-skeleton.md) | SwiftPM skeleton **(first wave)** | qwen | — | done | Build/test with CLT and assemble a local app bundle. 2–3 h. |
 | [T-003](tasks/T-003-contract-fixtures.md) | Contract and fixtures | flash | — | done | Validate schemas, reference cards, and wire examples. 3–4 h. |
+| [T-003b](tasks/T-003b-shared-wire-schemas.md) | Shared wire schema module | qwen | T-003, T-021 | ready | Follow-up from T-021 review. 1–2 h. |
 | [T-004](tasks/T-004-backend-domain.md) | JVM card types and validation | flash | T-001, T-003 | done | Implement wire/payload types, normalization and invariants. 2–4 h. |
 | [T-005](tasks/T-005-card-store.md) | PostgreSQL card store | flash | T-004 | done | Migrate, seed, resolve and record history atomically. 3–4 h. |
 | [T-006](tasks/T-006-fake-provider.md) | Provider port and fixture fake | qwen | T-004 | done | Emit a deterministic preview and final card on a known miss. 1–3 h. |
@@ -40,7 +41,7 @@ The first web slice is Russian → German and English on Maxim's Mac. T-015 stay
 | ID | Title | Worker | Depends on | Status | Description |
 |---|---|---|---|---|---|
 | [T-020](tasks/T-020-web-card-renderer.md) | Browser card renderer | qwen | T-003 | done | Render provisional and complete cards from checked-in fixtures. 2–3 h. |
-| [T-021](tasks/T-021-web-lookup-client.md) | Browser lookup client | qwen | T-003 | ready | Consume semantic SSE over fetch with fixture-driven tests. 3–4 h. |
+| [T-021](tasks/T-021-web-lookup-client.md) | Browser lookup client | qwen | T-003 | done | Consume semantic SSE over fetch with fixture-driven tests. 3–4 h. |
 | [T-022](tasks/T-022-web-lookup-page.md) | Web lookup page | qwen | T-015, [D4](../plan/decisions-for-maxim.md#d4-web-framework) | blocked | Make the lookup page responsive and add examples and copying for writers. 2–4 h. |
 | [T-023](tasks/T-023-web-reviewed-lookup.md) | Reviewed-card lookup mode | flash | T-008 | blocked | Serve the authored reference cards in an isolated web profile with generation and history writes disabled. 2–4 h. |
 | [T-024](tasks/T-024-web-local-acceptance.md) | Local web acceptance | qwen | T-016, T-017, T-022, T-023 | blocked | Verify the lookup-only web slice against an isolated real backend after macOS acceptance. 2–3 h. |

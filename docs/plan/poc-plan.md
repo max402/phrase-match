@@ -193,6 +193,8 @@ Run commands from the repository root unless a subshell changes directory. Port 
 
 Backend overrides are `PHRASEMATCH_PORT` and `PHRASEMATCH_DB_URL` (JDBC URL). Compose supports `PHRASEMATCH_DB_PORT`. The app and browser server accept a loopback `PHRASEMATCH_BASE_URL` override. The normal packaged app opens with `open macos/.build/PhraseMatch.app`. After dependencies are cached, offline tests need Docker for PostgreSQL and require no live inference credential.
 
+**Web tests.** On a fresh checkout run `npm ci --prefix contract` before `node --test web/*.test.mjs`; the web validator's differential tests use Ajv from `contract/node_modules`.
+
 ## 8. Testing and reference cards
 
 - Contract tests validate curated cards, positive and negative schema cases, and event fixtures. Keep language fixtures intentionally authored from the brief and synthetic examples. Both clients exercise the shared SSE examples.

@@ -79,3 +79,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 19:33 — T-021 round 4: CHANGES_REQUESTED (code-point lengths, early-year dates, closed shapes, empty data frames). Directed qwen to a schema-driven validator with an Ajv differential test instead of more hand checks.
 - 19:48 — T-021 round 5: CHANGES_REQUESTED (validate full terminal envelopes, omitted data: field). Fix round 5 → qwen.
 - 20:02 — T-021 round 6: CHANGES_REQUESTED (own-property event schema lookup). Fix round 6 → qwen. Follow-up: move wire schemas into a shared data module in contract/.
+- 21:22 — T-021 APPROVE (round 7) → merged to local main (web 122, contract 68 pass). New T-003b shared wire schemas → qwen. npm ci note added to poc-plan §8.
