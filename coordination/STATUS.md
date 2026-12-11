@@ -37,3 +37,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 10:21 — T-004 round 2: CHANGES_REQUESTED (non-integral revision, fractional-second precision). Coordinator decision: cap fractional seconds at 9 digits in the contract. Fix round 2 → flash. Plan §3 note added.
 - 10:21 — T-006 fake provider → qwen, stacked on task/T-004 to keep qwen busy.
 - 10:29 — T-006 done by qwen (35 backend tests). Architect round 1: CHANGES_REQUESTED (no preview callback after deadline/interrupt). Fix round 1 → qwen. Note added to T-007.
+- 10:32 — T-006 architect round 2: APPROVE; merges right after T-004. Qwen idle (T-009 waits on T-005).
