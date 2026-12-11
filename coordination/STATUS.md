@@ -62,3 +62,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 17:00 — T-011c APPROVE (round 1) → merged to local main. Follow-up noted: sibling cancellation test needs the same bounded wait. T-014 fix round 1 → qwen.
 - 17:03 — T-007 done by flash (69 backend tests). Architect round 1: CHANGES_REQUESTED (IOException from sink, wrapped preview failures, Jackson errors → storage_failure, write-boundary timestamps). Fix round 1 → flash.
 - 17:22 — T-014 round 2: CHANGES_REQUESTED (bypass HTTP cache on card fetches, keep conflict comparison visible after failed retry, scalar-level whitespace normalization). Fix round 2 → qwen.
+- 17:22 — Re-grade of the Qwen4+reasoning retry had hung on stdin for 90 min; restarted with stdin closed (run-review.sh hardened the same way).
