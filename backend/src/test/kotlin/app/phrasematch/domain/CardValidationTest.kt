@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JacksonException
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.JsonMappingException
 import com.fasterxml.jackson.databind.node.ArrayNode
+import com.fasterxml.jackson.databind.node.DecimalNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.databind.exc.ValueInstantiationException
 import com.fasterxml.jackson.databind.node.NullNode
@@ -11,6 +12,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.math.BigDecimal
 import java.text.Normalizer
 import java.time.DateTimeException
 import java.time.Instant
@@ -240,6 +242,60 @@ class CardValidationTest {
             refusal is IllegalArgumentException && "revision must be at least 1" in (refusal.message ?: ""),
             "the cause must be Card's own revision rule, got $refusal",
         )
+    }
+
+    /**
+     * A tree is what a request body becomes: [DomainJson.readDocument] builds it
+     * for schema validation and mutation, and the card is decoded from it
+     * afterwards — so a tree is only as exact as the number nodes its parser
+     * chose. Jackson's default tree factory read a float token as the nearest
+     * `double`, which made `1.0000000000000001` the double `1.0` (a fractional
+     * revision that then passed the integer rule as `1`) and
+     * `9007199254740993.0` the double `9007199254740992.0` (a revision one less
+     * than the document's), while reading the same text straight into [Card] kept
+     * both exact. These are the same documents the test above uses, run through
+     * the tree path, because that disagreement is the silent value change
+     * [DomainJson] has to refuse on every path and not only the direct one.
+     */
+    @Test
+    fun readDocumentTreesCarryTheNumbersTheirTextSpelled() {
+        val contentJson = mapper.writeValueAsString(fixture("fake/make-mountain.json"))
+        fun envelope(revisionJson: String) =
+            """{"id":"6f7a2b1c-9d8e-4f0a-8b6c-2d1e0f9a8b7c","revision":$revisionJson,""" +
+                """"updatedAt":"2026-12-11T09:00:00Z","provenance":{"origin":"seed"},"content":$contentJson}"""
+
+        // a null expectation is the contract's own answer: refuse it
+        for ((text, expected) in listOf<Pair<String, Long?>>(
+            "9007199254740993.0" to 9007199254740993L, // above 2^53: the nearest double is 9007199254740992, one less than the document said
+            "1.0000000000000001" to null, // as a double this *is* 1.0, which is how the tree path read a fraction as revision 1
+            "1.0" to 1L,
+            "1.000" to 1L,
+            "2e1" to 20L,
+        )) {
+            val tree = DomainJson.readDocument(envelope(text))
+            val node = tree.get("revision")
+            // stripTrailingZeros() on both sides: the value must match, and the
+            // scale the submitted text happened to spell need not
+            val exact = BigDecimal(text).stripTrailingZeros()
+            assertTrue(
+                node is DecimalNode && node.decimalValue().stripTrailingZeros() == exact,
+                "$text must reach the tree as $exact, got ${node.javaClass.simpleName} $node",
+            )
+            // and both decodes from that tree keep it: the token-buffer conversion
+            // a typed read uses, and the re-serialize round trip a body's tree
+            // takes on its way to [Card]
+            if (expected == null) {
+                assertThrows(JacksonException::class.java, {
+                    mapper.treeToValue(tree, Card::class.java)
+                }, "$text must stay fractional when a card is converted from its tree, not round into 1")
+                assertThrows(JacksonException::class.java, {
+                    decodeCard(tree)
+                }, "$text must stay fractional when a card is decoded from its tree's own wire text, not round into 1")
+            } else {
+                assertEquals(expected, mapper.treeToValue(tree, Card::class.java).revision, "$text must decode from its tree as $expected")
+                assertEquals(expected, decodeCard(tree).revision, "$text must decode from its tree's own wire text as $expected")
+            }
+        }
     }
 
     // ── structural layer: rejections at pinned JSON-pointer locations ───────

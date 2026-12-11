@@ -40,6 +40,13 @@ import java.util.UUID
  *   `revision: 1.5` is a rejection rather than the `1` Jackson's stock `long`
  *   reader truncates it to, while `1.0` stays a valid revision because that is
  *   exactly what the schema's `integer` type admits;
+ * - a JSON number enters a tree as the exact decimal its text spells, never as
+ *   the nearest `double`: `1.0000000000000001` is still not `1` and
+ *   `9007199254740993.0` is still not `9007199254740992` once [readDocument]
+ *   has built the node, so a document validated as a tree and decoded onward
+ *   carries the number it was submitted with rather than one the tree factory
+ *   rounded into it (the same exactness [ContractIntegerDeserializer] reads from
+ *   the parser directly, so both paths answer alike for every number);
  * - wire enums accept only their exact contract labels: Jackson's built-in
  *   enum lookup trims the incoming text before matching — so `" ru "` and
  *   `[" de ","en"]` would decode as valid selections — and no feature turns
@@ -68,6 +75,14 @@ object DomainJson {
         mapper.enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
         mapper.enable(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES)
         mapper.enable(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
+        // A JSON number keeps the decimal its text spells. Jackson's default
+        // tree factory reads a float token as the nearest `double`, which rounds
+        // `1.0000000000000001` to `1.0` and `9007199254740993.0` to
+        // `9007199254740992.0` before any contract rule looks at them — so a card
+        // decoded from a [readDocument] tree would have passed the integer rule on
+        // `1` and reported a revision one less than the document's, exactly the
+        // silent value change [ContractIntegerDeserializer] exists to refuse.
+        mapper.enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
 
         // §4 rejects wrong-typed input; Jackson's default coercion quietly
         // accepts `123` where a string and `"1"` where a number belong.
@@ -104,7 +119,11 @@ object DomainJson {
         mapper.registerModule(wireModule)
     }
 
-    /** Parses exactly one JSON document from [text]; trailing tokens are an error. */
+    /**
+     * Parses exactly one JSON document from [text]: trailing tokens are an error,
+     * and every number is the exact decimal its text spelled, so a tree built here
+     * carries no rounding of its own into the validation or the decode after it.
+     */
     fun readDocument(text: String): JsonNode = mapper.reader().readValue(text, JsonNode::class.java)
 
     private object CanonicalInstantSerializer : JsonSerializer<Instant>() {
