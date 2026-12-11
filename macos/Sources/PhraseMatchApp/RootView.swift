@@ -102,25 +102,62 @@ final class RootView: NSView {
 
     private let viewModel: LookupViewModel
 
+    /// Drives the history page (T-013): paged submissions and reopened
+    /// cards. Created with the real client unless a test injects one.
+    private let historyViewModel: HistoryViewModel
+
+    /// The history page, swapped in for the lookup controls by the
+    /// **History** entry and swapped back by its **Back** control.
+    let historyView: HistoryView
+
+    /// The app title. Hidden while the history page shows.
+    private let titleLabel: NSTextField = {
+        let label = NSTextField(labelWithString: AppDefaults.displayName)
+        label.font = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .bold)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        return label
+    }()
+
+    /// The History entry (T-013): opens the history page in place of the
+    /// lookup controls.
+    private let historyButton: NSButton = {
+        let button = NSButton(title: "History", target: nil, action: nil)
+        button.bezelStyle = .inline
+        button.translatesAutoresizingMaskIntoConstraints = false
+        return button
+    }()
+
     /// Called after every render so the controller can re-fit the panel.
     /// Invoked on the main actor from `render(with:)`.
     var onResize: (@MainActor () -> Void)?
 
-    init(viewModel: LookupViewModel) {
+    init(viewModel: LookupViewModel, historyViewModel: HistoryViewModel? = nil) {
         self.viewModel = viewModel
+        let historyVM = historyViewModel
+            ?? HistoryViewModel(client: try? PhraseMatchClient())
+        self.historyViewModel = historyVM
+        self.historyView = HistoryView(historyViewModel: historyVM)
         super.init(frame: NSRect(x: 0, y: 0, width: 360, height: 120))
 
-        let titleLabel = NSTextField(labelWithString: AppDefaults.displayName)
-        titleLabel.font = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .bold)
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        // The return path from the history page: a closure capturing
+        // `self` can only be formed after `super.init`.
+        historyView.onReturnToLookup = { [weak self] in
+            self?.showLookupPage()
+        }
 
         addSubview(titleLabel)
+        addSubview(historyButton)
         addSubview(phraseField)
         addSubview(submitButton)
         addSubview(cancelButton)
         addSubview(progressIndicator)
         addSubview(progressLabel)
         addSubview(resultScrollView)
+
+        // The history page (T-013) starts hidden behind the History entry;
+        // `showHistoryPage`/`showLookupPage` swap the two pages.
+        historyView.isHidden = true
+        addSubview(historyView)
 
         // The result surface is the scroll view's document view: pinned to
         // the content area's top and sides so its height stays content-
@@ -163,6 +200,8 @@ final class RootView: NSView {
         // Return in the focused field submits explicitly, like the button.
         phraseField.target = self
         phraseField.action = #selector(submitTapped)
+        historyButton.target = self
+        historyButton.action = #selector(historyTapped)
 
         NSLayoutConstraint.activate([
             titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
@@ -213,6 +252,18 @@ final class RootView: NSView {
             ),
             resultScrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16),
             resultViewportHeight,
+
+            // The History entry sits opposite the title on its row.
+            historyButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            historyButton.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+
+            // The history page fills the panel's content area; it is
+            // swapped against the lookup controls, which stay pinned in
+            // place while hidden.
+            historyView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            historyView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            historyView.topAnchor.constraint(equalTo: topAnchor, constant: 16),
+            historyView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16),
         ])
 
         viewModel.onStateChange = { [weak self] state in
@@ -221,7 +272,31 @@ final class RootView: NSView {
                 self?.render(with: state)
             }
         }
+        // The history page re-fits the panel through the same callback the
+        // lookup result surface uses.
+        historyView.onResize = { [weak self] in
+            self?.onResize?()
+        }
+        // Reopening the panel always lands on the lookup page: the history
+        // page is transient within a single showing, and the panel is
+        // reused across shows. Selector-based so the observer holds no
+        // strong reference and needs no `@Sendable` capture of `self`.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(windowBecameKey(_:)),
+            name: NSWindow.didBecomeKeyNotification,
+            object: nil
+        )
         render(with: viewModel.state)
+    }
+
+    /// The panel became the key window (it was shown): reset to the lookup
+    /// page so a dismissed history view never greets the next invocation.
+    @objc private func windowBecameKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              window === self.window
+        else { return }
+        showLookupPage()
     }
 
     required init?(coder: NSCoder) {
@@ -236,6 +311,50 @@ final class RootView: NSView {
 
     @objc private func cancelTapped() {
         viewModel.cancel()
+    }
+
+    @objc private func historyTapped() {
+        showHistoryPage()
+    }
+
+    // MARK: - History page (T-013)
+
+    /// Swap the lookup controls for the history page and refresh its first
+    /// page: reopening the history always shows the newest submissions,
+    /// including ones completed since the last visit.
+    private func showHistoryPage() {
+        titleLabel.isHidden = true
+        historyButton.isHidden = true
+        phraseField.isHidden = true
+        submitButton.isHidden = true
+        cancelButton.isHidden = true
+        progressIndicator.isHidden = true
+        progressLabel.isHidden = true
+        resultScrollView.isHidden = true
+        // The hidden result viewport must not dictate the panel height
+        // while the history page shows; `showLookupPage` restores it from
+        // the current lookup state.
+        resultViewportHeight.constant = 0
+        historyView.isHidden = false
+        historyViewModel.refresh()
+        historyView.layoutSubtreeIfNeeded()
+        onResize?()
+    }
+
+    /// Swap the history page back for the lookup controls — the return
+    /// path from `HistoryView`'s Back control and the reset applied when
+    /// the panel is reopened — and re-render the current lookup state,
+    /// which restores the result viewport height and the Cancel/progress
+    /// visibility.
+    private func showLookupPage() {
+        guard !historyView.isHidden else { return }
+        historyView.isHidden = true
+        titleLabel.isHidden = false
+        historyButton.isHidden = false
+        phraseField.isHidden = false
+        submitButton.isHidden = false
+        resultScrollView.isHidden = false
+        render(with: viewModel.state)
     }
 
     // MARK: - Rendering
