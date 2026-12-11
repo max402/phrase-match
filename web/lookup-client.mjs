@@ -1,0 +1,326 @@
+// PhraseMatch browser lookup client (T-021).
+//
+// Delivers semantic lookup events to the browser as the backend sends them
+// (docs/plan/poc-plan.md §4 SSE, §6 latency and failure handling).
+//
+//   lookup(phrase, {signal, onEvent, fetchImpl})
+//
+// POSTs the fixed Russian → German/English request to the relative
+// /api/v1/lookups route with browser fetch (or an injected fetchImpl) and
+// consumes the text/event-stream response:
+//
+// - onEvent(name, data) is called synchronously for every named frame as it
+//   arrives, while the response is still open, with data parsed as JSON.
+//   Unknown event names are delivered too (forward compatibility).
+// - The first terminal event ends the lookup: `complete` resolves the
+//   returned promise with the event payload ({card, servedFrom});
+//   `lookup_error` rejects with a typed StreamLookupError. Frames after the
+//   first terminal event are not delivered.
+// - Failures reject with distinct LookupError subtypes (see `type` below),
+//   so callers can tell a typed HTTP error, a terminal stream error, EOF
+//   before terminal, abort and timeout apart. Every failure path releases
+//   the body reader and clears the deadline timer; each lookup performs at
+//   most one POST (no replay, no reconnect).
+// - The twelve-second request deadline (poc-plan §6) is enforced with a
+//   timer across the whole exchange including body reads.
+//
+// This module is transport only: proxying, UI state and card rendering live
+// elsewhere (T-015, T-020, T-022).
+
+import { SseParser } from "./sse.mjs";
+
+/** Relative lookup route (poc-plan §4); the browser resolves it against the page. */
+export const LOOKUP_PATH = "/api/v1/lookups";
+
+/** Client request deadline in milliseconds (poc-plan §6: "Give the client twelve seconds"). */
+export const REQUEST_DEADLINE_MS = 12_000;
+
+/** Fixed request body shape: ru source, de then en targets, in that order. */
+function lookupRequest(phrase) {
+  return JSON.stringify({
+    phrase,
+    sourceLanguage: "ru",
+    targetLanguages: ["de", "en"],
+  });
+}
+
+/**
+ * Base class of every failure this client reports. Discriminate with
+ * `instanceof` or with the stable `type` string:
+ *
+ * - "http"         HttpLookupError        — response was not ok; carries the
+ *                                           {code, message, retryable} JSON
+ *                                           envelope fields when present.
+ * - "transport"    TransportLookupError   — fetch or a body read threw.
+ * - "stream_error" StreamLookupError      — terminal `lookup_error` event;
+ *                                           carries code, message, retryable.
+ * - "eof"          InterruptedLookupError — the stream ended before any
+ *                                           terminal event (interrupted lookup).
+ * - "abort"        AbortLookupError       — the caller's signal aborted.
+ * - "timeout"      TimeoutLookupError     — the request deadline elapsed.
+ * - "protocol"     ProtocolLookupError    — a frame's data was not one JSON
+ *                                           object, or onEvent threw.
+ */
+export class LookupError extends Error {
+  constructor(type, message, options) {
+    super(message, options);
+    this.name = new.target.name;
+    this.type = type;
+  }
+}
+
+export class HttpLookupError extends LookupError {
+  constructor({ status, code, message, retryable, cause }) {
+    super(
+      "http",
+      typeof message === "string" && message !== ""
+        ? message
+        : `Lookup request failed with HTTP ${status}.`,
+      cause === undefined ? undefined : { cause }
+    );
+    this.status = status;
+    this.code = typeof code === "string" ? code : null;
+    this.retryable = typeof retryable === "boolean" ? retryable : null;
+  }
+}
+
+export class TransportLookupError extends LookupError {
+  constructor(message, options) {
+    super("transport", message, options);
+  }
+}
+
+export class StreamLookupError extends LookupError {
+  constructor({ code, message, retryable }) {
+    super("stream_error", typeof message === "string" ? message : "Lookup failed.", undefined);
+    this.code = typeof code === "string" ? code : null;
+    this.retryable = typeof retryable === "boolean" ? retryable : null;
+  }
+}
+
+export class InterruptedLookupError extends LookupError {
+  constructor(message = "The lookup stream ended before a terminal event.", options) {
+    super("eof", message, options);
+  }
+}
+
+export class AbortLookupError extends LookupError {
+  constructor(message = "The lookup was cancelled.", options) {
+    super("abort", message, options);
+  }
+}
+
+export class TimeoutLookupError extends LookupError {
+  constructor(message = "The lookup request deadline elapsed.", options) {
+    super("timeout", message, options);
+  }
+}
+
+export class ProtocolLookupError extends LookupError {
+  constructor(message, options) {
+    super("protocol", message, options);
+  }
+}
+
+const TERMINAL_EVENTS = new Set(["complete", "lookup_error"]);
+
+/**
+ * Run one lookup and resolve with the `complete` event payload
+ * ({card, servedFrom}); reject with a LookupError subtype on any failure.
+ *
+ * @param {string} phrase Russian source phrase (1–160 characters per contract).
+ * @param {object} [options]
+ * @param {AbortSignal} [options.signal] Cancels the request; aborted work
+ *   stops delivering events and releases the body reader.
+ * @param {(name: string, data: any) => void} [options.onEvent] Receives every
+ *   named event synchronously as it arrives, including unknown names.
+ * @param {typeof fetch} [options.fetchImpl=globalThis.fetch] Injected fetch
+ *   (tests, proxy). Exactly one POST is performed per lookup.
+ * @param {number} [options.deadlineMs=REQUEST_DEADLINE_MS] Request deadline;
+ *   the default is the contract's twelve seconds.
+ * @returns {Promise<{card: object, servedFrom: "stored" | "generated"}>}
+ */
+export function lookup(phrase, options = {}) {
+  const { signal, onEvent, fetchImpl = globalThis.fetch, deadlineMs = REQUEST_DEADLINE_MS } =
+    options;
+
+  if (typeof phrase !== "string" || phrase.trim() === "") {
+    return Promise.reject(new TypeError("phrase must be a non-empty string"));
+  }
+  if (typeof fetchImpl !== "function") {
+    return Promise.reject(new TypeError("fetchImpl must be a function"));
+  }
+
+  // Already-cancelled work performs no POST at all ("at most one POST").
+  if (signal?.aborted === true) {
+    return Promise.reject(new AbortLookupError(undefined, { cause: signal.reason }));
+  }
+
+  const controller = new AbortController();
+  let reader = null;
+  let finished = false;
+  let settle = null;
+  const done = new Promise((resolve, reject) => {
+    settle = { resolve, reject };
+  });
+  // Prevent an unused floating rejection if the caller never attaches a
+  // handler before the promise settles (the caller still sees the rejection).
+  done.catch(() => {});
+
+  const parser = new SseParser((frame) => handleFrame(frame));
+
+  // Single exit path: stop the clock, detach the signal, abort the fetch,
+  // release the body reader on every exit, and settle exactly once.
+  function finish(error, value) {
+    if (finished) return false;
+    finished = true;
+    clearTimeout(deadlineTimer);
+    signal?.removeEventListener("abort", onExternalAbort);
+    const pendingReader = reader;
+    reader = null;
+    if (pendingReader) pendingReader.cancel().catch(() => {});
+    controller.abort();
+    if (error) settle.reject(error);
+    else settle.resolve(value);
+    return true;
+  }
+
+  const deadlineTimer = setTimeout(() => {
+    finish(new TimeoutLookupError());
+  }, deadlineMs);
+  // Never keep a Node event loop alive for the deadline alone; browsers
+  // have no unref and the optional call is a no-op there.
+  deadlineTimer.unref?.();
+
+  function onExternalAbort() {
+    finish(new AbortLookupError(undefined, { cause: signal.reason }));
+  }
+  signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+  function handleFrame({ event, data }) {
+    // Aborted, timed-out or already-terminalled lookups stop delivering.
+    if (finished) return;
+    let payload;
+    try {
+      payload = JSON.parse(data);
+    } catch (cause) {
+      finish(new ProtocolLookupError("A lookup event carried malformed JSON data.", { cause }));
+      return;
+    }
+    if (typeof onEvent === "function") {
+      try {
+        onEvent(event, payload);
+      } catch (cause) {
+        finish(
+          cause instanceof LookupError
+            ? cause
+            : new ProtocolLookupError("The onEvent handler failed.", { cause })
+        );
+        return;
+      }
+    }
+    if (!TERMINAL_EVENTS.has(event)) return;
+    if (event === "complete") {
+      finish(null, payload);
+    } else {
+      finish(
+        new StreamLookupError({ code: payload?.code, message: payload?.message, retryable: payload?.retryable })
+      );
+    }
+  }
+
+  (async () => {
+    let response;
+    try {
+      response = await fetchImpl(LOOKUP_PATH, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: lookupRequest(phrase),
+        signal: controller.signal,
+      });
+    } catch (cause) {
+      // An abort/timeout that landed while the POST was in flight already
+      // settled; its fetch rejection is expected noise.
+      finish(
+        new TransportLookupError("The lookup request could not be sent.", { cause })
+      );
+      return;
+    }
+    if (finished) return;
+
+    if (!response.ok) {
+      // Pre-stream errors use the {code, message, retryable} JSON envelope
+      // (poc-plan §4); an unparseable body still yields a typed HTTP error.
+      let envelope;
+      try {
+        envelope = JSON.parse(await response.text());
+      } catch {
+        envelope = undefined;
+      }
+      finish(
+        new HttpLookupError({
+          status: response.status,
+          code: envelope?.code,
+          message: envelope?.message,
+          retryable: envelope?.retryable,
+        })
+      );
+      return;
+    }
+
+    const body = response.body;
+    if (body == null || typeof body.getReader !== "function") {
+      // A 200 without a body is an immediate EOF: interrupted before terminal.
+      finish(new InterruptedLookupError());
+      return;
+    }
+    reader = body.getReader();
+
+    for (;;) {
+      if (finished) break;
+      let read;
+      try {
+        read = await reader.read();
+      } catch (cause) {
+        finish(new TransportLookupError("The lookup stream failed.", { cause }));
+        break;
+      }
+      if (read.done) {
+        // Let the parser dispatch any frame the server left unterminated,
+        // then treat a still-open stream as an interrupted lookup.
+        try {
+          parser.end();
+        } catch (cause) {
+          finish(
+            cause instanceof LookupError
+              ? cause
+              : new TransportLookupError("The lookup stream ended unexpectedly.", { cause })
+          );
+          break;
+        }
+        if (!finished) finish(new InterruptedLookupError());
+        break;
+      }
+      try {
+        parser.push(read.value);
+      } catch (cause) {
+        finish(
+          cause instanceof LookupError
+            ? cause
+            : new ProtocolLookupError("A lookup event could not be decoded.", { cause })
+        );
+        break;
+      }
+      // A terminal event, abort or timeout inside handleFrame ends the loop.
+    }
+    // The async wrapper must NOT return `done`: an async function adopts a
+    // returned promise, so a rejection would surface twice and the wrapper's
+    // own promise would float unhandled.
+  })().catch((cause) => {
+    // An unexpected throw still settles the lookup instead of hanging it;
+    // finish() ignores the error if another path already settled.
+    finish(new TransportLookupError("The lookup request failed unexpectedly.", { cause }));
+  });
+
+  return done;
+}
