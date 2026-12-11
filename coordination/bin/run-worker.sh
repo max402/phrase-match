@@ -39,7 +39,8 @@ if [ -n "$EXTRA" ]; then
   git -C "$ROOT" rev-parse --verify -q "refs/heads/$BR" >/dev/null || { echo "fix round needs existing branch $BR" >&2; exit 2; }
   PROMPT_ADD="${PROMPT_ADD:+$PROMPT_ADD
 
-}$FIX"
+}## Fix instructions ($(basename "$EXTRA"))
+$FIX"   # fixed heading first: the prompt can never start with "-" and be read as a CLI flag
 fi
 # The worker puts its worktree at <WORKER_WORKTREE_ROOT>/<branch with / and space -> ->; we pass that root explicitly.
 # Physical path, as git reports worktrees. Dry runs only resolve what already exists (no mkdir).
@@ -74,11 +75,18 @@ if [ -n "${DRY_RUN:-}" ]; then
   if [ -n "${DRY_RUN_PROMPT:-}" ]; then printf '%s\n' "--- prompt addition ---" "${PROMPT_ADD:-}" "--- end ---"; fi   # tests: what the worker would get
   echo "ok: $W $ID on $BR${BASE:+ (new, from $BASE)} in $WT; design note: $([ -f "$NOTE" ] && echo included || echo none)${FETCH_NOTE:-}"; exit 0
 fi
-cd "$ROOT" || { echo "cannot cd to $ROOT" >&2; exit 2; }
+# Prepare the worktree here (literal path checks above), then run the worker inside it without -w,
+# so the worker never repeats the check with its own path matching.
+if [ ! -d "$WT" ]; then
+  if git -C "$ROOT" rev-parse --verify -q "refs/heads/$BR" >/dev/null; then git -C "$ROOT" worktree add -q "$WT" "$BR"
+  else git -C "$ROOT" worktree add -q -b "$BR" "$WT" "$BASE"; fi || { echo "cannot create worktree $WT" >&2; exit 2; }
+fi
+[ "$(git -C "$WT" symbolic-ref -q --short HEAD)" = "$BR" ] || { echo "worktree $WT is not on $BR" >&2; exit 2; }
+cd "$WT" || { echo "cannot cd to $WT" >&2; exit 2; }
 TOOLS="Read,Edit,Write,Glob,Grep,Bash(swift:*),Bash(git add:*),Bash(git commit:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git rm:*),Bash(git mv:*),Bash(./gradlew:*),Bash(./gradlew *),Bash(cd:*),Bash(java:*),Bash(chmod:*),Bash(mkdir:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(grep:*),Bash(find:*),Bash(plutil:*),Bash(./macos/scripts/*),Bash(bash:*),Bash(cp:*),Bash(mv:*),Bash(rm -rf ./*),Bash(codesign:*),Bash(curl:*),Bash(unzip:*),Bash(shasum:*),Bash(node:*),Bash(npm:*),Bash(npx:*),Bash(python3:*),Bash(psql:*),Bash(docker:*),Bash(echo:*),Bash(sed:*),Bash(wc:*),Bash(diff:*),Bash(touch:*),Bash(jq:*)"
 mkdir -p "$LOGS"
 if [ -n "$PROMPT_ADD" ]; then
-  exec "work-$W" -w "$BR" ${BASE:+--base "$BASE"} -t "$ID" -f "$TICKET" "$PROMPT_ADD" --allowedTools "$TOOLS" --max-turns 200 > "$LOGS/$W-$ID-$(date +%m%d-%H%M).log" 2>&1
+  exec "work-$W" -t "$ID" -f "$TICKET" "$PROMPT_ADD" --allowedTools "$TOOLS" --max-turns 200 > "$LOGS/$W-$ID-$(date +%m%d-%H%M).log" 2>&1
 else
-  exec "work-$W" -w "$BR" ${BASE:+--base "$BASE"} -t "$ID" -f "$TICKET" --allowedTools "$TOOLS" --max-turns 200 > "$LOGS/$W-$ID-$(date +%m%d-%H%M).log" 2>&1
+  exec "work-$W" -t "$ID" -f "$TICKET" --allowedTools "$TOOLS" --max-turns 200 > "$LOGS/$W-$ID-$(date +%m%d-%H%M).log" 2>&1
 fi

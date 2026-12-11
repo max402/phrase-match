@@ -2,9 +2,13 @@
 # Regression for run-worker.sh's guards, in a disposable repository (never touches the real checkout).
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"; RW="$HERE/run-worker.sh"
-T="$(cd "$(mktemp -d)" && pwd -P)"; trap 'rm -rf "$T"' EXIT
-R="$T/repo"; WTR="$T/custom-root"; mkdir -p "$WTR"
-git init -q -b main "$R" && git -C "$R" commit -q --allow-empty -m init && git -C "$R" update-ref refs/remotes/origin/main HEAD
+# Fixture git commands must never reach a real repository through inherited Git variables.
+for v in $(env | sed -n 's/^\(GIT_[A-Z_]*\)=.*/\1/p'); do unset "$v"; done
+TMP="$(mktemp -d)" && [ -d "$TMP" ] || { echo "cannot create a temporary directory" >&2; exit 2; }
+T="$(cd "$TMP" && pwd -P)" && [ -n "$T" ] && [ "$T" != / ] || { echo "cannot resolve the temporary directory" >&2; exit 2; }
+trap 'rm -rf "$T"' EXIT
+R="$T/repo"; WTR="$T/custom [web] root"
+{ mkdir -p "$WTR" && git init -q -b main "$R" && git -C "$R" commit -q --allow-empty -m init && git -C "$R" update-ref refs/remotes/origin/main HEAD; } || { echo "fixture setup failed" >&2; exit 2; }
 mkdir -p "$R/tickets" "$R/docs/architect"; printf '# zz\n' > "$R/tickets/zz.md"
 export PM_MAIN="$R" PM_ROOT="$R" PM_WTROOT="$WTR" PM_LOGS="$T/logs" DRY_RUN=1
 P="$T/fix.md"; echo "fix it" > "$P"; fail=0
@@ -46,6 +50,16 @@ touch "$T/afile"
 out=$(env -u DRY_RUN PM_WTROOT="$T/afile/root" BASE=main PATH="$T/nobin:/usr/bin:/bin" bash "$RW" qwen zz 2>&1); rc=$?
 if [ $rc -ne 0 ] && [[ "$out" == *"cannot create worktree root"* ]]; then echo "ok (rejected): $out"; else echo "FAIL unusable root rc=$rc out=$out"; fail=1; fi
 expect fail "worktree root is not a directory" env PM_WTROOT="$T/afile" BASE=main bash "$RW" qwen zz
+# real launch with a stub worker: worktree root with brackets, reuse, and a bullet-first fix prompt
+mkdir -p "$T/bin"; printf '#!/bin/bash\nprintf "%%s\\n" "PWD=$PWD" "$@" > "%s/args.txt"\n' "$T" > "$T/bin/work-qwen"; chmod +x "$T/bin/work-qwen"
+printf -- '- first line is a bullet\n' > "$T/bullet.md"
+git -C "$R" branch -q task/zz-br main
+for round in 1 2; do
+  env -u DRY_RUN PATH="$T/bin:$PATH" BRANCH=task/zz-br BASE=main bash "$RW" qwen zz "$T/bullet.md" >/dev/null 2>&1 || { echo "FAIL: real launch round $round"; fail=1; }
+done
+grep -qxF "PWD=$WTR/task-zz-br" "$T/args.txt" && ! grep -qxF -- "-w" "$T/args.txt" && grep -qxF "## Fix instructions (bullet.md)" "$T/args.txt" \
+  && echo "ok: worker ran inside the bracketed worktree twice, no -w, fix prompt starts with a heading" || { echo "FAIL: stub args: $(cat "$T/args.txt")"; fail=1; }
+awk 'NR>1 && /^-/ && prev=="-f"{bad=1} {prev=$0} END{exit bad}' "$T/args.txt" || { echo "FAIL: an argument after -f starts with -"; fail=1; }
 # paths containing spaces
 git -C "$R" worktree add -q "$T/with space/held" feat/zz 2>/dev/null || { rm -rf "$WTR/feat-zz"; git -C "$R" worktree add -q "$T/with space/held" feat/zz; }
 expect fail "checked out elsewhere: $T/with space/held" bash "$RW" qwen zz "$P"

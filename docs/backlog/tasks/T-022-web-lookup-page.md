@@ -23,6 +23,7 @@ History, editing, accounts, sync, language expansion, hosting and backend change
 - [ ] Enter submits from the field, choosing an example only fills it, and both targets and their warnings remain reachable at 360 px and desktop widths.
 - [ ] Copy takes only the selected variant's phrase and announces the outcome. The provisional card has no Copy action.
 - [ ] Errors leave a usable form. Superseded lookups cannot repaint it.
+- [ ] A fixture-driven UI test (no backend) shows the reviewed-only coverage message for an `unsupported_phrase` lookup error from the reviewed-only mode, and a separate fixture test shows the PoC fake-provider preview. The real reviewed-only backend check belongs to T-024.
 
 ## How to test
 
@@ -32,7 +33,7 @@ node --test web/*.test.mjs
 node web/server.mjs
 ```
 
-With the local backend running, use the page with keyboard only and at 360 px and desktop widths. Submit both examples, copy a variant into a text field, and check a missing phrase and an interrupted request. Use the PoC fixture backend for a visible preview.
+With the local backend running, use the page with keyboard only and at 360 px and desktop widths. Submit both examples, copy a variant into a text field, and check an interrupted request. Use the PoC fixture backend for a visible preview. The reviewed-only miss is covered by the fixture UI test above (T-022 can land before T-023); T-024 checks it against the real reviewed-only backend.
 
 ## Branch name
 
