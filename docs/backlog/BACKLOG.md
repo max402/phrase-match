@@ -18,7 +18,7 @@ Dependencies refer to tasks integrated into local `main`. Reassess blocked rows 
 | [T-010](tasks/T-010-macos-hotkey.md) | Mac hotkey and panel | flash | T-002 | done | Register a global shortcut and verify native focus and dismissal. 2–4 h. |
 | [T-011](tasks/T-011-swift-api-client.md) | Swift HTTP and SSE client | flash | T-002, T-003 | done | Decode the contract, stream SSE, and expose card/history methods. 3–4 h. |
 | [T-011b](tasks/T-011b-swift-timestamps.md) | Swift timestamp precision | qwen | T-011 | done | Follow-up from T-004 review: accept 0–9 fractional digits. <1 h. |
-| [T-011c](tasks/T-011c-client-test-flake.md) | Fix flaky client cancellation test | qwen | T-011 | ready |
+| [T-011c](tasks/T-011c-client-test-flake.md) | Fix flaky client cancellation test | qwen | T-011 | done | Follow-up: give cancellingInFlightJsonRequestIsNotReportedAsTimeout the same bounded wait (small, next free qwen slot). |
 | [T-012](tasks/T-012-macos-lookup.md) | Mac lookup and result view | qwen | T-010, T-011 | done | Wire explicit submit, preview, complete and error states. 2–4 h. |
 | [T-013](tasks/T-013-macos-history.md) | Mac lookup history | qwen | T-009, T-012 | done | Page through submissions and open their current cards. 2–3 h. |
 | [T-014](tasks/T-014-macos-corrections.md) | Mac card corrections | qwen | T-013 | ready | Edit card text and handle stale saves without losing the draft. 3–4 h. |
