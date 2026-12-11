@@ -39,6 +39,10 @@ for k, v in retry.items():
     runs["qwen-think"][k] = v
 # Grades are keyed P<n> but each entry in grades.json names its phrase; join on the phrase, never on row order.
 raw_grades = json.load(open(os.path.join(R, "grades.json"), encoding="utf-8"))
+_seen = {}
+for _k, _v in raw_grades.items():
+    if _v["phrase"] in _seen: raise SystemExit(f"grades.json has two entries ({_seen[_v['phrase']]}, {_k}) for {_v['phrase']!r}")
+    _seen[_v["phrase"]] = _k
 by_phrase = {v["phrase"]: dict(v) for v in raw_grades.values()}
 p_to_phrase = {k: v["phrase"] for k, v in raw_grades.items()}
 rg = os.path.join(R, "grades-retry.json")
@@ -59,6 +63,8 @@ def corpus_digest(items):
     pairs = sorted((it["phrase"], it["gemini_reference"]) for it in items)
     return hashlib.sha256(json.dumps(pairs, ensure_ascii=False).encode("utf-8")).hexdigest()
 corpus = e.phrases() if os.environ.get('EVAL_REVERSE') is None else list(reversed(e.phrases()))  # EVAL_REVERSE: reorder self-check
+_titles = [it["phrase"] for it in corpus]
+if len(set(_titles)) != len(_titles): raise SystemExit("the phrase corpus has duplicate titles; grades could not be joined unambiguously")
 if corpus_digest(corpus) != _manifest.get("corpus_sha256"):
     raise SystemExit("the phrase corpus (titles or Gemini references) differs from the one the grades were made against")
 missing = [it["phrase"] for it in corpus if it["phrase"] not in by_phrase]
@@ -83,7 +89,9 @@ for i, it in enumerate(corpus, 1):
     row = {"id": i, "phrase": it["phrase"], "gemini": it["gemini_reference"], "runs": {}}
     for r, data in runs.items():
         x = data.get(it["phrase"], {})
-        row["runs"][r] = {"card": x.get("json"), "total_s": x.get("total_s"), "ttft_s": x.get("ttft_s"),
+        row["runs"][r] = {"card": x.get("json"), "total_s": x.get("total_s"),
+                          # Older runs stored total time as "first token" when no content arrived; no content means no first token.
+                          "ttft_s": x.get("ttft_s") if x.get("raw") else None,
                           "score": (g.get(r) or {}).get("score"), "note": (g.get(r) or {}).get("note", "")}
     phr.append(row)
 summary = {}
@@ -101,9 +109,9 @@ ORIGINAL_FINGERPRINT = "ce5d0a0c8a63469ccf3546e67f434ba7c705c28bf8620c319eab60db
 _fp = hashlib.sha256(json.dumps([sorted(_files.items()), _manifest.get("corpus_sha256")]).encode()).hexdigest()
 OUT = os.environ.get("EVAL_OUT") or os.path.join(R, "page", "data.json")
 sys.path.insert(0, D); from private_path import require_outside_git
-require_outside_git(OUT)
+OUT = require_outside_git(OUT)
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
-if not os.environ.get("EVAL_OUT"): shutil.copy(os.path.join(D, "page", "index.html"), os.path.join(os.path.dirname(OUT), "index.html"))
-json.dump({"snapshot": _manifest.get("snapshot"), "original_2026_12_11": _fp == ORIGINAL_FINGERPRINT, "n": len(phr), "summary": summary, "phrases": phr}, open(OUT, "w", encoding="utf-8"), ensure_ascii=False)
+if not os.environ.get("EVAL_OUT"): shutil.copyfile(os.path.join(D, "page", "index.html"), require_outside_git(os.path.join(os.path.dirname(OUT), "index.html")))
+json.dump({"snapshot": _manifest.get("snapshot"), "original_2026_12_11": _fp == ORIGINAL_FINGERPRINT, "n": len(phr), "summary": summary, "phrases": phr}, open(OUT, "w", encoding="utf-8"), allow_nan=False, ensure_ascii=False)
 print(json.dumps(summary, indent=1))
 print(f"page: {os.path.dirname(OUT)}  (serve with: python3 -m http.server --bind 127.0.0.1 -d {os.path.dirname(OUT)} 8765)", file=sys.stderr)

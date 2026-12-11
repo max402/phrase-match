@@ -2,7 +2,7 @@
 
 Coordinator: Claude (project thread). Architect: `architect design` / `architect review` (Codex, logged by `lw`). Worker 1: `work-flash` (smarter, slower: tricky or cross-cutting work). Worker 2: `work-qwen` (faster: simple, well-specified work).
 
-Loop (Maxim's rules, 2026-12-11): ticket `tickets/<ID>.md` → `architect design -f tickets/<ID>.md` for non-trivial work → worker on branch `feat/<ID>` (`coordination/bin/run-worker.sh`) → PR → `architect review <PR>` → worker fixes until approved → Maxim merges. A qwen ticket with several findings or two change requests in a row moves to `work-flash`. Daily report from `lw -d 1` and `lw arch -n 10`.
+Loop (Maxim's rules, 2026-12-11): ticket `tickets/<ID>.md` → `architect design -t <ID> -f tickets/<ID>.md` (from the main checkout, so the note lands at `docs/architect/<ID>.md` where the launcher reads it) for non-trivial work → worker on branch `feat/<ID>` (`coordination/bin/run-worker.sh`) → PR → `architect review <PR>` → worker fixes until approved → Maxim merges. A qwen ticket with several findings or two change requests in a row moves to `work-flash`. Daily report from `lw -d 1` and `lw arch -n 10`.
 
 Integration checkout for `main`: `../phrase-match.worktrees/main`. Entries below before 22:10 on 2026-12-11 describe the earlier flow (direct `codex exec`, local merges).
 
@@ -93,3 +93,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Entries below
 - 22:47 — architect review of PR 25 failed (input too large) once the eval-data deletion was included; moved the deletion to PR 26 (deletion-only, checked with `architect ask`). Grading prompt now points at $EVAL_RESULTS.
 - 22:51 — PR 25 round 7 fixes: builder requires one record and an integer 0–5 grade per phrase, writes page data only outside the repo; page renders malformed answers safely (render.test.mjs); references point at summary.md; FixtureLookupProvider deadline fix assigned to T-008. PR 25 rebuilt on PR 26 (deletion-only, opened today).
 - 22:55 — PR 25 round 8 fixes: shared guard stops every eval script writing inside any Git checkout; retry grades must match successful retries; launcher rejects a non-directory worktree root in dry runs; FixtureLookupProvider deadline fix owned by T-008 only (added to its fix prompt for the next flash round; the running round predates it). PR 26 must merge before PR 25.
+- 22:59 — PR 25 round 9 fixes: write guard fails closed and checks each final file (symlinks); strict JSON in runner and page data; one grade entry per phrase; no first-token time without content; launcher fails on an unreadable design note and tests the note reaches the worker; STATUS documents `architect design -t <ID>`; PoC plan qualifies editing/history for reviewed-only web mode.

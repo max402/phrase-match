@@ -95,9 +95,43 @@ echo "retry-grade check ok"
 G="$T/repo" && git init -q "$G" && git -C "$G" commit -q --allow-empty -m init && git -C "$G" worktree add -q "$T/sibling" -b side
 for bad in "$G/out/d.json" "$T/sibling/d.json" "$D/page/data.json"; do
   if out=$(EVAL_OUT="$bad" python3 "$D/build_page_data.py" 2>&1); then echo "FAIL: wrote into a checkout: $bad"; exit 1; fi
-  [[ "$out" == *"inside the Git checkout"* ]] || { echo "FAIL: unexpected error: $out"; exit 1; }
+  [[ "$out" == *"inside a Git checkout"* ]] || { echo "FAIL: unexpected error: $out"; exit 1; }
   if python3 "$D/run_eval.py" flash nothink "$bad" >/dev/null 2>&1; then echo "FAIL: run_eval accepted $bad"; exit 1; fi
 done
 if EVAL_RESULTS="$T/sibling" python3 "$D/condense.py" >/dev/null 2>&1; then echo "FAIL: condense wrote into a checkout"; exit 1; fi
 EVAL_OUT="$T/private/d.json" python3 "$D/build_page_data.py" >/dev/null 2>&1 && [ -f "$T/private/d.json" ] || { echo "FAIL: private dir rejected"; exit 1; }
+# symlinked destinations that point into a checkout are refused
+mkdir "$T/link" && ln -s "$G/x.md" "$T/link/condensed.md" && cp "$SRC"/*.jsonl "$T/link/"
+if EVAL_RESULTS="$T/link" python3 "$D/condense.py" >/dev/null 2>&1 || [ -e "$G/x.md" ]; then echo "FAIL: condense followed a symlink into a checkout"; exit 1; fi
+mkdir "$T/pg" && ln -s "$G/index.html" "$T/pg/index.html"
+if EVAL_RESULTS="$SRC" EVAL_OUT= python3 - "$D" "$T/pg" <<'PY' >/dev/null 2>&1
+import os,sys; sys.path.insert(0,sys.argv[1]); from private_path import require_outside_git; require_outside_git(os.path.join(sys.argv[2],"index.html"))
+PY
+then echo "FAIL: index.html symlink into a checkout accepted"; exit 1; fi
 echo "output-location check ok"
+# 9. a grades.json with two entries for one phrase is rejected
+mkdir "$T/dup" && cp "$SRC"/*.json "$SRC"/*.jsonl "$T/dup/"
+python3 - "$T/dup" <<'PY'
+import json,sys,hashlib
+d=sys.argv[1]; g=json.load(open(f"{d}/grades.json",encoding="utf-8")); k=sorted(g)[0]; g["P999"]=dict(g[k])
+json.dump(g,open(f"{d}/grades.json","w",encoding="utf-8"),ensure_ascii=False)
+m=json.load(open(f"{d}/graded-inputs.json")); m["files"]["grades.json"]=hashlib.sha256(open(f"{d}/grades.json","rb").read()).hexdigest()
+json.dump(m,open(f"{d}/graded-inputs.json","w"))
+PY
+if out=$(EVAL_RESULTS="$T/dup" EVAL_OUT="$T/u.json" python3 "$D/build_page_data.py" 2>&1); then echo "FAIL: built with duplicate grades"; exit 1; fi
+[[ "$out" == *"two entries"* ]] || { echo "FAIL: unexpected error: $out"; exit 1; }
+echo "duplicate-grade check ok"
+# 10. the runner rejects NaN/Infinity inside a model answer, and records no first token when no content arrived
+python3 - "$D" <<'PY'
+import sys,json,io,importlib.util,urllib.request
+spec=importlib.util.spec_from_file_location("e",sys.argv[1]+"/run_eval.py"); e=importlib.util.module_from_spec(spec); spec.loader.exec_module(e)
+def fake(chunks):
+    class R(io.BytesIO):
+        def __enter__(s): return s
+        def __exit__(s,*a): pass
+    lines=[("data: "+json.dumps({"choices":[{"delta":{"content":c}}]})+"\n").encode() for c in chunks]+[b"data: [DONE]\n"]
+    urllib.request.urlopen=lambda *a,**k: R(b"".join(lines))
+fake(['{"meaning": NaN}']); r=e.ask("http://x","m","k","p",False); assert r["json"] is None, r
+fake([]); r=e.ask("http://x","m","k","p",False); assert r["ttft_s"] is None, r
+print("runner check ok")
+PY

@@ -7,7 +7,6 @@ import os
 import sys
 R = os.environ["EVAL_RESULTS"].rstrip("/") + "/"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from private_path import require_outside_git
-require_outside_git(R)
 runs = ["flash-nothink", "qwen-nothink", "qwen-think"]
 data = {r: {json.loads(l)["phrase"]: json.loads(l) for l in open(R + r + ".jsonl", encoding="utf-8")} for r in runs}
 out = []
@@ -28,5 +27,5 @@ for i, item in enumerate(e.phrases(), 1):
         ff = j.get("false_friends") or []
         if ff: out.append("false friends: " + "; ".join(map(str, ff))[:400])
         out.append(f"origin: {str(j.get('origin',''))[:300]}")
-open(R + "condensed.md", "w", encoding="utf-8").write("\n".join(out))
+open(require_outside_git(R + "condensed.md"), "w", encoding="utf-8").write("\n".join(out))
 print("wrote", R + "condensed.md")

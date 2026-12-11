@@ -55,15 +55,17 @@ def ask(base, model, key, phrase, think):
     m = re.search(r"\{.*\}", raw, re.S)
     parsed = None
     if m:
-        try: parsed = json.loads(m.group(0))
+        def _no_constants(c): raise ValueError(f"non-standard JSON constant {c}")
+        try: parsed = json.loads(m.group(0), parse_constant=_no_constants)
         except Exception: parsed = None
-    return {"ttft_s": round(ttft or total, 2), "total_s": round(total, 2), "raw": raw, "json": parsed,
+    # No content token means no first token: record null, never the total time.
+    return {"ttft_s": round(ttft, 2) if ttft is not None else None, "total_s": round(total, 2), "raw": raw, "json": parsed,
             "reasoning_chars": len("".join(reasoning))}
 
 def main():
     who, mode, out = sys.argv[1], sys.argv[2], sys.argv[3]
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from private_path import require_outside_git
-    require_outside_git(out)
+    out = require_outside_git(out)
     base, model = SERVERS[who]
     key = open(os.path.expanduser(f"~/.cache/local-workers/{who}.key")).read().strip()
     done = set()

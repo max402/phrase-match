@@ -27,8 +27,12 @@ case "$BR" in
 esac
 PROMPT_ADD=""
 NOTE="$MAIN/docs/architect/$ID.md"
-if [ -f "$NOTE" ]; then PROMPT_ADD="## Architect design note (docs/architect/$ID.md)
-$(cat "$NOTE")"; fi
+if [ -e "$NOTE" ]; then
+  [ -f "$NOTE" ] && [ -r "$NOTE" ] && [ -s "$NOTE" ] || { echo "design note exists but is not a readable, non-empty file: $NOTE" >&2; exit 2; }
+  NOTE_TEXT="$(cat "$NOTE")" || { echo "cannot read design note $NOTE" >&2; exit 2; }
+  PROMPT_ADD="## Architect design note (docs/architect/$ID.md)
+$NOTE_TEXT"
+fi
 if [ -n "$EXTRA" ]; then
   FIX="$(cat "$EXTRA")" || { echo "cannot read fix prompt $EXTRA" >&2; exit 2; }
   [ -n "$FIX" ] || { echo "empty fix prompt $EXTRA" >&2; exit 2; }
@@ -67,6 +71,7 @@ if ! git -C "$ROOT" rev-parse --verify -q "refs/heads/$BR" >/dev/null; then
   git -C "$ROOT" rev-parse --verify -q "$BASE^{commit}" >/dev/null || { echo "base $BASE does not exist" >&2; exit 2; }
 fi
 if [ -n "${DRY_RUN:-}" ]; then
+  [ -n "${DRY_RUN_PROMPT:-}" ] && printf '%s\n' "${PROMPT_ADD:-}" > "$DRY_RUN_PROMPT"   # tests: what the worker would get
   echo "ok: $W $ID on $BR${BASE:+ (new, from $BASE)} in $WT; design note: $([ -f "$NOTE" ] && echo included || echo none)${FETCH_NOTE:-}"; exit 0
 fi
 cd "$ROOT" || { echo "cannot cd to $ROOT" >&2; exit 2; }
