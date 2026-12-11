@@ -8,25 +8,57 @@ import PackageDescription
 // engine intermittently omits `-plugin-path` for the toolchain's swift-testing
 // macro plugin (nested under `usr/lib/swift/host/plugins/testing`), so
 // `swift test` fails with "plugin for module 'TestingMacros' not found".
-// Pass the plugin path for the active toolchain explicitly instead.
-func testingPluginSearchPath() -> [SwiftSetting] {
-    let candidates: [String]
+// Pass the plugin path explicitly instead.
+
+// Normalize a developer directory the way the `xcode-select` shims do: an
+// Xcode application bundle root is expanded to its Developer contents
+// directory.
+func normalizeDeveloperDirectory(_ path: String) -> String {
+    path.hasSuffix(".app") ? path + "/Contents/Developer" : path
+}
+
+// Resolve the developer directory selected for this build, in the same order
+// as `xcode-select`: the `DEVELOPER_DIR` environment variable first, then the
+// system-wide selection record. Manifests run sandboxed, so an
+// `xcrun --find`-style query is unavailable; read the records `xcode-select`
+// writes instead. Returns nil when no selection is recorded (for example when
+// the default search mechanism applies), in which case no `-plugin-path` flag
+// is passed and SwiftPM uses its built-in toolchain lookup.
+func selectedDeveloperDirectory(fileManager: FileManager = .default) -> String? {
     if let developerDir = ProcessInfo.processInfo.environment["DEVELOPER_DIR"], !developerDir.isEmpty {
-        candidates = [
-            developerDir + "/usr/lib/swift/host/plugins/testing",
-            developerDir + "/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing",
-            "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing",
-            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing",
-        ]
-    } else {
-        candidates = [
-            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing",
-            "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing",
-        ]
+        return normalizeDeveloperDirectory(developerDir)
     }
+    // Records written by `xcode-select --switch`: a symlink to the selected
+    // developer directory (classic location) and file-based records holding
+    // the path (newer xcode-select releases).
+    let records = [
+        "/var/db/xcode_select_link",
+        "/var/select/developer_dir",
+        "/usr/share/xcode-select/xcode_dir_path",
+    ]
+    for record in records {
+        var target: String?
+        if let link = try? fileManager.destinationOfSymbolicLink(atPath: record) {
+            target = link
+        } else if let contents = try? String(contentsOfFile: record, encoding: .utf8) {
+            target = contents.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let target, !target.isEmpty else { continue }
+        return normalizeDeveloperDirectory(target)
+    }
+    return nil
+}
+
+func testingPluginSearchPath() -> [SwiftSetting] {
+    guard let developerDir = selectedDeveloperDirectory() else { return [] }
+    let candidates = [
+        developerDir + "/usr/lib/swift/host/plugins/testing",
+        developerDir + "/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing",
+    ]
     for path in candidates where FileManager.default.fileExists(atPath: path + "/libTestingMacros.dylib") {
         return [.unsafeFlags(["-plugin-path", path])]
     }
+    // The selected toolchain has no swift-testing macro plugin; omit the flag.
     return []
 }
 

@@ -1,3 +1,4 @@
+import Foundation
 import PhraseMatchCore
 import Testing
 
@@ -8,10 +9,21 @@ import Testing
         #expect(AppDefaults.bundleIdentifier == "dev.phrasematch.PhraseMatch")
     }
 
-    @Test func bundleIdentifierHasReversedDomainShape() {
-        let parts = AppDefaults.bundleIdentifier.split(separator: ".")
-        #expect(parts.count >= 2)
-        #expect(parts.allSatisfy { !$0.isEmpty })
+    /// The bundled `Info.plist` must mirror the Core defaults; a mismatch
+    /// means one side was changed without the other.
+    @Test func infoPlistMatchesCoreDefaults() throws {
+        // #filePath is <macos>/Tests/PhraseMatchCoreTests/AppDefaultsTests.swift;
+        // strip the file, test directory, and Tests directory to reach macos/.
+        var macosDir = (#filePath as NSString).deletingLastPathComponent
+        macosDir = (macosDir as NSString).deletingLastPathComponent
+        macosDir = (macosDir as NSString).deletingLastPathComponent
+        let infoPlistURL = URL(fileURLWithPath: macosDir)
+            .appendingPathComponent("Info.plist")
+        let data = try Data(contentsOf: infoPlistURL)
+        let plist = try PropertyListSerialization.propertyList(from: data, format: nil)
+        let values = try #require(plist as? [String: Any])
+        #expect(values["CFBundleIdentifier"] as? String == AppDefaults.bundleIdentifier)
+        #expect(values["LSMinimumSystemVersion"] as? String == AppDefaults.minimumOSVersion)
     }
 
     @Test func displayDefaultsAreStable() {
