@@ -39,6 +39,7 @@ if [ -n "$EXTRA" ]; then
 fi
 # The worker puts its worktree at <WORKER_WORKTREE_ROOT>/<branch with / and space -> ->; we pass that root explicitly.
 # Physical path, as git reports worktrees. Dry runs only resolve what already exists (no mkdir).
+if [ -e "$WTROOT" ] && [ ! -d "$WTROOT" ]; then echo "worktree root is not a directory: $WTROOT" >&2; exit 2; fi
 if [ -d "$WTROOT" ]; then
   WTROOT="$(cd "$WTROOT" && pwd -P)" || { echo "cannot resolve worktree root $WTROOT" >&2; exit 2; }
 elif [ -n "${DRY_RUN:-}" ]; then

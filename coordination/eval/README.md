@@ -1,6 +1,8 @@
 # Local-model evaluation
 
-Runs the Gemini example phrases from the private wiki through the local models and builds the results page. The GitHub repo is public, so phrase-level outputs, grades and the built page data live in a private directory outside the repo (on Maxim's Mac: `/Users/max/IdeaProjects/phrase-match.worktrees/eval-private/results`). Only the scripts and `summary.md` (aggregate figures) are committed.
+Runs the Gemini example phrases from the private wiki through the local models and builds the results page. The GitHub repo is public, so phrase-level outputs, grades and the built page data live in a private directory outside the repo (on Maxim's Mac: `/Users/max/IdeaProjects/phrase-match.worktrees/eval-private/results`). Only the scripts and `summary.md` (aggregate figures) are committed, and every script refuses to write inside a Git checkout.
+
+**History:** on 2026-12-11 phrase-level files (outputs, grades, condensed reports with Gemini reference text, page data) were pushed to the public `main`. PR 26 deletes them from the current tree only; they remain reachable in earlier commits until a separate, owner-approved history purge. PR 26 must merge before this tooling PR.
 
 ```bash
 # Required: a wiki checkout that contains the evaluated corpus (the pinned submodule revision does not have it).

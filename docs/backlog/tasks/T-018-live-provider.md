@@ -44,4 +44,4 @@ Run from the worktree root on Maxim's Mac.
 
 ## Architect note (from T-008 review)
 
-Fix `FixtureLookupProvider`'s absolute-`nanoTime` deadline comparison here (use elapsed-time subtraction).
+`FixtureLookupProvider`'s absolute-`nanoTime` deadline comparison is fixed in T-008; the live provider must use the same elapsed-time subtraction.

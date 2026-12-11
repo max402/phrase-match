@@ -62,6 +62,8 @@ def ask(base, model, key, phrase, think):
 
 def main():
     who, mode, out = sys.argv[1], sys.argv[2], sys.argv[3]
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from private_path import require_outside_git
+    require_outside_git(out)
     base, model = SERVERS[who]
     key = open(os.path.expanduser(f"~/.cache/local-workers/{who}.key")).read().strip()
     done = set()

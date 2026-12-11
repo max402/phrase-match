@@ -3,7 +3,9 @@
 #  1. grades follow phrases, not row order (build normal and reversed, compare);
 #  2. a missing graded input (the retry log) makes the build fail, also when its manifest entry is gone;
 #  3. an edited Gemini reference under an unchanged title is rejected;
-#  4. a different 50-row run that reuses the snapshot label is not marked as the original.
+#  4. a different 50-row run that reuses the snapshot label is not marked as the original;
+#  5. incomplete snapshots, missing retry grades and malformed answers are caught;
+#  6. outputs are refused inside any Git worktree.
 # Needs PHRASES_FILE and EVAL_RESULTS.
 set -eu
 : "${PHRASES_FILE:?set PHRASES_FILE to the evaluated corpus}"
@@ -77,3 +79,25 @@ if out=$(EVAL_RESULTS="$T/inc" EVAL_OUT="$T/i.json" python3 "$D/build_page_data.
 [[ "$out" == *"no output record"* ]] || { echo "FAIL: unexpected error: $out"; exit 1; }
 echo "incomplete-snapshot check ok"
 node --test "$D/page/render.test.mjs" >/dev/null && echo "render check ok"
+# 7. a successful retry whose grade was removed is rejected (it would inherit the failed attempt's 0)
+mkdir "$T/rt" && cp "$SRC"/*.json "$SRC"/*.jsonl "$T/rt/"
+python3 - "$T/rt" <<'PY'
+import json,sys,hashlib
+d=sys.argv[1]; g=json.load(open(f"{d}/grades-retry.json",encoding="utf-8")); g.pop(sorted(g)[0])
+json.dump(g,open(f"{d}/grades-retry.json","w",encoding="utf-8"),ensure_ascii=False)
+m=json.load(open(f"{d}/graded-inputs.json")); m["files"]["grades-retry.json"]=hashlib.sha256(open(f"{d}/grades-retry.json","rb").read()).hexdigest()
+json.dump(m,open(f"{d}/graded-inputs.json","w"))
+PY
+if out=$(EVAL_RESULTS="$T/rt" EVAL_OUT="$T/r.json" python3 "$D/build_page_data.py" 2>&1); then echo "FAIL: built with a missing retry grade"; exit 1; fi
+[[ "$out" == *"successful retry without a qwen-think grade"* ]] || { echo "FAIL: unexpected error: $out"; exit 1; }
+echo "retry-grade check ok"
+# 8. outputs are refused inside any Git worktree (this checkout and a sibling one) and allowed in a private dir
+G="$T/repo" && git init -q "$G" && git -C "$G" commit -q --allow-empty -m init && git -C "$G" worktree add -q "$T/sibling" -b side
+for bad in "$G/out/d.json" "$T/sibling/d.json" "$D/page/data.json"; do
+  if out=$(EVAL_OUT="$bad" python3 "$D/build_page_data.py" 2>&1); then echo "FAIL: wrote into a checkout: $bad"; exit 1; fi
+  [[ "$out" == *"inside the Git checkout"* ]] || { echo "FAIL: unexpected error: $out"; exit 1; }
+  if python3 "$D/run_eval.py" flash nothink "$bad" >/dev/null 2>&1; then echo "FAIL: run_eval accepted $bad"; exit 1; fi
+done
+if EVAL_RESULTS="$T/sibling" python3 "$D/condense.py" >/dev/null 2>&1; then echo "FAIL: condense wrote into a checkout"; exit 1; fi
+EVAL_OUT="$T/private/d.json" python3 "$D/build_page_data.py" >/dev/null 2>&1 && [ -f "$T/private/d.json" ] || { echo "FAIL: private dir rejected"; exit 1; }
+echo "output-location check ok"

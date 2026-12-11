@@ -30,6 +30,8 @@ def load(name):
 runs = {"flash-nothink": load("flash-nothink"), "qwen-nothink": load("qwen-nothink"), "qwen-think": load("qwen-think")}
 retry = load("qwen-think-retry16k")
 first_attempt_failed = {k for k, v in runs["qwen-think"].items() if not v.get("json")}
+for k in retry:
+    if k not in first_attempt_failed: raise SystemExit(f"retry record for {k!r} has no failed first attempt")
 for k, v in retry.items():
     first = runs["qwen-think"].get(k, {})
     v = dict(v) if v.get("json") else dict(first)
@@ -40,10 +42,18 @@ raw_grades = json.load(open(os.path.join(R, "grades.json"), encoding="utf-8"))
 by_phrase = {v["phrase"]: dict(v) for v in raw_grades.values()}
 p_to_phrase = {k: v["phrase"] for k, v in raw_grades.items()}
 rg = os.path.join(R, "grades-retry.json")
-if os.path.exists(rg):
-    for k, v in json.load(open(rg, encoding="utf-8")).items():
-        if k not in p_to_phrase: raise SystemExit(f"grades-retry.json key {k} has no phrase in grades.json")
-        by_phrase[p_to_phrase[k]].update(v)
+# A successful retry replaces the failed answer, so it must carry its own qwen-think grade, and a retry grade
+# must belong to a successful retry; otherwise the page would pair an answer with another attempt's score.
+retry_ok = {k for k, v in retry.items() if v.get("json")}
+regraded = set()
+for k, v in json.load(open(rg, encoding="utf-8")).items():
+    if k not in p_to_phrase: raise SystemExit(f"grades-retry.json key {k} has no phrase in grades.json")
+    ph = p_to_phrase[k]
+    if ph not in retry_ok or set(v) != {"qwen-think"}:
+        raise SystemExit(f"grades-retry.json {k}: only qwen-think grades for successful retries are allowed")
+    by_phrase[ph].update(v); regraded.add(ph)
+if retry_ok - regraded:
+    raise SystemExit(f"successful retry without a qwen-think grade in grades-retry.json: {sorted(retry_ok - regraded)[0]!r}")
 def corpus_digest(items):
     # Order-independent digest of the phrase -> Gemini reference mapping the grades were made against.
     pairs = sorted((it["phrase"], it["gemini_reference"]) for it in items)
@@ -90,8 +100,8 @@ for r in runs:
 ORIGINAL_FINGERPRINT = "ce5d0a0c8a63469ccf3546e67f434ba7c705c28bf8620c319eab60dbdc86dcc4"
 _fp = hashlib.sha256(json.dumps([sorted(_files.items()), _manifest.get("corpus_sha256")]).encode()).hexdigest()
 OUT = os.environ.get("EVAL_OUT") or os.path.join(R, "page", "data.json")
-if os.path.realpath(OUT).startswith(os.path.realpath(os.path.join(D, "..", ".."))):
-    raise SystemExit(f"refusing to write {OUT}: page data quotes the private corpus and must stay outside the repo")
+sys.path.insert(0, D); from private_path import require_outside_git
+require_outside_git(OUT)
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
 if not os.environ.get("EVAL_OUT"): shutil.copy(os.path.join(D, "page", "index.html"), os.path.join(os.path.dirname(OUT), "index.html"))
 json.dump({"snapshot": _manifest.get("snapshot"), "original_2026_12_11": _fp == ORIGINAL_FINGERPRINT, "n": len(phr), "summary": summary, "phrases": phr}, open(OUT, "w", encoding="utf-8"), ensure_ascii=False)

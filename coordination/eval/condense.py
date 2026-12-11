@@ -4,7 +4,10 @@ import json, sys, importlib.util
 spec = importlib.util.spec_from_file_location("e", __file__.replace("condense.py", "run_eval.py"))
 e = importlib.util.module_from_spec(spec); spec.loader.exec_module(e)
 import os
+import sys
 R = os.environ["EVAL_RESULTS"].rstrip("/") + "/"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from private_path import require_outside_git
+require_outside_git(R)
 runs = ["flash-nothink", "qwen-nothink", "qwen-think"]
 data = {r: {json.loads(l)["phrase"]: json.loads(l) for l in open(R + r + ".jsonl", encoding="utf-8")} for r in runs}
 out = []

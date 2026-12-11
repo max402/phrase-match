@@ -41,6 +41,7 @@ expect ok "would fetch origin main" env PM_WTROOT="$T/not-yet" bash "$RW" qwen z
 touch "$T/afile"
 out=$(env -u DRY_RUN PM_WTROOT="$T/afile/root" BASE=main PATH="$T/nobin:/usr/bin:/bin" bash "$RW" qwen zz 2>&1); rc=$?
 if [ $rc -ne 0 ] && [[ "$out" == *"cannot create worktree root"* ]]; then echo "ok (rejected): $out"; else echo "FAIL unusable root rc=$rc out=$out"; fail=1; fi
+expect fail "worktree root is not a directory" env PM_WTROOT="$T/afile" BASE=main bash "$RW" qwen zz
 # paths containing spaces
 git -C "$R" worktree add -q "$T/with space/held" feat/zz 2>/dev/null || { rm -rf "$WTR/feat-zz"; git -C "$R" worktree add -q "$T/with space/held" feat/zz; }
 expect fail "checked out elsewhere: $T/with space/held" bash "$RW" qwen zz "$P"
