@@ -11,7 +11,7 @@ Dependencies refer to tasks integrated into local `main`. Reassess blocked rows 
 | [T-001](tasks/T-001-backend-skeleton.md) | Backend skeleton **(first wave)** | flash | — | done | Pin wrapper and JDK, boot Spring and test health. 2–3 h. |
 | [T-002](tasks/T-002-swiftpm-skeleton.md) | SwiftPM skeleton **(first wave)** | qwen | — | done | Build/test with CLT and assemble a local app bundle. 2–3 h. |
 | [T-003](tasks/T-003-contract-fixtures.md) | Contract and fixtures | flash | — | done | Validate schemas, reference cards, and wire examples. 3–4 h. |
-| [T-003b](tasks/T-003b-shared-wire-schemas.md) | Shared wire schema module | qwen | T-003, T-021 | ready | Follow-up from T-021 review. 1–2 h. |
+| [T-003b](tasks/T-003b-shared-wire-schemas.md) | Shared wire schema module | qwen | T-003, T-021 | done | Follow-up from T-021 review. 1–2 h. |
 | [T-004](tasks/T-004-backend-domain.md) | JVM card types and validation | flash | T-001, T-003 | done | Implement wire/payload types, normalization and invariants. 2–4 h. |
 | [T-005](tasks/T-005-card-store.md) | PostgreSQL card store | flash | T-004 | done | Migrate, seed, resolve and record history atomically. 3–4 h. |
 | [T-006](tasks/T-006-fake-provider.md) | Provider port and fixture fake | qwen | T-004 | done | Emit a deterministic preview and final card on a known miss. 1–3 h. |
