@@ -98,6 +98,11 @@ function controlledStream() {
     get cancelCount() {
       return state.cancelCount;
     },
+    // Review round 1: the client must release the reader *lock* on every
+    // exit, not just cancel the stream. cancel() leaves stream.locked true.
+    get locked() {
+      return stream.locked;
+    },
   };
 }
 
@@ -139,7 +144,8 @@ function assertTyped(error, type, ExtraCheck) {
 
 describe("lookup request and generated.sse", () => {
   it("sends exactly one fixed POST to /api/v1/lookups and resolves with the complete payload", async () => {
-    const { stream, push, close } = controlledStream();
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
     const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
     const { events, onEvent } = recordedEvents();
 
@@ -155,6 +161,11 @@ describe("lookup request and generated.sse", () => {
     assert.equal(calls[0].init.method, "POST");
     assert.equal(calls[0].init.headers["Content-Type"], "application/json");
     assert.equal(calls[0].init.headers.Accept, "text/event-stream");
+    assert.equal(
+      calls[0].init.redirect,
+      "manual",
+      "redirect following is disabled so a 307/308 cannot issue a second POST"
+    );
     assert.deepEqual(JSON.parse(calls[0].init.body), {
       phrase: PHRASE,
       sourceLanguage: "ru",
@@ -166,6 +177,7 @@ describe("lookup request and generated.sse", () => {
     assert.equal(result.servedFrom, "generated");
     assert.deepEqual(result.card.content, readJson("fake/make-mountain.json"));
     assert.equal(events[1][1].variant.phrase, "aus einer Mücke einen Elefanten machen");
+    assert.equal(ctl.locked, false, "the reader lock is released on completion");
   });
 
   it("delivers the preview while the response is still open, across split UTF-8 and split CRLF", async () => {
@@ -265,6 +277,23 @@ describe("lookup failure typing", () => {
     });
   });
 
+  it("treats a 307/308 redirect as a typed HTTP error without a second POST", async () => {
+    // Review round 1: with redirect: "manual" a 307/308 is returned to the
+    // client instead of being followed into another POST.
+    const { fetchImpl, calls } = fetchStub(
+      () => new Response("", { status: 308, headers: { Location: "/api/v1/lookups" } })
+    );
+    await assert.rejects(lookup(PHRASE, { fetchImpl }), (error) => {
+      assertTyped(error, "http", (e) => {
+        assert.ok(e instanceof HttpLookupError);
+        assert.equal(e.status, 308);
+      });
+      return true;
+    });
+    assert.equal(calls.length, 1, "the redirect does not issue a second POST");
+    assert.equal(calls[0].init.redirect, "manual");
+  });
+
   it("delivers lookup_error as a typed terminal event and rejects", async () => {
     const { stream, push, close } = controlledStream();
     const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
@@ -296,7 +325,8 @@ describe("lookup failure typing", () => {
     const secondBreak = indexOfSequence(lf, utf8("\n\n"), firstBreak + 1);
     const truncated = lf.slice(0, secondBreak + 2);
 
-    const { stream, push, close } = controlledStream();
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
     const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
     const { events, onEvent } = recordedEvents();
 
@@ -310,9 +340,56 @@ describe("lookup failure typing", () => {
     });
     assert.deepEqual(events.map(([name]) => name), ["accepted", "preview"]);
     assert.equal(calls.length, 1);
+    assert.equal(ctl.locked, false, "the reader lock is released on EOF");
     // The stream was cleanly closed, so the client's reader.cancel() on exit
     // is a no-op at the source; release is observable on abort and timeout
     // below, where the stream is still open at the moment of cancellation.
+  });
+
+  it("rejects a complete frame truncated at EOF as an interrupted lookup", async () => {
+    // Regression (review round 1): stored.sse minus its final newline. The
+    // complete data line ends, but its blank line never arrives, so the
+    // frame is not dispatched and the lookup must not resolve.
+    const stored = readBytes("wire/stored.sse");
+    const trimmed = stored.slice(0, stored.length - 1);
+
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(trimmed);
+    close();
+
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "eof", (e) => assert.ok(e instanceof InterruptedLookupError));
+      return true;
+    });
+    assert.deepEqual(events.map(([name]) => name), ["accepted"], "no terminal callback is delivered");
+    assert.equal(calls.length, 1);
+    assert.equal(ctl.locked, false);
+  });
+
+  it("rejects a lookup_error frame truncated at EOF as an interrupted lookup", async () => {
+    // The same truncation on error.sse: EOF during an unterminated
+    // lookup_error is an interrupted lookup, not a typed stream error.
+    const err = readBytes("wire/error.sse");
+    const trimmed = err.slice(0, err.length - 1);
+
+    const { stream, push, close } = controlledStream();
+    const { fetchImpl } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(trimmed);
+    close();
+
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "eof", (e) => assert.ok(e instanceof InterruptedLookupError));
+      return true;
+    });
+    assert.deepEqual(events.map(([name]) => name), ["accepted"], "no terminal callback is delivered");
   });
 
   it("rejects an empty 200 body as an interrupted lookup", async () => {
@@ -339,7 +416,8 @@ describe("lookup failure typing", () => {
   });
 
   it("rejects a stream that errors mid-read as a transport error", async () => {
-    const { stream, push, error: failStream } = controlledStream();
+    const ctl = controlledStream();
+    const { stream, push, error: failStream } = ctl;
     const { fetchImpl } = fetchStub(() => sseResponse(stream));
     const done = lookup(PHRASE, { fetchImpl });
     push(utf8("event: accepted\ndata: {\"requestId\":\"r\"}\n\n"));
@@ -349,6 +427,7 @@ describe("lookup failure typing", () => {
       assertTyped(error, "transport", (e) => assert.ok(e instanceof TransportLookupError));
       return true;
     });
+    assert.equal(ctl.locked, false, "the reader lock is released on stream error");
     await yieldToEventLoop();
   });
 
@@ -362,6 +441,87 @@ describe("lookup failure typing", () => {
       assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
       return true;
     });
+  });
+});
+
+// --- Payload validation (review round 1) ----------------------------------------------
+
+describe("lookup payload validation", () => {
+  const frame = (name, data) => `event: ${name}\ndata: ${data}\n\n`;
+
+  async function runWith(framesText) {
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(utf8(framesText));
+    close();
+    return { done, events, calls };
+  }
+
+  it("rejects event data that is valid JSON but not one object", async () => {
+    for (const data of ["null", "42", '"just a string"', "[1,2]", "true"]) {
+      const { done, events, calls } = await runWith(
+        frame("accepted", '{"requestId":"r"}') + frame("preview", data)
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `onEvent never sees the non-object frame (data: ${data})`
+      );
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  it("rejects event: complete with data: null instead of resolving", async () => {
+    const { done, events, calls } = await runWith(
+      frame("accepted", '{"requestId":"r"}') + frame("complete", "null")
+    );
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+      return true;
+    });
+    assert.deepEqual(events.map(([name]) => name), ["accepted"], "complete with null data is not delivered");
+    assert.equal(calls.length, 1);
+  });
+
+  it("rejects a complete payload without a card or with an invalid servedFrom", async () => {
+    const badPayloads = [
+      '{"servedFrom":"stored"}', // no card
+      '{"card":{"id":"c"}}', // no servedFrom
+      '{"card":{"id":"c"},"servedFrom":null}',
+      '{"card":{"id":"c"},"servedFrom":"cached"}', // servedFrom outside the contract
+      '{"card":null,"servedFrom":"generated"}',
+      '{"card":[1,2],"servedFrom":"stored"}', // card is not a JSON object
+    ];
+    for (const payload of badPayloads) {
+      const { done, events } = await runWith(
+        frame("accepted", '{"requestId":"r"}') + frame("complete", payload)
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+        return true;
+      });
+      assert.deepEqual(
+        events.map(([name]) => name),
+        ["accepted"],
+        `malformed complete is not delivered (${payload})`
+      );
+    }
+  });
+
+  it("accepts a well-formed complete payload", async () => {
+    const { done, events } = await runWith(
+      frame("accepted", '{"requestId":"r"}') +
+        frame("complete", '{"card":{"id":"c"},"servedFrom":"generated"}')
+    );
+    assert.deepEqual(await done, { card: { id: "c" }, servedFrom: "generated" });
+    assert.deepEqual(events.map(([name]) => name), ["accepted", "complete"]);
   });
 });
 
@@ -387,6 +547,7 @@ describe("lookup cancellation and timeout", () => {
     });
     await settleRead();
     assert.ok(ctl.cancelCount >= 1, "the body reader is released on abort");
+    assert.equal(ctl.locked, false, "the reader lock is released on abort");
 
     // Late frames must not repaint: delivery stopped at the abort.
     push(utf8("event: preview\ndata: {\"meaning\":\"late\"}\n\n"));
@@ -451,15 +612,27 @@ describe("lookup cancellation and timeout", () => {
     assert.deepEqual(events.map(([name]) => name), ["accepted"], "timed-out work stops delivering events");
     assert.equal(calls.length, 1, "the timed-out lookup sent exactly one POST");
     assert.ok(ctl.cancelCount >= 1, "the body reader is released on timeout");
+    assert.equal(ctl.locked, false, "the reader lock is released on timeout");
   });
 
-  it("a short deadlineMs override also rejects mid-read", async () => {
-    const { stream, push } = controlledStream();
+  it("a short deadlineMs override also rejects mid-read", async (t) => {
+    // Review round 1: mock time keeps deadline coverage deterministic, and
+    // the deadline timer is no longer unref'd, so an otherwise-idle loop
+    // still reaches the timeout instead of exiting early.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ctl = controlledStream();
+    const { stream, push } = ctl;
     const { fetchImpl } = fetchStub(() => sseResponse(stream));
     const done = lookup(PHRASE, { fetchImpl, deadlineMs: 30 });
     await settleRead();
     push(utf8("event: accepted\ndata: {\"requestId\":\"r\"}\n\n"));
-    await assert.rejects(done, (error) => assertTyped(error, "timeout") ?? true);
+    await settleRead();
+    t.mock.timers.tick(30);
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "timeout", (e) => assert.ok(e instanceof TimeoutLookupError));
+      return true;
+    });
+    assert.equal(ctl.locked, false, "the reader lock is released on timeout");
     await yieldToEventLoop();
   });
 });

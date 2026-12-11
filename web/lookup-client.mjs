@@ -11,18 +11,26 @@
 //
 // - onEvent(name, data) is called synchronously for every named frame as it
 //   arrives, while the response is still open, with data parsed as JSON.
-//   Unknown event names are delivered too (forward compatibility).
+//   Unknown event names are delivered too (forward compatibility). A frame
+//   is delivered only once its terminating blank line has arrived; event
+//   data must be one JSON object, and a `complete` payload must carry a card
+//   and a valid servedFrom, otherwise a ProtocolLookupError rejects before
+//   onEvent sees the frame.
 // - The first terminal event ends the lookup: `complete` resolves the
 //   returned promise with the event payload ({card, servedFrom});
 //   `lookup_error` rejects with a typed StreamLookupError. Frames after the
-//   first terminal event are not delivered.
+//   first terminal event are not delivered. A terminal frame truncated at
+//   EOF (no blank line) is not a terminal event: the lookup is interrupted.
 // - Failures reject with distinct LookupError subtypes (see `type` below),
 //   so callers can tell a typed HTTP error, a terminal stream error, EOF
-//   before terminal, abort and timeout apart. Every failure path releases
-//   the body reader and clears the deadline timer; each lookup performs at
-//   most one POST (no replay, no reconnect).
+//   before terminal, abort and timeout apart. Every exit path releases the
+//   body reader and its lock and clears the deadline timer; each lookup
+//   performs at most one POST (no replay, no reconnect, and fetch redirects
+//   are not followed, so a 307/308 cannot issue a second POST).
 // - The twelve-second request deadline (poc-plan §6) is enforced with a
-//   timer across the whole exchange including body reads.
+//   timer across the whole exchange including body reads. The timer stays
+//   ref'd so the deadline fires even when the event loop has nothing else
+//   pending (an isolated stalled-body lookup must not exit early).
 //
 // This module is transport only: proxying, UI state and card rendering live
 // elsewhere (T-015, T-020, T-022).
@@ -59,7 +67,8 @@ function lookupRequest(phrase) {
  * - "abort"        AbortLookupError       — the caller's signal aborted.
  * - "timeout"      TimeoutLookupError     — the request deadline elapsed.
  * - "protocol"     ProtocolLookupError    — a frame's data was not one JSON
- *                                           object, or onEvent threw.
+ *                                           object, a `complete` payload was
+ *                                           malformed, or onEvent threw.
  */
 export class LookupError extends Error {
   constructor(type, message, options) {
@@ -124,6 +133,13 @@ export class ProtocolLookupError extends LookupError {
 
 const TERMINAL_EVENTS = new Set(["complete", "lookup_error"]);
 
+/** The only servedFrom values the contract allows on a complete event (poc-plan §4). */
+const SERVED_FROM_VALUES = new Set(["stored", "generated"]);
+
+function isJsonObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /**
  * Run one lookup and resolve with the `complete` event payload
  * ({card, servedFrom}); reject with a LookupError subtype on any failure.
@@ -178,19 +194,28 @@ export function lookup(phrase, options = {}) {
     signal?.removeEventListener("abort", onExternalAbort);
     const pendingReader = reader;
     reader = null;
-    if (pendingReader) pendingReader.cancel().catch(() => {});
+    if (pendingReader) {
+      // cancel() closes the stream but leaves stream.locked true; release the
+      // lock too so every exit frees the reader completely (review round 1).
+      pendingReader.cancel().catch(() => {});
+      try {
+        pendingReader.releaseLock();
+      } catch {
+        // The lock was already released; nothing left to free.
+      }
+    }
     controller.abort();
     if (error) settle.reject(error);
     else settle.resolve(value);
     return true;
   }
 
+  // The timer stays ref'd (no unref): a stalled-body lookup with an otherwise
+  // idle event loop must still reach its deadline instead of exiting early
+  // (review round 1). finish() clears it on every exit, so nothing lingers.
   const deadlineTimer = setTimeout(() => {
     finish(new TimeoutLookupError());
   }, deadlineMs);
-  // Never keep a Node event loop alive for the deadline alone; browsers
-  // have no unref and the optional call is a no-op there.
-  deadlineTimer.unref?.();
 
   function onExternalAbort() {
     finish(new AbortLookupError(undefined, { cause: signal.reason }));
@@ -205,6 +230,20 @@ export function lookup(phrase, options = {}) {
       payload = JSON.parse(data);
     } catch (cause) {
       finish(new ProtocolLookupError("A lookup event carried malformed JSON data.", { cause }));
+      return;
+    }
+    // Validate the payload before onEvent sees it and before a terminal event
+    // can resolve or reject (review round 1): every frame carries one JSON
+    // object, and `complete` carries a card and a valid servedFrom.
+    if (!isJsonObject(payload)) {
+      finish(new ProtocolLookupError("A lookup event carried JSON data that was not one object."));
+      return;
+    }
+    if (
+      event === "complete" &&
+      (!isJsonObject(payload.card) || !SERVED_FROM_VALUES.has(payload.servedFrom))
+    ) {
+      finish(new ProtocolLookupError("The complete event carried a malformed payload."));
       return;
     }
     if (typeof onEvent === "function") {
@@ -236,6 +275,9 @@ export function lookup(phrase, options = {}) {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
         body: lookupRequest(phrase),
+        // Single-POST policy: never follow a 307/308 into a second POST
+        // (review round 1). A redirect response is a typed HTTP error.
+        redirect: "manual",
         signal: controller.signal,
       });
     } catch (cause) {
@@ -286,8 +328,10 @@ export function lookup(phrase, options = {}) {
         break;
       }
       if (read.done) {
-        // Let the parser dispatch any frame the server left unterminated,
-        // then treat a still-open stream as an interrupted lookup.
+        // Let the parser flush its decoder tail and process a final
+        // unterminated line. A frame whose blank line never arrived is
+        // dropped, so a terminal event truncated at EOF leaves the lookup
+        // interrupted rather than resolving.
         try {
           parser.end();
         } catch (cause) {

@@ -18,8 +18,10 @@
 //   data joins multiple "data:" lines with "\n". Frames without data are not
 //   dispatched. Unknown field names and unknown event names pass through
 //   untouched (forward compatibility, poc-plan §4).
-// - end() flushes a pending decoder tail, processes an unterminated final
-//   line and dispatches a frame accumulated without a trailing blank line.
+// - A frame is dispatched only once its terminating blank line has arrived:
+//   end() flushes a pending decoder tail and processes an unterminated final
+//   line, but a frame accumulated without a trailing blank line is dropped,
+//   so a terminal event truncated at EOF stays invisible to the client.
 
 export class SseParser {
   #onFrame;
@@ -53,7 +55,11 @@ export class SseParser {
     this.#feed(text);
   }
 
-  /** Signal end of stream: flush the decoder and any unterminated frame. */
+  /**
+   * Signal end of stream: flush the decoder and process an unterminated
+   * final line. A frame accumulated without its trailing blank line is
+   * dropped, not dispatched.
+   */
   end() {
     if (this.#ended) return;
     this.#ended = true;
@@ -66,17 +72,24 @@ export class SseParser {
       this.#processLine(line);
     }
     this.#pendingCR = false;
-    this.#dispatch();
+    // No trailing #dispatch(): a frame is delivered only by its blank line,
+    // never by end of stream (review round 1).
   }
 
   #feed(text) {
+    // An empty chunk never consumes a pending CR: a CR ending one chunk, an
+    // empty chunk and an LF starting the next is still one CRLF terminator,
+    // not a manufactured blank line (review round 1).
+    if (text === "") return;
     if (this.#pendingCR) {
       // A CR ended the previous chunk; a leading LF here completes that CRLF
       // instead of starting a new empty line.
       this.#pendingCR = false;
-      if (text.startsWith("\n")) text = text.slice(1);
+      if (text.startsWith("\n")) {
+        text = text.slice(1);
+        if (text === "") return;
+      }
     }
-    if (text === "") return;
     this.#buffer += text;
 
     let pos = 0;

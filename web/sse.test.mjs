@@ -231,6 +231,29 @@ describe("SseParser chunk boundaries", () => {
     );
   });
 
+  it("keeps a CR, an empty chunk and a following LF as one CRLF terminator", () => {
+    // Regression (review round 1): a chunk ending in CR, empty chunk(s),
+    // then LF. The empty chunks must not consume the pending CR, or the LF
+    // would manufacture a blank line and dispatch the frame early — here
+    // with the wrong name and split data.
+    const { parser, frames } = makeParser();
+    parser.push(utf8("event: a\ndata: 1\r"));
+    parser.push(new Uint8Array(0)); // empty decoded chunk between CR and LF
+    parser.push(""); // empty string chunk as well
+    assert.deepEqual(frames, [], "nothing dispatched while the CRLF is incomplete");
+
+    parser.push(utf8("\n")); // completes the CRLF; must NOT be a blank line
+    assert.deepEqual(frames, [], "the CR + empty + LF sequence is one CRLF, not a blank line");
+
+    parser.push(utf8("data: 2\r\n\r\n"));
+    parser.end();
+    assert.deepEqual(
+      frames.map((f) => [f.event, f.data]),
+      [["a", "1\n2"]],
+      "the frame dispatches once, whole, at its real blank line"
+    );
+  });
+
   it("delivers each frame as soon as its blank line arrives, mid-stream", () => {
     // The whole point of incremental parsing: frames appear while the stream
     // is still open, not at end().
@@ -302,29 +325,42 @@ describe("SseParser comments, unknown events and field rules", () => {
 // --- End-of-stream behaviour --------------------------------------------------------
 
 describe("SseParser end()", () => {
-  it("dispatches a frame left unterminated at end of stream", () => {
+  it("drops a frame left unterminated at end of stream", () => {
+    // A frame is dispatched only by its blank line, never by end(): a
+    // terminal event truncated at EOF stays invisible so the client can
+    // report an interrupted lookup instead of resolving early.
     const { parser, frames } = makeParser();
     parser.push(utf8("event: complete\ndata: {\"card\":{},\"servedFrom\":\"stored\"}"));
     assert.deepEqual(frames, [], "not dispatched before end()");
     parser.end();
-    assert.deepEqual(frames, [
-      { event: "complete", data: "{\"card\":{},\"servedFrom\":\"stored\"}" },
-    ]);
+    assert.deepEqual(frames, [], "no dispatch without the terminating blank line");
   });
 
-  it("flushes a partially received multi-byte character at end()", () => {
+  it("drops a fixture terminal frame whose final newline is missing", () => {
+    const stored = readBytes("wire/stored.sse");
+    assert.equal(stored[stored.length - 1], 0x0a, "the fixture ends with a newline");
+    const trimmed = stored.slice(0, stored.length - 1);
+    const { parser, frames } = makeParser();
+    parser.push(trimmed);
+    parser.end();
+    assert.deepEqual(
+      frames.map((f) => f.event),
+      ["accepted"],
+      "only the frame with its blank line arrives; the truncated complete is dropped"
+    );
+  });
+
+  it("flushes a partially received multi-byte character at end() without throwing", () => {
     const { parser, frames } = makeParser();
     const bytes = utf8("event: preview\ndata: {\"phrase\":\"делать\"}\n\n");
     const d = indexOfSequence(bytes, utf8("д"));
     // End the stream between the two bytes of "д": end() must flush the
-    // decoder tail instead of dropping it.
+    // decoder tail instead of dropping it, but the frame has no blank line,
+    // so nothing is dispatched.
     parser.push(bytes.slice(0, d + 1));
     parser.end();
 
-    assert.equal(frames.length, 1, "the unterminated frame is dispatched at end()");
-    assert.equal(frames[0].event, "preview");
-    assert.ok(frames[0].data.startsWith("{\"phrase\":\""), "earlier text survives");
-    assert.ok(frames[0].data.includes("�"), "the lone lead byte decodes to one replacement character");
+    assert.deepEqual(frames, [], "an unterminated frame is not dispatched at end()");
   });
 
   it("end() on an empty parser and a second end() are no-ops", () => {
