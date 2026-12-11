@@ -1,0 +1,812 @@
+package app.phrasematch.domain
+
+import com.fasterxml.jackson.core.JacksonException
+import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.JsonMappingException
+import com.fasterxml.jackson.databind.node.ArrayNode
+import com.fasterxml.jackson.databind.node.ObjectNode
+import com.fasterxml.jackson.databind.node.NullNode
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import java.text.Normalizer
+import java.time.DateTimeException
+import java.time.Instant
+import java.util.UUID
+
+/**
+ * T-004's pinned suite: the JVM must accept every authored fixture, reject
+ * the structural and semantic mismatches the shared contract rejects, and
+ * fail alike with it on normalization, source-equality, timestamp, and
+ * length semantics.
+ *
+ * The mutations mirror `contract/tests/contract.test.mjs` case for case —
+ * same fixtures, same target/variant indices, same invisible code points
+ * (NBSP, NEL, NFD decomposition, case flip), written here as explicit
+ * `\uXXXX` escapes so the code points are visible in the source —
+ * so the Node and JVM implementations are checked against the same list of
+ * near-misses, not each against its own habits. Structural expectations are
+ * written as JSON pointers (`/targets/0/language`; the empty pointer is the
+ * document root) because that is how [CardContentSchema] reports every
+ * schema complaint.
+ *
+ * Everything here reads the packaged classpath copy of `contract/` (see
+ * `backend/build.gradle.kts`), so the tests also prove the schema and every
+ * fixture are actually on the runtime classpath.
+ */
+class CardValidationTest {
+    private val mapper = DomainJson.mapper
+
+    // ── fixtures and node helpers ───────────────────────────────────────────
+
+    private fun fixtureText(path: String): String =
+        checkNotNull(javaClass.classLoader.getResourceAsStream("contract/fixtures/$path")) {
+            "contract/fixtures/$path is not on the test classpath — backend/build.gradle.kts packages contract/ from the repository root"
+        }.use { it.readBytes().toString(Charsets.UTF_8) }
+
+    private fun fixture(path: String): JsonNode = DomainJson.readDocument(fixtureText(path))
+
+    private fun JsonNode.target(index: Int): ObjectNode = get("targets").get(index) as ObjectNode
+
+    private fun JsonNode.variant(targetIndex: Int, variantIndex: Int): ObjectNode =
+        target(targetIndex).get("variants").get(variantIndex) as ObjectNode
+
+    private fun JsonNode.warning(targetIndex: Int, warningIndex: Int): ObjectNode =
+        target(targetIndex).get("warnings").get(warningIndex) as ObjectNode
+
+    /**
+     * Decode through real wire text — the path an HTTP body actually takes.
+     * (`mapper.convertValue` wraps any mapping failure in an
+     * [IllegalArgumentException], which would blur the distinction between
+     * "the contract rejected this document" and "the tool failed".)
+     */
+    private fun decodeCard(envelope: JsonNode): Card =
+        mapper.readValue(mapper.writeValueAsString(envelope), Card::class.java)
+
+    /** One (target index, duplicate index, mutation) triple, as the contract test numbers them. */
+    private data class DuplicateCase(val label: String, val targetIndex: Int, val dupIndex: Int, val makeDuplicate: (String) -> String)
+
+    /** The four duplicate mutations `contract.test.mjs` applies to the fake fixture. */
+    private val duplicateCases = listOf(
+        DuplicateCase("case", 1, 1) { it.uppercase() },
+        DuplicateCase("nbsp", 1, 2) { it.replace(' ', '\u00A0') },
+        DuplicateCase("nfd", 0, 2) { Normalizer.normalize(it, Normalizer.Form.NFD) },
+        DuplicateCase("nel", 0, 1) { it.replace(' ', '\u0085') },
+    )
+
+    private fun mutateDuplicate(tree: JsonNode, case: DuplicateCase): ObjectNode {
+        val mutated = tree.deepCopy<ObjectNode>()
+        val first = mutated.variant(case.targetIndex, 0).get("phrase").asText()
+        val duplicate = case.makeDuplicate(first)
+        assertTrue(duplicate != first, "${case.label}: the duplicate must not be a byte-identical copy, or the case proves nothing")
+        mutated.variant(case.targetIndex, case.dupIndex).put("phrase", duplicate)
+        return mutated
+    }
+
+    // ── authored fixtures: accepted, decodable, lossless ────────────────────
+
+    @Test
+    fun authoredContentFixturesPassSharedValidationAndDecodeLosslessly() {
+        for (path in listOf("seed/tighten-screws.json", "seed/dirty-laundry.json", "fake/make-mountain.json")) {
+            val tree = fixture(path)
+            assertEquals(emptyList<String>(), CardContentSchema.validateContent(tree), "$path: schema violations")
+            assertEquals(emptyList<String>(), CardContentValidator.validateContent(tree), "$path: invariant violations")
+            val typed = mapper.convertValue(tree, CardContent::class.java)
+            assertEquals(emptyList<String>(), CardContentValidator.validateContent(typed), "$path: violations via typed overload")
+            assertEquals(tree, mapper.valueToTree<JsonNode>(typed), "$path: decode/re-encode must be lossless")
+        }
+    }
+
+    @Test
+    fun cardEnvelopeRoundTripsBothProvenanceFormsAndKeepsTimestampsCanonical() {
+        val contentJson = mapper.writeValueAsString(fixture("fake/make-mountain.json"))
+
+        val seedEnvelope =
+            """{"id":"6f7a2b1c-9d8e-4f0a-8b6c-2d1e0f9a8b7c","revision":3,""" +
+                """"updatedAt":"2026-12-11T09:00:00Z","provenance":{"origin":"seed"},"content":$contentJson}"""
+        val seed = mapper.readValue(seedEnvelope, Card::class.java)
+        assertEquals(UUID.fromString("6f7a2b1c-9d8e-4f0a-8b6c-2d1e0f9a8b7c"), seed.id)
+        assertEquals(3L, seed.revision)
+        assertEquals(SeedProvenance, seed.provenance)
+        assertEquals(CanonicalUtc.parse("2026-12-11T09:00:00Z"), seed.updatedAt)
+        val seedWire = mapper.writeValueAsString(seed)
+        assertTrue(
+            "\"updatedAt\":\"2026-12-11T09:00:00Z\"" in seedWire,
+            "a whole-second updatedAt must print without a fraction: $seedWire",
+        )
+        // compare like parses: JsonNode.equals is type-exact, and a Long revision
+        // serializes as a number that reads back as an IntNode
+        assertEquals(DomainJson.readDocument(seedEnvelope), DomainJson.readDocument(seedWire), "the seed envelope must round-trip")
+
+        val generated = Card(
+            id = UUID.fromString("3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45"),
+            revision = 1L,
+            updatedAt = CanonicalUtc.parse("2026-12-11T10:05:00.412377Z"),
+            provenance = GeneratedProvenance("fake", "fake-deterministic", "poc-1"),
+            content = mapper.convertValue(fixture("fake/make-mountain.json"), CardContent::class.java),
+        )
+        val generatedEnvelope =
+            """{"id":"3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45","revision":1,""" +
+                """"updatedAt":"2026-12-11T10:05:00.412377Z",""" +
+                """"provenance":{"origin":"generated","provider":"fake","model":"fake-deterministic","promptVersion":"poc-1"},""" +
+                """"content":$contentJson}"""
+        assertEquals(
+            DomainJson.readDocument(generatedEnvelope),
+            DomainJson.readDocument(mapper.writeValueAsString(generated)),
+            "the generated envelope must round-trip",
+        )
+
+        // provenance is the discriminator: missing fields, extra fields, or an
+        // unknown origin label must fail to decode rather than half-decode
+        for (label in listOf("seed", "generated")) {
+            val envelope = DomainJson.readDocument(if (label == "seed") seedEnvelope else generatedEnvelope).deepCopy<ObjectNode>()
+            val provenance = mapper.createObjectNode()
+            envelope.set<JsonNode>("provenance", provenance)
+            provenance.put("origin", if (label == "seed") "seed" else "generated")
+            if (label == "seed") {
+                provenance.put("provider", "fake") // seed provenance carries no provider fields
+                assertThrows(JsonMappingException::class.java, {
+                    decodeCard(envelope)
+                }, "seed provenance with a provider field must not decode")
+            } else {
+                assertThrows(JsonMappingException::class.java, {
+                    decodeCard(envelope)
+                }, "generated provenance missing provider fields must not decode")
+                provenance.put("provider", "fake").put("model", "fake-deterministic").put("promptVersion", "poc-1")
+                provenance.put("origin", "user")
+                assertThrows(JsonMappingException::class.java, {
+                    decodeCard(envelope)
+                }, "an unknown provenance origin label must not decode")
+            }
+        }
+
+        val lowercaseStamp = DomainJson.readDocument(seedEnvelope).deepCopy<ObjectNode>()
+        lowercaseStamp.put("updatedAt", "2026-12-11t09:00:00z")
+        assertThrows(JacksonException::class.java, {
+            decodeCard(lowercaseStamp)
+        }, "a lowercase timestamp must not decode into a card")
+
+        assertThrows(IllegalArgumentException::class.java, {
+            generated.copy(revision = 0L)
+        }, "revision 0 is not a card revision")
+        assertThrows(IllegalArgumentException::class.java, {
+            GeneratedProvenance("p".repeat(121), "fake-deterministic", "poc-1")
+        }, "provider must be 1-120 characters")
+        assertThrows(IllegalArgumentException::class.java, {
+            GeneratedProvenance("fake", "fake-deterministic", " ")
+        }, "promptVersion must not be blank")
+    }
+
+    // ── structural layer: rejections at pinned JSON-pointer locations ───────
+
+    @Test
+    fun structuralViolationsAreReportedAtJsonPointerLocations() {
+        val tighten = fixture("seed/tighten-screws.json")
+
+        // reversed targets: each language label now sits where the other's belongs
+        val swapped = tighten.deepCopy<ObjectNode>()
+        val swappedTargets = swapped.get("targets") as ArrayNode
+        swappedTargets.add(swappedTargets.remove(0))
+        val swappedExpected = listOf(
+            "/targets/0/language: must be the constant value 'de'",
+            "/targets/1/language: must be the constant value 'en'",
+        )
+        assertEquals(swappedExpected, CardContentSchema.validateContent(swapped), "reversed targets")
+        assertEquals(swappedExpected, CardContentValidator.validateContent(swapped), "reversed targets, full validator")
+
+        val mutations: List<Pair<String, (ObjectNode) -> Unit>> = listOf(
+            "missing example" to { it.variant(1, 1).remove("example") },
+            "extra root property" to { it.put("sense", "literal") },
+            "third target" to { t -> (t.get("targets") as ArrayNode).add(t.target(0).deepCopy()) },
+            "fifth usage note" to { t -> (t.get("usageNotes") as ArrayNode).add("a").add("b") },
+            "empty meaning" to { it.put("meaning", "") },
+            "null usageNotes" to { it.set<JsonNode>("usageNotes", NullNode.getInstance()) },
+        )
+        val expected = listOf(
+            listOf("/targets/1/variants/1: required property 'example' not found"),
+            listOf(": property 'sense' is not defined in the schema and the schema does not allow additional properties"),
+            listOf("/targets: index '2' is not defined in the schema and the schema does not allow additional items"),
+            listOf("/usageNotes: must have at most 4 items but found 5"),
+            listOf("/meaning: must be at least 1 characters long"),
+            listOf("/usageNotes: null found, array expected"),
+        )
+        for (index in mutations.indices) {
+            val (label, mutate) = mutations[index]
+            val want = expected[index]
+            val mutated = tighten.deepCopy<ObjectNode>()
+            mutate(mutated)
+            assertEquals(want, CardContentSchema.validateContent(mutated), "$label: schema")
+            assertEquals(want, CardContentValidator.validateContent(mutated), "$label: full validator")
+        }
+
+        // wrong JSON type at a string field: location pinned, wording is the library's
+        val numericMeaning = tighten.deepCopy<ObjectNode>()
+        numericMeaning.put("meaning", 42)
+        val numeric = CardContentSchema.validateContent(numericMeaning)
+        assertEquals(1, numeric.size, "a number where meaning belongs must fail")
+        assertTrue(numeric[0].startsWith("/meaning: ") && "string" in numeric[0], "the wrong type must be reported at /meaning, got $numeric")
+    }
+
+    @Test
+    fun fullValidatorSuppressesSemanticComplaintsOnAMalformedDocument() {
+        // reversed targets *plus* a case-different duplicate of en variants[0]: the
+        // const violations are the answer, and the duplicate the schema cannot see stays unsaid
+        val mutated = mutateDuplicate(tightenFixture(), duplicateCases.first { it.label == "case" })
+        val targets = mutated.get("targets") as ArrayNode
+        targets.add(targets.remove(0))
+        assertEquals(
+            listOf(
+                "/targets/0/language: must be the constant value 'de'",
+                "/targets/1/language: must be the constant value 'en'",
+            ),
+            CardContentValidator.validateContent(mutated),
+            "a malformed document gets only its structural complaints",
+        )
+    }
+
+    private fun tightenFixture(): JsonNode = fixture("seed/tighten-screws.json")
+
+    @Test
+    fun lengthLimitsCountUnicodeCodePointsNotUtf16Units() {
+        val emoji = "🙂"
+        val phrase160 = "a".repeat(100) + emoji.repeat(60)
+        assertEquals(220, phrase160.length, "160 code points of this phrase are 220 UTF-16 units")
+        assertEquals(160, PhraseNormalization.codePointLength(phrase160))
+
+        val ok = fixture("fake/make-mountain.json").deepCopy<ObjectNode>()
+        ok.variant(1, 1).put("phrase", phrase160)
+        assertEquals(emptyList<String>(), CardContentSchema.validateContent(ok), "160 characters must be accepted")
+        assertEquals(emptyList<String>(), CardContentValidator.validateContent(ok), "160 characters must be accepted")
+
+        val over = fixture("fake/make-mountain.json").deepCopy<ObjectNode>()
+        over.variant(1, 1).put("phrase", "a".repeat(100) + emoji.repeat(61))
+        assertEquals(
+            listOf("/targets/1/variants/1/phrase: must be at most 160 characters long"),
+            CardContentSchema.validateContent(over),
+            "161 characters must be rejected",
+        )
+    }
+
+    // ── semantic layer: what the schema cannot see ──────────────────────────
+
+    @Test
+    fun controlCharactersAreRejectedWhereTheSchemaAcceptsThem() {
+        // mirrors contract.test.mjs's control-character cases on the fake fixture
+        data class Case(val label: String, val expected: String, val mutate: (ObjectNode) -> Unit)
+        val cases = listOf(
+            Case("C0 in example", "targets[0].variants[0].example: contains control characters") {
+                it.variant(0, 0).put("example", "Zeile eins\u0001Zeile zwei")
+            },
+            Case("C1 U+009F in meaning", "meaning: contains control characters") {
+                it.put("meaning", "To blow up\u009Fa trivial matter.")
+            },
+            Case("U+0085 NEL in meaning", "meaning: contains control characters") {
+                it.put("meaning", "To blow up\u0085a trivial matter.")
+            },
+        )
+        for (case in cases) {
+            val mutated = fixture("fake/make-mountain.json").deepCopy<ObjectNode>()
+            case.mutate(mutated)
+            assertEquals(emptyList<String>(), CardContentSchema.validateContent(mutated), "${case.label}: the schema alone accepts it")
+            assertEquals(listOf(case.expected), CardContentValidator.validateContent(mutated), case.label)
+        }
+    }
+
+    @Test
+    fun whitespaceOnlyTextIsRejectedAsEmptyAfterNormalization() {
+        val mutated = fixture("fake/make-mountain.json").deepCopy<ObjectNode>()
+        mutated.put("meaning", " \u00A0\u00A0 ")
+        assertEquals(emptyList<String>(), CardContentSchema.validateContent(mutated), "the schema counts characters, not meaning")
+        assertEquals(
+            listOf("meaning: empty after normalization"),
+            CardContentValidator.validateContent(mutated),
+            "NBSP and spaces must count as empty",
+        )
+    }
+
+    @Test
+    fun duplicateNormalizedVariantsAreRejectedAtTheContractIndices() {
+        for (case in duplicateCases) {
+            val mutated = mutateDuplicate(fixture("fake/make-mountain.json"), case)
+            assertEquals(emptyList<String>(), CardContentSchema.validateContent(mutated), "${case.label}: the schema shape is unchanged")
+            val violations = CardContentValidator.validateContent(mutated)
+            val expected = "targets[${case.targetIndex}]: variants[${case.dupIndex}] duplicates the normalized phrase of variants[0]"
+            assertTrue(expected in violations, "${case.label}: must flag variants[${case.dupIndex}] as a normalized duplicate, got $violations")
+            if (case.label == "nel") {
+                // NEL is White_Space *and* Cc: it collapses into the duplicate *and*
+                // fails the control rule, which stays a separate check on purpose
+                assertTrue(
+                    "targets[${case.targetIndex}].variants[${case.dupIndex}].phrase: contains control characters" in violations,
+                    "${case.label}: the control rule must fire independently of the duplicate rule, got $violations",
+                )
+            }
+        }
+
+        // a warning may not restate a ranked variant phrase (the contract uses dirty-laundry)
+        val warningDup = fixture("seed/dirty-laundry.json").deepCopy<ObjectNode>()
+        val firstVariant = warningDup.variant(0, 0).get("phrase").asText()
+        val decomposed = Normalizer.normalize(firstVariant, Normalizer.Form.NFD)
+        assertTrue(decomposed != firstVariant, "the warning duplicate must differ byte-wise from the ranked variant it repeats")
+        warningDup.warning(0, 0).put("phrase", decomposed)
+        assertEquals(emptyList<String>(), CardContentSchema.validateContent(warningDup), "the schema cannot see the warning duplicate")
+        assertEquals(
+            listOf("targets[0]: warnings[0] duplicates the normalized phrase of ranked variants[0]"),
+            CardContentValidator.validateContent(warningDup),
+        )
+    }
+
+    // ── normalization ───────────────────────────────────────────────────────
+
+    @Test
+    fun normalizationCollapsesUnicodeWhitespaceAndFoldsCaseButKeepsMeaningfulText() {
+        // mirrors contract.test.mjs's normalizePhrase code points, spelled out
+        assertEquals(
+            "a b c d e f g",
+            PhraseNormalization.normalize("a\u00A0b\u2007c\u2009d\u202Fe\u3000f\u2003g"),
+            "NBSP, FIGURE, THIN, NARROW NBSP, IDEOGRAPHIC and EM spaces must collapse to one U+0020",
+        )
+        assertEquals("j k l", PhraseNormalization.normalize("j\u000Bk\u000Cl"), "VT and FF are whitespace too and must collapse")
+        assertEquals("a b", PhraseNormalization.normalize("a\u0085b"), "U+0085 NEL is White_Space and must collapse like a space")
+        assertEquals("a b", PhraseNormalization.normalize("\u0085a\u0085b\u00A0"), "NEL runs and a trailing NBSP must not survive")
+        assertEquals("", PhraseNormalization.normalize("\u3000\u0085"), "whitespace-only text normalizes to empty")
+        assertEquals("hochspielen", PhraseNormalization.normalize("\u2003Hochspielen\u00A0"), "em space before and NBSP after must not survive as spaces")
+        assertEquals("übertrieben reagieren", PhraseNormalization.normalize("\u2003übertrieben reagieren\u00A0"))
+
+        assertEquals("a\uFEFFb", PhraseNormalization.normalize("a\uFEFFb"), "U+FEFF is not whitespace and must stay")
+        assertEquals("a\u200Bb", PhraseNormalization.normalize("a\u200Bb"), "U+200B ZWSP is not whitespace and must stay")
+
+        assertEquals("mücke", PhraseNormalization.normalize("Mu\u0308cke"), "NFD combining marks must fold into NFC")
+        assertEquals(PhraseNormalization.normalize("Mücke"), PhraseNormalization.normalize("Mu\u0308cke"), "composed and decomposed spellings must normalize alike")
+        assertEquals("übertrieben reagieren", PhraseNormalization.normalize("Übertrieben Reagieren"), "case folding uses Locale.ROOT")
+        assertEquals("strasse", PhraseNormalization.normalize("STRASSE"))
+        assertEquals("straße", PhraseNormalization.normalize("Straße"), "ß is not folded to ss")
+        assertTrue(PhraseNormalization.normalize("Straße") != PhraseNormalization.normalize("Strasse"), "ß and ss stay distinct")
+
+        assertEquals("её", PhraseNormalization.normalize("ЕЁ"), "Е and Ё must lowercase to their lowercase forms, not to е")
+        assertTrue(PhraseNormalization.normalize("ЁЛКА") != PhraseNormalization.normalize("ЕЛКА"), "ё and е stay distinct")
+        assertEquals("копаться в грязном белье!", PhraseNormalization.normalize("Копаться в Грязном Белье!"), "punctuation is preserved")
+        assertEquals("«преуменьшать»", PhraseNormalization.normalize("«преуменьшать»"), "quotation marks are preserved")
+
+        val idempotent = listOf("Mu\u0308cke", "\u0085a\u00A0b", "  Übertrieben Reagieren\u00A0", "«преуменьшать»", "a\uFEFFb\u200Bc", "9007199254740993")
+        for (value in idempotent) {
+            assertEquals(
+                PhraseNormalization.normalize(value),
+                PhraseNormalization.normalize(PhraseNormalization.normalize(value)),
+                "normalization must be idempotent for ${value.replace(' ', '.').replace("\u00A0", "NBSP")}",
+            )
+        }
+
+        assertTrue(PhraseNormalization.hasControlCharacter("a\u0001b"), "C0 controls are rejected")
+        assertTrue(PhraseNormalization.hasControlCharacter("a\u009Fb"), "C1 controls including U+009F are rejected")
+        assertTrue(PhraseNormalization.hasControlCharacter("a\u0085b"), "NEL is control *and* whitespace: it collapses, and it is still rejected")
+        assertEquals("a b", PhraseNormalization.normalize("a\u0085b"), "the control check and normalization stay separate rules")
+        assertTrue(!PhraseNormalization.hasControlCharacter("a\u00A0b"), "NBSP is whitespace, not a control character")
+    }
+
+    // ── request validation and the canonical key ────────────────────────────
+
+    @Test
+    fun requestValidationAcceptsTheFixtureAndDerivesTheCanonicalKey() {
+        val wire = fixtureText("wire/lookup-request.json")
+        val request = mapper.readValue(wire, LookupRequest::class.java)
+        assertEquals("делать из мухи слона", request.phrase)
+        assertEquals(SourceLanguage.RU, request.sourceLanguage)
+        assertEquals(listOf(TargetLanguage.DE, TargetLanguage.EN), request.targetLanguages)
+        assertEquals(DomainJson.readDocument(wire), mapper.valueToTree<JsonNode>(request), "the request must round-trip")
+
+        val result = RequestValidator.validate(request)
+        assertTrue(result is RequestValidator.Result.Valid, "the fixture request must be valid, got $result")
+        val valid = result as RequestValidator.Result.Valid
+        assertEquals(LookupKey(SourceLanguage.RU, "делать из мухи слона"), valid.key)
+
+        // 160 *characters* means 160 code points, the same unit §4 pins
+        val edge = request.copy(phrase = "a".repeat(100) + "🙂".repeat(60))
+        assertTrue(RequestValidator.validate(edge) is RequestValidator.Result.Valid, "160 code points must be valid")
+
+        val restated = request.copy(phrase = "Делать\u00A0из\u00A0мухи\u00A0слона")
+        val restatedResult = RequestValidator.validate(restated)
+        assertTrue(restatedResult is RequestValidator.Result.Valid, "a restated submission must still be valid, got $restatedResult")
+        assertEquals(
+            "делать из мухи слона",
+            (restatedResult as RequestValidator.Result.Valid).key.normalizedPhrase,
+            "case and NBSP must not change the key",
+        )
+    }
+
+    @Test
+    fun requestValidationRejectsWhatMustNotReachTheProvider() {
+        val base = LookupRequest("делать из мухи слона", SourceLanguage.RU, listOf(TargetLanguage.DE, TargetLanguage.EN))
+
+        fun violationsOf(request: LookupRequest): List<String> =
+            (RequestValidator.validate(request) as RequestValidator.Result.Invalid).violations
+
+        assertEquals(listOf("phrase: must contain 1-160 characters"), violationsOf(base.copy(phrase = "")), "an empty phrase")
+        assertEquals(
+            listOf("phrase: contains 161 characters, above the 160 limit"),
+            violationsOf(base.copy(phrase = "a".repeat(100) + "🙂".repeat(61))),
+            "161 code points",
+        )
+        assertEquals(
+            listOf("phrase: contains control characters"),
+            violationsOf(base.copy(phrase = "делать\u0085из мухи слона")),
+            "NEL inside the phrase, even though it would normalize away",
+        )
+        assertEquals(
+            listOf("phrase: empty after normalization"),
+            violationsOf(base.copy(phrase = " \u00A0\u00A0 ")),
+            "a whitespace-only phrase, even though it is within the length limits",
+        )
+        assertEquals(
+            listOf("targetLanguages: must be de, en in that order"),
+            violationsOf(base.copy(targetLanguages = listOf(TargetLanguage.EN, TargetLanguage.DE))),
+            "reversed targets",
+        )
+        assertEquals(
+            listOf("targetLanguages: must be de, en in that order"),
+            violationsOf(base.copy(targetLanguages = listOf(TargetLanguage.DE))),
+            "one target",
+        )
+    }
+
+    @Test
+    fun malformedRequestDocumentsFailToParse() {
+        val wire = fixtureText("wire/lookup-request.json")
+        val cases = listOf(
+            "unknown property" to wire.replaceFirst("\"phrase\":", "\"sense\": \"literal\", \"phrase\":"),
+            "numeric phrase" to wire.replaceFirst("\"делать из мухи слона\"", "42"),
+            "wrong source language" to wire.replaceFirst("\"ru\"", "\"en\""),
+            "unknown target language" to wire.replaceFirst("\"en\"", "\"fr\""),
+            "targets as a scalar" to wire.replaceFirst("""["de", "en"]""", "\"de\""),
+            "trailing document" to "$wire{}",
+        )
+        for ((label, text) in cases) {
+            assertThrows(JacksonException::class.java, {
+                mapper.readValue(text, LookupRequest::class.java)
+            }, "$label must not parse as a lookup request")
+        }
+    }
+
+    // ── source equality ─────────────────────────────────────────────────────
+
+    @Test
+    fun generatedContentMustCarryTheSearchedPhraseNormalizedEqual() {
+        val fake = mapper.convertValue(fixture("fake/make-mountain.json"), CardContent::class.java)
+        val key = LookupKey.of(SourceLanguage.RU, "делать из мухи слона")
+        assertEquals(
+            emptyList<String>(),
+            CardContentValidator.validateGeneratedContent(fake, key),
+            "the fake provider's output must satisfy its own key",
+        )
+
+        // the key may have been submitted with different case or spacing; the stored
+        // display form only has to be normalized-equal to it
+        val restatedKey = LookupKey.of(SourceLanguage.RU, "Делать\u00A0из\u00A0мухи\u00A0слона")
+        assertEquals(
+            emptyList<String>(),
+            CardContentValidator.validateGeneratedContent(fake, restatedKey),
+            "a restated submission is the same search",
+        )
+
+        assertEquals(
+            listOf("source.phrase: normalized text does not match the searched phrase"),
+            CardContentValidator.validateGeneratedContent(fake, LookupKey.of(SourceLanguage.RU, "делать из муху слона")),
+            "a different inflection is a different search",
+        )
+    }
+
+    @Test
+    fun editsMustCarryTheStoredSourceVerbatim() {
+        val stored = mapper.convertValue(fixture("fake/make-mountain.json"), CardContent::class.java)
+        val storedSource = stored.source.copy(phrase = "Делать из мухи слона") // display form as filed
+        val current = stored.copy(source = storedSource)
+
+        assertEquals(
+            emptyList<String>(),
+            CardContentValidator.validateEditContent(current, storedSource),
+            "the verbatim phrase must be accepted",
+        )
+
+        assertEquals(
+            listOf("source.phrase: must equal the stored card's phrase verbatim"),
+            CardContentValidator.validateEditContent(stored, storedSource),
+            "normalization has no role in an edit: the card's stored casing is not the editor's to fix",
+        )
+
+        val nbsp = stored.copy(source = storedSource.copy(phrase = "Делать\u00A0из\u00A0мухи\u00A0слона"))
+        assertEquals(
+            listOf("source.phrase: must equal the stored card's phrase verbatim"),
+            CardContentValidator.validateEditContent(nbsp, storedSource),
+            "swapped NBSP is not the stored phrase",
+        )
+    }
+
+    // ── canonical UTC timestamps ────────────────────────────────────────────
+
+    @Test
+    fun onlyTheCanonicalUtcShapeIsAcceptedAndEmitted() {
+        val accepted = listOf(
+            "2026-12-11T10:05:00.412377Z", // updatedAt in both .sse fixtures
+            "2026-12-11T10:06:12.089154Z", // lookedUpAt in the history fixture
+            "2026-12-11T09:00:00Z",
+            "2026-12-11T09:00:00.5Z",
+            "2026-12-11T09:00:00.123456789Z",
+            "2028-02-29T00:00:00.5Z",
+        )
+        for (text in accepted) {
+            assertEquals(text, CanonicalUtc.format(CanonicalUtc.parse(text)), "$text must round-trip unchanged")
+        }
+
+        val rejected = listOf(
+            "2026-12-11T09:00:00z", // lowercase Z
+            "2026-12-11T09:00:00.25z",
+            "2026-12-11t09:00:00Z", // lowercase T
+            "2026-12-11 09:00:00Z", // space instead of T
+            "2026-12-11T09:00:00", // no designator
+            "2026-12-11T09:00:00.Z", // a dot is not a fraction
+            "2026-12-11", // date only
+            "2026-12-11T09:00:00+00:00", // numeric offset even when it denotes UTC
+            "2026-12-11T09:00:00+01:00",
+            "2026-02-30T00:00:00Z", // calendar-impossible
+            "2027-02-29T00:00:00Z", // February on a common year
+            "2026-13-01T00:00:00Z",
+            "2026-12-11T24:00:00Z", // midnight carried as 24:00
+            "2026-12-11T09:60:00Z",
+            "2026-12-11T09:00:61Z", // leap second
+            "2026-12-11T09:00:00.1234567890Z", // ten fraction digits
+        )
+        for (text in rejected) {
+            assertThrows(DateTimeException::class.java, { CanonicalUtc.parse(text) }, "$text must be rejected")
+        }
+
+        // the serializer writes the canonical form: uppercase Z, a fraction only
+        // when nonzero, trailing fraction zeros dropped
+        assertEquals("\"2026-12-11T09:00:00Z\"", mapper.writeValueAsString(Instant.parse("2026-12-11T09:00:00Z")))
+        assertEquals("\"2026-12-11T10:05:00.412377Z\"", mapper.writeValueAsString(CanonicalUtc.parse("2026-12-11T10:05:00.4123770Z")))
+    }
+
+    // ── shared API and stream error types ───────────────────────────────────
+
+    @Test
+    fun apiErrorCodesCarryTheContractStatusesAndRetryability() {
+        data class CodeCase(val code: ApiErrorCode, val wire: String, val status: Int, val retryable: Boolean)
+        val table = listOf(
+            CodeCase(ApiErrorCode.INVALID_REQUEST, "invalid_request", 400, false),
+            CodeCase(ApiErrorCode.FORBIDDEN_ORIGIN, "forbidden_origin", 403, false),
+            CodeCase(ApiErrorCode.NOT_FOUND, "not_found", 404, false),
+            CodeCase(ApiErrorCode.STALE_REVISION, "stale_revision", 412, false),
+            CodeCase(ApiErrorCode.PAYLOAD_TOO_LARGE, "payload_too_large", 413, false),
+            CodeCase(ApiErrorCode.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", 415, false),
+            CodeCase(ApiErrorCode.PRECONDITION_REQUIRED, "precondition_required", 428, false),
+            CodeCase(ApiErrorCode.BUSY, "busy", 503, true),
+            CodeCase(ApiErrorCode.STORAGE_FAILURE, "storage_failure", 503, true),
+        )
+        assertEquals(table.size, ApiErrorCode.entries.size, "the envelope code set is closed")
+        for (case in table) {
+            assertEquals(case.wire, case.code.wireValue, "wire label")
+            assertEquals(case.status, case.code.status, "HTTP status for ${case.wire}")
+            assertEquals(case.retryable, case.code.retryable, "retryable for ${case.wire}")
+        }
+
+        val wire = fixtureText("wire/error.json")
+        val error = mapper.readValue(wire, ApiError::class.java)
+        assertEquals(ApiErrorCode.INVALID_REQUEST, error.code)
+        assertEquals("Phrase must contain 1-160 characters, sourceLanguage must be ru, and targetLanguages must be de, en in that order.", error.message)
+        assertEquals(false, error.retryable)
+        assertEquals(DomainJson.readDocument(wire), mapper.valueToTree<JsonNode>(error), "the envelope must round-trip")
+
+        assertThrows(JacksonException::class.java, {
+            mapper.readValue(wire.replace("\"invalid_request\"", "\"teapot\""), ApiError::class.java)
+        }, "an unknown envelope code must not parse")
+        assertThrows(IllegalArgumentException::class.java, {
+            ApiError(ApiErrorCode.BUSY, "message", false)
+        }, "retryable must agree with the code")
+        assertThrows(IllegalArgumentException::class.java, {
+            ApiError(ApiErrorCode.NOT_FOUND, " ", false)
+        }, "a blank message is not an error message")
+        assertThrows(IllegalArgumentException::class.java, {
+            ApiError(ApiErrorCode.NOT_FOUND, "🙂".repeat(501), false)
+        }, "501 code points exceeds the message cap")
+    }
+
+    @Test
+    fun streamErrorCodesCarryTheContractRetryability() {
+        data class CodeCase(val code: LookupStreamErrorCode, val wire: String, val retryable: Boolean)
+        val table = listOf(
+            CodeCase(LookupStreamErrorCode.UNSUPPORTED_PHRASE, "unsupported_phrase", false),
+            CodeCase(LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT, "invalid_provider_output", false),
+            CodeCase(LookupStreamErrorCode.LOOKUP_IN_PROGRESS, "lookup_in_progress", true),
+            CodeCase(LookupStreamErrorCode.BUSY, "busy", true),
+            CodeCase(LookupStreamErrorCode.PROVIDER_TIMEOUT, "provider_timeout", true),
+            CodeCase(LookupStreamErrorCode.PROVIDER_UNAVAILABLE, "provider_unavailable", true),
+            CodeCase(LookupStreamErrorCode.STORAGE_FAILURE, "storage_failure", true),
+        )
+        assertEquals(table.size, LookupStreamErrorCode.entries.size, "the stream code set is closed")
+        for (case in table) {
+            assertEquals(case.wire, case.code.wireValue, "wire label")
+            assertEquals(case.retryable, case.code.retryable, "retryable for ${case.wire}")
+        }
+
+        assertThrows(IllegalArgumentException::class.java, {
+            LookupStreamError(LookupStreamErrorCode.BUSY, "message", false)
+        }, "a retryable code may not claim retryable=false")
+        assertThrows(IllegalArgumentException::class.java, {
+            LookupStreamError(LookupStreamErrorCode.UNSUPPORTED_PHRASE, "message", true)
+        }, "a non-retryable code may not claim retryable=true")
+    }
+
+    // ── history types ───────────────────────────────────────────────────────
+
+    @Test
+    fun historyPagesKeepBigintIdsAsExactDecimalStringsAndPhraseTextAsSubmitted() {
+        val wire = fixtureText("wire/history-page.json")
+        val page = mapper.readValue(wire, HistoryPage::class.java)
+
+        assertEquals(2, page.items.size)
+        val newest = page.items[0]
+        assertEquals("9007199254740997", newest.id, "ids above 2^53-1 are decimal strings, never floats")
+        assertEquals("делать из мухи слона", newest.phrase, "each row keeps its phrase exactly as submitted")
+        assertEquals(0, page.items[1].phrase.indexOf('Д'), "including capitalization — history rows show submissions, not keys")
+        assertEquals(CanonicalUtc.parse("2026-12-11T10:06:12.089154Z"), newest.lookedUpAt)
+        assertEquals("9007199254740993", page.nextBefore, "the cursor is the last returned id")
+
+        val reSerialized = mapper.writeValueAsString(page)
+        assertTrue("\"9007199254740997\"" in reSerialized, "ids must be quoted strings on the wire: $reSerialized")
+        assertEquals(DomainJson.readDocument(wire), mapper.valueToTree<JsonNode>(page), "the page must round-trip")
+
+        val ok = HistoryItem(
+            id = "42",
+            cardId = "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45",
+            phrase = "делать из мухи слона",
+            sourceLanguage = SourceLanguage.RU,
+            lookedUpAt = Instant.parse("2026-12-11T09:00:00Z"),
+        )
+        assertThrows(IllegalArgumentException::class.java, { ok.copy(id = "0x2a") }, "a history id is a decimal string")
+        assertThrows(IllegalArgumentException::class.java, { ok.copy(cardId = "not-a-uuid") }, "a card id is a UUID string")
+        assertThrows(IllegalArgumentException::class.java, { ok.copy(phrase = "") }, "an empty phrase cannot be a history row")
+        assertThrows(IllegalArgumentException::class.java, { ok.copy(phrase = "🙂".repeat(161)) }, "161 code points exceed the phrase cap")
+        assertThrows(IllegalArgumentException::class.java, { page.copy(nextBefore = "9007199254740993x") }, "a cursor must be a decimal string")
+        assertEquals(HistoryPage(page.items, null), page.copy(nextBefore = null), "null means the end of the log")
+    }
+
+    // ── SSE streams ─────────────────────────────────────────────────────────
+
+    private data class Frame(val event: String, val data: String)
+
+    /**
+     * Strict reader for the contract's frame rule (quoted from the fixtures):
+     * "each frame is one `event:` line and one `data:` line (a single UTF-8
+     * JSON object on one line), followed by a blank line" — and "`: ` lines
+     * are SSE comments; a client must ignore them anywhere."
+     */
+    private fun parseFrames(name: String, text: String): List<Frame> {
+        require(text.endsWith("\n\n")) { "$name: the last frame must be followed by a blank line" }
+        val frames = mutableListOf<Frame>()
+        for (block in text.split("\n\n")) {
+            val lines = block.lines().filterNot { it.isBlank() || it.startsWith(":") }
+            if (lines.isEmpty()) continue // comment-only preamble
+            require(lines.size == 2) { "$name: a frame is exactly one event: line and one data: line, got $lines" }
+            require(lines[0].startsWith("event:")) { "$name: expected an event: line, got ${lines[0]}" }
+            require(lines[1].startsWith("data:")) { "$name: expected a data: line, got ${lines[1]}" }
+            frames += Frame(lines[0].substring(6).trim(), lines[1].substring(5).trim())
+        }
+        return frames
+    }
+
+    private fun readStream(name: String, path: String): List<Pair<String, JsonNode>> {
+        val frames = parseFrames(name, fixtureText(path))
+        assertTrue(frames.isNotEmpty() && frames[0].event == "accepted", "$name: a stream starts with accepted, got ${frames.map { it.event }}")
+        val terminalIndexes = frames.indices.filter { frames[it].event == "complete" || frames[it].event == "lookup_error" }
+        assertEquals(1, terminalIndexes.size, "$name: exactly one terminal event")
+        assertEquals(frames.size - 1, terminalIndexes[0], "$name: the terminal event must be last")
+        return frames.map { frame ->
+            assertTrue(frame.event in setOf("accepted", "preview", "complete", "lookup_error"), "$name: unknown event ${frame.event}")
+            frame.event to DomainJson.readDocument(frame.data)
+        }
+    }
+
+    @Test
+    fun sseFixturesDecodeIntoTypedStreamEvents() {
+        val fakeContent = mapper.convertValue(fixture("fake/make-mountain.json"), CardContent::class.java)
+        val wireCard = Card(
+            id = UUID.fromString("3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45"),
+            revision = 1L,
+            updatedAt = CanonicalUtc.parse("2026-12-11T10:05:00.412377Z"),
+            provenance = GeneratedProvenance("fake", "fake-deterministic", "poc-1"),
+            content = fakeContent,
+        )
+
+        // generated.sse: accepted -> preview -> complete
+        val generated = readStream("generated.sse", "wire/generated.sse")
+        assertEquals(listOf("accepted", "preview", "complete"), generated.map { it.first })
+        assertEquals(
+            UUID.fromString("a1e4c9b2-7f36-4d85-8a02-6c5f1e9b4d27"),
+            mapper.convertValue(generated[0].second, LookupAccepted::class.java).requestId,
+        )
+        assertEquals(
+            LookupPreview(fakeContent.meaning, TargetLanguage.DE, fakeContent.targets[0].variants[0]),
+            mapper.convertValue(generated[1].second, LookupPreview::class.java),
+            "the preview mirrors the first German variant of the fake fixture",
+        )
+        val generatedComplete = mapper.convertValue(generated[2].second, LookupComplete::class.java)
+        assertEquals(wireCard, generatedComplete.card, "the complete card is the fake fixture in the card envelope")
+        assertEquals(ServedFrom.GENERATED, generatedComplete.servedFrom)
+
+        // stored.sse: accepted -> complete; the card is byte-for-byte the generated one
+        val stored = readStream("stored.sse", "wire/stored.sse")
+        assertEquals(listOf("accepted", "complete"), stored.map { it.first }, "a stored hit skips the preview")
+        assertEquals(
+            UUID.fromString("b7d3f2c8-5a91-4e6b-9c74-1f8d2a3b6e05"),
+            mapper.convertValue(stored[0].second, LookupAccepted::class.java).requestId,
+        )
+        val storedComplete = mapper.convertValue(stored[1].second, LookupComplete::class.java)
+        assertEquals(ServedFrom.STORED, storedComplete.servedFrom)
+        assertEquals(wireCard, storedComplete.card, "the stored complete carries the same envelope, generated provenance included")
+
+        // error.sse: accepted -> lookup_error
+        val errored = readStream("error.sse", "wire/error.sse")
+        assertEquals(listOf("accepted", "lookup_error"), errored.map { it.first })
+        assertEquals(
+            LookupStreamError(LookupStreamErrorCode.UNSUPPORTED_PHRASE, "Phrase is not in the seed data — no provider output was available for it.", false),
+            mapper.convertValue(errored[1].second, LookupStreamError::class.java),
+        )
+    }
+
+    @Test
+    fun malformedSseFramesFailTheFrameRule() {
+        val stored = fixtureText("wire/stored.sse")
+        val firstFrameEnd = stored.indexOf("\n\n")
+        fun inject(line: String): String = stored.substring(0, firstFrameEnd) + "\n" + line + stored.substring(firstFrameEnd)
+
+        // comments may appear anywhere — including inside a frame — and change nothing
+        val commented = parseFrames("stored.sse", inject(": keep-alive"))
+        assertEquals(2, commented.size, "an in-frame comment must be ignored")
+        assertEquals(listOf("accepted", "complete"), commented.map { it.event })
+
+        val cases = listOf(
+            "a duplicate field line" to inject("data: {}"),
+            "a foreign field line" to inject("id: 1"),
+            "a missing data line" to stored.replace("data: {\"requestId\":\"b7d3f2c8-5a91-4e6b-9c74-1f8d2a3b6e05\"}\n", ""),
+            "no blank line at the end" to stored.removeSuffix("\n"),
+        )
+        for ((label, text) in cases) {
+            assertThrows(IllegalArgumentException::class.java, {
+                parseFrames("stored.sse", text)
+            }, "$label must fail the frame rule")
+        }
+    }
+
+    // ── the packaged contract itself ────────────────────────────────────────
+
+    @Test
+    fun thePackagedSchemaIsSelfContainedDraft202012SoNothingResolvesRemotely() {
+        val schemaText = checkNotNull(javaClass.classLoader.getResourceAsStream(CardContentSchema.CONTENT_CLASSPATH)) {
+            "${CardContentSchema.CONTENT_CLASSPATH} is not on the test classpath — backend/build.gradle.kts packages contract/ from the repository root"
+        }.use { it.readBytes().toString(Charsets.UTF_8) }
+        val schema = DomainJson.readDocument(schemaText)
+
+        assertEquals("https://json-schema.org/draft/2020-12/schema", schema.get("\$schema").asText(), "the validator dialect and the document must agree")
+        assertEquals(CardContentSchema.CONTENT_IRI, schema.get("\$id").asText(), "the document must carry the IRI the loader answers")
+
+        // every reference is an internal pointer: nothing in the document can
+        // send the validator to the network, whatever its loaders are configured to
+        val refs = mutableListOf<String>()
+        fun walk(node: JsonNode) {
+            when {
+                node is ObjectNode -> node.fields().forEach { (key, value) ->
+                    if (key == "\$ref") refs += value.asText()
+                    walk(value)
+                }
+                node is ArrayNode -> node.forEach { walk(it) }
+            }
+        }
+        walk(schema)
+        assertTrue(refs.isNotEmpty(), "the document shares definitions, so internal refs are expected")
+        for (ref in refs) {
+            assertTrue(ref.startsWith("#/"), "$ref must be an internal pointer")
+        }
+
+        assertTrue(schema.get("properties").has("targets"), "the packaged document is the content schema")
+        assertEquals(false, schema.path("additionalProperties").asBoolean(true), "the root must forbid unknown properties")
+    }
+}

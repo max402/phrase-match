@@ -1,0 +1,58 @@
+package app.phrasematch.domain
+
+import java.text.Normalizer
+import java.util.Locale
+
+/**
+ * The canonical phrase normalization from poc-plan §3, and the text rules that
+ * go with it. One implementation for keys, duplicate detection, and source
+ * equality, so storage, provider, and HTTP tasks cannot drift apart.
+ *
+ * Steps, in order: Unicode NFC, collapse every run of Unicode `White_Space` to
+ * a single U+0020, trim the ASCII spaces that collapsing leaves at the ends,
+ * then lowercase with `Locale.ROOT`. Punctuation, accents, and distinctions
+ * such as Russian е/ё survive; case and incidental whitespace do not.
+ *
+ * The whitespace class is Unicode `White_Space`, not Java's
+ * [Character.isWhitespace] and not the regex `\s`: Java's class misses
+ * NO-BREAK SPACE (U+00A0) and FIGURE SPACE (U+2007) and counts IDEOGRAPHIC
+ * SPACE inconsistently, while `\s` never leaves ASCII at all. `White_Space`
+ * is exactly the set the shared contract tests pin in JavaScript
+ * (`\p{White_Space}`): U+0085 NEL collapses like any space, while U+FEFF and
+ * U+200B ZWSP are not whitespace and stay.
+ */
+object PhraseNormalization {
+    private const val SPACE = " "
+
+    private val UNICODE_WHITESPACE_RUN = Regex("\\p{IsWhite_Space}+")
+
+    private val CONTROL_CHARACTER = Regex("\\p{IsCc}")
+
+    /**
+     * Normalizes [value] to the comparison form above. Idempotent: the result
+     * re-normalizes to itself. A whitespace-only input becomes the empty
+     * string, which is what makes "empty after normalization" a rejection.
+     */
+    fun normalize(value: String): String =
+        Normalizer.normalize(value, Normalizer.Form.NFC)
+            .replace(UNICODE_WHITESPACE_RUN, SPACE)
+            .trim(SPACE[0])
+            .lowercase(Locale.ROOT)
+
+    /**
+     * True when [value] contains a Unicode control character: category `Cc`
+     * (C0, DEL, and C1, which includes U+0085 NEL). Single-line fields —
+     * request phrases and every card text field — may not contain one, per
+     * poc-plan §3. The check is separate from normalization on purpose:
+     * `normalize("a\u0085b") == "a b"` because NEL is `White_Space`, yet a
+     * field holding NEL is still rejected as a control-character field.
+     */
+    fun hasControlCharacter(value: String): Boolean = CONTROL_CHARACTER.containsMatchIn(value)
+
+    /**
+     * The length in Unicode code points — the unit JSON length limits mean
+     * ("above 160 Unicode characters", §4). [String.length] counts UTF-16
+     * code units and over-counts any character outside the basic plane.
+     */
+    fun codePointLength(value: String): Int = value.codePointCount(0, value.length)
+}
