@@ -14,8 +14,12 @@ import Foundation
 /// - Provenance is `{origin:"seed"}` or `{origin:"generated", provider,
 ///   model, promptVersion}`.
 
-/// Lenient RFC 3339 UTC timestamp handling: whole seconds and fractional
-/// seconds are both accepted; encoding always emits fractional seconds.
+/// RFC 3339 UTC timestamp handling in the canonical contract form
+/// (T-011b, plan §4 coordinator note): an uppercase `T`, a literal
+/// uppercase `Z`, and an optional fractional second of 1–9 digits —
+/// whole seconds included. Numeric offsets (even `+00:00`), lowercase
+/// `t`/`z`, and a 10-or-more-digit fraction are rejected. Encoding always
+/// emits fractional seconds.
 public enum WireDate {
     // ISO8601DateFormatter is not marked Sendable, but once configured at
     // init it is only read afterwards, and Foundation documents formatters
@@ -26,25 +30,109 @@ public enum WireDate {
         return formatter
     }()
 
-    private nonisolated(unsafe) static let wholeSecondsFormatter: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter
-    }()
+    /// The most fractional digits the canonical form allows: nanosecond
+    /// precision. A longer fraction is a non-canonical form and is rejected.
+    static let maxFractionDigits = 9
 
-    /// Parse an RFC 3339 UTC timestamp with or without fractional seconds.
+    /// Parse a canonical UTC timestamp: `YYYY-MM-DDTHH:MM:SS` with an
+    /// optional `.` and 1–9 fractional digits, terminated by a literal
+    /// uppercase `Z`. Everything else — numeric offsets, lowercase `t`/`z`,
+    /// missing zone, a 10-digit fraction — returns nil. Calendar validity
+    /// (month 1–12, a day that exists in the month, hour ≤ 23,
+    /// minute/second ≤ 59) is checked here rather than by the calendar,
+    /// which would silently normalize out-of-range components.
     public static func parse(_ text: String) -> Date? {
-        fractionalFormatter.date(from: text) ?? wholeSecondsFormatter.date(from: text)
+        let bytes = Array(text.utf8)
+        // The shortest canonical timestamp is 20 bytes and must end in `Z`.
+        guard bytes.count >= 20, bytes.last == UInt8(ascii: "Z") else { return nil }
+
+        // Fixed skeleton: 4 digits - 2 - 2 - 'T' - 2 : 2 : 2.
+        guard bytes[4] == UInt8(ascii: "-"),
+              bytes[7] == UInt8(ascii: "-"),
+              bytes[10] == UInt8(ascii: "T"),
+              bytes[13] == UInt8(ascii: ":"),
+              bytes[16] == UInt8(ascii: ":") else { return nil }
+
+        guard let year = number(bytes, 0..<4),
+              let month = number(bytes, 5..<7),
+              let day = number(bytes, 8..<10),
+              let hour = number(bytes, 11..<13),
+              let minute = number(bytes, 14..<16),
+              let second = number(bytes, 17..<19),
+              (1...12).contains(month),
+              (0...23).contains(hour),
+              (0...59).contains(minute),
+              (0...59).contains(second),
+              (1...daysInMonth(year: year, month: month)).contains(day)
+        else { return nil }
+
+        // Optional fractional second of 1–9 digits before the `Z`.
+        var nanoseconds = 0
+        if bytes[19] == UInt8(ascii: ".") {
+            // Minus the trailing `Z`: the fraction occupies 20..<count-1.
+            let fractionDigits = bytes.count - 21
+            guard (1...maxFractionDigits).contains(fractionDigits) else { return nil }
+            var scale = 100_000_000 // 10^(9-1): the first digit is 100 ms
+            for index in 20..<(20 + fractionDigits) {
+                guard let digit = singleDigit(bytes[index]) else { return nil }
+                nanoseconds += digit * scale
+                scale /= 10
+            }
+        } else {
+            // Whole seconds: the `Z` must directly follow the seconds.
+            guard bytes.count == 20 else { return nil }
+        }
+
+        var components = DateComponents()
+        components.year = year
+        components.month = month
+        components.day = day
+        components.hour = hour
+        components.minute = minute
+        components.second = second
+        components.nanosecond = nanoseconds
+        components.timeZone = TimeZone(identifier: "UTC")
+        let calendar = Calendar(identifier: .gregorian)
+        return calendar.date(from: components)
     }
 
     /// Format a date as an RFC 3339 UTC timestamp with fractional seconds.
     public static func format(_ date: Date) -> String {
         fractionalFormatter.string(from: date)
     }
+
+    /// The decimal value of `bytes[range]`, or nil when any byte is not a
+    /// digit.
+    private static func number(_ bytes: [UInt8], _ range: Range<Int>) -> Int? {
+        var value = 0
+        for index in range {
+            guard let digit = singleDigit(bytes[index]) else { return nil }
+            value = value * 10 + digit
+        }
+        return value
+    }
+
+    private static func singleDigit(_ byte: UInt8) -> Int? {
+        guard byte >= UInt8(ascii: "0"), byte <= UInt8(ascii: "9") else { return nil }
+        return Int(byte - UInt8(ascii: "0"))
+    }
+
+    /// The number of days in a proleptic-Gregorian month (the calendar the
+    /// timestamps use), leap years included.
+    private static func daysInMonth(year: Int, month: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: return 31
+        case 4, 6, 9, 11: return 30
+        default: // 2
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+            return leap ? 29 : 28
+        }
+    }
 }
 
-/// Shared JSON coding configuration for the contract: lenient timestamp
-/// decoding (whole and fractional seconds) and fractional-second encoding.
+/// Shared JSON coding configuration for the contract: canonical-UTC
+/// timestamp decoding (whole and 1–9 fractional digits, literal `Z`) and
+/// fractional-second encoding.
 public enum WireCoding {
     public static func makeDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
@@ -55,7 +143,9 @@ public enum WireCoding {
                 throw DecodingError.dataCorrupted(
                     DecodingError.Context(
                         codingPath: decoder.codingPath,
-                        debugDescription: "Not an RFC 3339 UTC timestamp: \(text)"
+                        debugDescription:
+                            "Not a canonical UTC timestamp (uppercase T and Z, "
+                            + "0–9 fractional digits): \(text)"
                     ))
             }
             return date

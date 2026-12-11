@@ -319,12 +319,10 @@ private func utcDate(year: Int, month: Int, day: Int, hour: Int, minute: Int,
 
 /// Fractional-second timestamps are compared with a millisecond tolerance.
 ///
-/// `ISO8601DateFormatter.withFractionalSeconds` keeps millisecond precision,
-/// so a six-digit fixture fraction such as `.412377` decodes to `.412`. The
-/// contract only requires that whole and fractional UTC timestamps are
-/// *accepted* (plan §3 / T-003 note), not that microseconds survive; this
-/// tolerance covers the formatter's truncation while still catching a wrong
-/// instant.
+/// `WireDate.parse` keeps the full 0–9-digit fraction (T-011b), so a
+/// six-digit fixture fraction such as `.412377` decodes exactly; the
+/// tolerance only absorbs the `Double` representation of the instant and
+/// still catches a wrong second or a truncated fraction.
 private func datesEqual(_ a: Date, _ b: Date) -> Bool {
     abs(a.timeIntervalSince1970 - b.timeIntervalSince1970) < 0.001
 }
