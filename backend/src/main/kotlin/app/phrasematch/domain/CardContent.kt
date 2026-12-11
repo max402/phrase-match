@@ -4,9 +4,11 @@ import com.fasterxml.jackson.annotation.JsonProperty
 
 /**
  * The wire spelling of the language labels the contract pins (§3-§4).
- * `@JsonProperty` on each constant fixes both directions of the mapping, so
- * every mapper — this module's or a Spring MVC one — reads and writes the
- * contract spelling, and any other label fails instead of slipping through.
+ * `@JsonProperty` on each constant fixes the spelling [DomainJson] writes, and
+ * the exact-label deserializer it registers fixes the spelling it reads, so
+ * only these strings ever decode — a padded `" ru "` is a wrong value, not a
+ * whitespace typo to forgive, and an unknown label fails instead of slipping
+ * through.
  */
 enum class SourceLanguage(val wireValue: String) {
     @JsonProperty("ru")
@@ -37,16 +39,21 @@ enum class OriginStatus(val wireValue: String) {
 /**
  * A card's whole content — the shape shared by provider final output,
  * persisted `content` JSONB, and PUT bodies (§3). Variant list position is
- * rank; language labels are compile-time types, so the de/en order and the
- * `ru` source are enforced by the compiler for constructed values and by
- * parsing for documents.
+ * rank. Language labels are compile-time types, so a constructed value can
+ * only ever carry a `ru` source and `de`/`en` targets, and documents with any
+ * other label fail to parse; the fixed `de, en` *order* is not a parsing
+ * matter — parsing would accept the two labels in either order — it is
+ * enforced by schema validation, whose `prefixItems` pin position 0 to `de`
+ * and position 1 to `en`.
  *
  * Structural JSON rules (required/unknown keys, lengths, the `de, en` array
  * shape) are pinned by the packaged schema in [CardContentSchema]; the rules
  * JSON cannot express — control characters, whitespace-only text, normalized
  * duplicates — live in [CardContentValidator]. Field names here match the
  * wire names exactly, which is what lets `CardContent` round-trip the shared
- * contract fixtures byte-for-byte.
+ * contract fixtures: `CardValidationTest` re-encodes each fixture and compares
+ * it to the fixture as parsed JSON values, so a renamed or dropped field
+ * fails the comparison.
  */
 data class CardContent(
     val source: CardSource,

@@ -2,6 +2,7 @@ package app.phrasematch.domain
 
 import com.fasterxml.jackson.core.JsonGenerator
 import com.fasterxml.jackson.core.JsonParser
+import com.fasterxml.jackson.core.JsonToken
 import com.fasterxml.jackson.databind.DeserializationContext
 import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.JsonDeserializer
@@ -11,10 +12,12 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.SerializerProvider
 import com.fasterxml.jackson.databind.cfg.CoercionAction
 import com.fasterxml.jackson.databind.cfg.CoercionInputShape
+import com.fasterxml.jackson.databind.exc.MismatchedInputException
 import com.fasterxml.jackson.databind.module.SimpleModule
 import com.fasterxml.jackson.databind.type.LogicalType
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import java.time.Instant
+import java.util.UUID
 
 /**
  * The one strict JSON configuration every PhraseMatch wire type reads and
@@ -25,9 +28,19 @@ import java.time.Instant
  *
  * What it pins down:
  * - unknown properties are errors, never ignored;
+ * - required wire fields are required: a missing creator property or a `null`
+ *   for a non-null Kotlin field is invalid input, not a default — §4's error
+ *   envelope always carries `code`, `message`, `retryable`, and a history page
+ *   always carries `nextBefore` (explicitly `null` at the end of history);
  * - scalars do not coerce across types: a number or boolean where a string
- *   is expected is invalid input, and `"1"` is not an integer;
- * - enums accept only contract spellings, never numeric ordinals;
+ *   is expected is invalid input, `"1"` is not an integer, and `retryable` is
+ *   a JSON boolean — `null`, `0` and `"false"` are wrong-typed input;
+ * - wire enums accept only their exact contract labels: Jackson's built-in
+ *   enum lookup trims the incoming text before matching — so `" ru "` and
+ *   `[" de ","en"]` would decode as valid selections — and no feature turns
+ *   that trimming off, so each wire enum gets its own deserializer;
+ * - UUIDs are contract UUID strings: the dashed hex form of the contract's
+ *   `UUID_PATTERN`, never Jackson's accepted Base64 encoding;
  * - `Instant` values are read and written only in the [CanonicalUtc] form
  *   (a custom (de)serializer pair, not a Jackson default date setting);
  * - [readDocument] refuses trailing tokens, which is what makes "the data
@@ -48,6 +61,8 @@ object DomainJson {
         mapper.enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
         mapper.enable(DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS)
         mapper.enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+        mapper.enable(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES)
+        mapper.enable(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
 
         // §4 rejects wrong-typed input; Jackson's default coercion quietly
         // accepts `123` where a string and `"1"` where a number belong.
@@ -56,11 +71,27 @@ object DomainJson {
         }
         mapper.coercionConfigFor(LogicalType.Integer).setCoercion(CoercionInputShape.String, CoercionAction.Fail)
 
-        mapper.registerModule(
-            SimpleModule("PhraseMatchWire")
-                .addSerializer(Instant::class.java, CanonicalInstantSerializer)
-                .addDeserializer(Instant::class.java, CanonicalInstantDeserializer),
-        )
+        // `retryable` is a JSON boolean in the contract's envelopes: null is
+        // refused by FAIL_ON_NULL_FOR_PRIMITIVES, and these refusals keep
+        // `"true"`, `0` and `1.5` from coercing into a boolean either.
+        for (shape in listOf(CoercionInputShape.String, CoercionInputShape.Integer, CoercionInputShape.Float)) {
+            mapper.coercionConfigFor(LogicalType.Boolean).setCoercion(shape, CoercionAction.Fail)
+        }
+
+        val wireModule = SimpleModule("PhraseMatchWire")
+            .addSerializer(Instant::class.java, CanonicalInstantSerializer)
+            .addDeserializer(Instant::class.java, CanonicalInstantDeserializer)
+            .addDeserializer(UUID::class.java, CanonicalUuidDeserializer)
+        // The label maps are built from each enum's own `wireValue` — the same
+        // spelling `@JsonProperty` makes Jackson write — so the accepted set
+        // cannot drift from the emitted one.
+        wireModule.wireEnum(SourceLanguage::class.java, SourceLanguage.entries.associateBy { it.wireValue })
+        wireModule.wireEnum(TargetLanguage::class.java, TargetLanguage.entries.associateBy { it.wireValue })
+        wireModule.wireEnum(OriginStatus::class.java, OriginStatus.entries.associateBy { it.wireValue })
+        wireModule.wireEnum(ServedFrom::class.java, ServedFrom.entries.associateBy { it.wireValue })
+        wireModule.wireEnum(ApiErrorCode::class.java, ApiErrorCode.entries.associateBy { it.wireValue })
+        wireModule.wireEnum(LookupStreamErrorCode::class.java, LookupStreamErrorCode.entries.associateBy { it.wireValue })
+        mapper.registerModule(wireModule)
     }
 
     /** Parses exactly one JSON document from [text]; trailing tokens are an error. */
@@ -75,5 +106,76 @@ object DomainJson {
     private object CanonicalInstantDeserializer : JsonDeserializer<Instant>() {
         override fun deserialize(p: JsonParser, ctxt: DeserializationContext): Instant =
             CanonicalUtc.parse(p.text)
+    }
+
+    /** Registers [ExactWireEnumDeserializer] for one wire enum type. */
+    private fun <T> SimpleModule.wireEnum(contractClass: Class<T>, labels: Map<String, T>) {
+        addDeserializer(contractClass, ExactWireEnumDeserializer(contractClass, labels))
+    }
+
+    /**
+     * A deserializer for one wire enum that accepts exactly the contract
+     * labels and nothing else — the built-in one trims the submitted text
+     * first, which would let `" ru "` or `[" de ","en"]` through as valid
+     * language selections (§4 says invalid selection, so a padded label is a
+     * rejection, not a typo to forgive). Wrong JSON types are refused too,
+     * which `FAIL_ON_NUMBERS_FOR_ENUMS` did for numbers until this
+     * deserializer replaced the built-in one.
+     */
+    private class ExactWireEnumDeserializer<T>(
+        private val contractClass: Class<T>,
+        private val byLabel: Map<String, T>,
+    ) : JsonDeserializer<T>() {
+        override fun deserialize(p: JsonParser, ctxt: DeserializationContext): T =
+            if (p.currentToken() != JsonToken.VALUE_STRING) {
+                throw MismatchedInputException.from(
+                    p,
+                    contractClass,
+                    "${contractClass.simpleName} must be a contract label string, found ${p.currentToken()}",
+                )
+            } else {
+                byLabel[p.text]
+                    ?: throw MismatchedInputException.from(
+                        p,
+                        contractClass,
+                        "\"${p.text}\" is not a contract value of ${contractClass.simpleName}; " +
+                            "expected one of ${byLabel.keys.sorted()}",
+                    )
+            }
+
+        // Jackson routes an explicit JSON null to getNullValue instead of
+        // deserialize; a contract enum has no null value, so null is refused
+        // here too rather than injected as a Kotlin null.
+        override fun getNullValue(ctxt: DeserializationContext): T =
+            throw MismatchedInputException.from(
+                ctxt.parser,
+                contractClass,
+                "${contractClass.simpleName} must be a contract label string; null is not one",
+            )
+    }
+
+    /**
+     * The contract's `UUID_PATTERN`: eight dashed groups of hex digits, either
+     * case, nothing else. Jackson's built-in UUID reader also decodes Base64
+     * (16 raw bytes as a string) and would happily invent a different UUID for
+     * `"ZYSJsn822AWKAmxfHpu0Jw=="`, so the dashed form is enforced here —
+     * `Card.id` and `LookupAccepted.requestId` are contract strings (§4).
+     */
+    private val CANONICAL_UUID = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+    private object CanonicalUuidDeserializer : JsonDeserializer<UUID>() {
+        override fun deserialize(p: JsonParser, ctxt: DeserializationContext): UUID {
+            if (p.currentToken() != JsonToken.VALUE_STRING) {
+                throw MismatchedInputException.from(p, UUID::class.java, "a UUID must be a JSON string, found ${p.currentToken()}")
+            }
+            if (!CANONICAL_UUID.matches(p.text)) {
+                throw MismatchedInputException.from(
+                    p,
+                    UUID::class.java,
+                    "\"${p.text}\" is not a UUID string in the contract's dashed hex form (padded or Base64 text is not one)",
+                )
+            }
+            return UUID.fromString(p.text)
+        }
     }
 }

@@ -10,8 +10,17 @@ import java.util.Locale
  *
  * Steps, in order: Unicode NFC, collapse every run of Unicode `White_Space` to
  * a single U+0020, trim the ASCII spaces that collapsing leaves at the ends,
- * then lowercase with `Locale.ROOT`. Punctuation, accents, and distinctions
- * such as Russian е/ё survive; case and incidental whitespace do not.
+ * lowercase with `Locale.ROOT`, then NFC again. Punctuation, accents, and
+ * distinctions such as Russian е/ё survive; case and incidental whitespace do
+ * not.
+ *
+ * The second NFC pass is not a repeat of the first: lowercasing can leave a
+ * combining sequence apart where composition is only defined on the lowercase
+ * letters. Uppercase `J` + U+030C caron has no composed uppercase form, so the
+ * first NFC leaves it as two code points and lowercasing yields `j` + U+030C;
+ * only the final NFC composes it to U+01F0. Without that last pass the same
+ * search would key differently depending on which spelling was submitted, and
+ * normalization would not be idempotent.
  *
  * The whitespace class is Unicode `White_Space`, not Java's
  * [Character.isWhitespace] and not the regex `\s`: Java's class misses
@@ -29,7 +38,8 @@ object PhraseNormalization {
     private val CONTROL_CHARACTER = Regex("\\p{IsCc}")
 
     /**
-     * Normalizes [value] to the comparison form above. Idempotent: the result
+     * Normalizes [value] to the comparison form above. Idempotent — the final
+     * NFC pass recomposes whatever lowercasing left decomposed, so the result
      * re-normalizes to itself. A whitespace-only input becomes the empty
      * string, which is what makes "empty after normalization" a rejection.
      */
@@ -38,6 +48,7 @@ object PhraseNormalization {
             .replace(UNICODE_WHITESPACE_RUN, SPACE)
             .trim(SPACE[0])
             .lowercase(Locale.ROOT)
+            .let { Normalizer.normalize(it, Normalizer.Form.NFC) }
 
     /**
      * True when [value] contains a Unicode control character: category `Cc`

@@ -21,7 +21,11 @@ data class LookupRequest(
  * The canonical key a card is stored and found under:
  * `(source_language, normalized_phrase)` (§3). Construction through [of]
  * normalizes, so a key cannot exist in a form the store would not match; the
- * display form lives in the card, the submitted spelling in history.
+ * display form lives in the card, the submitted spelling in history. The
+ * phrase is [PhraseNormalization]'s fully canonical form, final NFC included:
+ * spellings that differ only in composition or case — `J` + U+030C and U+01F0,
+ * for example — derive one and the same key, and the [init] check is
+ * satisfiable because that normalization is idempotent.
  */
 data class LookupKey(val sourceLanguage: SourceLanguage, val normalizedPhrase: String) {
     init {
@@ -141,10 +145,18 @@ data class HistoryItem(
 
 /**
  * A page of history (§4): [items] sorted id descending, and [nextBefore] —
- * the last returned id as an exclusive cursor, or null at the end. Decimal
- * strings for the same bigint reason as [HistoryItem.id].
+ * the last returned id as an exclusive cursor, or `null` at the end. Decimal
+ * strings for the same bigint reason as [HistoryItem.id]. `nextBefore` is
+ * *always on the wire*: §4 ends history with an explicit `nextBefore: null`,
+ * so the field is required on this side too ([JsonProperty] `required`) even
+ * though its value may be null — a page that omits it is a partial document,
+ * not a page at the end.
  */
-data class HistoryPage(val items: List<HistoryItem>, val nextBefore: String?) {
+data class HistoryPage(
+    val items: List<HistoryItem>,
+    @param:JsonProperty(required = true)
+    val nextBefore: String?,
+) {
     init {
         require(nextBefore == null || nextBefore.matches(Regex("^[0-9]+$"))) {
             "nextBefore must be a decimal string or null, got $nextBefore"

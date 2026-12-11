@@ -399,15 +399,20 @@ const loadStream = (rel, expectedEvents) => ({ rel, ...analyzeStream(readBytes(r
 // no control characters in single-line fields, no duplicate normalized phrases
 // within a target's variants, and no warning duplicating a ranked variant.
 // Normalization approximates the backend rule: NFC, Unicode whitespace collapsed
-// to single U+0020, the resulting ASCII spaces trimmed, then lowercased
-// (locale-free JS lowercasing stands in for Locale.ROOT). \p{White_Space}
-// rather than \s, which counts U+FEFF as whitespace and misses U+0085.
+// to single U+0020, the resulting ASCII spaces trimmed, lowercased (locale-free
+// JS lowercasing stands in for Locale.ROOT), then NFC again. The final NFC is
+// what makes the rule idempotent: lowercasing can leave a combining sequence
+// apart where composition exists only on the lowercase letters — uppercase J +
+// U+030C caron has no composed uppercase form, so lowercasing yields
+// j + U+030C — and only the last pass recomposes it (U+01F0), keeping one key
+// per search regardless of the submitted spelling. \p{White_Space} rather than
+// \s, which counts U+FEFF as whitespace and misses U+0085.
 // ---------------------------------------------------------------------------
 
 const WHITE_SPACE_RE = /\p{White_Space}+/gu;
 
 const normalizePhrase = (value) =>
-  value.normalize("NFC").replace(WHITE_SPACE_RE, " ").replace(/^ +| +$/gu, "").toLowerCase();
+  value.normalize("NFC").replace(WHITE_SPACE_RE, " ").replace(/^ +| +$/gu, "").toLowerCase().normalize("NFC");
 
 const CONTROL_RE = /[\p{Cc}]/u; // C0, DEL and C1, which includes U+0085 NEL
 
@@ -940,6 +945,20 @@ describe("normalization reference", () => {
       normalizePhrase("Straße"),
       normalizePhrase("Strasse"),
       "lowercasing is not case-folding: ss must not merge with the sharp s",
+    );
+  });
+
+  it("recomposes after lowercasing so one search has one key", () => {
+    const COMBINING_CARON = cp(0x030c);
+    const decomposed = `J${COMBINING_CARON}ager`; // uppercase J + caron has no composed uppercase form
+    const composed = "ǰager"; // what lowercasing plus the final NFC must produce
+    assert.notEqual(decomposed, composed, "test premise: the two spellings differ code-point-wise");
+    assert.equal(normalizePhrase(decomposed), composed, "the NFC after lowercasing recomposes the lowercased caron sequence");
+    assert.equal(normalizePhrase(decomposed), normalizePhrase(composed), "composed and decomposed spellings key alike");
+    assert.equal(
+      normalizePhrase(normalizePhrase(decomposed)),
+      normalizePhrase(decomposed),
+      "normalization is idempotent only because of that last pass",
     );
   });
 });

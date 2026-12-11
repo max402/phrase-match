@@ -334,6 +334,26 @@ class CardValidationTest {
             listOf("targets[0]: warnings[0] duplicates the normalized phrase of ranked variants[0]"),
             CardContentValidator.validateContent(warningDup),
         )
+
+        // The same normalized phrase spelled two ways: a capital J plus the
+        // combining caron, and the composed U+01F0 the caron lowercases into.
+        // Before the normalization's final NFC pass these two spellings
+        // produced *different* keys, so this pair passed validation even though
+        // a reader sees one phrase; with the last pass they collide, as they
+        // must.
+        val jcaronDup = fixture("fake/make-mountain.json").deepCopy<ObjectNode>()
+        jcaronDup.variant(1, 0).put("phrase", "J̌ager")
+        jcaronDup.variant(1, 1).put("phrase", "ǰager")
+        assertTrue(
+            jcaronDup.variant(1, 0).get("phrase").asText() != jcaronDup.variant(1, 1).get("phrase").asText(),
+            "the two spellings must differ code-point-wise, or the case proves nothing",
+        )
+        assertEquals(emptyList<String>(), CardContentSchema.validateContent(jcaronDup), "the schema cannot see the normalized duplicate")
+        assertEquals(
+            listOf("targets[1]: variants[1] duplicates the normalized phrase of variants[0]"),
+            CardContentValidator.validateContent(jcaronDup),
+            "the decomposed spelling and the composed one are the same variant phrase",
+        )
     }
 
     // ── normalization ───────────────────────────────────────────────────────
@@ -358,6 +378,19 @@ class CardValidationTest {
 
         assertEquals("mücke", PhraseNormalization.normalize("Mu\u0308cke"), "NFD combining marks must fold into NFC")
         assertEquals(PhraseNormalization.normalize("Mücke"), PhraseNormalization.normalize("Mu\u0308cke"), "composed and decomposed spellings must normalize alike")
+
+        // Lowercasing can leave apart a sequence that composes only for
+        // lowercase letters: uppercase J + U+030C caron has no composed
+        // uppercase form, so the first NFC leaves it two code points long and
+        // lowercasing yields `j` + U+030C. Only the final NFC composes it into
+        // U+01F0 — without that last pass normalization is not idempotent and
+        // the two spellings key differently.
+        assertEquals("ǰopiti", PhraseNormalization.normalize("J̌opiti"), "lowercasing that decomposes must be followed by recomposition")
+        assertEquals(
+            PhraseNormalization.normalize("ǰopiti"),
+            PhraseNormalization.normalize("J̌opiti"),
+            "composed and decomposed j-with-caron spellings must normalize alike",
+        )
         assertEquals("übertrieben reagieren", PhraseNormalization.normalize("Übertrieben Reagieren"), "case folding uses Locale.ROOT")
         assertEquals("strasse", PhraseNormalization.normalize("STRASSE"))
         assertEquals("straße", PhraseNormalization.normalize("Straße"), "ß is not folded to ss")
@@ -368,7 +401,7 @@ class CardValidationTest {
         assertEquals("копаться в грязном белье!", PhraseNormalization.normalize("Копаться в Грязном Белье!"), "punctuation is preserved")
         assertEquals("«преуменьшать»", PhraseNormalization.normalize("«преуменьшать»"), "quotation marks are preserved")
 
-        val idempotent = listOf("Mu\u0308cke", "\u0085a\u00A0b", "  Übertrieben Reagieren\u00A0", "«преуменьшать»", "a\uFEFFb\u200Bc", "9007199254740993")
+        val idempotent = listOf("J̌opiti", "ǰopiti","Mu\u0308cke", "\u0085a\u00A0b", "  Übertrieben Reagieren\u00A0", "«преуменьшать»", "a\uFEFFb\u200Bc", "9007199254740993")
         for (value in idempotent) {
             assertEquals(
                 PhraseNormalization.normalize(value),
@@ -412,6 +445,33 @@ class CardValidationTest {
             (restatedResult as RequestValidator.Result.Valid).key.normalizedPhrase,
             "case and NBSP must not change the key",
         )
+    }
+
+    /**
+     * Architect round 1: submitting `J` + U+030C caron (the only way to spell
+     * capital J-with-caron) used to die inside [LookupKey] construction — the
+     * phrase normalized to decomposed `j` + U+030C, the key's
+     * already-normalized check renormalized that to composed U+01F0, and the
+     * mismatch failed the requirement. A valid lookup may not throw on the way
+     * to a key: with the normalization's final NFC pass both spellings reach
+     * the composed form up front, the check passes, and the two submissions
+     * share one key.
+     */
+    @Test
+    fun composedAndDecomposedSpellingsDeriveOneLookupKey() {
+        val decomposed = "J̌opiti"
+        val composed = "ǰopiti"
+        assertTrue(decomposed != composed, "the premise: the two spellings differ code-point-wise")
+        val targets = listOf(TargetLanguage.DE, TargetLanguage.EN)
+
+        val decomposedValid = RequestValidator.validate(LookupRequest(decomposed, SourceLanguage.RU, targets)) as RequestValidator.Result.Valid
+        val composedValid = RequestValidator.validate(LookupRequest(composed, SourceLanguage.RU, targets)) as RequestValidator.Result.Valid
+        assertEquals(
+            LookupKey(SourceLanguage.RU, "ǰopiti"),
+            decomposedValid.key,
+            "the key is the composed lowercase form, so the store has one text to match",
+        )
+        assertEquals(composedValid.key, decomposedValid.key, "one search under either spelling is one key")
     }
 
     @Test
@@ -458,6 +518,12 @@ class CardValidationTest {
             "wrong source language" to wire.replaceFirst("\"ru\"", "\"en\""),
             "unknown target language" to wire.replaceFirst("\"en\"", "\"fr\""),
             "targets as a scalar" to wire.replaceFirst("""["de", "en"]""", "\"de\""),
+            // §4 "invalid language selection": the contract labels are exact
+            // strings, and surrounding spaces are part of a submitted label,
+            // not decoration to trim away.
+            "padded source language" to wire.replaceFirst("\"ru\"", "\" ru \""),
+            "padded first target language" to wire.replaceFirst("\"de\"", "\" de \""),
+            "padded second target language" to wire.replaceFirst("\"en\"", "\" en \""),
             "trailing document" to "$wire{}",
         )
         for ((label, text) in cases) {
@@ -522,6 +588,134 @@ class CardValidationTest {
     }
 
     // ── canonical UTC timestamps ────────────────────────────────────────────
+
+    // ── wire exactness: labels, required fields, and scalar types ──────────
+
+    /**
+     * Architect round 1: `" ru "` and `[" de ","en"]` decoded into valid
+     * language selections because Jackson's built-in enum lookup trims the
+     * incoming text before matching and no feature turns that off. [DomainJson]
+     * now installs exact-label deserializers, and this pins it for every wire
+     * enum, not just the request languages: only the written contract label
+     * parses, everything padded, miscased, numeric, or null is rejected.
+     */
+    @Test
+    fun wireEnumsAcceptOnlyTheirExactContractLabels() {
+        val contractLabels: List<Pair<Class<*>, List<Pair<String, Any>>>> = listOf(
+            SourceLanguage::class.java to listOf("ru" to SourceLanguage.RU),
+            TargetLanguage::class.java to listOf("de" to TargetLanguage.DE, "en" to TargetLanguage.EN),
+            OriginStatus::class.java to listOf("imagery" to OriginStatus.IMAGERY, "unknown" to OriginStatus.UNKNOWN),
+            ServedFrom::class.java to listOf("stored" to ServedFrom.STORED, "generated" to ServedFrom.GENERATED),
+            ApiErrorCode::class.java to ApiErrorCode.entries.map { it.wireValue to it as Any },
+            LookupStreamErrorCode::class.java to LookupStreamErrorCode.entries.map { it.wireValue to it as Any },
+        )
+        for ((contractClass, labels) in contractLabels) {
+            val name = contractClass.simpleName
+            assertEquals(labels.size, contractClass.enumConstants!!.size, "$name: the label list must cover the enum")
+            for ((label, value) in labels) {
+                assertEquals("\"$label\"", mapper.writeValueAsString(value), "$name: must be written with the contract label")
+                assertEquals(value, mapper.readValue("\"$label\"", contractClass), "$name: the exact label must parse")
+                for (bad in listOf("\" $label \"", "\"$label \"", "\" $label\"", "\"${label.uppercase()}\"", "\"\"", "42", "null")) {
+                    assertThrows(JacksonException::class.java, {
+                        mapper.readValue(bad, contractClass)
+                    }, "$name: $bad must not parse as a $name value")
+                }
+            }
+        }
+    }
+
+    /**
+     * Architect round 1: the mapper accepted a missing, `null`, numeric, or
+     * quoted `retryable` on the `invalid_request` envelope, a history page with
+     * no `nextBefore`, and a Base64 `requestId`. §4 fixes the envelope as
+     * `{code,message,retryable}`, a page as `{items,nextBefore}` (explicit null
+     * at the end), IDs as decimal and UUID *strings* — presence and JSON type
+     * are part of the contract, so every one of these deviations is now a parse
+     * failure while the fixtures themselves keep decoding.
+     */
+    @Test
+    fun wireDocumentsMustCarryTheirRequiredFieldsWithTheirExactJsonTypes() {
+        fun envelopeCopy(): ObjectNode = DomainJson.readDocument(fixtureText("wire/error.json")).deepCopy<ObjectNode>()
+
+        for ((label, mutate) in listOf(
+            "retryable missing" to { n: ObjectNode -> n.remove("retryable") },
+            "retryable null" to { n: ObjectNode -> n.set<JsonNode>("retryable", NullNode.getInstance()) },
+            "retryable numeric" to { n: ObjectNode -> n.put("retryable", 0) },
+            "retryable quoted" to { n: ObjectNode -> n.put("retryable", "false") },
+            "code missing" to { n: ObjectNode -> n.remove("code") },
+            "message missing" to { n: ObjectNode -> n.remove("message") },
+        )) {
+            val doc = envelopeCopy()
+            mutate(doc)
+            assertThrows(JacksonException::class.java, {
+                mapper.readValue(mapper.writeValueAsString(doc), ApiError::class.java)
+            }, "an invalid_request envelope with $label must not parse")
+        }
+        assertEquals(
+            false,
+            mapper.readValue(fixtureText("wire/error.json"), ApiError::class.java).retryable,
+            "the envelope with a real boolean keeps parsing",
+        )
+
+        for ((label, text) in listOf(
+            "retryable missing" to """{"code":"busy","message":"Server busy"}""",
+            "retryable null" to """{"code":"busy","message":"Server busy","retryable":null}""",
+            "retryable quoted" to """{"code":"busy","message":"Server busy","retryable":"true"}""",
+            "retryable numeric" to """{"code":"busy","message":"Server busy","retryable":1}""",
+        )) {
+            assertThrows(JacksonException::class.java, {
+                mapper.readValue(text, LookupStreamError::class.java)
+            }, "a lookup_error frame with $label must not parse")
+        }
+
+        fun pageCopy(): ObjectNode = DomainJson.readDocument(fixtureText("wire/history-page.json")).deepCopy<ObjectNode>()
+
+        // nextBefore is required on the wire: §4 ends history with an explicit
+        // `nextBefore: null`, so omitting the field is a partial document, not
+        // the end — while explicit null must keep parsing and keep being
+        // written back out.
+        val noCursor = pageCopy().also { it.remove("nextBefore") }
+        assertThrows(JacksonException::class.java, {
+            mapper.readValue(mapper.writeValueAsString(noCursor), HistoryPage::class.java)
+        }, "a page without nextBefore must not parse")
+        val endOfHistory = pageCopy().also { it.set<JsonNode>("nextBefore", NullNode.getInstance()) }
+        val endPage = mapper.readValue(mapper.writeValueAsString(endOfHistory), HistoryPage::class.java)
+        assertEquals(null, endPage.nextBefore, "explicit nextBefore: null parses as the end of history")
+        val endPageWire = mapper.writeValueAsString(endPage)
+        assertTrue("\"nextBefore\":null" in endPageWire, "and the end of history must write the field back out: $endPageWire")
+        val numericCursor = pageCopy().also { it.put("nextBefore", 42) }
+        assertThrows(JacksonException::class.java, {
+            mapper.readValue(mapper.writeValueAsString(numericCursor), HistoryPage::class.java)
+        }, "a numeric nextBefore is a type violation")
+        val noItems = pageCopy().also { it.remove("items") }
+        assertThrows(JacksonException::class.java, {
+            mapper.readValue(mapper.writeValueAsString(noItems), HistoryPage::class.java)
+        }, "a page without items must not parse")
+
+        // ID fields are contract UUID strings — the dashed hex form of the
+        // contract's UUID_PATTERN — never the Base64 encoding Jackson's stock
+        // UUID reader would invent a different UUID from.
+        assertThrows(JacksonException::class.java, {
+            mapper.readValue("""{"requestId":"ZYSJsn822AWKAmxfHpu0Jw=="}""", LookupAccepted::class.java)
+        }, "a Base64 requestId must not decode as a UUID")
+        assertThrows(JacksonException::class.java, {
+            mapper.readValue("""{"requestId":" a1e4c9b2-7f36-4d85-8a02-6c5f1e9b4d27 "}""", LookupAccepted::class.java)
+        }, "a padded requestId must not decode as a UUID")
+        assertEquals(
+            UUID.fromString("a1e4c9b2-7f36-4d85-8a02-6c5f1e9b4d27"),
+            mapper.readValue("""{"requestId":"A1E4C9B2-7F36-4D85-8A02-6C5F1E9B4D27"}""", LookupAccepted::class.java).requestId,
+            "the contract's UUID_PATTERN is [0-9a-fA-F], so letter case is not a rejection",
+        )
+        val base64IdCard = mapper.createObjectNode()
+        base64IdCard.put("id", "ZYSJsn822AWKAmxfHpu0Jw==")
+        base64IdCard.put("revision", 1)
+        base64IdCard.put("updatedAt", "2026-12-11T10:05:00.412377Z")
+        base64IdCard.set<JsonNode>("provenance", DomainJson.readDocument("""{"origin":"seed"}"""))
+        base64IdCard.set<JsonNode>("content", fixture("fake/make-mountain.json"))
+        assertThrows(JacksonException::class.java, {
+            decodeCard(base64IdCard)
+        }, "the card id is a contract UUID string too")
+    }
 
     @Test
     fun onlyTheCanonicalUtcShapeIsAcceptedAndEmitted() {
@@ -732,7 +926,8 @@ class CardValidationTest {
         assertEquals(wireCard, generatedComplete.card, "the complete card is the fake fixture in the card envelope")
         assertEquals(ServedFrom.GENERATED, generatedComplete.servedFrom)
 
-        // stored.sse: accepted -> complete; the card is byte-for-byte the generated one
+        // stored.sse: accepted -> complete; the complete card equals the
+        // generated one as JSON values (the two fixtures agree on its content)
         val stored = readStream("stored.sse", "wire/stored.sse")
         assertEquals(listOf("accepted", "complete"), stored.map { it.first }, "a stored hit skips the preview")
         assertEquals(
@@ -808,5 +1003,44 @@ class CardValidationTest {
 
         assertTrue(schema.get("properties").has("targets"), "the packaged document is the content schema")
         assertEquals(false, schema.path("additionalProperties").asBoolean(true), "the root must forbid unknown properties")
+    }
+
+    /**
+     * Architect round 1: with only the allowlist loader configured, a `$ref`
+     * to an external IRI *reached the network* — in NetworkNT 1.5.9 a null
+     * from a custom loader falls through to the factory's default URI loader
+     * (verified: it fails with an UnknownHostException). The denying loader
+     * behind the allowlist must refuse such a reference before any connection
+     * is attempted. A dead HTTPS proxy is configured for the duration: had the
+     * factory opened a connection, the failure would read as a connection
+     * error; the denial message proves the chain stopped at the loader.
+     */
+    @Test
+    fun anExternalReferenceIsDeniedByTheLoaderBeforeAnyConnectionAttempt() {
+        val schemaText = checkNotNull(javaClass.classLoader.getResourceAsStream(CardContentSchema.CONTENT_CLASSPATH)) {
+            "${CardContentSchema.CONTENT_CLASSPATH} is not on the test classpath"
+        }.use { it.readBytes().toString(Charsets.UTF_8) }
+        val external = "https://schema.invalid/other.json" // a host under the RFC 2606 .invalid TLD, never resolvable
+        val externalRefSchema = DomainJson.readDocument(schemaText).deepCopy<ObjectNode>()
+        val refParent = externalRefSchema.findParents("\$ref").first() as ObjectNode
+        refParent.put("\$ref", external)
+        val content = fixture("fake/make-mountain.json")
+
+        val previousHost = System.setProperty("https.proxyHost", "127.0.0.1")
+        val previousPort = System.setProperty("https.proxyPort", "1") // closed port: any real fetch would trip it
+        try {
+            val failure = assertThrows(Throwable::class.java, {
+                CardContentSchema.compiledSchema(externalRefSchema).validate(content)
+            }, "a \$ref pointing outside the packaged document must not resolve")
+            val chain = generateSequence<Throwable>(failure) { it.cause }
+                .mapNotNull { it.message }
+                .joinToString("; ")
+            assertTrue("not allowed to be loaded" in chain, "the denying loader must be the one that answers, got: $chain")
+            assertTrue(external in chain, "the denial must name the IRI it refused, got: $chain")
+            assertTrue("UnknownHost" !in chain && "connect" !in chain.lowercase(), "no connection may have been attempted, got: $chain")
+        } finally {
+            if (previousHost == null) System.clearProperty("https.proxyHost") else System.setProperty("https.proxyHost", previousHost)
+            if (previousPort == null) System.clearProperty("https.proxyPort") else System.setProperty("https.proxyPort", previousPort)
+        }
     }
 }

@@ -5,6 +5,7 @@ import com.networknt.schema.JsonSchema
 import com.networknt.schema.JsonSchemaFactory
 import com.networknt.schema.SchemaValidatorsConfig
 import com.networknt.schema.SpecVersion
+import com.networknt.schema.resource.DisallowSchemaLoader
 import java.util.Locale
 
 /**
@@ -14,15 +15,23 @@ import java.util.Locale
  *
  * The schema document is the packaged classpath copy under `contract/` (see
  * `backend/build.gradle.kts`), so the JVM and the Node contract tests read
- * one document. Remote schema resolution is prevented by construction: the
- * factory's schema loader answers known document IRIs from the in-memory copy
- * and nothing else, so a reference that is not an internal pointer or the
- * known document fails instead of reaching the network — and
- * `CardValidationTest` asserts every `$ref` the validator compiles is an
- * internal pointer, so nothing in the document can ask for one. The
- * draft-2020-12 dialect and its meta-schema vocabulary ship inside the
- * library jar and are pre-registered by [JsonSchemaFactory.getInstance], so
- * no meta-schema load touches the network either.
+ * one document. Remote schema resolution is prevented by construction, in two
+ * layers. Every `$ref` the validator compiles is an internal pointer
+ * (`CardValidationTest` asserts this of the packaged document), so nothing in
+ * it can ask for a remote reference; and the loader chain answers the known
+ * document IRI from the in-memory copy and then *denies* every other IRI.
+ * Denial must be a loader of its own: in `1.5.9` a `null` from a custom
+ * loader falls through to the factory's default URI loader, which opens a
+ * connection (verified — an external `$ref` without the denying loader fails
+ * with an `UnknownHostException`, not a load refusal). `DisallowSchemaLoader`
+ * never answers `null`, so it seals the chain behind the allowlist.
+ * The draft-2020-12 dialect and its meta-schema vocabulary ship inside the
+ * library jar and are pre-registered by [JsonSchemaFactory.getInstance] —
+ * compiling the packaged document with the denying loader proves the
+ * meta-schema never consults the loader chain either.
+ * `CardValidationTest` compiles an external-`$ref` variant of the document
+ * under this exact configuration and pins that it is refused with the denial
+ * message while a dead HTTPS proxy is configured.
  *
  * Length keywords here count Unicode code points, matching §4's
  * "above 160 Unicode characters" (pinned in `CardValidationTest`); code-point
@@ -43,23 +52,34 @@ object CardContentSchema {
         return stream.use { it.readBytes().toString(Charsets.UTF_8) }
     }
 
-    private val contentSchema: JsonSchema by lazy { compileContentSchema() }
+    private val contentSchema: JsonSchema by lazy {
+        compiledSchema(DomainJson.mapper.readTree(contractText(CONTENT_CLASSPATH)))
+    }
 
-    private fun compileContentSchema(): JsonSchema {
-        val document = contractText(CONTENT_CLASSPATH)
+    /**
+     * Compiles [document] with the production loader configuration: the known
+     * document IRI answers from the packaged copy, every other IRI is denied
+     * without a connection. Internal `#/` pointers need no loader at all.
+     * Internal so `CardValidationTest` can compile an external-`$ref` variant
+     * of the packaged document and pin the denial.
+     */
+    internal fun compiledSchema(document: JsonNode): JsonSchema {
+        val documentText = contractText(CONTENT_CLASSPATH)
         val factory = JsonSchemaFactory.getInstance(SpecVersion.VersionFlag.V202012) { builder ->
             builder.schemaLoaders { loaders ->
                 // Only the document's own $id resolves, and only to this copy.
-                // Anything else yields null, and a null from every loader is a
-                // load failure, not a fetch.
-                loaders.schemas { iri -> if (iri == CONTENT_IRI) document else null }
+                loaders.schemas { iri -> if (iri == CONTENT_IRI) documentText else null }
+                // A null from that loader is *not* a load failure: in 1.5.9 it
+                // falls through to the factory's default URI loader, which
+                // fetches. This loader never answers null, so it seals the
+                // chain — anything not in the allowlist is refused here.
+                loaders.add(DisallowSchemaLoader.getInstance())
             }
         }
         val config = SchemaValidatorsConfig.builder()
             .locale(Locale.ENGLISH) // stable English violation text on any host locale
             .build()
-        val node = DomainJson.mapper.readTree(document)
-        return factory.getSchema(node, config)
+        return factory.getSchema(document, config)
     }
 
     /**
