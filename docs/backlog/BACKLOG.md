@@ -6,7 +6,7 @@ Dependencies count as met only when merged to GitHub `main`; "in review (PR n)" 
 
 ## macOS PoC
 
-> Branches: new work uses `feat/<ID>` with ticket `tickets/<ID>.md` and `-t <ID>`. Tasks finished before 2026-12-11 kept `task/<ID>-<slug>`; T-008 continues on its legacy `task/T-008-lookup-sse` branch.
+> Branches: new work uses `feat/<ID>` with ticket `tickets/<ID>.md` and `-t <ID>`. Tasks finished before 2026-12-11 kept `task/<ID>-<slug>`; T-008 moves to a clean `feat/T-008` rebuild stacked on PR 24; its legacy `task/T-008-lookup-sse` branch carries private eval data and is never pushed (see the [T-008 branch section and pre-push history check](tasks/T-008-lookup-sse.md#branch-name)).
 
 | ID | Title | Worker | Depends on | Status | Description |
 |---|---|---|---|---|---|
