@@ -18,12 +18,6 @@ public struct PanelVisibilityPolicy {
     /// Whether the panel is currently visible.
     public private(set) var isShowing = false
 
-    /// How many times the visible panel has been re-shown (re-focused) in
-    /// the current visible cycle. Reset when the panel opens or closes, so
-    /// it distinguishes a refocus of the existing panel (`.alreadyVisible`)
-    /// from a fresh open (`.opened`).
-    public private(set) var refocusCount = 0
-
     public init() {}
 
     /// Request the panel to be visible.
@@ -31,12 +25,8 @@ public struct PanelVisibilityPolicy {
     /// - Returns: `.opened` when the panel became visible, `.alreadyVisible`
     ///   when it was already showing and the caller should re-focus it.
     public mutating func show() -> ShowResult {
-        guard !isShowing else {
-            refocusCount += 1
-            return .alreadyVisible
-        }
+        guard !isShowing else { return .alreadyVisible }
         isShowing = true
-        refocusCount = 0
         return .opened
     }
 
@@ -48,7 +38,6 @@ public struct PanelVisibilityPolicy {
     public mutating func dismiss() -> Bool {
         guard isShowing else { return false }
         isShowing = false
-        refocusCount = 0
         return true
     }
 }

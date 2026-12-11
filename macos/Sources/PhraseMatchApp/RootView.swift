@@ -11,6 +11,12 @@ import PhraseMatchCore
 /// is kept for the controller to focus on every show; its text survives
 /// repeat invocations because the view is created once per panel.
 final class RootView: NSView {
+    /// Minimum width of the phrase field. The panel is created at 360 points
+    /// wide and sized from `fittingSize`; without a floor, the empty field's
+    /// own minimum can shrink the panel below its intended width. 328 = 360
+    /// minus the 16-point leading and trailing margins.
+    static let minimumPhraseFieldWidth: CGFloat = 328
+
     /// The phrase input. Focused by `PanelController` on each show.
     let phraseField: NSTextField = {
         let field = NSTextField(string: "")
@@ -37,6 +43,9 @@ final class RootView: NSView {
             phraseField.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 8),
             phraseField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             phraseField.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16),
+            phraseField.widthAnchor.constraint(
+                greaterThanOrEqualToConstant: Self.minimumPhraseFieldWidth
+            ),
         ])
     }
 

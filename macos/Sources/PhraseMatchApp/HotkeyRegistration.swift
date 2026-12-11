@@ -134,12 +134,17 @@ final class HotkeyRegistration {
 
         let hotKeyID = EventHotKeyID(signature: hotKeySignature, id: hotKeyIdentifier)
         var ref: EventHotKeyRef?
+        // Register exclusively: with options `0` a non-exclusive registration
+        // can report success while another app's exclusive registration of
+        // the same combination silently suppresses delivery, leaving
+        // PhraseMatch showing no failure. Exclusive registration either
+        // wins the combination or fails with a reportable OSStatus.
         let registerStatus = RegisterEventHotKey(
             keyCode,
             modifiers,
             hotKeyID,
             GetEventDispatcherTarget(),
-            0,
+            UInt32(kEventHotKeyExclusive),
             &ref
         )
         guard registerStatus == noErr else {

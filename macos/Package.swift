@@ -86,9 +86,15 @@ let package = Package(
         ),
         .testTarget(
             name: "PhraseMatchCoreTests",
-            // PhraseMatchApp carries the hotkey registration whose failure
-            // path the tests exercise.
-            dependencies: ["PhraseMatchCore", "PhraseMatchApp"],
+            dependencies: ["PhraseMatchCore"],
+            swiftSettings: testingPluginSearchPath()
+        ),
+        // App-level tests: the hotkey registration and its failure paths
+        // live in PhraseMatchApp, so they are covered by their own target
+        // instead of widening PhraseMatchCoreTests' dependencies (T-010).
+        .testTarget(
+            name: "PhraseMatchAppTests",
+            dependencies: ["PhraseMatchApp"],
             swiftSettings: testingPluginSearchPath()
         ),
     ]

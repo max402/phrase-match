@@ -46,15 +46,12 @@ final class PanelController: NSObject, NSWindowDelegate {
         updateHandoffTarget()
         NSApp.activate()
 
+        // The controller owns a single panel (see `ensurePanel`), so a fresh
+        // open and a refocus of the already-visible panel take the same
+        // path; only the visibility bookkeeping differs.
+        _ = policy.show()
         let panel = ensurePanel()
-        switch policy.show() {
-        case .opened:
-            panel.makeKeyAndOrderFront(nil)
-        case .alreadyVisible:
-            // The policy's refocus transition: the panel and its content
-            // stay as they are; only keyboard focus is re-acquired below.
-            panel.makeKeyAndOrderFront(nil)
-        }
+        panel.makeKeyAndOrderFront(nil)
         focusPhraseField()
         startEscapeMonitor()
     }
@@ -72,7 +69,14 @@ final class PanelController: NSObject, NSWindowDelegate {
 
         // Cooperative activation: hand control back to the invoking editor
         // so it regains keyboard focus without stealing it unconditionally.
-        if let previous {
+        // Per Apple's cooperative-activation contract, when PhraseMatch is
+        // still the active app it must first explicitly yield activation to
+        // the editor; only then does the editor's activation request get
+        // granted by the system.
+        if let previous, !previous.isTerminated {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+                NSApp.yieldActivation(to: previous)
+            }
             previous.activate(from: .current)
         }
     }

@@ -64,35 +64,29 @@ import Testing
     // MARK: - Reopen vs refocus
 
     /// A repeat show drives the policy's refocus transition: the panel stays
-    /// visible, no second open is reported, and each repeat counts as a
-    /// refocus of the existing panel (whose content `PanelController` keeps).
+    /// visible and each repeat reports `.alreadyVisible` instead of opening
+    /// a second panel (whose content `PanelController` keeps).
     @Test func alreadyVisibleShowRefocusesWithoutReopening() {
         var policy = PanelVisibilityPolicy()
         #expect(policy.show() == .opened)
-        #expect(policy.refocusCount == 0)
 
         #expect(policy.show() == .alreadyVisible)
-        #expect(policy.refocusCount == 1)
         #expect(policy.isShowing == true)
 
         #expect(policy.show() == .alreadyVisible)
-        #expect(policy.refocusCount == 2)
         #expect(policy.isShowing == true)
     }
 
     /// After dismissal the next show is a fresh open, not a refocus: the
-    /// refocus counter starts over for the new visible cycle.
+    /// transition reports `.opened` again for the new visible cycle.
     @Test func showAfterDismissReopensRatherThanRefocuses() {
         var policy = PanelVisibilityPolicy()
         _ = policy.show()
-        _ = policy.show() // alreadyVisible refocus
-        #expect(policy.refocusCount == 1)
+        #expect(policy.show() == .alreadyVisible)
 
-        _ = policy.dismiss()
-        #expect(policy.refocusCount == 0)
+        #expect(policy.dismiss() == true)
 
         #expect(policy.show() == .opened)
-        #expect(policy.refocusCount == 0)
         #expect(policy.isShowing == true)
     }
 }
