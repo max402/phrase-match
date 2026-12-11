@@ -55,13 +55,18 @@ const DECIMAL_PATTERN = "^[0-9]+$";
 
 // poc-plan §3: `updated_at` (UTC) and a UTC lookup time; §4: "IDs are UUID
 // strings; times are RFC 3339 UTC". Canonical form only: uppercase T, a literal
-// Z, and an optional fractional second of any digit count. A numeric offset is
-// rejected even when it denotes UTC (+00:00 included) and lowercase t/z is
-// rejected: RFC 3339 §5.6 lets a specification require uppercase T and Z, and
-// fixing the form keeps times unambiguous and text-comparable. The format
-// keyword adds calendar validity, which the pattern alone does not check.
+// Z, and an optional fractional second of 1 to 9 digits. Nine is the ceiling by
+// choice, not by RFC 3339: nine digits is nanosecond precision, the finest the
+// JVM behind this API stores and emits exactly, so a fraction within the limit
+// is accepted as written and a finer one is rejected here instead of being
+// accepted and truncated into a different instant downstream. A whole second
+// carries no fraction, and a lone dot is not one. A numeric offset is rejected
+// even when it denotes UTC (+00:00 included) and lowercase t/z is rejected:
+// RFC 3339 §5.6 lets a specification require uppercase T and Z, and fixing the
+// form keeps times unambiguous and text-comparable. The format keyword adds
+// calendar validity, which the pattern alone does not check.
 const UTC_DATE_TIME_PATTERN =
-  "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?Z$";
+  "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?Z$";
 const UTC_DATE_TIME_RE = new RegExp(UTC_DATE_TIME_PATTERN, "u");
 const utcDateTime = { type: "string", format: "date-time", pattern: UTC_DATE_TIME_PATTERN };
 
@@ -655,6 +660,12 @@ describe("schema documents", () => {
       !UTC_DATE_TIME_PATTERN.includes("[+-]"),
       "the shared pattern must not admit a numeric offset, so no timestamp can arrive in a non-UTC form",
     );
+    // The fraction bound is part of the def, not a habit of the tests: nine digits
+    // is the precision the JVM holds exactly, so one more digit must be the
+    // def's own rejection.
+    const utcRule = new RegExp(utc.pattern, "u");
+    assert.ok(utcRule.test("2026-12-11T09:00:00.123456789Z"), "nine fraction digits must stay valid");
+    assert.ok(!utcRule.test("2026-12-11T09:00:00.1234567890Z"), "ten fraction digits must be rejected by the def");
   });
 });
 
@@ -759,20 +770,44 @@ describe("timestamps: canonical UTC", () => {
   };
 
   it("accepts whole-second and fractional-second UTC on both time fields", () => {
-    for (const updatedAt of [
-      "2026-12-11T09:00:00Z",
-      "2026-12-11T09:00:00.5Z",
-      "2026-12-11T09:00:00.123Z",
-      "2026-12-11T09:00:00.123456Z",
-      "2026-12-11T09:00:00.123456789Z",
-    ]) {
+    // The whole accepted range, on both fields: no fraction at all, then every
+    // digit count the def admits. None of these fractions ends in a zero, so each
+    // one is a genuinely different precision rather than a repeat of a shorter one.
+    const digits = "123456789";
+    const stamps = ["2026-12-11T09:00:00Z", ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `2026-12-11T09:00:00.${digits.slice(0, n)}Z`)];
+    for (const updatedAt of stamps) {
       expectValid(validateCard, { ...baseCard(), updatedAt }, `card updatedAt ${updatedAt}`);
     }
-    for (const lookedUpAt of ["2026-12-11T09:00:00Z", "2026-12-11T09:00:00.5Z", "2026-12-11T09:00:00.123456789Z"]) {
+    for (const lookedUpAt of stamps) {
       const page = structuredClone(historyPage);
       page.items[0].lookedUpAt = lookedUpAt;
       expectValid(validateWire.historyPage, page, `history lookedUpAt ${lookedUpAt}`);
       assert.deepEqual(historyCursorViolations(page), [], "mutating a timestamp must not disturb the cursor rules");
+    }
+    // trailing zeros are inside the digit bound and add no precision, so they stay
+    // valid: both of these are an instant the sweep above already accepted, written
+    // with padding that means nothing
+    for (const stamp of ["2026-12-11T09:00:00.500000000Z", "2026-12-11T09:00:00.000000000Z"]) {
+      expectValid(validateCard, { ...baseCard(), updatedAt: stamp }, `card updatedAt ${stamp}`);
+      const page = structuredClone(historyPage);
+      page.items[0].lookedUpAt = stamp;
+      expectValid(validateWire.historyPage, page, `history lookedUpAt ${stamp}`);
+    }
+  });
+
+  it("rejects a fraction finer than a nanosecond on both time fields", () => {
+    // Ten digits or more name a precision below the nanosecond the JVM stores and
+    // emits exactly. The shared def caps the fraction at nine so that this is a
+    // contract rejection here, not a downstream truncation into another instant —
+    // Ajv reports `pattern`, because RFC 3339's own date-time format allows any
+    // digit count and so the pattern is what enforces the bound.
+    for (const stamp of [
+      "2026-12-11T09:00:00.1234567890Z",
+      "2026-12-11T09:00:00.0000000000Z",
+      "2026-12-11T09:00:00.50000000000Z",
+      "2026-12-11T09:00:00.1234567890123456789Z",
+    ]) {
+      assertStampInvalid(stamp);
     }
   });
 
@@ -1393,6 +1428,38 @@ describe("negative cases", () => {
     expectInvalid(validateCard, unknownOrigin, "unknown origin", {
       path: "/provenance",
       keyword: "oneOf",
+    });
+  });
+
+  it("rejects a fractional revision: the integer type tests the value, not the spelling", () => {
+    const base = seedEnvelope("7d3a9c2e-5b18-4f60-a9c7-2e3f4a5b6c7d", fixtures.tighten);
+
+    // Draft 2020-12 §6.1.1: a number is an instance of "integer" when its
+    // mathematical value is integer — so 2e1 and 20 are one and the same revision,
+    // and 2^53-1, the largest integer a JavaScript number holds exactly, is a whole
+    // number too. Past 2^53 a JS number cannot carry a revision at all, which is
+    // why §3 keeps history ids as decimal strings; the JVM test pins
+    // 9007199254740993 instead, where raw JSON text makes it exact.
+    for (const revision of [1, 3, 2e1, Number.MAX_SAFE_INTEGER]) {
+      expectValid(validateCard, { ...base, revision }, `revision ${revision} is a whole number`);
+    }
+    // 1.5 is not: the JVM must reject it too rather than truncate it to 1, which
+    // is what its stock long reader did. (Its CardValidationTest also pins
+    // 1.0000000000000001, which only exact decimal text can tell apart from 1.0 —
+    // a JavaScript number cannot even hold the difference.)
+    for (const revision of [1.5, 0.5, 2.5, -1.5, "1", "", true, null]) {
+      expectInvalid(validateCard, { ...base, revision }, `revision ${JSON.stringify(revision)}`, {
+        path: "/revision",
+        keyword: "type",
+      });
+    }
+    expectInvalid(validateCard, { ...base, revision: 0 }, "revision 0 is below the minimum", {
+      path: "/revision",
+      keyword: "minimum",
+    });
+    expectInvalid(validateCard, { ...base, revision: -1 }, "a negative revision is below the minimum", {
+      path: "/revision",
+      keyword: "minimum",
     });
   });
 

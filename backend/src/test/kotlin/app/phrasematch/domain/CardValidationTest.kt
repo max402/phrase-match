@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.JsonMappingException
 import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
+import com.fasterxml.jackson.databind.exc.ValueInstantiationException
 import com.fasterxml.jackson.databind.node.NullNode
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
@@ -176,6 +177,69 @@ class CardValidationTest {
         assertThrows(IllegalArgumentException::class.java, {
             GeneratedProvenance("fake", "fake-deterministic", " ")
         }, "promptVersion must not be blank")
+    }
+
+    /**
+     * `card.schema.json` types `revision` as `{"type":"integer","minimum":1}`, and
+     * a JSON Schema integer is "a number with no fractional part" — not "a token
+     * that looked like an integer": `1`, `1.0` and `2e1` are valid revisions
+     * there, `1.5` is not. Jackson's stock `long` reader accepted `1.5` and
+     * truncated it to `1`, so the JVM took a document the shared contract
+     * rejected *and* changed its value while reading it. These cases go in as
+     * raw wire text rather than through a mutated tree, because a tree already
+     * holds the number as a binary float, which is the rounding being tested
+     * against.
+     */
+    @Test
+    fun revisionMustBeAWholeNumberAndIsNeverTruncatedFromAFraction() {
+        val contentJson = mapper.writeValueAsString(fixture("fake/make-mountain.json"))
+        fun cardWithRevision(revisionJson: String): Card =
+            mapper.readValue(
+                """{"id":"6f7a2b1c-9d8e-4f0a-8b6c-2d1e0f9a8b7c","revision":$revisionJson,""" +
+                    """"updatedAt":"2026-12-11T09:00:00Z","provenance":{"origin":"seed"},"content":$contentJson}""",
+                Card::class.java,
+            )
+
+        for ((text, expected) in listOf(
+            "1" to 1L,
+            "1.0" to 1L, // the integer type is about the value, not the spelling
+            "1.000" to 1L,
+            "2e1" to 20L,
+            "2E+1" to 20L,
+            "9007199254740993" to 9007199254740993L, // above 2^53: a float would have lost the last digit
+            "9223372036854775807" to Long.MAX_VALUE,
+        )) {
+            assertEquals(expected, cardWithRevision(text).revision, "revision $text must decode as $expected")
+        }
+
+        // 1.0000000000000001 is the truncation the fix removes read at its
+        // finest: as a double it *is* 1.0, so only the submitted decimal text can
+        // tell it apart from 1.0.
+        for (text in listOf("1.5", "1.9", "0.5", "-0.5", "1.0000000000000001", "1.5e0", "0.0000000001")) {
+            assertThrows(JacksonException::class.java, {
+                cardWithRevision(text)
+            }, "a fractional revision ($text) must be rejected, not truncated")
+        }
+
+        // wrong JSON types are rejections too, and so is a whole number the JVM
+        // cannot hold: truncation would have answered with a different long
+        for (text in listOf("\"1\"", "true", "null", "[1]", "{}", "9223372036854775808", "1e19", "-1e19")) {
+            assertThrows(JacksonException::class.java, {
+                cardWithRevision(text)
+            }, "revision $text is not a contract integer the JVM can represent")
+        }
+
+        // the range rule stays the type's own, not this reader's: a whole 0 is a
+        // contract integer, so it reaches [Card] and is refused there — Jackson
+        // reports that as a failed instantiation whose cause is Card's complaint
+        val belowMinimum = assertThrows(ValueInstantiationException::class.java, {
+            cardWithRevision("0")
+        }, "revision 0 is integral but below the contract minimum, so the card itself refuses it")
+        val refusal = belowMinimum.cause
+        assertTrue(
+            refusal is IllegalArgumentException && "revision must be at least 1" in (refusal.message ?: ""),
+            "the cause must be Card's own revision rule, got $refusal",
+        )
     }
 
     // ── structural layer: rejections at pinned JSON-pointer locations ───────
@@ -757,6 +821,70 @@ class CardValidationTest {
         // when nonzero, trailing fraction zeros dropped
         assertEquals("\"2026-12-11T09:00:00Z\"", mapper.writeValueAsString(Instant.parse("2026-12-11T09:00:00Z")))
         assertEquals("\"2026-12-11T10:05:00.412377Z\"", mapper.writeValueAsString(CanonicalUtc.parse("2026-12-11T10:05:00.4123770Z")))
+    }
+
+    /**
+     * `utcDateTime` allows a fraction of 1 to 9 digits — `[0-9]{1,9}` in the
+     * schema, nanosecond precision or coarser — and a whole second carries none,
+     * so 0 to 9 digits is the accepted range, and it must be accepted on *both*
+     * time fields: `updatedAt` on a card and `lookedUpAt` on a history row.
+     * Nothing finer is truncated into a nanosecond: `.1234567890Z` is rejected by
+     * the schema and by this JVM alike, so a document that passes the shared
+     * contract is never refused here for a form the backend could represent.
+     */
+    @Test
+    fun bothTimeFieldsAcceptEveryFractionUpToNanosecondsAndRejectFinerStamps() {
+        val contentJson = mapper.writeValueAsString(fixture("fake/make-mountain.json"))
+        fun cardWireWith(updatedAt: String): String =
+            """{"id":"6f7a2b1c-9d8e-4f0a-8b6c-2d1e0f9a8b7c","revision":1,""" +
+                """"updatedAt":"$updatedAt","provenance":{"origin":"seed"},"content":$contentJson}"""
+
+        fun pageWithLookedUpAt(lookedUpAt: String): ObjectNode {
+            val page = DomainJson.readDocument(fixtureText("wire/history-page.json")).deepCopy<ObjectNode>()
+            (page.get("items").get(0) as ObjectNode).put("lookedUpAt", lookedUpAt)
+            return page
+        }
+
+        // None of these fractions ends in a zero, so an accepted stamp must also
+        // print back exactly as it arrived, on both fields.
+        val significantDigits = "123456789"
+        val accepted = listOf("2026-12-11T09:00:00Z") + (1..9).map { "2026-12-11T09:00:00.${significantDigits.take(it)}Z" }
+        assertEquals(10, accepted.size, "the sweep must cover 0 through 9 fraction digits")
+        for (stamp in accepted) {
+            val instant = CanonicalUtc.parse(stamp)
+            assertEquals(stamp, CanonicalUtc.format(instant), "$stamp must round-trip unchanged")
+
+            val card = mapper.readValue(cardWireWith(stamp), Card::class.java)
+            assertEquals(instant, card.updatedAt, "a card with updatedAt $stamp must decode as that instant")
+            val cardWire = mapper.writeValueAsString(card)
+            assertTrue("\"updatedAt\":\"$stamp\"" in cardWire, "and must be written back as $stamp: $cardWire")
+
+            val pageWire = mapper.writeValueAsString(pageWithLookedUpAt(stamp))
+            val page = mapper.readValue(pageWire, HistoryPage::class.java)
+            assertEquals(instant, page.items[0].lookedUpAt, "a history row with lookedUpAt $stamp must decode as that instant")
+            val pageOut = mapper.writeValueAsString(page)
+            assertTrue("\"lookedUpAt\":\"$stamp\"" in pageOut, "and must be written back as $stamp: $pageOut")
+        }
+
+        // inside the limit, trailing zeros are legal input and carry no precision:
+        // the instant is the same one, so it prints without them
+        assertEquals("2026-12-11T09:00:00.5Z", CanonicalUtc.format(CanonicalUtc.parse("2026-12-11T09:00:00.500000000Z")))
+        assertEquals("2026-12-11T09:00:00Z", CanonicalUtc.format(CanonicalUtc.parse("2026-12-11T09:00:00.000000000Z")))
+
+        for (stamp in listOf(
+            "2026-12-11T09:00:00.1234567890Z", // ten digits: finer than an Instant can hold
+            "2026-12-11T09:00:00.1234567890123456789Z",
+            "2026-12-11T09:00:00.0000000000Z", // ten zeros are still ten digits
+        )) {
+            assertThrows(DateTimeException::class.java, { CanonicalUtc.parse(stamp) }, "$stamp is finer than a nanosecond")
+            assertThrows(JacksonException::class.java, {
+                mapper.readValue(cardWireWith(stamp), Card::class.java)
+            }, "a card with updatedAt $stamp must not decode")
+            val pageWire = mapper.writeValueAsString(pageWithLookedUpAt(stamp))
+            assertThrows(JacksonException::class.java, {
+                mapper.readValue(pageWire, HistoryPage::class.java)
+            }, "a history row with lookedUpAt $stamp must not decode")
+        }
     }
 
     // ── shared API and stream error types ───────────────────────────────────

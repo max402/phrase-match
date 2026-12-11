@@ -25,8 +25,24 @@ import java.util.Locale
  * `DateTimeFormatter` composed field-by-field with `STRICT` resolution and
  * literal `T`/`Z` markers enforces exactly that; `CardValidationTest` pins
  * the accept/reject list against the same cases the contract tests use.
+ *
+ * The fraction ceiling is the contract's own — `utcDateTime` carries
+ * `[0-9]{1,9}` — and it is chosen, not incidental: nine digits is nanosecond
+ * precision, which is the finest reading an [Instant] can hold. A finer
+ * fraction than that ([MAX_FRACTION_DIGITS] plus one digit or more) is rejected
+ * rather than rounded or truncated, because the shorter instant the JVM would
+ * have to invent is a different instant than the one submitted, and a value the
+ * schema rejects must not be accepted here either. A fraction *within* the limit
+ * is accepted exactly as written, and only the digits that carry value are
+ * written back out (`.500000000` prints as `.5`).
  */
 object CanonicalUtc {
+    /** The contract's fraction limit, in digits: nanoseconds, nothing finer. */
+    private const val MAX_FRACTION_DIGITS: Int = 9
+
+    /** The dot and the digits that follow it, if the text has a fraction at all. */
+    private val FRACTION = Regex("\\.([0-9]+)")
+
     private fun builder(minimumFractionDigits: Int) =
         DateTimeFormatterBuilder()
             .appendValue(ChronoField.YEAR, 4)
@@ -43,7 +59,8 @@ object CanonicalUtc {
             .optionalStart()
             // Minimum 0: a whole-second instant prints no fraction at all.
             // Minimum 1 for parsing: a lone `.` without digits is not a fraction.
-            .appendFraction(ChronoField.NANO_OF_SECOND, minimumFractionDigits, 9, true)
+            // Maximum is the contract's [MAX_FRACTION_DIGITS], never a wider value.
+            .appendFraction(ChronoField.NANO_OF_SECOND, minimumFractionDigits, MAX_FRACTION_DIGITS, true)
             .optionalEnd()
             .appendLiteral('Z')
             .toFormatter(Locale.ROOT)
@@ -57,22 +74,35 @@ object CanonicalUtc {
 
     /**
      * Parses only the canonical form. A numeric offset, a lowercase `t` or `z`,
-     * a missing separator, missing seconds, a dot without digits, or a
-     * calendar-impossible date raises a [DateTimeException] — a
-     * [DateTimeParseException] when the text does not match the shape — never
-     * a silently adjusted instant.
+     * a missing separator, missing seconds, a dot without digits, a fraction
+     * finer than [MAX_FRACTION_DIGITS] digits, or a calendar-impossible date
+     * raises a [DateTimeException] — a [DateTimeParseException] when the text
+     * does not match the shape — never a silently adjusted instant.
      */
-    fun parse(text: String): Instant =
-        try {
+    fun parse(text: String): Instant {
+        // Checked here rather than left to the formatter: `appendFraction` consumes
+        // digits greedily and only `STRICT` resolution notices a run wider than the
+        // declared maximum, so the contract's limit is stated in this code instead
+        // of inferred from a JDK width rule.
+        val digits = FRACTION.find(text)?.groupValues?.get(1)
+        if (digits != null && digits.length > MAX_FRACTION_DIGITS) {
+            throw DateTimeParseException(
+                "fractional seconds are limited to $MAX_FRACTION_DIGITS digits (nanoseconds), got ${digits.length}: $text",
+                text,
+                text.indexOf('.'),
+            )
+        }
+        return try {
             LocalDateTime.from(PARSER.parse(text)).toInstant(ZoneOffset.UTC)
         } catch (failure: DateTimeParseException) {
             // Re-thrown with the contract's rule spelled out; the original
             // message only says where parsing stopped.
             throw DateTimeParseException(
-                "not a canonical UTC instant (expected uuuu-MM-ddTHH:mm:ss[.fraction]Z): $text",
+                "not a canonical UTC instant (expected uuuu-MM-ddTHH:mm:ss[.fraction up to $MAX_FRACTION_DIGITS digits]Z): $text",
                 text,
                 failure.errorIndex,
                 failure,
             )
         }
+    }
 }

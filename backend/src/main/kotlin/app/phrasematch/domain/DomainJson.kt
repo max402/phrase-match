@@ -16,6 +16,7 @@ import com.fasterxml.jackson.databind.exc.MismatchedInputException
 import com.fasterxml.jackson.databind.module.SimpleModule
 import com.fasterxml.jackson.databind.type.LogicalType
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
+import java.math.BigDecimal
 import java.time.Instant
 import java.util.UUID
 
@@ -35,6 +36,10 @@ import java.util.UUID
  * - scalars do not coerce across types: a number or boolean where a string
  *   is expected is invalid input, `"1"` is not an integer, and `retryable` is
  *   a JSON boolean — `null`, `0` and `"false"` are wrong-typed input;
+ * - an integer is a contract integer: a JSON number with no fractional part, so
+ *   `revision: 1.5` is a rejection rather than the `1` Jackson's stock `long`
+ *   reader truncates it to, while `1.0` stays a valid revision because that is
+ *   exactly what the schema's `integer` type admits;
  * - wire enums accept only their exact contract labels: Jackson's built-in
  *   enum lookup trims the incoming text before matching — so `" ru "` and
  *   `[" de ","en"]` would decode as valid selections — and no feature turns
@@ -82,6 +87,11 @@ object DomainJson {
             .addSerializer(Instant::class.java, CanonicalInstantSerializer)
             .addDeserializer(Instant::class.java, CanonicalInstantDeserializer)
             .addDeserializer(UUID::class.java, CanonicalUuidDeserializer)
+            // A Kotlin `Long` wire field compiles to a primitive `long`, so both
+            // spellings get the reader: whichever type Jackson resolves for the
+            // property, the contract's integer rule applies.
+            .addDeserializer(Long::class.javaPrimitiveType!!, ContractIntegerDeserializer)
+            .addDeserializer(Long::class.javaObjectType, ContractIntegerDeserializer)
         // The label maps are built from each enum's own `wireValue` — the same
         // spelling `@JsonProperty` makes Jackson write — so the accepted set
         // cannot drift from the emitted one.
@@ -106,6 +116,64 @@ object DomainJson {
     private object CanonicalInstantDeserializer : JsonDeserializer<Instant>() {
         override fun deserialize(p: JsonParser, ctxt: DeserializationContext): Instant =
             CanonicalUtc.parse(p.text)
+    }
+
+    /**
+     * The contract's integer type — `card.schema.json` makes `revision`
+     * `{"type":"integer","minimum":1}` — means "a number with no fractional
+     * part", which is a different question from "which JSON token is this":
+     * `1`, `1.0` and `2e1` are all valid revisions there, and only a nonzero
+     * fraction such as `1.5` is not. Jackson's stock `long` reader accepts
+     * `1.5` and truncates it to `1`, so a card could be read back with a
+     * revision it never had; this reader rejects such input before [Card] is
+     * constructed.
+     *
+     * Exact decimal text (JsonParser's `getDecimalValue`) decides, not a binary
+     * float: a double would round away the digits that make a value
+     * non-integral, and a number past `Long.MAX_VALUE` is reported instead of
+     * wrapped into a wrong long by truncation. Magnitude is therefore capped by
+     * the JVM, not by the contract: the schema puts no maximum on `revision`, so
+     * a value too wide for a `Long` is a JVM-side rejection.
+     */
+    private object ContractIntegerDeserializer : JsonDeserializer<Long>() {
+        override fun deserialize(p: JsonParser, ctxt: DeserializationContext): Long {
+            val token = p.currentToken()
+            if (token != JsonToken.VALUE_NUMBER_INT && token != JsonToken.VALUE_NUMBER_FLOAT) {
+                throw MismatchedInputException.from(
+                    p,
+                    java.lang.Long::class.java,
+                    "a contract integer must be a JSON number, found $token",
+                )
+            }
+            val value = p.decimalValue
+            if (value.remainder(BigDecimal.ONE).signum() != 0) {
+                throw MismatchedInputException.from(
+                    p,
+                    java.lang.Long::class.java,
+                    "${p.text} is not an integer: the contract's integer type accepts a number " +
+                        "with no fractional part and never truncates one",
+                )
+            }
+            return try {
+                value.longValueExact()
+            } catch (outOfRange: ArithmeticException) {
+                throw MismatchedInputException.from(
+                    p,
+                    java.lang.Long::class.java,
+                    "${p.text} is a whole number too wide for a Long revision",
+                )
+            }
+        }
+
+        // An explicit JSON null reaches getNullValue rather than deserialize; a
+        // contract integer has no null value, and the inherited default would
+        // hand the Kotlin creator a null for a non-null `Long`.
+        override fun getNullValue(ctxt: DeserializationContext): Long =
+            throw MismatchedInputException.from(
+                ctxt.parser,
+                java.lang.Long::class.java,
+                "a contract integer must be a JSON number; null is not one",
+            )
     }
 
     /** Registers [ExactWireEnumDeserializer] for one wire enum type. */
