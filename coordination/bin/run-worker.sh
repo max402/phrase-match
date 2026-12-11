@@ -10,6 +10,9 @@
 # work still under review. BASE=<ref> overrides, e.g. to stack on another open PR's branch.
 # PM_MAIN / PM_ROOT / PM_WTROOT / PM_LOGS override the paths (used by test-run-worker.sh).
 set -u
+# Repository-local Git variables (GIT_DIR, GIT_INDEX_FILE, GIT_WORK_TREE, ...) would redirect every Git command,
+# here and in the worker, to another checkout. Clear them before the first Git command; the worker inherits this.
+for v in $(git rev-parse --local-env-vars 2>/dev/null) GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM; do unset "$v"; done
 W="${1:?worker}"; ID="${2:?ticket ID}"; EXTRA="${3:-}"
 MAIN="${PM_MAIN:-/Users/max/IdeaProjects/phrase-match.worktrees/main}"
 ROOT="${PM_ROOT:-/Users/max/IdeaProjects/phrase-match}"
@@ -82,6 +85,9 @@ if [ ! -d "$WT" ]; then
   else git -C "$ROOT" worktree add -q -b "$BR" "$WT" "$BASE"; fi || { echo "cannot create worktree $WT" >&2; exit 2; }
 fi
 [ "$(git -C "$WT" symbolic-ref -q --short HEAD)" = "$BR" ] || { echo "worktree $WT is not on $BR" >&2; exit 2; }
+# The target must be its own top level and share the repository's common Git directory.
+[ "$(cd "$(git -C "$WT" rev-parse --show-toplevel)" && pwd -P)" = "$WT" ] || { echo "worktree $WT is not a checkout top level" >&2; exit 2; }
+[ "$(cd "$(git -C "$WT" rev-parse --path-format=absolute --git-common-dir)" && pwd -P)" = "$(cd "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)" && pwd -P)" ] || { echo "worktree $WT belongs to another repository" >&2; exit 2; }
 cd "$WT" || { echo "cannot cd to $WT" >&2; exit 2; }
 TOOLS="Read,Edit,Write,Glob,Grep,Bash(swift:*),Bash(git add:*),Bash(git commit:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git rm:*),Bash(git mv:*),Bash(./gradlew:*),Bash(./gradlew *),Bash(cd:*),Bash(java:*),Bash(chmod:*),Bash(mkdir:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(grep:*),Bash(find:*),Bash(plutil:*),Bash(./macos/scripts/*),Bash(bash:*),Bash(cp:*),Bash(mv:*),Bash(rm -rf ./*),Bash(codesign:*),Bash(curl:*),Bash(unzip:*),Bash(shasum:*),Bash(node:*),Bash(npm:*),Bash(npx:*),Bash(python3:*),Bash(psql:*),Bash(docker:*),Bash(echo:*),Bash(sed:*),Bash(wc:*),Bash(diff:*),Bash(touch:*),Bash(jq:*)"
 mkdir -p "$LOGS"

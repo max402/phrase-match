@@ -60,6 +60,11 @@ done
 grep -qxF "PWD=$WTR/task-zz-br" "$T/args.txt" && ! grep -qxF -- "-w" "$T/args.txt" && grep -qxF "## Fix instructions (bullet.md)" "$T/args.txt" \
   && echo "ok: worker ran inside the bracketed worktree twice, no -w, fix prompt starts with a heading" || { echo "FAIL: stub args: $(cat "$T/args.txt")"; fail=1; }
 awk 'NR>1 && /^-/ && prev=="-f"{bad=1} {prev=$0} END{exit bad}' "$T/args.txt" || { echo "FAIL: an argument after -f starts with -"; fail=1; }
+# another checkout's GIT_DIR / GIT_INDEX_FILE must not redirect the launcher or the worker
+O="$T/other"; git init -q -b main "$O" && git -C "$O" commit -q --allow-empty -m other && git -C "$O" checkout -q -b decoy
+printf '#!/bin/bash\nprintf "%%s\\n" "HEAD=$(git symbolic-ref --short HEAD)" "GIT_DIR=${GIT_DIR:-}" > "%s/genv.txt"\n' "$T" > "$T/bin/work-qwen"
+env -u DRY_RUN PATH="$T/bin:$PATH" GIT_DIR="$O/.git" GIT_INDEX_FILE="$O/.git/index" BRANCH=task/zz-br BASE=main bash "$RW" qwen zz "$T/bullet.md" >/dev/null 2>&1
+grep -qxF "HEAD=task/zz-br" "$T/genv.txt" && grep -qxF "GIT_DIR=" "$T/genv.txt" && echo "ok: inherited GIT_DIR/GIT_INDEX_FILE cleared for launcher and worker" || { echo "FAIL: git env leaked: $(cat "$T/genv.txt" 2>&1)"; fail=1; }
 # paths containing spaces
 git -C "$R" worktree add -q "$T/with space/held" feat/zz 2>/dev/null || { rm -rf "$WTR/feat-zz"; git -C "$R" worktree add -q "$T/with space/held" feat/zz; }
 expect fail "checked out elsewhere: $T/with space/held" bash "$RW" qwen zz "$P"
