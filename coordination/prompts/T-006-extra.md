@@ -1,0 +1,1 @@
+This branch is stacked on task/T-004-backend-domain (approved in principle, a small fix round is running in parallel on DomainJson/CanonicalUtc and contract timestamp patterns). Do not edit those files; build only the provider files your task scopes. Remove helper/scratch files before committing.

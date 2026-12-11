@@ -35,3 +35,4 @@ Integration checkout for `main`: `../phrase-match.worktrees/main`. Merges stay l
 - 07:58 — Daily report posted (coordination/reports/2026-12-11.md). Waiting on Maxim: GUI check, Xcode license, D0–D3, push, review-round cap. Flash still on T-004.
 - 09:21 — T-004 done by flash (22 backend tests). Architect round 1: CHANGES_REQUESTED (block remote schema loading, idempotent normalization, exact language labels, strict wire field types). Fix round 1 → flash (also aligns contract normalization). Note added to T-005.
 - 10:21 — T-004 round 2: CHANGES_REQUESTED (non-integral revision, fractional-second precision). Coordinator decision: cap fractional seconds at 9 digits in the contract. Fix round 2 → flash. Plan §3 note added.
+- 10:21 — T-006 fake provider → qwen, stacked on task/T-004 to keep qwen busy.
