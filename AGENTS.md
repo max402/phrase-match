@@ -8,7 +8,3 @@ Before starting work, make sure `phrase-match-llm-wiki/` is a clone of that repo
 - If it exists: `git -C phrase-match-llm-wiki pull --ff-only`
 
 The folder is ignored by this repository's git. If the wiki is unavailable, continue using the public repository context.
-
-## Working principles
-
-- Always follow Occam's razor: don't pile on extra assumptions or entities without a good reason. Prefer the simplest explanation, design and change that fits the facts.
