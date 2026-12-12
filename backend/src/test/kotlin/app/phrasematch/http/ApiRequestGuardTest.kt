@@ -204,9 +204,11 @@ class ApiRequestGuardTest {
         assertTrue(registration.isAsyncSupported) {
             "the lookup route starts MVC async request processing, which a non-async-supported filter would block"
         }
-        assertTrue(registration.order < Ordered.HIGHEST_PRECEDENCE + 2) {
-            "the guard must run before Boot's ordered form-content decoder (at Ordered.HIGHEST_PRECEDENCE + 2), " +
-                "or that decoder reads a form PUT body before §4's cap sees it"
+        assertEquals(Ordered.HIGHEST_PRECEDENCE, registration.order) {
+            "the guard is registered first in the filter chain, ahead of every application filter; " +
+                "Boot's form-content filter is switched off at this boundary " +
+                "(spring.mvc.formcontent.filter.enabled in application.yml), so no ordered decoder is left " +
+                "to read a form body ahead of §4's cap"
         }
     }
 

@@ -89,6 +89,15 @@ class StreamingHttpConfiguration : WebMvcConfigurer {
      * refuse; [ApiRequestGuard] still inspects every request exactly once
      * because [org.springframework.web.filter.OncePerRequestFilter] skips the
      * async dispatch that later closes the stream.
+     *
+     * Its place in the chain (§4's cap as the first reader of a PUT/PATCH/DELETE
+     * body) is not left to ordering alone: Boot's default form-content filter is
+     * switched off at this boundary by `spring.mvc.formcontent.filter.enabled` in
+     * `application.yml`, so a urlencoded body this API refuses on its media type
+     * is neither decoded nor decoded-*failed* ahead of the route — the same
+     * treatment [multipartResolver] gives `multipart/form-data`, because the
+     * guard's cap and the controller's media-type verdict are §4's first
+     * decisions about a body, not a decoder's.
      */
     @Bean
     fun apiRequestGuard(): FilterRegistrationBean<ApiRequestGuard> =
@@ -135,11 +144,14 @@ class StreamingHttpConfiguration : WebMvcConfigurer {
         const val API_URL_PATTERN: String = "/api/v1/*"
 
         /**
-         * First in the filter chain: ahead of Boot's ordered filters — the
-         * form-content decoder included, which sits at `Ordered.HIGHEST_PRECEDENCE
-         * + 2` — so §4's cap reads a PUT/PATCH/DELETE body before any decoder
-         * does and Host and Origin are checked before anything touches the
-         * request.
+         * First in the filter chain: ahead of Boot's ordered filters — so §4's cap
+         * reads a PUT/PATCH/DELETE body before any filter does, and Host and Origin
+         * are checked before anything touches the request. The one Boot filter that
+         * would itself have read such a body, the form-content decoder (at
+         * `Ordered.HIGHEST_PRECEDENCE + 2`), is disabled at this boundary by
+         * `spring.mvc.formcontent.filter.enabled` in `application.yml` rather than
+         * merely ordered behind the guard, so the guard is the first reader of a
+         * urlencoded body by configuration and not by a two-slot margin.
          */
         const val API_GUARD_ORDER: Int = Ordered.HIGHEST_PRECEDENCE
 
