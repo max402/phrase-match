@@ -23,6 +23,8 @@ import app.phrasematch.storage.GeneratedCard
 import app.phrasematch.storage.JdbcCardStore
 import app.phrasematch.storage.SeedCards
 import com.fasterxml.jackson.databind.JsonNode
+import jakarta.servlet.http.HttpServletRequest
+import jakarta.servlet.http.HttpServletResponse
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -46,6 +48,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
@@ -65,6 +68,9 @@ import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
+import org.springframework.web.servlet.AsyncHandlerInterceptor
+import org.springframework.web.servlet.config.annotation.InterceptorRegistry
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer
 import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerAdapter
 import org.testcontainers.containers.PostgreSQLContainer
 import org.testcontainers.junit.jupiter.Container
@@ -99,7 +105,7 @@ import org.testcontainers.utility.DockerImageName
  * read it mid-lookup. Waits are bounded everywhere: a missing frame, a stalled
  * stream, or an unreleased gate fails with a message rather than hanging, and
  * the stream's own §6 ceiling means a broken server ends a response before the
- * client's read budget does.
+ * client's read budget does. The suite's own [LookupReadinessProbe] registers behind the production readiness interceptor — first in the async-start hooks MVC calls in reverse chain order — and can pause MVC's initial dispatch there, which is how one test watches exactly what an admitted lookup job does before MVC says the exchange is ready to carry its frames.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @Testcontainers
@@ -122,6 +128,26 @@ class LookupControllerTest {
         @Bean
         @Primary
         open fun controlledCardStore(jdbcCardStore: JdbcCardStore): CardStore = GateableCardStore(jdbcCardStore)
+
+        @Bean
+        internal open fun lookupReadinessProbe(): LookupReadinessProbe = LookupReadinessProbe()
+
+        /**
+         * Registers [LookupReadinessProbe] behind
+         * [StreamingHttpConfiguration]'s readiness interceptor in the chain
+         * (the production one is first, whose async-start hooks MVC invokes
+         * in reverse chain order): when the probe is armed it pauses MVC's
+         * initial dispatch in its own async-start hook, and only the
+         * paused-away production hook — the last hook of the chain — releases
+         * a lookup job's latch.
+         */
+        @Bean
+        internal open fun lookupReadinessProbeRegistration(probe: LookupReadinessProbe): WebMvcConfigurer =
+            object : WebMvcConfigurer {
+                override fun addInterceptors(registry: InterceptorRegistry) {
+                    registry.addInterceptor(probe)
+                }
+            }
     }
 
     companion object {
@@ -163,6 +189,8 @@ class LookupControllerTest {
     @Autowired private lateinit var seedCards: SeedCards
 
     @Autowired private lateinit var streamWorkers: ThreadPoolTaskExecutor
+
+    @Autowired private lateinit var readinessProbe: LookupReadinessProbe
 
     @Autowired private lateinit var handlerAdapter: RequestMappingHandlerAdapter
 
@@ -676,6 +704,132 @@ class LookupControllerTest {
                 stream.awaitFramesToTheEnd().map { it.name },
                 "and the stream it opens is a normal one",
             )
+        }
+    }
+
+    /**
+     * The queue's half of §6's ceiling, pinned where cancellation alone
+     * cannot fake it: all four workers are held by test-controlled tasks,
+     * so nothing can dequeue — the eight queued jobs can only leave the
+     * queue by being *removed* when their own exchanges expire. Cancelling a
+     * `Future` without removing it would keep all eight entries (a cancelled
+     * task still occupies its queue slot until a worker discards it) and the
+     * ninth request would meet a full queue and a `busy` refusal. After the
+     * expiry the queue is provably empty with the workers still held, the
+     * ninth waits in the queue as the pool's only waiting job, and when the
+     * workers come free it streams its stored hit.
+     */
+    @Test
+    fun `expired queued streams free capacity while all workers are occupied`() {
+        awaitWithin(READ_BUDGET_MILLIS.toLong(), "the pool to be idle before the test fills it") {
+            streamWorkers.activeCount == 0 && streamWorkers.queueSize == 0
+        }
+        val servedAtStart = store.servedReads
+        val workersHeld = List(StreamingHttpConfiguration.STREAM_WORKERS) { CountDownLatch(1) }
+        workersHeld.forEach { gate ->
+            streamWorkers.execute {
+                check(gate.await(HOLD_BUDGET_SECONDS, TimeUnit.SECONDS)) { "the test held the pool workers too long" }
+            }
+        }
+        val sockets = List(StreamingHttpConfiguration.STREAM_QUEUE_CAPACITY) { index ->
+            loopback.send(Request(body = lookupBody("фраза в очереди $index")))
+        }
+        try {
+            awaitWithin(READ_BUDGET_MILLIS.toLong(), "all four workers to be held and all eight submissions to wait in the queue") {
+                streamWorkers.activeCount == StreamingHttpConfiguration.STREAM_WORKERS &&
+                    streamWorkers.queueSize == StreamingHttpConfiguration.STREAM_QUEUE_CAPACITY
+            }
+            assertEquals(0, provider.callCount, "a queued lookup started nothing")
+            assertEquals(servedAtStart, store.servedReads, "a queued lookup touched no storage")
+
+            awaitWithin(READ_BUDGET_MILLIS.toLong(), "every queued job to be dropped as its own exchange expired") {
+                streamWorkers.queueSize == 0
+            }
+            assertEquals(
+                StreamingHttpConfiguration.STREAM_WORKERS,
+                streamWorkers.activeCount,
+                "no worker ever freed itself: the queue emptied by removal, not by a drain",
+            )
+            assertEquals(servedAtStart, store.servedReads, "no expired queued job started a lookup of its own")
+            assertEquals(0, provider.callCount, "no expired queued job reached the provider")
+
+            val ninth = loopback.send(Request(body = lookupBody(seedPhrase)))
+            try {
+                awaitWithin(READ_BUDGET_MILLIS.toLong(), "the ninth submission to wait in the queue") {
+                    streamWorkers.queueSize == 1
+                }
+                workersHeld.forEach { gate -> gate.countDown() }
+                Response(ninth).use { stream ->
+                    assertEquals(200, stream.status, "expired jobs freed the queue while every worker was still busy")
+                    assertStreamHeaders(stream)
+                    val frames = stream.awaitFramesToTheEnd()
+                    assertEquals(listOf("accepted", "complete"), frames.map { it.name }, "the ninth request streams normally")
+                    assertEquals("stored", frames.last().json.get("servedFrom").asText(), "the seed hit it found")
+                }
+                awaitWithin(READ_BUDGET_MILLIS.toLong(), "the released workers and the drained queue") {
+                    streamWorkers.activeCount == 0 && streamWorkers.queueSize == 0
+                }
+            } finally {
+                runCatching { ninth.close() }
+            }
+        } finally {
+            workersHeld.forEach { gate -> gate.countDown() }
+            sockets.forEach { socket -> runCatching { socket.close() } }
+        }
+
+        assertEquals(1, rowCount("lookup_history"), "exactly the one served lookup was recorded")
+        assertEquals(0, provider.callCount, "stored hits never reach the provider")
+    }
+
+    /**
+     * The readiness boundary between submitting a lookup job and MVC being
+     * ready to carry its frames: [LookupReadinessProbe] runs its async-start
+     * hook — MVC calls those in reverse chain order, and the probe registers
+     * behind production's release interceptor — and pauses the initial
+     * dispatch there, so for a stretch the job is admitted and running on a
+     * worker while the exchange is not yet ready to be written to. In that
+     * window it must do *nothing* — sends would pile into Spring's early
+     * buffer and a fast lookup would have `preview` and `complete` flushed
+     * as one batch — and when the pause lifts, MVC's own hook releases the
+     * latch and the stored hit streams normally.
+     */
+    @Test
+    fun `lookup work waits for mvc async readiness`() {
+        val servedAtStart = store.servedReads
+        readinessProbe.arm()
+        val socket = try {
+            loopback.send(Request(body = lookupBody(seedPhrase)))
+        } catch (failure: RuntimeException) {
+            readinessProbe.disarm()
+            throw failure
+        }
+        try {
+            assertTrue(
+                readinessProbe.awaitReached(),
+                "the initial dispatch reached the test hook while MVC's own readiness release stayed paused behind it",
+            )
+            // A fair grace for a wrong start: had the job begun its lookup,
+            // the seed read would long since have reached the store and the
+            // frames would have left the exchange.
+            Thread.sleep(READINESS_GRACE_MILLIS)
+            assertEquals(0, provider.callCount, "the lookup reached the provider before MVC said the exchange was ready")
+            assertEquals(servedAtStart, store.servedReads, "the lookup touched storage before MVC said the exchange was ready")
+
+            readinessProbe.release()
+            Response(socket).use { stream ->
+                assertEquals(200, stream.status, "the exchange whose readiness was paused completes normally")
+                assertStreamHeaders(stream)
+                assertEquals(
+                    listOf("accepted", "complete"),
+                    stream.awaitFramesToTheEnd().map { it.name },
+                    "the stored hit streams the moment the exchange is ready",
+                )
+            }
+            assertTrue(store.servedReads > servedAtStart, "the released job ran its storage read")
+            assertEquals(1, rowCount("lookup_history"), "and exactly one lookup completed")
+        } finally {
+            readinessProbe.disarm()
+            runCatching { socket.close() }
         }
     }
 
@@ -1625,6 +1779,54 @@ private class BodyReader(
     }
 }
 
+/**
+ * A probe of the readiness boundary of [StreamingHttpConfiguration]'s lookup
+ * stream interceptor: registered behind it in the chain — whose async-start
+ * hooks MVC invokes in reverse order, so behind means *first* to run — it
+ * pauses MVC's initial dispatch in its own `afterConcurrentHandlingStarted`,
+ * after the handler returned and async started but before the production
+ * hook counts the submitted job's latch down. Unarmed, the hook is a null
+ * check and a return on every request, so the other tests in this suite feel
+ * nothing from its presence.
+ */
+internal class LookupReadinessProbe : AsyncHandlerInterceptor {
+
+    private val arrived = AtomicReference<CountDownLatch?>()
+    private val pause = AtomicReference<CountDownLatch?>()
+
+    override fun afterConcurrentHandlingStarted(
+        request: HttpServletRequest,
+        response: HttpServletResponse,
+        handler: Any,
+    ) {
+        val gate = pause.get() ?: return
+        checkNotNull(arrived.get()).countDown()
+        check(gate.await(PROBE_PAUSE_BUDGET_SECONDS, TimeUnit.SECONDS)) { "the readiness probe was armed and never released" }
+    }
+
+    /** Arms the pause for the next async exchange; fails if one is already armed. */
+    fun arm() {
+        arrived.set(CountDownLatch(1))
+        check(pause.getAndSet(CountDownLatch(1)) == null) { "the readiness probe was armed twice" }
+    }
+
+    /** True when an armed exchange's initial dispatch reached the pause, within the read budget. */
+    fun awaitReached(): Boolean =
+        checkNotNull(arrived.get()) { "the readiness probe is not armed" }
+            .await(READ_BUDGET_MILLIS.toLong(), TimeUnit.MILLISECONDS)
+
+    /** Lets the paused dispatch finish, so MVC's own readiness hook runs. */
+    fun release() {
+        pause.get()?.countDown()
+    }
+
+    /** Unarms, and lets any still-paused dispatch through whatever the test did. */
+    fun disarm() {
+        arrived.set(null)
+        pause.getAndSet(null)?.countDown()
+    }
+}
+
 /** §4's frames are UTF-8 JSON: a byte sequence that does not decode is a broken frame, not a replacement character. */
 private fun decodeUtf8(bytes: ByteArray, what: String): String =
     try {
@@ -1646,6 +1848,8 @@ private const val MAX_LINE_BYTES = 1 shl 20
 private const val MAX_FRAMES = 8
 private const val RAW_BUFFER_BYTES = 16 * 1024
 private const val HOLD_BUDGET_SECONDS = 30L
+private const val PROBE_PAUSE_BUDGET_SECONDS = 5L
+private const val READINESS_GRACE_MILLIS = 500L
 private const val DEADLINE_SLICE_NANOS = 20_000_000L
 private const val CR = 13
 private const val LF = 10

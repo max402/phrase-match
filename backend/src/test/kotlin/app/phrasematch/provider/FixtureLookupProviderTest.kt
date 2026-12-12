@@ -19,6 +19,7 @@ import org.springframework.boot.test.context.runner.ApplicationContextRunner
 import org.springframework.context.ApplicationContext
 import java.time.Duration
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * T-006's pinned suite for the deterministic fake. Everything here runs
@@ -231,6 +232,59 @@ class FixtureLookupProviderTest {
         val result = provider.generate(request()) { }
         assertNotEquals(true, result is ProviderResult.Generated)
         assertEquals(ProviderResult.Failed(ProviderFailure.Timeout), result)
+    }
+
+    /**
+     * The architect note on T-008 pins: deadline comparisons go by
+     * subtraction so this adapter and the lookup service agree across a
+     * `System.nanoTime` wrap. A deadline computed near `Long.MAX_VALUE`
+     * arrives in the negative half of the scale, and an absolute clock
+     * comparison would read the still-large positive clock as past it long
+     * before the budget runs out. The injected clock starts just under
+     * `Long.MAX_VALUE`; one run stays below it (the deadline is *ahead*,
+     * across the wrap — time is left), and one run has the gap land exactly
+     * on the wrapped deadline (the budget is spent — a timeout).
+     */
+    @Test
+    fun `the provider deadline survives nanoTime wraparound`() {
+        val wrappedDeadline = Long.MIN_VALUE + 5
+        val clockBeforeWrap = Long.MAX_VALUE - 5
+        val log = mutableListOf<String>()
+
+        val beforeWrap = AtomicLong(clockBeforeWrap)
+        val waiting = RecordingWaiter(log)
+        val earlySink = RecordingSink(log)
+        val early = FixtureLookupProvider(TimeUnit.MILLISECONDS.toNanos(120), waiting) { beforeWrap.get() }
+            .generate(
+                ProviderRequest(fixtureKey, listOf(TargetLanguage.DE, TargetLanguage.EN), wrappedDeadline),
+                earlySink,
+            )
+        assertEquals(
+            true,
+            early is ProviderResult.Generated,
+            "a clock near Long.MAX_VALUE against a deadline that wrapped to Long.MIN_VALUE + 5 has 10 ns left, not a passed deadline",
+        )
+        assertEquals(1, earlySink.previews.size, "the successful run emitted exactly one preview")
+
+        val wrapping = AtomicLong(clockBeforeWrap)
+        val gapLandingOnTheDeadline = GapWaiter { _, deadlineNanos ->
+            log += "wait"
+            wrapping.set(deadlineNanos)
+            true
+        }
+        val wrappedSink = RecordingSink(log)
+        val wrapped = FixtureLookupProvider(TimeUnit.MILLISECONDS.toNanos(120), gapLandingOnTheDeadline) { wrapping.get() }
+            .generate(
+                ProviderRequest(fixtureKey, listOf(TargetLanguage.DE, TargetLanguage.EN), wrappedDeadline),
+                wrappedSink,
+            )
+        assertEquals(
+            ProviderResult.Failed(ProviderFailure.Timeout),
+            wrapped,
+            "a clock that reaches the wrapped deadline inside the gap ends as a timeout, never a late success",
+        )
+        assertEquals(1, wrappedSink.previews.size, "the timed-out run emitted exactly one preview too")
+        assertEquals(listOf("preview", "wait", "preview", "wait"), log, "each run previewed exactly once, before its gap")
     }
 
     // ── acceptance: registered by default, no infrastructure ────────────────

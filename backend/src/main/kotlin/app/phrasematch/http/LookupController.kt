@@ -14,7 +14,9 @@ import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.Future
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import org.springframework.core.task.TaskRejectedException
 import org.springframework.http.HttpHeaders
 import org.springframework.http.InvalidMediaTypeException
@@ -42,22 +44,35 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyEmitter
  *
  * **The stream is an MVC async exchange, and the job is tied to it.** The
  * handler returns `ResponseEntity<ResponseBodyEmitter>`: §4's headers ride on
- * the `ResponseEntity` and MVC applies them as it starts async processing, and
- * a `ResponseBodyEmitter` holds sends until the response is ready — so a
- * worker's first frame can never overtake the status and headers MVC writes.
- * The submitted task is cancelled from the exchange's lifecycle callbacks:
+ * the `ResponseEntity` and MVC applies them as it starts async processing.
+ * The submitted task is a [FutureTask] owned by the exchange through its
+ * [LookupStreamJob], stored on the request under [LOOKUP_STREAM_JOB_ATTRIBUTE]:
  * `onTimeout` and `onCompletion` fire when the request ends without the job
- * having finished, cancelling the task — a still-queued job is dropped and a
- * running one is interrupted at its next blocking point, releasing its worker
- * and its generation slot (§4: "Neither outcome may leave a partially saved
- * card or a held slot") — and `onError` fires when a write fails, which is
- * how a client that went away shows up. The same ten seconds bound the queue
- * as well as the stream: a job compares its own exchange's deadline when it
- * gets a worker and does not start a lookup for an exchange already out of
- * time (see [streamLookup]). A stream whose client stopped reading and whose
- * provider never answers is therefore *ended* at ten seconds: the client's
- * last read returns after its frames and no terminal event, which is §4's
- * interrupted lookup, retried explicitly.
+ * having finished and `onError` fires when a write fails, which is how a
+ * client that went away shows up; all three call [LookupStreamJob.cancel],
+ * which interrupts a running task at its next blocking point **and removes a
+ * still-queued one from the pool's queue** — cancelling a `Future` alone
+ * leaves the job sitting in the queue until a worker dequeues and discards
+ * it, and with every worker occupied that would let already-expired requests
+ * still fill the queue and refuse a fresh one `busy` (§4: "Neither outcome
+ * may leave a partially saved card or a held slot"). The interceptor
+ * [StreamingHttpConfiguration] registers is the other end of the same tie:
+ * it releases the job's latch once MVC has fully started the exchange, and
+ * it cancels the job when the exchange ends on the initial dispatch without
+ * async having started at all.
+ *
+ * **The job waits for MVC before it writes or works.** Until the readiness
+ * latch is counted down, a `ResponseBodyEmitter.send` only appends to
+ * Spring's early-send buffer, and MVC flushes that buffer as one batch when
+ * it initializes the emitter — without the wait, a fast lookup's `preview`
+ * and `complete` could arrive merged, which §4's preview-before-completion
+ * promise is about. The same ten seconds bound the wait: a job whose
+ * exchange is already out of time when it gets a worker, whose wait for
+ * readiness runs out, or whose wait is cut short by cancellation, starts no
+ * lookup and touches no storage (see [streamLookup]). A stream whose client
+ * stopped reading and whose provider never answers is therefore *ended* at
+ * ten seconds: the client's last read returns after its frames and no
+ * terminal event, which is §4's interrupted lookup, retried explicitly.
  *
  * The emitter is the plain one, not `SseEmitter`: §4's frames name their own
  * events, and `SseEmitter` treats its argument as an event's data — sending a
@@ -96,20 +111,31 @@ class LookupController(
 
         val emitter = ResponseBodyEmitter(StreamingHttpConfiguration.STREAM_TIMEOUT.toMillis())
         // The same deadline the container enforces from above, read from below:
-        // a job dequeued after it does not start its lookup.
+        // a job that gets a worker, gets MVC's readiness, or finishes nothing
+        // within it is over.
         val deadlineNanos = System.nanoTime() + StreamingHttpConfiguration.STREAM_TIMEOUT.toMillis() * 1_000_000L
-        // The callbacks see `job` after the assignment below because they run
-        // when the exchange ends, never during the handler; registering them
-        // first means no completion can pass by unobserved.
-        var job: Future<*>? = null
+        // MVC owns when this job may write or work: [StreamingHttpConfiguration]'s
+        // interceptor counts the latch down once the async exchange is fully
+        // started — the emitter initialized, the status and headers applied —
+        // and reaches the job through the same request attribute its callbacks
+        // share. Registering the callbacks before the submission means no
+        // completion can pass by unobserved: they run when the exchange ends,
+        // never during the handler.
+        val ready = CountDownLatch(1)
+        val task = FutureTask<Unit> { streamLookup(validated, emitter, ready, deadlineNanos) }
+        val job = LookupStreamJob(streamWorkers, ready, task)
         emitter.onTimeout {
-            job?.cancel(true)
+            job.cancel()
             runCatching { emitter.complete() }
         }
-        emitter.onError { job?.cancel(true) }
-        emitter.onCompletion { job?.cancel(true) }
+        emitter.onError { job.cancel() }
+        emitter.onCompletion { job.cancel() }
+        request.setAttribute(LOOKUP_STREAM_JOB_ATTRIBUTE, job)
         try {
-            job = streamWorkers.submit { streamLookup(validated, emitter, deadlineNanos) }
+            // The job's own `FutureTask`, submitted by instance identity: that
+            // exact object is what `LookupStreamJob.cancel` removes from the
+            // queue, and a pool `submit` would hide it behind a wrapper.
+            streamWorkers.execute(task)
         } catch (rejection: TaskRejectedException) {
             throw ApiException(
                 ApiErrorCode.BUSY,
@@ -120,29 +146,39 @@ class LookupController(
     }
 
     /**
-     * One lookup's whole life on the stream: the service's events framed and
-     * flushed as they come, then the response closed.
+     * One lookup's whole life on the stream: wait for MVC to be ready, the
+     * service's events framed and flushed as they come, then the response
+     * closed.
      *
-     * A job dequeued after its exchange's [deadlineNanos] does not start its
-     * lookup: §6's ten seconds bound the wait in the queue as well as the
-     * stream, so a worker freed by some other exchange's expiry never begins
-     * work for one that is already out of time. (The narrow case the deadline
-     * cannot rule out is a job handed to that freed worker in the sub-millisecond
-     * gap before *its own* expiry is dispatched — cancellation then interrupts
-     * it inside its first blocking point, before any storage read completes or
-     * the provider is reached, which is the same §4 outcome the deadline check
+     * The wait before the work is what §4's preview-before-completion needs of
+     * the server side: until MVC has started the exchange and initialized the
+     * emitter, a send only fills Spring's early-send buffer, and a fast lookup
+     * would have its frames flushed as one batch. The wait is bounded by the
+     * exchange's own [deadlineNanos], the same ten seconds §6 puts on the
+     * stream and on the queue, and a job that waited past it — or whose wait
+     * an expiry or a disconnect cut short by interrupting this thread — starts
+     * no lookup and touches no storage. (The narrow case the deadline check
+     * cannot rule out is a job handed its worker in the sub-millisecond gap
+     * before *its own* expiry is dispatched — cancellation then interrupts it
+     * inside its first blocking point, before any storage read completes or
+     * the provider is reached, which is the same §4 outcome the check
      * enforces from the other side.)
      *
      * [LookupService.lookup] reports every outcome as a
      * [app.phrasematch.lookup.LookupResult] and lets no failure escape, so the
      * unchecked catch is for a failure that violates that contract, and
      * [InterruptedException] is the cancellation the async lifecycle signals
-     * into this thread. Both are §4's interrupted-lookup case: close the
-     * response and write nothing else — the one thing this class writes is a
-     * whole frame, and a partial frame is the failure §4 forbids.
+     * into this thread mid-lookup. Both are §4's interrupted-lookup case:
+     * close the response and write nothing else — the one thing this class
+     * writes is a whole frame, and a partial frame is the failure §4 forbids.
      */
-    private fun streamLookup(validated: RequestValidator.Result.Valid, emitter: ResponseBodyEmitter, deadlineNanos: Long) {
-        if (System.nanoTime() - deadlineNanos < 0L) {
+    private fun streamLookup(
+        validated: RequestValidator.Result.Valid,
+        emitter: ResponseBodyEmitter,
+        ready: CountDownLatch,
+        deadlineNanos: Long,
+    ) {
+        if (readyToStartLookup(ready, deadlineNanos)) {
             try {
                 lookups.lookup(validated, SseEventWriter(emitter))
             } catch (@Suppress("TooGenericExceptionCaught") unexpected: RuntimeException) {
@@ -150,6 +186,33 @@ class LookupController(
             }
         }
         closeQuietly(emitter)
+    }
+
+    /**
+     * Whether this job may start its lookup: MVC has finished setting up the
+     * exchange ([ready], counted down by [StreamingHttpConfiguration]'s
+     * readiness interceptor), the exchange is still inside the [deadlineNanos]
+     * §6 gives it, and no cancellation reached this thread while it waited.
+     * Every check runs on every call and both budget checks compare by
+     * subtraction, so they stay right across a `System.nanoTime` wrap. An
+     * interrupt is consumed rather than left standing: it is this job's own
+     * cancellation arriving at its own wait, the job is ending here either
+     * way, and a pooled thread must not carry it into the next task.
+     */
+    private fun readyToStartLookup(ready: CountDownLatch, deadlineNanos: Long): Boolean {
+        val remainingNanos = deadlineNanos - System.nanoTime()
+        if (remainingNanos <= 0L) {
+            return false
+        }
+        val initialized =
+            try {
+                ready.await(remainingNanos, TimeUnit.NANOSECONDS)
+            } catch (@Suppress("SwallowedException") canceled: InterruptedException) {
+                false
+            }
+        val expired = System.nanoTime() - deadlineNanos >= 0L
+        val interrupted = Thread.interrupted()
+        return initialized && !expired && !interrupted
     }
 
     /** §4's headers for an admitted stream, applied by MVC as it starts the async exchange. */
@@ -245,6 +308,46 @@ class LookupController(
     private companion object {
         /** The capacity the lookup pool admits at once: everything it can hold running and waiting. */
         val STREAM_CAPACITY: Int = StreamingHttpConfiguration.STREAM_CAPACITY
+    }
+}
+
+/**
+ * The request attribute [StreamingHttpConfiguration]'s readiness interceptor
+ * uses to reach the running exchange's [LookupStreamJob]: the callbacks need
+ * no lookup (they close over the job), but the interceptor runs on MVC's
+ * hooks with only the request in hand.
+ */
+internal const val LOOKUP_STREAM_JOB_ATTRIBUTE: String = "app.phrasematch.http.lookupStreamJob"
+
+/**
+ * One lookup stream's job as its exchange's lifecycle sees it.
+ *
+ * [ready] is the latch MVC's readiness interceptor counts down once the async
+ * exchange is fully started — emitter initialized, status and headers applied
+ * — and it is what keeps the worker from sending into Spring's early-send
+ * buffer, where [LookupController]'s doc says a fast lookup's frames would
+ * flush as one batch instead of arriving frame by frame.
+ *
+ * [cancel] is the one end the exchange calls from every direction that ends
+ * it: `onTimeout`, `onError`, `onCompletion`, and the interceptor's
+ * initial-dispatch completion. Cancelling the `FutureTask` alone is not
+ * enough: a *queued* cancelled task stays in the pool's queue until a worker
+ * dequeues and discards it, so with all workers occupied, expired requests
+ * would still fill the queue and refuse a fresh, in-time request `busy`.
+ * Removing the task the controller submitted by instance identity is what
+ * actually returns the capacity: [streamWorkers] receives the very task this
+ * class holds, so the queue holds this object and the removal matches.
+ */
+internal class LookupStreamJob(
+    private val streamWorkers: ThreadPoolTaskExecutor,
+    val ready: CountDownLatch,
+    private val task: FutureTask<Unit>,
+) {
+
+    /** Ends the job: interrupt or discard the task, then take it out of the queue. */
+    fun cancel() {
+        task.cancel(true)
+        streamWorkers.threadPoolExecutor.remove(task)
     }
 }
 

@@ -39,22 +39,25 @@ fun interface GapWaiter {
  * interrupt flag are also checked before the preview callback and again
  * before the final result is presented, so a cancelled call never even
  * starts its callback and never returns a late success. The gap length and
- * the waiter are constructor-injected for tests; the no-arg constructor
- * Spring uses pairs the default gap with the real sleeping waiter.
+ * the waiter are constructor-injected for tests, as is the monotonic clock
+ * the deadline checks read; the no-arg constructor Spring uses pairs the
+ * default gap with the real sleeping waiter and the real clock.
  */
 @Component
 class FixtureLookupProvider : LookupProvider {
 
     constructor() : this(DEFAULT_GAP_NANOS, ThreadGapWaiter)
 
-    internal constructor(gapNanos: Long, gapWaiter: GapWaiter) {
+    internal constructor(gapNanos: Long, gapWaiter: GapWaiter, nanoTime: () -> Long = System::nanoTime) {
         require(gapNanos in 1..MAX_GAP_NANOS) { "gap must be 1-$MAX_GAP_NANOS ns, got $gapNanos" }
         this.gapNanos = gapNanos
         this.gapWaiter = gapWaiter
+        this.nanoTime = nanoTime
     }
 
     private val gapNanos: Long
     private val gapWaiter: GapWaiter
+    private val nanoTime: () -> Long
 
     override fun generate(request: ProviderRequest, onPreview: PreviewSink): ProviderResult {
         val fixture = fixture
@@ -81,9 +84,18 @@ class FixtureLookupProvider : LookupProvider {
         return ProviderResult.Generated(fixture.content, PROVENANCE)
     }
 
-    /** True once [deadlineNanos] has passed or the caller's interrupt flag is set. */
+    /**
+     * True once [deadlineNanos] has passed or the caller's interrupt flag is
+     * set. Passed-ness is decided by subtraction, like every other budget
+     * comparison in the lookup stack (the architect notes on T-007 and
+     * T-008): a deadline set near `Long.MAX_VALUE` wraps to the negative
+     * half of the scale, and an absolute comparison would read the still
+     * large positive clock as "past" it. A difference says the truth across
+     * the wrap, so this adapter and [app.phrasematch.lookup.LookupService]
+     * agree on when the deadline has arrived.
+     */
     private fun endedByCancellation(deadlineNanos: Long): Boolean =
-        System.nanoTime() >= deadlineNanos || Thread.currentThread().isInterrupted
+        nanoTime() - deadlineNanos >= 0L || Thread.currentThread().isInterrupted
 
     /** One loaded fixture: its canonical key, its validated content, its preview. */
     private class Fixture(val key: LookupKey, val content: CardContent, val preview: LookupPreview)

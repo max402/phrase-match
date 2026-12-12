@@ -1,6 +1,8 @@
 package app.phrasematch.http
 
+import jakarta.servlet.DispatcherType
 import jakarta.servlet.http.HttpServletRequest
+import jakarta.servlet.http.HttpServletResponse
 import java.time.Duration
 import org.springframework.boot.web.servlet.FilterRegistrationBean
 import org.springframework.context.annotation.Bean
@@ -9,7 +11,9 @@ import org.springframework.core.Ordered
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor
 import org.springframework.web.multipart.MultipartHttpServletRequest
 import org.springframework.web.multipart.MultipartResolver
+import org.springframework.web.servlet.AsyncHandlerInterceptor
 import org.springframework.web.servlet.config.annotation.AsyncSupportConfigurer
+import org.springframework.web.servlet.config.annotation.InterceptorRegistry
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer
 
 /**
@@ -36,6 +40,11 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer
  * filter, and [multipartResolver] keeps the servlet container from parsing a
  * multipart body before a route has answered its media type, because this
  * API's bodies are JSON (§4).
+ *
+ * The registered interceptor [addInterceptors] adds is the MVC side of the
+ * lookup stream's leash ([LookupStreamReadinessInterceptor]): it tells each
+ * submitted [LookupStreamJob] when its exchange is really ready to be written
+ * to, and cancels jobs whose exchange ended before async ever started.
  */
 @Configuration
 class StreamingHttpConfiguration : WebMvcConfigurer {
@@ -43,6 +52,17 @@ class StreamingHttpConfiguration : WebMvcConfigurer {
     override fun configureAsyncSupport(configurer: AsyncSupportConfigurer) {
         configurer.setTaskExecutor(streamWorkers())
         configurer.setDefaultTimeout(STREAM_TIMEOUT.toMillis())
+    }
+
+    /**
+     * The one interceptor MVC runs for these routes: the lookup stream's
+     * readiness signal. Chain order is reverse invocation order for
+     * async-start hooks, so it is registered first — its "the exchange is
+     * ready" count-down is then the last such hook to run, and a test can
+     * register one behind it to pause exactly that boundary.
+     */
+    override fun addInterceptors(registry: InterceptorRegistry) {
+        registry.addInterceptor(LookupStreamReadinessInterceptor()).order(READINESS_INTERCEPTOR_ORDER)
     }
 
     /**
@@ -122,7 +142,63 @@ class StreamingHttpConfiguration : WebMvcConfigurer {
          * request.
          */
         const val API_GUARD_ORDER: Int = Ordered.HIGHEST_PRECEDENCE
+
+        /**
+         * First in the MVC interceptor chain — which puts this interceptor's
+         * readiness count-down *last* among async-start hooks, because MVC
+         * invokes `afterConcurrentHandlingStarted` in reverse chain order:
+         * a job never starts while any interceptor is still finishing its
+         * work at the start of async.
+         */
+        const val READINESS_INTERCEPTOR_ORDER: Int = Ordered.HIGHEST_PRECEDENCE
     }
+}
+
+/**
+ * The MVC-side half of a lookup stream's leash (see [LookupStreamJob]).
+ * It sits first in the interceptor chain, which the reverse-order invocation
+ * of async-start hooks turns into "releases the job last".
+ *
+ * `afterConcurrentHandlingStarted` is MVC's own "the initial dispatch is
+ * done, async is running" hook: by the time it runs, the handler returned,
+ * the `ResponseEntity`'s status and headers were applied, and the
+ * `ResponseBodyEmitter` was initialized — so a send from here on is a real
+ * write and flush, not an entry in Spring's early-send buffer, and counting
+ * the job's [ready][LookupStreamJob.ready] latch down is exactly the signal
+ * that makes §4's preview-before-completion a property of the bytes.
+ *
+ * `afterCompletion` closes the other hole: an exchange that ends on the
+ * initial dispatch — a refusal after the job was stored, or an async start
+ * that never happened — never runs the emitter callbacks and never dispatches
+ * again, so without this the submitted job would sit in the pool's queue
+ * until a worker wasted itself on the discard. The dispatch-type test keeps
+ * this to the initial dispatch: async completions and timeout dispatches
+ * reach `afterCompletion` with `DispatcherType.ASYNC`, and there the emitter
+ * callbacks have already cancelled the job.
+ */
+private class LookupStreamReadinessInterceptor : AsyncHandlerInterceptor {
+
+    override fun afterConcurrentHandlingStarted(
+        request: HttpServletRequest,
+        response: HttpServletResponse,
+        handler: Any,
+    ) {
+        lookupStreamJob(request)?.ready?.countDown()
+    }
+
+    override fun afterCompletion(
+        request: HttpServletRequest,
+        response: HttpServletResponse,
+        handler: Any,
+        ex: Exception?,
+    ) {
+        if (request.dispatcherType == DispatcherType.REQUEST) {
+            lookupStreamJob(request)?.cancel()
+        }
+    }
+
+    private fun lookupStreamJob(request: HttpServletRequest): LookupStreamJob? =
+        request.getAttribute(LOOKUP_STREAM_JOB_ATTRIBUTE) as? LookupStreamJob
 }
 
 /**
