@@ -680,6 +680,41 @@ class LookupControllerTest {
     }
 
     /**
+     * Boot's default form-content filter is switched off at this boundary
+     * (`spring.mvc.formcontent.filter.enabled` in `application.yml`) for the same
+     * reason [StreamingHttpConfiguration.multipartResolver] exists: a body this
+     * API refuses on its media type must arrive at its route undecoded. The probe
+     * is a form body that cannot even be percent-decoded — `meaning=%` — so with
+     * the filter in place it dies inside the decoder on the way to the route, and
+     * the answer is the container's, not §4's. With it off, the correction route's
+     * own `unsupported_media_type` verdict is what reaches the client, and the
+     * seeded card is untouched.
+     */
+    @Test
+    fun `a malformed form body on card put returns the unsupported media type envelope`() {
+        val seeded = checkNotNull(store.findCard(keyOf(seedContent))) { "the seeded card is what this request tries to correct" }
+        val formBody = "meaning=%".toByteArray(StandardCharsets.US_ASCII)
+
+        loopback.exchange(
+            Request(
+                path = "/api/v1/cards/${seeded.id}",
+                method = "PUT",
+                body = formBody,
+                contentType = "application/x-www-form-urlencoded",
+                ifMatch = "\"1\"",
+            ),
+        ).use { refusal ->
+            assertEquals(415, refusal.status, "a form body on the correction route is refused on its media type, not decoded first")
+            val envelope = refusalEnvelope(refusal)
+            assertEquals("unsupported_media_type", envelope.get("code").asText(), "§4's body-type verdict, from the route that owns it")
+            assertFalse(envelope.get("retryable").asBoolean(), "§4's body-type verdict is not retryable")
+        }
+
+        val unchanged = checkNotNull(store.findCard(keyOf(seedContent))) { "the refused request left the seeded card stored" }
+        assertEquals(1L, unchanged.revision, "a request refused on its media type applied nothing")
+    }
+
+    /**
      * The route's `unsupported_media_type` verdict must come before MVC hands
      * the body to the container's multipart parser: [StreamingHttpConfiguration]'s
      * resolver reports no request as multipart, so a multipart lookup — even one
