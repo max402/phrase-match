@@ -329,9 +329,9 @@ class LookupService internal constructor(
      * label describes the path this lookup ran and paid for (§6 measures the two
      * cohorts by path), while the card and the history row it wrote carry the
      * store's canonical winner. Every verdict here is recorded as a
-     * [GenerationOutcome] for [deliverGenerationOutcome] to send after the slot
-     * is back, so neither a slow commit nor a parked terminal write extends the
-     * reservation's life.
+     * [GenerationOutcome] for [deliverGenerationOutcome] to send. The
+     * reservation remains held through the commit. The caller releases it
+     * before delivering the terminal event.
      */
     private fun generatedOutcome(
         result: ProviderResult.Generated,

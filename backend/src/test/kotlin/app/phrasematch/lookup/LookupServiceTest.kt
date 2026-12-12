@@ -728,29 +728,29 @@ class LookupServiceTest {
         // exchanges are over, so the slot and the failed key must be back.
         val sinkA = BlockingSink(log).apply { blockOn = "complete" }
         val sinkB = BlockingSink(log).apply { blockOn = "error:" }
+        val gateC = provider.gateFor(keyC)
         val futureA = pool.submit(Callable { subject.lookup(validRequest("ключ альфа запись заблокирована"), sinkA) })
         val futureB = pool.submit(Callable { subject.lookup(validRequest("ключ бета запись заблокирована"), sinkB) })
-        await(sinkA.blocked, "A's complete write to reach its gate after the insert")
-        await(sinkB.blocked, "B's lookup_error write to reach its gate after the provider failure")
 
         try {
-            // AC1: while both terminal writes are still parked, a third distinct
-            // cold key must generate rather than get busy — admission only sees
-            // `busy` if A's or B's slot leaked past its finally.
-            val futureC = pool.submit(Callable { subject.lookup(validRequest("ключ гамма холодный"), RecordingSink(log)) })
-            val third = futureC.get(10, TimeUnit.SECONDS)
-            assertTrue(
-                third is LookupResult.GeneratedHit && third.terminalEventEmitted,
-                "a cold key generates while two lookups are parked writing terminal events: $third",
-            )
-            assertTrue(provider.requests.any { it.key == keyC }, "the third key reached the provider rather than being refused")
+            await(sinkA.blocked, "A's complete write to reach its gate after the insert")
+            await(sinkB.blocked, "B's lookup_error write to reach its gate after the provider failure")
 
-            // AC2: the failed key can be admitted again while its lookup_error
-            // write is still parked, and its retry must reach the provider.
+            // C is held inside the provider while B's retry runs, so the two
+            // lookups overlap and can never take turns in one slot: C succeeds
+            // only if one slot is free now, and B's retry succeeds only if the
+            // other is free at the same moment. Together, while both terminal
+            // writes are still parked, they prove admission saw A's slot back
+            // on the successful path and B's back on the failed one — had
+            // either reservation leaked past its finally, one of the two would
+            // have been refused `busy`.
+            val futureC = pool.submit(Callable { subject.lookup(validRequest("ключ гамма холодный"), RecordingSink(log)) })
+            await(gateC.started, "C to enter the provider")
+
             val retry = subject.lookup(validRequest("ключ бета запись заблокирована"), RecordingSink(log))
             assertTrue(
                 retry is LookupResult.GeneratedHit && retry.terminalEventEmitted,
-                "the failed key is admitted again while its first error write is parked: $retry",
+                "the failed key is admitted again while its first error write is parked and another key is generating: $retry",
             )
             val retryCard = (retry as LookupResult.GeneratedHit).card
             assertEquals(
@@ -758,6 +758,15 @@ class LookupServiceTest {
                 provider.requests.count { it.key == keyB },
                 "the retry really reached the provider: the failed attempt held neither the key nor a slot",
             )
+
+            gateC.release.countDown()
+            val third = futureC.get(10, TimeUnit.SECONDS)
+            assertTrue(
+                third is LookupResult.GeneratedHit && third.terminalEventEmitted,
+                "a cold key generates while two lookups are parked writing terminal events: $third",
+            )
+            assertTrue(provider.requests.any { it.key == keyC }, "the third key reached the provider rather than being refused")
+
             assertEquals(
                 3,
                 store.history.size,
@@ -769,6 +778,7 @@ class LookupServiceTest {
                 "A and B are still parked in their terminal writes while the third key and the retry ran",
             )
         } finally {
+            gateC.release.countDown()
             sinkA.opened.countDown()
             sinkB.opened.countDown()
         }
