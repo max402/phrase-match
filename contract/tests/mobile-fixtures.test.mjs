@@ -1,0 +1,854 @@
+// Mobile behavioural contract tests (ticket #60, GH-57.1).
+//
+// The three JSON arrays in contract/fixtures/mobile/ are the executable form of
+// ADR 0001 (docs/adr/0001-native-mobile-clients.md): the normalization rule,
+// the lookup state machine, and the revision-conflict behaviour that the iOS
+// (GH-57) and Android (GH-58) clients must both implement. Each platform's
+// unit tests run these same vectors against its own client code.
+//
+// The three validation functions below are the contract for the vectors
+// themselves: they return undefined for valid input and throw AssertionError
+// for invalid input, so a fixture edit that breaks an invariant fails
+// `npm --prefix contract test` instead of shipping a contradictory vector.
+// Negative coverage mutates in-memory copies, never the files on disk.
+//
+// Runs offline with `npm --prefix contract test` on Node 24, like
+// contract.test.mjs: only these files are read, no database, no credentials.
+
+import { readFileSync, existsSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+
+import { WIRE_SCHEMAS } from "../wire-schemas.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const contractDir = path.resolve(here, "..");
+const wireDir = path.join(contractDir, "fixtures", "wire");
+
+const readJson = (rel) => JSON.parse(readFileSync(path.join(contractDir, rel), "utf8"));
+
+// ---------------------------------------------------------------------------
+// The normalization reference, identical to the one contract.test.mjs pins and
+// to backend PhraseNormalization: NFC, collapse Unicode White_Space runs to a
+// single U+0020, trim ASCII spaces, lowercase (root locale), NFC again. The
+// control-character rule stays separate: U+000A and U+0085 normalize to spaces
+// yet make the input invalid (RequestValidator.kt, poc-plan §3).
+// ---------------------------------------------------------------------------
+
+const WHITE_SPACE_RE = /\p{White_Space}+/gu;
+const CONTROL_RE = /[\p{Cc}]/u; // C0, DEL and C1, which includes U+0085 NEL
+const MAX_PHRASE_CODE_POINTS = 160;
+
+const normalizePhrase = (value) =>
+  value
+    .normalize("NFC")
+    .replace(WHITE_SPACE_RE, " ")
+    .replace(/^ +| +$/gu, "")
+    .toLowerCase()
+    .normalize("NFC");
+
+const codePointLength = (value) => Array.from(value).length;
+
+const expectedValidity = (input) => {
+  const length = codePointLength(input);
+  if (length < 1 || length > MAX_PHRASE_CODE_POINTS) return false;
+  if (CONTROL_RE.test(input)) return false;
+  return normalizePhrase(input) !== "";
+};
+
+// ---------------------------------------------------------------------------
+// Shared validation helpers
+// ---------------------------------------------------------------------------
+
+const KEBAB_CASE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+const assertFields = (object, fields, where) => {
+  assert.ok(
+    object !== null && typeof object === "object" && !Array.isArray(object),
+    `${where}: must be an object`,
+  );
+  for (const field of fields) {
+    assert.ok(Object.hasOwn(object, field), `${where}: missing required field "${field}"`);
+  }
+  const allowed = new Set(fields);
+  for (const key of Object.keys(object)) {
+    assert.ok(allowed.has(key), `${where}: unknown field "${key}"`);
+  }
+};
+
+const assertKebabId = (id, where) => {
+  assert.equal(typeof id, "string", `${where}: id must be a string`);
+  assert.ok(KEBAB_CASE_RE.test(id), `${where}: id "${id}" must be stable unique kebab-case`);
+};
+
+const assertUniqueIds = (items, kind) => {
+  const seen = new Set();
+  for (const item of items) {
+    assert.ok(!seen.has(item.id), `${kind}: duplicate scenario id "${item.id}"`);
+    seen.add(item.id);
+  }
+};
+
+const assertArray = (value, kind) => {
+  assert.ok(Array.isArray(value), `${kind}: must be a JSON array`);
+  return value;
+};
+
+// ---------------------------------------------------------------------------
+// validateNormalizationCases
+// ---------------------------------------------------------------------------
+
+/**
+ * Checks one NormalizationCase = {id, input, normalized, valid}:
+ * - the field set, types and a kebab-case id;
+ * - `normalized` is exactly the reference normalization of `input`, and is
+ *   itself a fixed point (the final NFC pass makes the rule idempotent);
+ * - `valid` is exactly the request-validation answer for `input`: 1..160
+ *   Unicode code points, no control character, non-empty after normalization.
+ */
+export function validateNormalizationCases(cases) {
+  assertArray(cases, "normalization cases");
+  for (const [index, testCase] of cases.entries()) {
+    const where = `normalization case ${index}`;
+    assertFields(testCase, ["id", "input", "normalized", "valid"], where);
+    assertKebabId(testCase.id, where);
+    assert.equal(typeof testCase.input, "string", `${where} (${testCase.id}): input must be a string`);
+    assert.equal(
+      typeof testCase.normalized,
+      "string",
+      `${where} (${testCase.id}): normalized must be a string`,
+    );
+    assert.equal(typeof testCase.valid, "boolean", `${where} (${testCase.id}): valid must be a boolean`);
+  }
+  assertUniqueIds(cases, "normalization");
+
+  for (const { id, input, normalized, valid } of cases) {
+    assert.equal(
+      normalized,
+      normalizePhrase(input),
+      `case "${id}": normalized must be the reference normalization of input`,
+    );
+    assert.equal(
+      normalizePhrase(normalized),
+      normalized,
+      `case "${id}": normalized must be a fixed point of normalization`,
+    );
+    assert.equal(
+      valid,
+      expectedValidity(input),
+      `case "${id}": valid must match the request rules (1-${MAX_PHRASE_CODE_POINTS} code points, no control characters, non-empty after normalization)`,
+    );
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// validateLookupScenarios
+// ---------------------------------------------------------------------------
+
+const STATE_NAMES = new Set(["idle", "submitting", "provisional", "complete", "failed"]);
+const STIMULI = new Set([
+  "normal",
+  "omit-preview",
+  "error-after-preview",
+  "eof-after-preview",
+  "cancel-after-preview",
+  "supersede-after-preview",
+  "provider-timeout",
+  "offline-cached",
+  "offline-empty",
+]);
+const OFFLINE_STIMULI = new Set(["offline-cached", "offline-empty"]);
+const LOOKUP_ERROR_CODES = new Set(WIRE_SCHEMAS.lookupError.properties.code.enum);
+const EVENT_STATE = { accepted: "submitting", preview: "provisional", complete: "complete", lookup_error: "failed" };
+
+/** Parses the event frames of one wire SSE fixture: [{event, data}] in order. */
+function readStreamFrames(fixture) {
+  const full = path.join(wireDir, fixture);
+  const text = readFileSync(full, "utf8");
+  const lines = text.split(/\r\n|\r|\n/);
+  const frames = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!lines[i].startsWith("event:")) continue;
+    const event = lines[i].slice("event:".length).trim();
+    const next = lines[i + 1] ?? "";
+    const data = next.startsWith("data:") ? next.slice("data:".length).trim() : null;
+    frames.push({ event, data });
+  }
+  return frames;
+}
+
+/**
+ * The deterministic delivery one scenario describes: the states the client must
+ * observe (after collapsing consecutive equal states), and the failure code and
+ * retryability it must present. Stimulus semantics are ADR 0001:
+ * - `normal` replays the fixture stream;
+ * - `omit-preview` drops the preview frame;
+ * - `error-after-preview` delivers generated.sse's accepted+preview, then the
+ *   lookup_error frame from error.sse in place of complete;
+ * - `eof-after-preview` truncates after preview: EOF with no terminal event;
+ * - `cancel-after-preview` ends in idle; `supersede-after-preview` stops
+ *   observation of the retired request at provisional;
+ * - `provider-timeout` substitutes the {provider_timeout, retryable:true}
+ *   envelope into the fixture's lookup_error frame;
+ * - the offline stimuli have no fixture: offline-cached serves the device
+ *   snapshot and completes; offline-empty fails as retryable.
+ */
+function expectedDelivery(scenario) {
+  const { fixture, stimulus } = scenario;
+  if (stimulus === "offline-cached") {
+    return { states: ["submitting", "complete"], failureCode: null, retryable: null };
+  }
+  if (stimulus === "offline-empty") {
+    return { states: ["submitting", "failed"], failureCode: null, retryable: true };
+  }
+
+  const frames = readStreamFrames(fixture);
+  const errorFrame = frames.find((frame) => frame.event === "lookup_error");
+  const errorData = errorFrame ? JSON.parse(errorFrame.data) : null;
+  const hasPreview = frames.some((frame) => frame.event === "preview");
+  const baseStates = frames.map((frame) => {
+    assert.ok(
+      Object.hasOwn(EVENT_STATE, frame.event),
+      `fixture "${fixture}": unexpected event "${frame.event}"`,
+    );
+    return EVENT_STATE[frame.event];
+  });
+
+  switch (stimulus) {
+    case "normal":
+      return {
+        states: baseStates,
+        failureCode: errorData ? errorData.code : null,
+        retryable: errorData ? errorData.retryable : null,
+      };
+    case "omit-preview":
+      return {
+        states: baseStates.filter((state) => state !== "provisional"),
+        failureCode: errorData ? errorData.code : null,
+        retryable: errorData ? errorData.retryable : null,
+      };
+    case "error-after-preview": {
+      assert.ok(hasPreview, `scenario "${scenario.id}": error-after-preview needs a preview frame in "${fixture}"`);
+      const error = JSON.parse(
+        readStreamFrames("error.sse").find((frame) => frame.event === "lookup_error").data,
+      );
+      return { states: ["submitting", "provisional", "failed"], failureCode: error.code, retryable: error.retryable };
+    }
+    case "eof-after-preview":
+      assert.ok(hasPreview, `scenario "${scenario.id}": eof-after-preview needs a preview frame in "${fixture}"`);
+      return { states: ["submitting", "provisional", "failed"], failureCode: null, retryable: true };
+    case "cancel-after-preview":
+      assert.ok(hasPreview, `scenario "${scenario.id}": cancel-after-preview needs a preview frame in "${fixture}"`);
+      return { states: ["submitting", "provisional", "idle"], failureCode: null, retryable: null };
+    case "supersede-after-preview":
+      assert.ok(
+        hasPreview,
+        `scenario "${scenario.id}": supersede-after-preview needs a preview frame in "${fixture}"`,
+      );
+      return { states: ["submitting", "provisional"], failureCode: null, retryable: null };
+    case "provider-timeout":
+      assert.ok(
+        errorFrame,
+        `scenario "${scenario.id}": provider-timeout substitutes the lookup_error envelope; "${fixture}" must carry one`,
+      );
+      return { states: ["submitting", "failed"], failureCode: "provider_timeout", retryable: true };
+    default:
+      assert.fail(`scenario "${scenario.id}": unknown stimulus "${stimulus}"`);
+  }
+}
+
+/**
+ * Checks one LookupScenario = {id, fixture, stimulus, states, failureCode,
+ * retryable, cacheWrites, deviceHistoryWrites}:
+ * - the field set, types and a kebab-case id;
+ * - the stimulus is one of the nine permitted stimuli; the fixture is null
+ *   exactly for the offline stimuli and otherwise names an existing file under
+ *   contract/fixtures/wire/;
+ * - the states are known names with no consecutive repeats, and equal the
+ *   deterministic delivery the fixture plus stimulus produce;
+ * - failureCode is null or a wire lookup_error code, and retryable is
+ *   boolean-or-null, both matching that delivery;
+ * - the write counts are 0 or 1 each, and a scenario ends in `complete`
+ *   exactly when it has one cache write and one device-history write (AC6).
+ *   For supersession only the retired request's writes are counted: zero.
+ */
+export function validateLookupScenarios(scenarios) {
+  assertArray(scenarios, "lookup scenarios");
+  for (const [index, scenario] of scenarios.entries()) {
+    const where = `lookup scenario ${index}`;
+    assertFields(
+      scenario,
+      ["id", "fixture", "stimulus", "states", "failureCode", "retryable", "cacheWrites", "deviceHistoryWrites"],
+      where,
+    );
+    assertKebabId(scenario.id, where);
+    assert.ok(
+      scenario.fixture === null || typeof scenario.fixture === "string",
+      `${where} (${scenario.id}): fixture must be a string or null`,
+    );
+    assert.ok(Array.isArray(scenario.states), `${where} (${scenario.id}): states must be an array`);
+    assert.ok(
+      scenario.retryable === null || typeof scenario.retryable === "boolean",
+      `${where} (${scenario.id}): retryable must be a boolean or null`,
+    );
+    assert.ok(
+      Number.isInteger(scenario.cacheWrites),
+      `${where} (${scenario.id}): cacheWrites must be an integer`,
+    );
+    assert.ok(
+      Number.isInteger(scenario.deviceHistoryWrites),
+      `${where} (${scenario.id}): deviceHistoryWrites must be an integer`,
+    );
+  }
+  assertUniqueIds(scenarios, "lookup");
+
+  for (const scenario of scenarios) {
+    const { id, fixture, stimulus, states, failureCode, retryable, cacheWrites, deviceHistoryWrites } = scenario;
+
+    assert.ok(STIMULI.has(stimulus), `scenario "${id}": stimulus "${stimulus}" is not one of the permitted stimuli`);
+    if (OFFLINE_STIMULI.has(stimulus)) {
+      assert.equal(fixture, null, `scenario "${id}": an offline case has fixture null`);
+    } else {
+      assert.equal(typeof fixture, "string", `scenario "${id}": a wire case must name a fixture`);
+      const resolved = path.resolve(wireDir, fixture);
+      assert.ok(
+        resolved.startsWith(wireDir + path.sep),
+        `scenario "${id}": fixture "${fixture}" must sit under contract/fixtures/wire/`,
+      );
+      assert.ok(existsSync(resolved) && statSync(resolved).isFile(), `scenario "${id}": fixture "${fixture}" does not exist`);
+    }
+
+    for (const state of states) {
+      assert.ok(STATE_NAMES.has(state), `scenario "${id}": "${state}" is not a state name`);
+    }
+    for (let i = 1; i < states.length; i += 1) {
+      assert.notEqual(
+        states[i],
+        states[i - 1],
+        `scenario "${id}": consecutive equal states must be collapsed before comparison`,
+      );
+    }
+    assert.equal(states[0], "submitting", `scenario "${id}": an explicit submission always opens the sequence`);
+
+    const expected = expectedDelivery(scenario);
+    assert.deepEqual(states, expected.states, `scenario "${id}": state sequence must match the ${stimulus} delivery`);
+    assert.equal(
+      failureCode,
+      expected.failureCode,
+      `scenario "${id}": failureCode must match the ${stimulus} delivery`,
+    );
+    assert.equal(retryable, expected.retryable, `scenario "${id}": retryable must match the ${stimulus} delivery`);
+
+    assert.ok(
+      failureCode === null || LOOKUP_ERROR_CODES.has(failureCode),
+      `scenario "${id}": failureCode "${failureCode}" is not a wire lookup_error code or null`,
+    );
+
+    for (const [field, value] of [
+      ["cacheWrites", cacheWrites],
+      ["deviceHistoryWrites", deviceHistoryWrites],
+    ]) {
+      assert.ok(value === 0 || value === 1, `scenario "${id}": ${field} must be 0 or 1, found ${value}`);
+    }
+    const completed = states.at(-1) === "complete";
+    assert.equal(
+      cacheWrites === 1 && deviceHistoryWrites === 1,
+      completed,
+      `scenario "${id}": only a successful completion has one cache write and one device-history write`,
+    );
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// validateEditScenarios
+// ---------------------------------------------------------------------------
+
+// The PUT /cards/{id} outcomes documented in poc-plan §4.
+const PUT_STATUSES = new Set([200, 400, 404, 412, 428]);
+
+/**
+ * Checks one EditScenario = {id, baseRevision, putStatus, currentRevision,
+ * structureMatches, draftRetained, canResubmit}. Field meanings are ADR 0001:
+ * baseRevision is the If-Match revision the draft was built from;
+ * currentRevision is the revision a single automatic re-read found after a 412
+ * (null when there was no re-read or it failed); structureMatches says whether
+ * the draft's structure still matches the card structure the client holds;
+ * draftRetained says the draft survives the outcome; canResubmit says the
+ * conflict may be retried explicitly.
+ *
+ * Invariants:
+ * - 200: the revision advanced by exactly one, the draft was consumed, and
+ *   there is no conflict to retry;
+ * - 412: a stale save keeps the draft intact; the re-read revision, when
+ *   present, is newer than baseRevision; and canResubmit is exactly
+ *   "holds a fresh revision AND the structure still matches" — so a failed
+ *   re-read (null) or a diverged structure never offers a blind retry. A 412
+ *   never triggers a second automatic PUT; the retry is explicit.
+ */
+export function validateEditScenarios(scenarios) {
+  assertArray(scenarios, "edit scenarios");
+  for (const [index, scenario] of scenarios.entries()) {
+    const where = `edit scenario ${index}`;
+    assertFields(
+      scenario,
+      ["id", "baseRevision", "putStatus", "currentRevision", "structureMatches", "draftRetained", "canResubmit"],
+      where,
+    );
+    assertKebabId(scenario.id, where);
+    assert.ok(
+      Number.isInteger(scenario.baseRevision) && scenario.baseRevision >= 1,
+      `${where} (${scenario.id}): baseRevision must be a positive integer`,
+    );
+    assert.ok(Number.isInteger(scenario.putStatus), `${where} (${scenario.id}): putStatus must be an integer`);
+    assert.ok(
+      scenario.currentRevision === null ||
+        (Number.isInteger(scenario.currentRevision) && scenario.currentRevision >= 1),
+      `${where} (${scenario.id}): currentRevision must be a positive integer or null`,
+    );
+    for (const field of ["structureMatches", "draftRetained", "canResubmit"]) {
+      assert.equal(typeof scenario[field], "boolean", `${where} (${scenario.id}): ${field} must be a boolean`);
+    }
+  }
+  assertUniqueIds(scenarios, "edit");
+
+  for (const scenario of scenarios) {
+    const { id, baseRevision, putStatus, currentRevision, structureMatches, draftRetained, canResubmit } = scenario;
+    assert.ok(PUT_STATUSES.has(putStatus), `scenario "${id}": putStatus ${putStatus} is not a documented PUT outcome`);
+
+    if (putStatus === 200) {
+      assert.equal(
+        currentRevision,
+        baseRevision + 1,
+        `scenario "${id}": a successful save advances the revision by exactly one`,
+      );
+      assert.ok(structureMatches, `scenario "${id}": a successful save implies the structure still matches`);
+      assert.ok(!draftRetained, `scenario "${id}": a successful save consumes the draft`);
+      assert.ok(!canResubmit, `scenario "${id}": a successful save leaves no conflict to retry`);
+    }
+    if (putStatus === 412) {
+      assert.ok(draftRetained, `scenario "${id}": a stale save keeps the user's draft intact`);
+      assert.ok(
+        currentRevision === null || currentRevision > baseRevision,
+        `scenario "${id}": a re-read after a 412 either failed (null) or found a revision newer than ${baseRevision}`,
+      );
+      assert.equal(
+        canResubmit,
+        currentRevision !== null && structureMatches,
+        `scenario "${id}": canResubmit is eligibility to retry the conflict — a fresh revision with a matching structure, nothing else`,
+      );
+    }
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// The fixtures on disk
+// ---------------------------------------------------------------------------
+
+describe("mobile fixtures: the shipped vectors validate", () => {
+  const normalization = readJson("fixtures/mobile/normalization.json");
+  const lookupScenarios = readJson("fixtures/mobile/lookup-scenarios.json");
+  const editScenarios = readJson("fixtures/mobile/edit-scenarios.json");
+
+  it("validateNormalizationCases returns undefined for the shipped file", () => {
+    assert.strictEqual(validateNormalizationCases(normalization), undefined);
+  });
+
+  it("validateLookupScenarios returns undefined for the shipped file", () => {
+    assert.strictEqual(validateLookupScenarios(lookupScenarios), undefined);
+  });
+
+  it("validateEditScenarios returns undefined for the shipped file", () => {
+    assert.strictEqual(validateEditScenarios(editScenarios), undefined);
+  });
+});
+
+describe("mobile fixtures: normalization coverage (AC3, AC4)", () => {
+  const cases = readJson("fixtures/mobile/normalization.json");
+  const byId = Object.fromEntries(cases.map((c) => [c.id, c]));
+  const NBSP = " ";
+  const NEL = "";
+
+  it("covers NBSP, combining characters, punctuation, е versus ё, controls, blank input and both length boundaries", () => {
+    for (const id of [
+      "nbsp",
+      "combining-diaeresis",
+      "punctuation-preserved",
+      "e-and-yo-distinct",
+      "e-not-folded-to-yo",
+      "control-newline",
+      "control-nel",
+      "whitespace-only",
+      "empty-input",
+      "length-160-valid",
+      "length-161-invalid",
+    ]) {
+      assert.ok(Object.hasOwn(byId, id), `the vectors must cover "${id}"`);
+    }
+  });
+
+  it("the nbsp vector collapses NBSP runs and folds case (the ticket's example shape)", () => {
+    const { input, normalized, valid } = byId.nbsp;
+    assert.ok(input.includes(NBSP), "the nbsp vector must actually contain U+00A0");
+    assert.equal(normalized, "делать из мухи слона");
+    assert.equal(valid, true);
+  });
+
+  it("the combining vector composes е + U+0308 to ё, and е versus ё stay distinct keys", () => {
+    assert.ok(byId["combining-diaeresis"].input.includes("̈"), "must carry a combining diaeresis");
+    assert.equal(byId["combining-diaeresis"].normalized, "всё");
+    assert.equal(byId["combining-diaeresis"].valid, true);
+    assert.equal(byId["e-and-yo-distinct"].normalized, "всё");
+    assert.equal(byId["e-not-folded-to-yo"].normalized, "все");
+    assert.notEqual(
+      byId["e-and-yo-distinct"].normalized,
+      byId["e-not-folded-to-yo"].normalized,
+      "е must not fold into ё",
+    );
+  });
+
+  it("punctuation survives normalization", () => {
+    assert.equal(byId["punctuation-preserved"].normalized, "делать из мухи слона!");
+  });
+
+  it("AC4: the input а\\nб normalizes to а б and remains invalid", () => {
+    assert.equal(byId["control-newline"].input, "а\nб");
+    assert.equal(byId["control-newline"].normalized, "а б");
+    assert.equal(byId["control-newline"].valid, false);
+  });
+
+  it("U+0085 NEL collapses like whitespace yet is still a rejected control character", () => {
+    assert.equal(byId["control-nel"].input, `а${NEL}б`);
+    assert.equal(byId["control-nel"].normalized, "а б");
+    assert.equal(byId["control-nel"].valid, false);
+  });
+
+  it("blank input cannot key a card", () => {
+    assert.equal(byId["whitespace-only"].normalized, "");
+    assert.equal(byId["whitespace-only"].valid, false);
+    assert.equal(byId["empty-input"].valid, false);
+  });
+
+  it("both length boundaries are actual code-point-exact strings with a supplementary-plane character", () => {
+    for (const [id, length, valid] of [
+      ["length-160-valid", 160, true],
+      ["length-161-invalid", 161, false],
+    ]) {
+      const { input } = byId[id];
+      assert.equal(codePointLength(input), length, `${id}: the JSON must hold the real string, not an expression`);
+      assert.ok(
+        Array.from(input).some((ch) => ch.codePointAt(0) > 0xffff),
+        `${id}: must include a supplementary-plane character, which a UTF-16 counter over-counts`,
+      );
+      assert.equal(byId[id].valid, valid, `${id}: the 160-code-point limit accepts and 161 rejects`);
+      assert.equal(normalizePhrase(input), input, `${id}: normalization is the identity on the boundary string`);
+    }
+  });
+});
+
+describe("mobile fixtures: lookup scenarios (AC5, AC6)", () => {
+  const scenarios = readJson("fixtures/mobile/lookup-scenarios.json");
+  const byId = Object.fromEntries(scenarios.map((s) => [s.id, s]));
+
+  it("defines all eleven required scenarios", () => {
+    for (const id of [
+      "stored-success",
+      "generated-success",
+      "generated-without-preview",
+      "unsupported-phrase",
+      "preview-then-error",
+      "interrupted",
+      "cancelled",
+      "superseded",
+      "provider-timeout",
+      "offline-hit",
+      "offline-miss",
+    ]) {
+      assert.ok(Object.hasOwn(byId, id), `the vectors must define "${id}"`);
+    }
+  });
+
+  it("generated-success matches the ticket's worked example", () => {
+    assert.deepEqual(byId["generated-success"], {
+      id: "generated-success",
+      fixture: "generated.sse",
+      stimulus: "normal",
+      states: ["submitting", "provisional", "complete"],
+      failureCode: null,
+      retryable: null,
+      cacheWrites: 1,
+      deviceHistoryWrites: 1,
+    });
+  });
+
+  it("every scenario has a deterministic stimulus and an expected state sequence (AC5)", () => {
+    for (const scenario of scenarios) {
+      assert.ok(STIMULI.has(scenario.stimulus), `${scenario.id}: stimulus must be one of the nine`);
+      const expected = expectedDelivery(scenario);
+      assert.deepEqual(scenario.states, expected.states, `${scenario.id}`);
+      assert.ok(scenario.states.length >= 2, `${scenario.id}: a scenario must show at least one transition`);
+    }
+  });
+
+  it("AC6: only a successful completion has one cache write and one device-history write", () => {
+    for (const scenario of scenarios) {
+      const completed = scenario.states.at(-1) === "complete";
+      assert.equal(
+        scenario.cacheWrites === 1 && scenario.deviceHistoryWrites === 1,
+        completed,
+        `${scenario.id}`,
+      );
+    }
+    assert.equal(byId["stored-success"].cacheWrites, 1);
+    assert.equal(byId["generated-success"].deviceHistoryWrites, 1);
+    assert.equal(byId["unsupported-phrase"].cacheWrites, 0);
+    assert.equal(byId["unsupported-phrase"].deviceHistoryWrites, 0);
+  });
+
+  it("cancellation ends in idle and supersession stops observation of the retired request at provisional", () => {
+    assert.equal(byId.cancelled.states.at(-1), "idle");
+    assert.deepEqual(byId.superseded.states, ["submitting", "provisional"]);
+    // Only the retired request's writes are counted for supersession: zero.
+    assert.equal(byId.superseded.cacheWrites, 0);
+    assert.equal(byId.superseded.deviceHistoryWrites, 0);
+  });
+
+  it("the offline cases have fixture null; the wire cases name existing fixtures", () => {
+    for (const id of ["offline-hit", "offline-miss"]) {
+      assert.equal(byId[id].fixture, null, `${id}: offline cases have fixture null`);
+    }
+    for (const scenario of scenarios) {
+      if (scenario.fixture !== null) {
+        assert.ok(existsSync(path.join(wireDir, scenario.fixture)), `${scenario.id}: ${scenario.fixture}`);
+      }
+    }
+  });
+
+  it("failure codes and retryability follow the delivered envelopes", () => {
+    assert.equal(byId["unsupported-phrase"].failureCode, "unsupported_phrase");
+    assert.equal(byId["unsupported-phrase"].retryable, false);
+    assert.equal(byId["preview-then-error"].failureCode, "unsupported_phrase");
+    assert.equal(byId["preview-then-error"].retryable, false);
+    assert.equal(byId["provider-timeout"].failureCode, "provider_timeout");
+    assert.equal(byId["provider-timeout"].retryable, true);
+    // Client-classified failures carry no server envelope but stay retryable.
+    assert.equal(byId.interrupted.failureCode, null);
+    assert.equal(byId.interrupted.retryable, true);
+    assert.equal(byId["offline-miss"].failureCode, null);
+    assert.equal(byId["offline-miss"].retryable, true);
+    // Non-failed endings carry neither.
+    for (const id of ["stored-success", "generated-success", "generated-without-preview", "cancelled", "superseded", "offline-hit"]) {
+      assert.equal(byId[id].failureCode, null, `${id}`);
+      assert.equal(byId[id].retryable, null, `${id}`);
+    }
+  });
+});
+
+describe("mobile fixtures: edit scenarios (AC7)", () => {
+  const scenarios = readJson("fixtures/mobile/edit-scenarios.json");
+  const byId = Object.fromEntries(scenarios.map((s) => [s.id, s]));
+
+  it("defines all four save scenarios", () => {
+    for (const id of ["successful-save", "stale-save-reread-succeeded", "stale-save-reread-failed", "stale-save-structure-changed"]) {
+      assert.ok(Object.hasOwn(byId, id), `the vectors must define "${id}"`);
+    }
+  });
+
+  it("successful-save matches the ticket's worked example", () => {
+    assert.deepEqual(byId["successful-save"], {
+      id: "successful-save",
+      baseRevision: 3,
+      putStatus: 200,
+      currentRevision: 4,
+      structureMatches: true,
+      draftRetained: false,
+      canResubmit: false,
+    });
+  });
+
+  it("stale-save-reread-failed matches the ticket's worked example", () => {
+    assert.deepEqual(byId["stale-save-reread-failed"], {
+      id: "stale-save-reread-failed",
+      baseRevision: 3,
+      putStatus: 412,
+      currentRevision: null,
+      structureMatches: true,
+      draftRetained: true,
+      canResubmit: false,
+    });
+  });
+
+  it("the four scenarios express the expected draft and conflict behaviour (AC7)", () => {
+    // A conflict always keeps the draft; only a fresh revision with a matching
+    // structure makes an explicit resubmission eligible. A 412 never triggers a
+    // second automatic PUT, so canResubmit is always a user action.
+    assert.equal(byId["stale-save-reread-succeeded"].draftRetained, true);
+    assert.equal(byId["stale-save-reread-succeeded"].canResubmit, true);
+    assert.ok(byId["stale-save-reread-succeeded"].currentRevision > byId["stale-save-reread-succeeded"].baseRevision);
+    assert.equal(byId["stale-save-reread-failed"].draftRetained, true);
+    assert.equal(byId["stale-save-reread-failed"].currentRevision, null);
+    assert.equal(byId["stale-save-reread-failed"].canResubmit, false);
+    assert.equal(byId["stale-save-structure-changed"].draftRetained, true);
+    assert.equal(byId["stale-save-structure-changed"].structureMatches, false);
+    assert.equal(byId["stale-save-structure-changed"].canResubmit, false);
+    assert.equal(byId["successful-save"].draftRetained, false);
+    assert.equal(byId["successful-save"].canResubmit, false);
+  });
+});
+
+describe("mobile fixtures: negative cases mutate in-memory copies (AC8)", () => {
+  const normalization = readJson("fixtures/mobile/normalization.json");
+  const lookupScenarios = readJson("fixtures/mobile/lookup-scenarios.json");
+  const editScenarios = readJson("fixtures/mobile/edit-scenarios.json");
+
+  const clone = (value) => structuredClone(value);
+  const throwsAssertion = (fn, label) => assert.throws(fn, assert.AssertionError, label);
+
+  it("normalization: a wrong normalized string, a wrong valid flag, and a non-fixed point all fail", () => {
+    let mutated = clone(normalization);
+    mutated.find((c) => c.id === "e-and-yo-distinct").normalized = "все"; // ё folded into е
+    throwsAssertion(() => validateNormalizationCases(mutated), "normalized must equal the reference rule");
+
+    mutated = clone(normalization);
+    mutated.find((c) => c.id === "control-newline").valid = true; // AC4 must stay invalid
+    throwsAssertion(() => validateNormalizationCases(mutated), "valid must match the request rules");
+
+    mutated = clone(normalization);
+    mutated.find((c) => c.id === "combining-diaeresis").normalized = "всё"; // decomposed, not NFC
+    throwsAssertion(() => validateNormalizationCases(mutated), "normalized must be the composed fixed point");
+  });
+
+  it("normalization: duplicate ids, non-kebab ids, and missing or extra fields fail", () => {
+    const duplicated = clone(normalization);
+    duplicated.push(clone(duplicated[0]));
+    throwsAssertion(() => validateNormalizationCases(duplicated), "duplicate ids (AC8)");
+
+    const badId = clone(normalization);
+    badId[0].id = "NBSP Case";
+    throwsAssertion(() => validateNormalizationCases(badId), "ids must be kebab-case");
+
+    const missing = clone(normalization);
+    delete missing[1].normalized;
+    throwsAssertion(() => validateNormalizationCases(missing), "required fields");
+
+    const extra = clone(normalization);
+    extra[2].note = "extra";
+    throwsAssertion(() => validateNormalizationCases(extra), "unknown fields");
+
+    const notAnArray = { cases: normalization };
+    throwsAssertion(() => validateNormalizationCases(notAnArray), "the fixture is a JSON array");
+  });
+
+  it("lookup: an invalid fixture reference fails (AC8)", () => {
+    const mutated = clone(lookupScenarios);
+    mutated.find((s) => s.id === "stored-success").fixture = "missing.sse";
+    throwsAssertion(() => validateLookupScenarios(mutated), "a fixture that does not exist under contract/fixtures/wire/");
+
+    const traversal = clone(lookupScenarios);
+    traversal.find((s) => s.id === "generated-success").fixture = "../seed/dirty-laundry.json";
+    throwsAssertion(() => validateLookupScenarios(traversal), "a fixture must sit under contract/fixtures/wire/");
+  });
+
+  it("lookup: duplicate ids fail (AC8)", () => {
+    const mutated = clone(lookupScenarios);
+    mutated.push(clone(mutated[1]));
+    throwsAssertion(() => validateLookupScenarios(mutated), "duplicate scenario ids");
+  });
+
+  it("lookup: an unknown stimulus, uncollapsed states and a bad state name fail", () => {
+    const badStimulus = clone(lookupScenarios);
+    badStimulus.find((s) => s.id === "cancelled").stimulus = "cancel-everything";
+    throwsAssertion(() => validateLookupScenarios(badStimulus), "permitted stimuli only");
+
+    const uncollapsed = clone(lookupScenarios);
+    uncollapsed.find((s) => s.id === "stored-success").states = ["submitting", "submitting", "complete"];
+    throwsAssertion(() => validateLookupScenarios(uncollapsed), "consecutive equal states must be collapsed");
+
+    const badState = clone(lookupScenarios);
+    badState.find((s) => s.id === "generated-success").states = ["submitting", "provisional", "done"];
+    throwsAssertion(() => validateLookupScenarios(badState), "state names are idle, submitting, provisional, complete, failed");
+
+    const badOrder = clone(lookupScenarios);
+    badOrder.find((s) => s.id === "generated-success").states = ["provisional", "submitting", "complete"];
+    throwsAssertion(() => validateLookupScenarios(badOrder), "an explicit submission opens the sequence");
+  });
+
+  it("lookup: wrong write counts, wrong states and mismatched failure metadata fail", () => {
+    const wrongWrites = clone(lookupScenarios);
+    const failedScenario = wrongWrites.find((s) => s.id === "unsupported-phrase");
+    failedScenario.cacheWrites = 1;
+    failedScenario.deviceHistoryWrites = 1;
+    throwsAssertion(() => validateLookupScenarios(wrongWrites), "AC6: a failed lookup writes nothing");
+
+    const missingWrites = clone(lookupScenarios);
+    missingWrites.find((s) => s.id === "stored-success").deviceHistoryWrites = 0;
+    throwsAssertion(() => validateLookupScenarios(missingWrites), "a completion writes one cache and one history entry");
+
+    const wrongStates = clone(lookupScenarios);
+    wrongStates.find((s) => s.id === "interrupted").states = ["submitting", "provisional"];
+    throwsAssertion(() => validateLookupScenarios(wrongStates), "EOF before a terminal event ends in failed");
+
+    const wrongCode = clone(lookupScenarios);
+    wrongCode.find((s) => s.id === "provider-timeout").failureCode = "unsupported_phrase";
+    throwsAssertion(() => validateLookupScenarios(wrongCode), "provider-timeout substitutes the provider_timeout envelope");
+
+    const unknownCode = clone(lookupScenarios);
+    unknownCode.find((s) => s.id === "unsupported-phrase").failureCode = "internal_error";
+    throwsAssertion(() => validateLookupScenarios(unknownCode), "failureCode must be a wire lookup_error code or null");
+  });
+
+  it("lookup: the offline fixture rule fails in both directions", () => {
+    const offlineWithFixture = clone(lookupScenarios);
+    offlineWithFixture.find((s) => s.id === "offline-hit").fixture = "stored.sse";
+    throwsAssertion(() => validateLookupScenarios(offlineWithFixture), "an offline case has fixture null");
+
+    const wireWithNull = clone(lookupScenarios);
+    wireWithNull.find((s) => s.id === "stored-success").fixture = null;
+    throwsAssertion(() => validateLookupScenarios(wireWithNull), "a wire case must name a fixture");
+  });
+
+  it("edit: duplicate ids and unknown PUT statuses fail", () => {
+    const duplicated = clone(editScenarios);
+    duplicated.push(clone(duplicated[0]));
+    throwsAssertion(() => validateEditScenarios(duplicated), "duplicate scenario ids");
+
+    const badStatus = clone(editScenarios);
+    badStatus.find((s) => s.id === "successful-save").putStatus = 201;
+    throwsAssertion(() => validateEditScenarios(badStatus), "PUT /cards/{id} outcomes are 200, 400, 404, 412, 428");
+  });
+
+  it("edit: draft, revision and resubmit invariants fail when broken", () => {
+    let mutated = clone(editScenarios);
+    mutated.find((s) => s.id === "successful-save").draftRetained = true;
+    throwsAssertion(() => validateEditScenarios(mutated), "a successful save consumes the draft");
+
+    mutated = clone(editScenarios);
+    mutated.find((s) => s.id === "successful-save").currentRevision = 5;
+    throwsAssertion(() => validateEditScenarios(mutated), "a successful save advances the revision by exactly one");
+
+    mutated = clone(editScenarios);
+    mutated.find((s) => s.id === "stale-save-reread-failed").canResubmit = true;
+    throwsAssertion(() => validateEditScenarios(mutated), "no fresh revision means no eligible retry");
+
+    mutated = clone(editScenarios);
+    mutated.find((s) => s.id === "stale-save-reread-succeeded").draftRetained = false;
+    throwsAssertion(() => validateEditScenarios(mutated), "a stale save keeps the draft");
+
+    mutated = clone(editScenarios);
+    mutated.find((s) => s.id === "stale-save-structure-changed").canResubmit = true;
+    throwsAssertion(() => validateEditScenarios(mutated), "a diverged structure makes a blind retry ineligible");
+
+    mutated = clone(editScenarios);
+    const stale = mutated.find((s) => s.id === "stale-save-reread-succeeded");
+    stale.currentRevision = stale.baseRevision; // the re-read found nothing newer
+    throwsAssertion(() => validateEditScenarios(mutated), "a re-read after a 412 finds a newer revision or fails");
+
+    mutated = clone(editScenarios);
+    mutated.find((s) => s.id === "stale-save-reread-failed").baseRevision = 0;
+    throwsAssertion(() => validateEditScenarios(mutated), "revisions start at 1");
+  });
+});
