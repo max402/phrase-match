@@ -296,7 +296,12 @@ function cancelResponseBody(response) {
  * @param {AbortSignal} [options.signal] Cancels the request; aborted work
  *   stops delivering events and releases the body reader.
  * @param {(name: string, data: any) => void} [options.onEvent] Receives every
- *   named event synchronously as it arrives, including unknown names.
+ *   named event synchronously as it arrives, including unknown names. The
+ *   terminal payloads (`complete`'s {card, servedFrom} and `lookup_error`'s
+ *   {code, message, retryable}) are independent deep copies, so mutating one
+ *   inside the callback — including after the promise settles — cannot change
+ *   the resolved result or the reported StreamLookupError; every other frame
+ *   delivers the validated payload as parsed.
  * @param {typeof fetch} [options.fetchImpl=globalThis.fetch] Injected fetch
  *   (tests, proxy). Exactly one POST is performed per lookup.
  * @param {number} [options.deadlineMs=REQUEST_DEADLINE_MS] Request deadline;
@@ -503,9 +508,19 @@ export function lookup(phrase, options = {}) {
       finish(new TimeoutLookupError());
       return;
     }
+    // The terminal flag is derived here — after validation, sequence handling
+    // and the deadline check above — so the copy is made exactly when a
+    // terminal frame is about to reach a callable onEvent. The callback gets
+    // an independent deep copy of a terminal payload, because the callback
+    // runs synchronously before the promise settles: a handler that mutates a
+    // nested card revision or the error fields must not be able to change the
+    // completed card or the reported StreamLookupError (ticket #48). Every
+    // other frame delivers the payload as parsed; only terminal frames are
+    // copied, and only when a callback exists to mutate them.
+    const terminal = TERMINAL_EVENTS.has(event);
     if (typeof onEvent === "function") {
       try {
-        onEvent(event, payload);
+        onEvent(event, terminal ? structuredClone(payload) : payload);
       } catch (cause) {
         finish(
           cause instanceof LookupError
@@ -515,7 +530,7 @@ export function lookup(phrase, options = {}) {
         return;
       }
     }
-    if (!TERMINAL_EVENTS.has(event)) return;
+    if (!terminal) return;
     if (event === "complete") {
       finish(null, payload);
     } else {

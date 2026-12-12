@@ -1796,6 +1796,152 @@ describe("lookup terminal events", () => {
   });
 });
 
+// --- Terminal payload isolation (ticket #48) ----------------------------------------------
+
+describe("terminal callback payload isolation", () => {
+  // The client hands a terminal event's callback an independent deep copy, so
+  // a synchronous handler that mutates the payload cannot change what the
+  // promise settles with. Each case below drives the wire fixture through
+  // controlledStream + fetchStub, mutates the delivered callback payload in
+  // the terminal callback, and compares the settlement against the fixture's
+  // own terminal payload.
+
+  // The fixture's terminal payload, read straight off the wire: the
+  // `data:` line of the named frame in the fixture file.
+  function fixtureTerminalPayload(rel, eventName) {
+    const text = decoder.decode(readBytes(rel));
+    const frame = text
+      .split("\n\n")
+      .find((candidate) => candidate.split("\n").includes(`event: ${eventName}`));
+    assert.ok(frame, `test premise: ${rel} carries a ${eventName} frame`);
+    const dataLine = frame.split("\n").find((line) => line.startsWith("data: "));
+    return JSON.parse(dataLine.slice("data: ".length));
+  }
+
+  it("complete callback mutations cannot change the resolved payload", async () => {
+    const fixtureComplete = fixtureTerminalPayload("wire/stored.sse", "complete");
+    assert.equal(fixtureComplete.servedFrom, "stored", "test premise: stored.sse");
+    assert.equal(fixtureComplete.card.revision, 1, "test premise: the fixture card");
+
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+
+    // The complete callback retains the delivered payload and mutates it:
+    // the envelope's servedFrom, the card revision and a nested variant
+    // phrase of the first target.
+    let retained = null;
+    const onEvent = (name, data) => {
+      if (name !== "complete") return;
+      retained = data;
+      data.servedFrom = "generated";
+      data.card.revision = 0;
+      data.card.content.targets[0].variants[0].phrase = "callback-mutated phrase";
+    };
+
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(readBytes("wire/stored.sse"));
+    close();
+    const result = await done;
+
+    // The mutations stayed inside the callback's copy: the resolved value is
+    // still the validated fixture terminal payload.
+    assert.deepEqual(result, fixtureComplete);
+    assert.equal(result.servedFrom, "stored");
+    assert.equal(result.card.revision, 1);
+    assert.equal(
+      result.card.content.targets[0].variants[0].phrase,
+      fixtureComplete.card.content.targets[0].variants[0].phrase
+    );
+    // The callback received a copy, not the resolved object itself.
+    assert.notEqual(retained, result, "the callback got an independent copy");
+    assert.notEqual(retained.card, result.card);
+
+    // AC2: a retained callback payload cannot change the resolved result
+    // after settlement either — mutate it again and re-compare.
+    retained.servedFrom = "generated";
+    retained.card.revision = 99;
+    retained.card.content.targets[0].variants[0].phrase = "mutated after settlement";
+    assert.deepEqual(result, fixtureComplete);
+    assert.equal(calls.length, 1, "still exactly one POST");
+  });
+
+  it("lookup_error callback mutations cannot change the rejection", async () => {
+    const fixtureError = fixtureTerminalPayload("wire/error.sse", "lookup_error");
+    assert.equal(fixtureError.code, "unsupported_phrase", "test premise: error.sse");
+    assert.equal(fixtureError.retryable, false, "test premise: error.sse");
+
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+
+    // Overwrite every field of the delivered lookup_error payload in the
+    // callback; the rejection must still carry the fixture's originals.
+    let retained = null;
+    const onEvent = (name, data) => {
+      if (name !== "lookup_error") return;
+      retained = data;
+      data.code = "busy";
+      data.message = "Overwritten by the callback.";
+      data.retryable = true;
+    };
+
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(readBytes("wire/error.sse"));
+    close();
+
+    let rejection = null;
+    await assert.rejects(done, (error) => {
+      rejection = error;
+      assertTyped(error, "stream_error", (e) => {
+        assert.ok(e instanceof StreamLookupError);
+        assert.equal(e.code, fixtureError.code, "the fixture's code survives the mutation");
+        assert.equal(e.message, fixtureError.message, "the fixture's message survives");
+        assert.equal(e.retryable, fixtureError.retryable, "the fixture's retryable survives");
+      });
+      return true;
+    });
+
+    // Mutating the retained copy after the rejection is settled changes
+    // nothing already reported.
+    retained.code = "storage_failure";
+    retained.message = "Mutated after settlement.";
+    retained.retryable = true;
+    assert.equal(rejection.code, "unsupported_phrase");
+    assert.equal(rejection.message, fixtureError.message);
+    assert.equal(rejection.retryable, false);
+    assert.equal(calls.length, 1, "still exactly one POST");
+  });
+
+  it("a throwing complete callback still rejects the lookup", async () => {
+    // The existing callback exception mapping is untouched by the copy: a
+    // plain Error thrown inside the terminal callback becomes a
+    // ProtocolLookupError carrying the original error as its cause.
+    const cause = new Error("the callback exploded");
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+
+    const onEvent = (name) => {
+      if (name === "complete") throw cause;
+    };
+
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(readBytes("wire/stored.sse"));
+    close();
+
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "protocol", (e) => {
+        assert.ok(e instanceof ProtocolLookupError);
+        assert.equal(e.cause, cause, "the original error is the cause");
+      });
+      return true;
+    });
+    assert.equal(ctl.locked, false, "the reader lock is released");
+    assert.equal(calls.length, 1, "still exactly one POST");
+  });
+});
+
 // --- The response contract (review round 7) -----------------------------------------------
 
 describe("lookup response contract", () => {
