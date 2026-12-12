@@ -284,9 +284,15 @@ class LookupController(
      * (the architect note on T-004 puts them at the HTTP boundary), then
      * [RequestValidator], which owns the phrase rules, the fixed `de, en`
      * order, and the canonical key the lookup runs on.
+     *
+     * A body of `null` is one of the two ways a document parses without being a
+     * lookup request: Jackson reads the `null` token as a null [LookupRequest]
+     * and reports no failure, so the refusal is made here rather than left to
+     * the null check Kotlin puts after the assignment — which, thrown outside
+     * this catch, would answer a client's malformed body with a 500.
      */
     private fun validatedRequest(body: String): RequestValidator.Result.Valid {
-        val request =
+        val request: LookupRequest? =
             try {
                 DomainJson.mapper.readValue(body, LookupRequest::class.java)
             } catch (failure: Exception) {
@@ -295,6 +301,9 @@ class LookupController(
                     "the request body is not one valid lookup request: ${clipMessage(failure.message)}",
                 )
             }
+        if (request == null) {
+            throw ApiException(ApiErrorCode.INVALID_REQUEST, "the request body must be a lookup request object")
+        }
         return when (val result = RequestValidator.validate(request)) {
             is RequestValidator.Result.Valid -> result
             is RequestValidator.Result.Invalid ->

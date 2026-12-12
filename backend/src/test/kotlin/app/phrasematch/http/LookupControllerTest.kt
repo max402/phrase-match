@@ -48,6 +48,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -102,7 +103,11 @@ import org.testcontainers.utility.DockerImageName
  * blocks until the test releases it — the task's "pauses completion until the
  * test observes a full preview" — with the "still working" flag raised *before*
  * the preview is handed over, so a client that has read a preview has provably
- * read it mid-lookup. Waits are bounded everywhere: a missing frame, a stalled
+ * read it mid-lookup. Halting mode gates a generation twice instead, before its
+ * preview and again before its final content, and records the budget unspent when
+ * a cancellation reaches it, which is how one test ends a lookup while its write
+ * is still ahead of it and shows that a disconnect, not a deadline, ended it.
+ * Waits are bounded everywhere: a missing frame, a stalled
  * stream, or an unreleased gate fails with a message rather than hanging, and
  * the stream's own §6 ceiling means a broken server ends a response before the
  * client's read budget does. The suite's own [LookupReadinessProbe] registers behind the production readiness interceptor — first in the async-start hooks MVC calls in reverse chain order — and can pause MVC's initial dispatch there, which is how one test watches exactly what an admitted lookup job does before MVC says the exchange is ready to carry its frames.
@@ -415,6 +420,9 @@ class LookupControllerTest {
     fun `a request the contract cannot answer is refused before any lookup starts`() {
         val cases = listOf(
             Refusal("a truncated JSON body", Request(body = "{\"phrase\": \"а\"".toByteArray(StandardCharsets.UTF_8)), "invalid_request", 400),
+            // A body of `null` parses as a JSON document and as no lookup request at
+            // all: the decoder reports no failure, so this route has to refuse it.
+            Refusal("a body that is only null", Request(body = "null".toByteArray(StandardCharsets.UTF_8)), "invalid_request", 400),
             Refusal(
                 "a property the contract does not define",
                 Request(body = bodyWithExtraProperty()),
@@ -619,6 +627,59 @@ class LookupControllerTest {
     }
 
     /**
+     * The shared guard on a route it was registered for but does not own: the
+     * card correction PUT, on a real loopback socket, against a seeded card.
+     *
+     * Each refusal is chosen so that only the filter could have produced it. The
+     * oversized chunked body carries no `If-Match`, and [CardController] answers
+     * a missing precondition with 428 before it reads a single body byte, so a
+     * 413 here is the guard's capped read refusing the request before the route
+     * was consulted at all — a controller-level cap refusal could only be reached
+     * after that 428, and without the guard this request answers 428. The second
+     * request is inside the cap and carries the precondition the route wants, so
+     * only the guard's §2 origin rule can answer before the card is read.
+     */
+    @Test
+    fun `the shared guard refuses an oversized body and a foreign origin on the card put route`() {
+        val seeded = checkNotNull(store.findCard(keyOf(seedContent))) { "the seeded card is what these requests try to correct" }
+        val path = "/api/v1/cards/${seeded.id}"
+
+        loopback.exchange(
+            Request(
+                path = path,
+                method = "PUT",
+                body = paddedBody(BODY_CAP + 1),
+                contentType = "application/json",
+                chunked = true,
+            ),
+        ).use { refusal ->
+            assertEquals(413, refusal.status, "the guard caps this route's body before the route itself runs")
+            assertEquals(
+                "payload_too_large",
+                refusalEnvelope(refusal).get("code").asText(),
+                "the size verdict the guard gives, not the controller's 428 for the missing If-Match",
+            )
+        }
+
+        loopback.exchange(
+            Request(
+                path = path,
+                method = "PUT",
+                body = paddedBody(BODY_CAP),
+                contentType = "application/json",
+                ifMatch = "\"1\"",
+                origin = "http://127.0.0.1:5500",
+            ),
+        ).use { refusal ->
+            assertEquals(403, refusal.status, "the guard checks this route's Origin before the card is read")
+            assertEquals("forbidden_origin", refusalEnvelope(refusal).get("code").asText(), "§4's one access verdict")
+        }
+
+        val unchanged = checkNotNull(store.findCard(keyOf(seedContent))) { "both requests left the seeded card stored" }
+        assertEquals(1L, unchanged.revision, "a request refused before its route ran applied nothing")
+    }
+
+    /**
      * The route's `unsupported_media_type` verdict must come before MVC hands
      * the body to the container's multipart parser: [StreamingHttpConfiguration]'s
      * resolver reports no request as multipart, so a multipart lookup — even one
@@ -656,7 +717,7 @@ class LookupControllerTest {
     // ── capacity, the ceiling, and the client going away (§6, §4) ───────────
 
     @Test
-    fun `a twelfth concurrent submission is refused before any stream opens`() {
+    fun `a thirteenth concurrent submission is refused before any stream opens`() {
         // The provider fails fast here on purpose: once the storage reads are
         // released the blocked lookups should finish rather than park, so the
         // "capacity came back" step below waits on the pool, not on a gate.
@@ -668,7 +729,8 @@ class LookupControllerTest {
         try {
             awaitWithin(READ_BUDGET_MILLIS.toLong(), "the pool to fill with the submissions it was given") {
                 streamWorkers.activeCount == StreamingHttpConfiguration.STREAM_WORKERS &&
-                    streamWorkers.queueSize == StreamingHttpConfiguration.STREAM_QUEUE_CAPACITY
+                    streamWorkers.queueSize == StreamingHttpConfiguration.STREAM_QUEUE_CAPACITY &&
+                    store.heldLookups == StreamingHttpConfiguration.STREAM_WORKERS
             }
             assertEquals(
                 StreamingHttpConfiguration.STREAM_WORKERS,
@@ -844,71 +906,87 @@ class LookupControllerTest {
      * reached the delegate store or the provider, the pool is empty again
      * without the gate ever being opened, and the next lookup streams normally
      * on a pool and generation slots returned intact.
+     *
+     * Running and queued are *observed*, not inferred from the order the
+     * requests were written: the four exchanges this test treats as running are
+     * the four whose `accepted` frame it has read, and they are opened and read
+     * to that frame before anything is left to queue. Tomcat accepts connections
+     * in an order no client dictates, so the earliest socket this test wrote is
+     * not necessarily an admitted lookup, and a test that read the first four
+     * sockets as the running four failed when the queue happened to be served
+     * first (PR 27, review round 1).
      */
     @Test
     fun `the stream ceiling expires queued work before its lookup starts and returns capacity`() {
+        awaitWithin(READ_BUDGET_MILLIS.toLong(), "the pool to be idle before the test fills it") {
+            streamWorkers.activeCount == 0 && streamWorkers.queueSize == 0
+        }
         // Reads are counted relative to this point: the @BeforeEach fresh-state
         // probe already served one through the store before the test began.
         val servedAtStart = store.servedReads
         store.holdReads()
-        val sockets = (1..StreamingHttpConfiguration.STREAM_CAPACITY).map { index ->
+
+        // The four submissions the pool puts on workers, read to their accepted
+        // frame before anything queues. That frame is the observation that this
+        // exchange's lookup is running, and the held storage read is what keeps
+        // it running until its own exchange expires.
+        val running = (1..StreamingHttpConfiguration.STREAM_WORKERS).map { index ->
+            val stream = loopback.exchange(Request(body = lookupBody("фраза в работе $index")))
+            assertEquals(200, stream.status, "a submission the pool admits is answered with a stream")
+            assertStreamHeaders(stream)
+            assertFrameShape(stream.awaitFrame("accepted"), "accepted")
+            stream
+        }
+        // With every worker inside a held read, the submissions after them have
+        // nowhere to run: these eight are the queue's eight.
+        val queued = (1..StreamingHttpConfiguration.STREAM_QUEUE_CAPACITY).map { index ->
             loopback.send(Request(body = lookupBody("фраза ожидания $index")))
         }
         try {
-            awaitWithin(READ_BUDGET_MILLIS.toLong(), "the pool to fill with the submissions it was given") {
-                streamWorkers.activeCount == StreamingHttpConfiguration.STREAM_WORKERS &&
-                    streamWorkers.queueSize == StreamingHttpConfiguration.STREAM_QUEUE_CAPACITY &&
-                    store.heldLookups == StreamingHttpConfiguration.STREAM_WORKERS
+            awaitWithin(READ_BUDGET_MILLIS.toLong(), "four workers held inside a storage read and eight submissions waiting behind them") {
+                store.heldLookups == StreamingHttpConfiguration.STREAM_WORKERS &&
+                    streamWorkers.activeCount == StreamingHttpConfiguration.STREAM_WORKERS &&
+                    streamWorkers.queueSize == StreamingHttpConfiguration.STREAM_QUEUE_CAPACITY
             }
+            assertEquals(0, provider.callCount, "a queued lookup started nothing")
+            assertEquals(servedAtStart, store.servedReads, "a queued lookup touched no storage")
 
-            val outcomes = sockets.map { socket ->
-                socket.soTimeout = READ_BUDGET_MILLIS
-                val startedAt = System.nanoTime()
-                Response(socket).use { response ->
-                    val frames = response.awaitFramesToTheEnd().map { it.name }
-                    // Measured after the reads: what matters is when the body
-                    // ended, and for a stream that was already open, the frames
-                    // and the end arrive while this read waits.
-                    val elapsedMillis = (System.nanoTime() - startedAt) / 1_000_000L
-                    Outcome(response.status, frames, elapsedMillis)
-                }
-            }
-
-            // Every admitted exchange ends at the ceiling: §4's interrupted
-            // lookup, retried explicitly. The first client to observe it is the
-            // one whose `accepted` had already reached it, so its stream must
-            // have stayed open for about the full ten seconds before closing.
-            outcomes.forEach { outcome ->
+            // The four exchanges watched from the start: their lookups were
+            // running, so each meets the ceiling as §4's interrupted lookup — the
+            // stream ends with no terminal event and nothing after its accepted
+            // frame.
+            val runningOutcomes = running.map { stream -> outcomeOf(stream) }
+            runningOutcomes.forEach { outcome ->
                 assertEquals(200, outcome.status, "an admitted exchange is completed, not aborted")
-            }
-            outcomes.take(StreamingHttpConfiguration.STREAM_WORKERS).forEach { outcome ->
                 assertEquals(
-                    listOf("accepted"),
+                    emptyList<String?>(),
                     outcome.frames,
-                    "a running lookup streamed its accepted frame and then met the ceiling with no terminal event",
+                    "a running lookup streamed its accepted frame, then met the ceiling with no further frame and no terminal event",
                 )
             }
-            // The first client is the one that was already streaming when the
-            // ceiling fell, so only its wait can show the stream staying open
-            // for roughly the full ten seconds rather than closing at once;
-            // everything the later sockets read had already been buffered.
-            val firstExpiryMillis = outcomes.first().elapsedMillis
+            // Only the first of them can show the ceiling falling on a stream that
+            // was still open: by the time the reads behind it run, those exchanges
+            // have expired and closed, so their end arrives as buffered bytes.
+            val firstExpiryMillis = runningOutcomes.first().elapsedMillis
             assertTrue(
                 firstExpiryMillis in 6_000..READ_BUDGET_MILLIS,
                 "the ceiling was observed on the socket, not shortcut: the open stream closed after $firstExpiryMillis ms, " +
                     "expected it to close near ${StreamingHttpConfiguration.STREAM_TIMEOUT.toMillis()} ms",
             )
+
             // What expiry guarantees for the eight queued exchanges is asserted
-            // below, where it bites: no queued lookup reaches any effect — no
-            // storage read completes, no provider call is made, no terminal
-            // event arrives. The one frame a queued exchange can legally carry
-            // is `accepted`, and only when the queue hands its job to a worker
-            // freed by another exchange's expiry in the sub-millisecond gap
-            // before this exchange's own expiry is dispatched; the controller's
-            // deadline check closes every wider case, and preview or completion
-            // are impossible here anyway — the provider sits behind a storage
-            // read this test never releases.
-            outcomes.drop(StreamingHttpConfiguration.STREAM_WORKERS).forEach { outcome ->
+            // here and below, where it bites: no queued lookup reaches any
+            // effect — no storage read completes, no provider call is made, no
+            // terminal event arrives. The one frame a queued exchange can legally
+            // carry is `accepted`, and only when the queue hands its job to a
+            // worker freed by another exchange's expiry in the sub-millisecond
+            // gap before this exchange's own expiry is dispatched; the
+            // controller's deadline check closes every wider case, and preview or
+            // completion are impossible here anyway — the provider sits behind a
+            // storage read this test never releases.
+            val queuedOutcomes = queued.map { socket -> outcomeOf(Response(socket)) }
+            queuedOutcomes.forEach { outcome ->
+                assertEquals(200, outcome.status, "a queued exchange was admitted too, and it is completed, not aborted")
                 assertTrue(
                     outcome.frames == emptyList<String?>() || outcome.frames == listOf<String?>("accepted"),
                     "an expired queued exchange carries at most an accepted frame and never a terminal event, got ${outcome.frames}",
@@ -933,7 +1011,8 @@ class LookupControllerTest {
             )
         } finally {
             store.releaseReads()
-            sockets.forEach { socket -> runCatching { socket.close() } }
+            running.forEach { stream -> runCatching { stream.close() } }
+            queued.forEach { socket -> runCatching { socket.close() } }
         }
 
         loopback.exchange(Request(body = lookupBody(seedPhrase))).use { stream ->
@@ -1005,6 +1084,85 @@ class LookupControllerTest {
         }
     }
 
+    /**
+     * The same client going away, pinned from the other side: while the lookup
+     * still has work outstanding. The provider is stopped *before* it attempts its
+     * preview when the socket is reset and is only then let on, so whatever the
+     * exchange decides, it decides with the card and the history row still
+     * unwritten.
+     *
+     * Two observations make "the disconnect ended this" a fact rather than an
+     * inference. The provider records how much of its own §6 budget was unspent at
+     * the moment its work ended, so a signal that arrives with budget left is the
+     * exchange being cancelled and not a deadline — the stream's own ten-second
+     * ceiling would have spent the provider's six seconds before it fired. And the
+     * gate before the final content stays closed throughout, so the provider never
+     * handed its answer over: the write this lookup would have made is the one that
+     * never happened, which is what the earlier version of this test could not
+     * tell apart from a generation that simply finished (PR 27, review round 1).
+     *
+     * The retry runs on the *same* phrase on purpose: a disconnected lookup that
+     * left its key reserved would answer the retry `lookup_in_progress`, and one
+     * that left a worker held would answer it `busy`, instead of streaming.
+     */
+    @Test
+    fun `a disconnect while the provider is mid-flight ends the lookup before any write`() {
+        provider.mode = ControlledProvider.Mode.HALTED
+        val coldKey = keyOf(coldPhrase)
+        val stream = loopback.exchange(Request(body = lookupBody(coldPhrase)))
+        try {
+            assertEquals(200, stream.status, "a cold lookup opens its stream before the provider answers")
+            assertFrameShape(stream.awaitFrame("accepted"), "accepted")
+            awaitWithin(READ_BUDGET_MILLIS.toLong(), "the provider to be stopped before it attempts its preview") {
+                provider.isAwaitingPreview
+            }
+            assertTrue(provider.completionStillGated, "the generation is mid-flight: its final content has not been handed over")
+
+            stream.closeAbruptly()
+            provider.releasePreview()
+
+            awaitWithin(READ_BUDGET_MILLIS.toLong(), "the reset socket to end the provider's work") {
+                provider.providerWaitInterrupted || provider.previewDeliveryFailed
+            }
+            val signal = when {
+                provider.previewDeliveryFailed && provider.providerWaitInterrupted ->
+                    "a preview write the transport refused and an interrupted provider wait"
+
+                provider.previewDeliveryFailed -> "a preview write the transport refused"
+                else -> "an interrupted provider wait"
+            }
+            assertTrue(
+                provider.signalBudgetRemainingMillis > 0L,
+                "$signal arrived while the provider still had ${provider.signalBudgetRemainingMillis} ms of its own " +
+                    "§6 budget unspent, so it is the client leaving and not a deadline",
+            )
+            assertTrue(provider.completionStillGated, "and it arrived while the write was still ahead of the lookup")
+
+            awaitWithin(READ_BUDGET_MILLIS.toLong(), "the disconnected lookup's worker to be handed back") {
+                streamWorkers.activeCount == 0
+            }
+            assertNull(store.findCard(coldKey), "§4: a lookup interrupted mid-generation persisted no card")
+            assertEquals(0, rowCount("lookup_history"), "and no history row")
+        } finally {
+            provider.releasePreview()
+            provider.releaseCompletion()
+            runCatching { stream.close() } // already reset on the happy path; a socket must not outlive the test
+        }
+
+        provider.mode = ControlledProvider.Mode.GENERATE
+        loopback.exchange(Request(body = lookupBody(coldPhrase))).use { retry ->
+            assertEquals(200, retry.status, "the same key is lookupable again: the disconnected lookup left nothing reserved")
+            assertEquals(
+                listOf("accepted", "preview", "complete"),
+                retry.awaitFramesToTheEnd().map { it.name },
+                "and the retry streams the generation the interrupted lookup never persisted",
+            )
+        }
+        val written = checkNotNull(store.findCard(coldKey)) { "the retry persisted the card" }
+        assertEquals(1L, written.revision, "as one complete card, not as a partial one")
+        assertEquals(1, rowCount("lookup_history"), "with exactly one history row")
+    }
+
     // ── the guard's reach, and the §6 bounds ─────────────────────────────────
 
     @Test
@@ -1059,13 +1217,21 @@ class LookupControllerTest {
      * [isAwaitingCompletion] is raised **before** the preview is handed over, so
      * a client that has read a preview frame has provably read it mid-lookup.
      *
+     * Halting mode gates a generation twice — before its preview is attempted and
+     * again just before its final content would be handed back — so a test can end
+     * the exchange while the work is genuinely mid-flight, with the write still
+     * ahead of the provider. Every way that work ends short of its own deadline is
+     * recorded together with the budget still unspent at that instant, so
+     * "the stream ended this lookup" can be told apart from "the §6 budget ran
+     * out", which is the difference the disconnect test is about.
+     *
      * Its bounded wait follows the rule the architect note on T-008 pins for
      * adapters: budget and spent work are compared as differences, so they stay
      * right across a `System.nanoTime` wrap.
      */
     private class ControlledProvider : LookupProvider {
 
-        enum class Mode { GENERATE, GATED, UNSUPPORTED, TIMEOUT, UNAVAILABLE }
+        enum class Mode { GENERATE, GATED, HALTED, UNSUPPORTED, TIMEOUT, UNAVAILABLE }
 
         @Volatile
         var mode: Mode = Mode.GENERATE
@@ -1079,25 +1245,67 @@ class LookupControllerTest {
         }
 
         private val awaiting = AtomicBoolean(false)
+        private val awaitingPreview = AtomicBoolean(false)
         private val calls = AtomicInteger()
         private val provenance = GeneratedProvenance("controlled", "controlled-double", "test-1")
 
+        /** The point just before final content: held by [Mode.GATED] and [Mode.HALTED] until [releaseCompletion]. */
         @Volatile
         private var gate = CountDownLatch(1)
+
+        /** The point before the preview is attempted: held by [Mode.HALTED] until [releasePreview]. */
+        @Volatile
+        private var previewGate = CountDownLatch(1)
+
+        private val interruptedAtWait = AtomicBoolean(false)
+        private val previewDeliveryRefused = AtomicBoolean(false)
+
+        /**
+         * Millis of the halted call's own budget left when the first signal that
+         * its stream had ended arrived, or -1 (no signal) while none has. Recorded
+         * before the flag that reports it, so a test that has seen the signal has
+         * this reading too.
+         */
+        private val signalBudgetLeftMillis = AtomicLong(NO_SIGNAL_MILLIS)
 
         val isAwaitingCompletion: Boolean get() = awaiting.get()
         val callCount: Int get() = calls.get()
 
+        /** True while a halted provider is stopped before attempting its preview. */
+        val isAwaitingPreview: Boolean get() = awaitingPreview.get()
+
+        /** True while a halted provider is still gated before its final content, which is while the write is still ahead of it. */
+        val completionStillGated: Boolean get() = gate.count > 0L
+
+        /** True when one of a halted call's waits was ended by interruption: the exchange's cancellation, arriving at the provider's own wait. */
+        val providerWaitInterrupted: Boolean get() = interruptedAtWait.get()
+
+        /** True when the preview callback refused the preview: how a client that went away reaches the provider. */
+        val previewDeliveryFailed: Boolean get() = previewDeliveryRefused.get()
+
+        /** Millis of the provider's own budget that were unspent when the first signal arrived, or -1 while no signal has arrived. */
+        val signalBudgetRemainingMillis: Long get() = signalBudgetLeftMillis.get()
+
         fun reset() {
             mode = Mode.GENERATE
             awaiting.set(false)
+            awaitingPreview.set(false)
+            interruptedAtWait.set(false)
+            previewDeliveryRefused.set(false)
+            signalBudgetLeftMillis.set(NO_SIGNAL_MILLIS)
             calls.set(0)
             gate = CountDownLatch(1)
+            previewGate = CountDownLatch(1)
         }
 
-        /** Lets a gated generation finish. */
+        /** Lets a generation gated before its final content finish. */
         fun releaseCompletion() {
             gate.countDown()
+        }
+
+        /** Lets a halted generation reach its preview. */
+        fun releasePreview() {
+            previewGate.countDown()
         }
 
         override fun generate(request: ProviderRequest, onPreview: PreviewSink): ProviderResult {
@@ -1120,27 +1328,95 @@ class LookupControllerTest {
                     ProviderResult.Generated(content, provenance)
                 }
 
+                Mode.HALTED -> haltedGeneration(request, onPreview, content)
+
                 Mode.UNSUPPORTED -> ProviderResult.Failed(ProviderFailure.UnsupportedPhrase)
                 Mode.TIMEOUT -> ProviderResult.Failed(ProviderFailure.Timeout)
                 Mode.UNAVAILABLE -> ProviderResult.Failed(ProviderFailure.Unavailable)
             }
         }
 
+        /**
+         * A generation stopped at both of the double's gates.
+         *
+         * Whichever way the two waits and the preview attempt end, the content is
+         * handed back as though they had all opened: whether a generation whose
+         * exchange was cancelled is sent, persisted, or refused is the lookup
+         * layer's decision, and the double's part is to have the content ready
+         * while the exchange still has work outstanding. Only a call whose budget
+         * ran out *before* it ever attempted its preview answers with the typed
+         * failure the port requires of an adapter that never got an answer out.
+         */
+        private fun haltedGeneration(request: ProviderRequest, onPreview: PreviewSink, content: CardContent): ProviderResult {
+            val started = System.nanoTime()
+            val budget = request.deadlineNanos - started
+            awaitingPreview.set(true)
+            try {
+                when (awaitGate(previewGate, started, budget)) {
+                    Gate.RELEASED -> Unit
+                    Gate.INTERRUPTED -> signalInterrupted(started, budget)
+                    Gate.EXPIRED -> return ProviderResult.Failed(ProviderFailure.Timeout)
+                }
+                try {
+                    onPreview.onPreview(previewOf(content))
+                } catch (@Suppress("TooGenericExceptionCaught") refused: RuntimeException) {
+                    // The lookup layer ends the provider's work at the point its
+                    // own send failed, so a refused preview arrives here as the
+                    // exception that unwinds this call.
+                    signalPreviewDeliveryFailed(started, budget)
+                }
+                if (awaitGate(gate, started, budget) == Gate.INTERRUPTED) {
+                    signalInterrupted(started, budget)
+                }
+            } finally {
+                awaitingPreview.set(false)
+            }
+            return ProviderResult.Generated(content, provenance)
+        }
+
+        /** Records the interruption first and the flag after it, so a test that sees the signal sees its timing too. */
+        private fun signalInterrupted(started: Long, budget: Long) {
+            recordSignalBudget(started, budget)
+            interruptedAtWait.set(true)
+        }
+
+        private fun signalPreviewDeliveryFailed(started: Long, budget: Long) {
+            recordSignalBudget(started, budget)
+            previewDeliveryRefused.set(true)
+        }
+
+        /** Keeps the first signal's reading of the unspent budget: the earliest one is the one that ends the lookup. */
+        private fun recordSignalBudget(started: Long, budget: Long) {
+            val unspentNanos = budget - (System.nanoTime() - started)
+            signalBudgetLeftMillis.compareAndSet(NO_SIGNAL_MILLIS, unspentNanos / 1_000_000L)
+        }
+
+        /** How one bounded gate wait ended. */
+        private enum class Gate { RELEASED, INTERRUPTED, EXPIRED }
+
+        /**
+         * Waits on [latch] within one call's own budget — [started] plus [budget]
+         * on the monotonic clock, compared as differences — and restores the
+         * interrupt flag when an interruption ends the wait, as the provider port
+         * requires of an adapter.
+         */
+        private fun awaitGate(latch: CountDownLatch, started: Long, budget: Long): Gate {
+            while (true) {
+                val left = budget - (System.nanoTime() - started)
+                if (left <= 0L) return Gate.EXPIRED
+                try {
+                    if (latch.await(minOf(left, DEADLINE_SLICE_NANOS), TimeUnit.NANOSECONDS)) return Gate.RELEASED
+                } catch (interrupted: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return Gate.INTERRUPTED
+                }
+            }
+        }
+
         /** Blocks until [releaseCompletion], this request's deadline, or an interrupt ends the wait. */
         private fun awaitCompletion(request: ProviderRequest): Boolean {
             val started = System.nanoTime()
-            val budget = request.deadlineNanos - started
-            if (budget <= 0L) return false
-            while (true) {
-                val left = budget - (System.nanoTime() - started)
-                if (left <= 0L) return false
-                try {
-                    if (gate.await(minOf(left, DEADLINE_SLICE_NANOS), TimeUnit.NANOSECONDS)) return true
-                } catch (interrupted: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return false
-                }
-            }
+            return awaitGate(gate, started, request.deadlineNanos - started) == Gate.RELEASED
         }
 
         private fun generatedContentFor(key: LookupKey): CardContent {
@@ -1222,6 +1498,19 @@ class LookupControllerTest {
 
     /** What one expired exchange looked like from its client: its status, its frames, and how long it stayed open. */
     private data class Outcome(val status: Int, val frames: List<String?>, val elapsedMillis: Long)
+
+    /**
+     * Reads one exchange to the end of its body and reports what it carried from
+     * here on, closing the connection when the body ends. The elapsed time is
+     * measured around the reads, because what matters is when the body ended, and
+     * for a stream that was already open its remaining frames and its end both
+     * arrive while this read waits.
+     */
+    private fun outcomeOf(response: Response): Outcome {
+        val startedAt = System.nanoTime()
+        val frames = response.use { checked -> checked.awaitFramesToTheEnd().map { frame -> frame.name } }
+        return Outcome(response.status, frames, (System.nanoTime() - startedAt) / 1_000_000L)
+    }
 
     /** §4's headers for a stream that has been admitted: its media type, UTF-8, and no-cache. */
     private fun assertStreamHeaders(stream: Response) {
@@ -1350,7 +1639,8 @@ class LookupControllerTest {
  * One request to write on the raw client. `chunked` is what makes §4's cap meet
  * a body with no declared length; `path` reaches the wire byte-for-byte, which
  * is the point of the noncanonical-spelling test; `hostHeader` states an
- * authority the guard must notice or not.
+ * authority the guard must notice or not; `ifMatch` is the §4 precondition the
+ * card correction route requires and the shared guard does not look at.
  */
 private data class Request(
     val path: String = LOOKUP_PATH,
@@ -1360,6 +1650,7 @@ private data class Request(
     val origin: String? = null,
     val hostHeader: String? = null,
     val chunked: Boolean = false,
+    val ifMatch: String? = null,
 )
 
 /** What reading a stream produced: a frame, the end of the response, or a read that spent its budget. */
@@ -1406,6 +1697,7 @@ private class Loopback(private val port: Int) {
             if (request.method == "POST") append("Accept: text/event-stream\r\n")
             request.contentType?.let { append("Content-Type: ").append(it).append("\r\n") }
             request.origin?.let { append("Origin: ").append(it).append("\r\n") }
+            request.ifMatch?.let { append("If-Match: ").append(it).append("\r\n") }
             append(
                 if (request.chunked) "Transfer-Encoding: chunked\r\n"
                 else "Content-Length: ${request.body.size}\r\n",
@@ -1851,6 +2143,9 @@ private const val HOLD_BUDGET_SECONDS = 30L
 private const val PROBE_PAUSE_BUDGET_SECONDS = 5L
 private const val READINESS_GRACE_MILLIS = 500L
 private const val DEADLINE_SLICE_NANOS = 20_000_000L
+
+/** The controlled provider's "no signal has arrived yet" reading of a call's unspent budget; every real reading is a duration. */
+private const val NO_SIGNAL_MILLIS = -1L
 private const val CR = 13
 private const val LF = 10
 private const val ENDED = -1
