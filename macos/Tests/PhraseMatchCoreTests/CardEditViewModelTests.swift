@@ -166,6 +166,64 @@ private func makeContent(meaning: String = "To blow up a trivial matter.",
     )
 }
 
+/// The same invariants as `makeContent()`, with room in the editable lists:
+/// two variants and two warnings per target, and four usage notes.
+///
+/// Duplicate detection has to be exercised by rewriting an *existing* entry
+/// rather than appending one: a save refuses any draft whose list counts
+/// differ from the card it replaces (PR 23 review finding 1), and a test
+/// about duplicate phrases should reach validation instead of stopping at
+/// that guard.
+private func makeWideContent() -> CardContent {
+    CardContent(
+        source: CardSource(phrase: "делать из мухи слона", language: "ru"),
+        meaning: "To blow up a trivial matter.",
+        targets: [
+            CardTarget(language: "de",
+                       variants: [
+                           CardVariant(phrase: "aus einer Mücke einen Elefanten machen",
+                                       register: "idiomatic",
+                                       closenessNote: "Closest counterpart.",
+                                       example: "Ein Beispiel."),
+                           CardVariant(phrase: "eine Fliege zum Elefanten aufblasen",
+                                       register: "colloquial",
+                                       closenessNote: "Vivid but regional.",
+                                       example: "Er blies eine Fliege auf."),
+                       ],
+                       warnings: [
+                           CardWarning(phrase: "aus nichts etwas machen",
+                                       note: "Less idiomatic."),
+                           CardWarning(phrase: "etwas aufbauschen",
+                                       note: "Regional wording."),
+                       ]),
+            CardTarget(language: "en",
+                       variants: [
+                           CardVariant(phrase: "to make a mountain out of a molehill",
+                                       register: "idiomatic",
+                                       closenessNote: "Standard equivalent.",
+                                       example: "An example."),
+                           CardVariant(phrase: "to make a big deal out of nothing",
+                                       register: "neutral",
+                                       closenessNote: "Plainer, not idiomatic.",
+                                       example: "She made a big deal out of nothing."),
+                       ],
+                       warnings: [
+                           CardWarning(phrase: "to blow something out of proportion",
+                                       note: "Stronger than the source."),
+                           CardWarning(phrase: "to make a fuss about nothing",
+                                       note: "British wording."),
+                       ]),
+        ],
+        usageNotes: [
+            "Common in both languages.",
+            "The imagery is comic, not neutral.",
+            "Formal writing prefers a plain paraphrase.",
+            "Regional variants carry extra connotation.",
+        ],
+        origin: CardOrigin(status: "imagery", note: "Shared tall-tale imagery.")
+    )
+}
+
 private func makeFetchedCard(id: UUID, revision: Int,
                              content: CardContent = makeContent()) -> FetchedCard {
     FetchedCard(
@@ -224,11 +282,12 @@ private func waitForSaveCall(_ client: GatedCardEditClient, count: Int) async ->
 private func openAndAwait(_ model: CardEditViewModel,
                           client: GatedCardEditClient,
                           cardID: UUID,
-                          revision: Int) async throws -> CardContent {
+                          revision: Int,
+                          content: CardContent = makeContent()) async throws -> CardContent {
     model.open(cardID: cardID)
     #expect(await waitForFetchCall(client, count: 1))
     #expect(client.fetchCalls.last == cardID)
-    let fetched = makeFetchedCard(id: cardID, revision: revision)
+    let fetched = makeFetchedCard(id: cardID, revision: revision, content: content)
     client.completeFetch(fetched)
     #expect(await waitUntil { model.state.phase == .editing })
     await model.runningTask?.value
@@ -447,16 +506,21 @@ struct CardEditViewModelTests {
         let client = GatedCardEditClient()
         let model = CardEditViewModel(client: client)
         let original = try await openAndAwait(model, client: client,
-                                               cardID: cardID, revision: 1)
+                                               cardID: cardID, revision: 1,
+                                               content: makeWideContent())
 
-        // NBSP between the words and different case/spacing: the same
-        // normalized phrase as the existing variant.
+        // NBSP between the words and different case and spacing: the same
+        // normalized phrase as this target's first variant. The rewrite
+        // replaces an entry the opened card already has instead of
+        // appending one, so the list counts still match the card the PUT
+        // replaces and the draft reaches validation rather than stopping at
+        // the structure guard (PR 23 review finding 1).
         var duplicate = original
-        duplicate.targets[0].variants.append(
-            CardVariant(phrase: "Aus einer \u{00A0}Mücke einen  elefanten machen",
-                        register: "colloquial",
-                        closenessNote: "Duplicate.",
-                        example: "Another example."))
+        duplicate.targets[0].variants[1] = CardVariant(
+            phrase: "Aus einer \u{00A0}Mücke einen  elefanten machen",
+            register: "colloquial",
+            closenessNote: "Rewritten to duplicate variant 1.",
+            example: "Another example.")
         model.save(draft: duplicate)
         #expect(model.state.phase == .invalid)
         #expect(client.saveCallCount == 0)
@@ -464,11 +528,12 @@ struct CardEditViewModelTests {
             $0.contains("Duplicate") && $0.contains("German")
         })
 
-        // A warning duplicating a ranked variant is rejected.
+        // A warning rewriting a ranked variant's phrase is rejected too, and
+        // likewise rewritten in place so only the text changes.
         var warningClash = original
-        warningClash.targets[1].warnings.append(
-            CardWarning(phrase: "  To Make a MOUNTAIN out of a MOLEHILL ",
-                        note: "Duplicates the ranked variant."))
+        warningClash.targets[1].warnings[1] = CardWarning(
+            phrase: "  To Make a MOUNTAIN out of a MOLEHILL ",
+            note: "Duplicates the ranked variant.")
         model.save(draft: warningClash)
         #expect(model.state.phase == .invalid)
         #expect(client.saveCallCount == 0)
@@ -513,6 +578,56 @@ struct CardEditViewModelTests {
         #expect(await waitUntil { model.state.phase == .saved })
         await model.runningTask?.value
         #expect(model.state.submitRevision == 7)
+    }
+
+    /// Regression (PR 23 review finding 3, the editor's half of it): the
+    /// typed client refuses a PUT body over the 32 KiB request cap before any
+    /// request — asserted at the transport in
+    /// `oversizedCardBodyIsRefusedBeforeTheRequest` — and the editor turns
+    /// that into an understandable failure with the writer's input intact, the
+    /// same promise it makes for a lost connection plus the advice that the
+    /// fix is to shorten the text rather than try again.
+    @Test func oversizedDraftFailsWithTheLimitNamedAndTheDraftKept() async throws {
+        let client = GatedCardEditClient()
+        let model = CardEditViewModel(client: client)
+        let original = try await openAndAwait(model, client: client,
+                                              cardID: cardID, revision: 1,
+                                              content: makeOversizedContent())
+
+        var huge = original
+        huge.meaning = "A slightly corrected meaning."
+        let body = try WireCoding.makeEncoder().encode(huge)
+        // A card that breaks no field rule of §3 and is still unsendable.
+        #expect(CardContentValidator.validate(huge,
+                                              originalSource: original.source).isEmpty)
+        #expect(body.count > PhraseMatchClient.maxRequestBodyBytes)
+
+        model.save(draft: huge)
+        #expect(model.state.phase == .saving)
+        #expect(await waitForSaveCall(client, count: 1))
+        // The client's rejection of the exact body it had just encoded.
+        client.failSave(PhraseMatchClientError.requestBodyTooLarge(
+            byteCount: body.count, limit: PhraseMatchClient.maxRequestBodyBytes))
+        #expect(await waitUntil { model.state.phase == .failed })
+        await model.runningTask?.value
+
+        // The draft survives, and the message names the limit and the fix.
+        #expect(model.state.draft == huge)
+        #expect(model.state.submitRevision == 1)
+        let failure = try #require(model.state.failure)
+        #expect(failure.code == "payload_too_large")
+        #expect(!failure.retryable,
+                "resubmitting the same body would be refused the same way")
+        #expect(failure.message.contains("32 KiB"),
+                "the message must name the limit: \(failure.message)")
+        #expect(failure.message.contains("draft is kept"),
+                "the message must say the draft survives: \(failure.message)")
+        // Save stays available so a shortened draft can be submitted.
+        #expect(model.canSubmit)
+
+        client.drainRemainingGates(
+            with: makeFetchedCard(id: cardID, revision: 2, content: huge))
+        await model.runningTask?.value
     }
 
     // MARK: Stale revision
@@ -741,6 +856,58 @@ struct CardEditViewModelTests {
         await model.runningTask?.value
     }
 
+    /// Regression (PR 23 review finding 1): the list-count guard is not a
+    /// conflict-retry feature. On the *first* save nothing has been put on
+    /// review — `persistedForReview` is nil — yet the PUT is still a complete
+    /// replacement of the opened card, so appending a well-formed variant
+    /// used to pass every client-side check and the backend accepted a
+    /// structure the form cannot represent. Zero PUTs, and the draft is left
+    /// exactly as it was.
+    @Test func firstSaveRefusesADraftThatAddsAnEntryToTheOpenedCard() async throws {
+        let client = GatedCardEditClient()
+        let model = CardEditViewModel(client: client)
+        let original = try await openAndAwait(model, client: client,
+                                              cardID: cardID, revision: 1)
+
+        var expanded = original
+        expanded.targets[0].variants.append(
+            CardVariant(phrase: "eine Fliege zum Elefanten aufblasen",
+                        register: "colloquial",
+                        closenessNote: "Vivid but regional.",
+                        example: "Er blies eine Fliege auf."))
+        // Every *content* rule is satisfied: the appended entry is well
+        // formed, unique, and within its caps, so validation alone would
+        // have let this through — which is exactly what it used to.
+        #expect(CardContentValidator.validate(expanded,
+                                              originalSource: original.source).isEmpty)
+        #expect(model.state.phase == .editing)
+
+        model.save(draft: expanded)
+        #expect(client.saveCallCount == 0,
+                "a draft that adds an entry must not issue a PUT")
+        #expect(model.state.phase == .editing,
+                "the blocked draft must not change the editor's phase")
+        #expect(model.state.draft == original,
+                "the blocked draft must not replace the state's draft")
+        #expect(model.state.submitRevision == 1)
+
+        // Control: the same wording *rewritten into* the entry the opened
+        // card already has — same counts, so the PUT still replaces exactly
+        // the card the editor opened — is submitted against its revision.
+        var rewritten = original
+        rewritten.targets[0].variants[0].phrase = "eine Fliege zum Elefanten aufblasen"
+        model.save(draft: rewritten)
+        #expect(await waitForSaveCall(client, count: 1))
+        let call = try #require(client.saveCalls.first)
+        #expect(call.id == cardID)
+        #expect(call.revision == 1)
+        #expect(call.content == rewritten)
+
+        client.drainRemainingGates(
+            with: makeFetchedCard(id: cardID, revision: 2, content: rewritten))
+        await model.runningTask?.value
+    }
+
     /// `.conflict(current: nil)` (the re-read itself failed) keeps the
     /// draft but blocks submission until an *explicit* reload succeeds;
     /// the reloaded revision then carries the resubmission while the draft
@@ -905,8 +1072,63 @@ struct CardEditViewModelTests {
         #expect(model.state.phase == .invalid)
         #expect(client.saveCallCount == 0)
         #expect(model.state.validationErrors.contains {
-            $0.contains("source")
+            $0.contains("source phrase")
         })
+    }
+
+    /// Regression (PR 23 review finding 4): "the source travels verbatim"
+    /// means the *stored code points*, not a canonically equivalent spelling
+    /// of them. Swift's string equality is Unicode canonical equivalence, so
+    /// it calls the precomposed `ё` (U+0451) equal to `е` followed by a
+    /// combining diaeresis (U+0435 U+0308) — while the backend compares the
+    /// source phrase character for character, with normalization playing no
+    /// role, and rejects the rewrite. Phrase and language are two separate
+    /// rules there, so they are compared separately here too.
+    @Test func canonicallyEquivalentSourceSpellingIsRejectedAsAnEdit() async throws {
+        let client = GatedCardEditClient()
+        let model = CardEditViewModel(client: client)
+        var stored = makeContent()
+        stored.source.phrase = "\u{0451}жик в тумане"
+        let original = try await openAndAwait(model, client: client,
+                                              cardID: cardID, revision: 1,
+                                              content: stored)
+
+        // Swift's own equality is the one the guard must not rely on.
+        #expect("е\u{0308}" == "\u{0451}")
+        var decomposed = original
+        decomposed.source.phrase = "е\u{0308}жик в тумане"
+        #expect(decomposed.source == original.source,
+                "the fixture depends on canonical equivalence hiding the rewrite")
+        #expect(Array(decomposed.source.phrase.utf8) != Array(original.source.phrase.utf8),
+                "the two spellings must differ in bytes")
+
+        model.save(draft: decomposed)
+        #expect(model.state.phase == .invalid)
+        #expect(client.saveCallCount == 0,
+                "a rewritten source spelling must not reach the backend")
+        #expect(model.state.validationErrors.contains {
+            $0.contains("source phrase")
+        })
+        // The draft survives the rejection so the writer can undo the edit.
+        #expect(model.state.draft == decomposed)
+
+        // The other verbatim rule, reported on its own while the phrase
+        // stays exactly as stored.
+        var wrongLanguage = original
+        wrongLanguage.source.language = "de"
+        model.save(draft: wrongLanguage)
+        #expect(model.state.phase == .invalid)
+        #expect(client.saveCallCount == 0)
+        #expect(model.state.validationErrors.contains {
+            $0.contains("source language")
+        })
+        #expect(!model.state.validationErrors.contains {
+            $0.contains("source phrase")
+        }, "a language change must not be reported as a phrase change")
+
+        // Control: the stored spelling, unchanged, validates cleanly.
+        #expect(CardContentValidator.validate(original,
+                                              originalSource: original.source).isEmpty)
     }
 
     /// Control characters in single-line fields (phrase, register) are

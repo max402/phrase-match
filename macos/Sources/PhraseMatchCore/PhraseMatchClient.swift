@@ -13,6 +13,12 @@ public enum PhraseMatchClientError: Error, Equatable, Sendable {
     case invalidBaseURL(String)
     /// A history `limit` outside the contract range 1...100.
     case invalidLimit(Int)
+    /// The card PUT body is over the contract's 32 KiB request cap, so the
+    /// client refuses it instead of sending a body the backend rejects with
+    /// `413 payload_too_large` before decoding (see
+    /// `PhraseMatchClient.maxRequestBodyBytes`). `byteCount` is the length of
+    /// the exact body the PUT would have sent.
+    case requestBodyTooLarge(byteCount: Int, limit: Int)
     /// A non-success HTTP status. `error` is the decoded `{code,message,
     /// retryable}` envelope when the body carried one.
     case http(status: Int, error: ErrorEnvelope?)
@@ -171,6 +177,18 @@ public struct PhraseMatchClient: Sendable {
     static let currentCardCachePolicy: URLRequest.CachePolicy =
         .reloadIgnoringLocalCacheData
 
+    /// The contract's request-body cap (plan §4: "cap request bodies at 32
+    /// KiB before decoding"), mirrored from the backend's
+    /// `CardController.MAX_BODY_BYTES`.
+    ///
+    /// The unit is *bytes of the body*, which is not the unit of any field
+    /// limit: the schema and the backend count Unicode code points, so a
+    /// draft whose every field sits at its own cap can still encode to more
+    /// than 32 KiB whenever the text is multibyte (Cyrillic is 2 bytes per
+    /// code point, emoji 4). `saveCard` therefore measures the exact JSON
+    /// body before sending it.
+    static let maxRequestBodyBytes = 32 * 1024
+
     /// The validated backend base URL.
     public let baseURL: URL
 
@@ -305,14 +323,26 @@ public struct PhraseMatchClient: Sendable {
     /// either way: with the re-read card when it is available, or with
     /// `nil` when the re-read itself fails, so the editor can still surface
     /// the conflict and keep the user's draft (plan §5.5).
+    ///
+    /// The exact body is measured against the 32 KiB request cap first: the
+    /// backend enforces that cap on the raw bytes *before* decoding and
+    /// before the `If-Match` precondition, so an oversized body earns a
+    /// `413` whatever the revision is and can never be saved as submitted.
+    /// Refusing it here issues no request and leaves the draft untouched.
     public func saveCard(id: UUID, revision: Int, content: CardContent) async throws -> FetchedCard {
+        let body = try WireCoding.makeEncoder().encode(content)
+        guard body.count <= Self.maxRequestBodyBytes else {
+            throw PhraseMatchClientError.requestBodyTooLarge(
+                byteCount: body.count, limit: Self.maxRequestBodyBytes
+            )
+        }
         var request = URLRequest(url: cardURL(id))
         request.httpMethod = "PUT"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         // Strong ETag: quoted revision, never a weak `W/` validator.
         request.setValue("\"\(revision)\"", forHTTPHeaderField: "If-Match")
-        request.httpBody = try WireCoding.makeEncoder().encode(content)
+        request.httpBody = body
         let (data, http) = try await send(request)
         guard (200..<300).contains(http.statusCode) else {
             if http.statusCode == 412 {

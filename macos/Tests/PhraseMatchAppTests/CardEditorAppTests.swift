@@ -125,6 +125,22 @@ import Testing
         await editVM.runningTask?.value
         #expect(editVM.state.phase == .saved)
 
+        // The correction the app actually submitted (PR 23 review finding
+        // 5): the fake answers with the scripted corrected card whatever the
+        // request holds, so asserting the recorded call — card B's ID, the
+        // revision it was opened at, and the full edited content — is what
+        // keeps the saved-revision assertions below from passing on the
+        // original text.
+        var submitted = cardB.content
+        submitted.meaning = "Corrected meaning B."
+        let saveCalls = editClient.saveCalls
+        #expect(saveCalls.count == 1,
+                "one Save, one PUT: \(saveCalls.count)")
+        let call = try #require(saveCalls.first)
+        #expect(call.id == cardIDB)
+        #expect(call.revision == 1)
+        #expect(call.content == submitted)
+
         // The open history card now shows the saved revision (MUST_FIX
         // 1): it was stale before — the save only repainted the lookup
         // surface.
@@ -196,6 +212,20 @@ import Testing
         editVM.save(draft: draft)
         await editVM.runningTask?.value
         #expect(editVM.state.phase == .saved)
+
+        // The body the correction actually went out with (PR 23 review
+        // finding 5): the fake answers with `savedA` whatever it is handed,
+        // so the recorded call is what proves the edit was submitted rather
+        // than the card that was already stored.
+        var submitted = cardA.content
+        submitted.meaning = "Corrected lookup meaning."
+        let saveCalls = editClient.saveCalls
+        #expect(saveCalls.count == 1,
+                "one Save, one PUT: \(saveCalls.count)")
+        let call = try #require(saveCalls.first)
+        #expect(call.id == cardID)
+        #expect(call.revision == 1)
+        #expect(call.content == submitted)
 
         // The lookup state carries the saved revision at the saved
         // content — the state a return from History restores.
@@ -385,13 +415,19 @@ import Testing
         lookupVM.cancel()
     }
 
-    /// Regression (T-014 review round 2, nice-to-have): a long validation
-    /// error list is bounded, so the form's scroll viewport keeps a usable
-    /// height instead of being squeezed away by the status area.
+    /// Regression (T-014 review round 2 nice-to-have, extended by PR 23
+    /// review finding 2): a long validation report must not hide a problem
+    /// the writer has to fix. The short line beside **Save** is bounded, the
+    /// form's scroll viewport keeps a usable height instead of being squeezed
+    /// away by the status area, and every problem — the last one included —
+    /// is a line of the report inside the scrollable form that scrolls into
+    /// view. Before the fix the whole report was the capped label beside
+    /// **Save**, so every problem past that cap was clipped out of existence:
+    /// unreachable by any amount of scrolling.
     @Test func longValidationErrorListKeepsTheFormScrollable() async throws {
         let cardID = UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!
-        let card = Self.makeCard(id: cardID, revision: 1,
-                                 meaning: "Original meaning.")
+        let card = Self.makeRoomyCard(id: cardID, revision: 1,
+                                      meaning: "Original meaning.")
         let editClient = ScriptedCardEditClient(
             fetchResults: [.success(FetchedCard(card: card, etag: "\"1\""))],
             saveResults: [.success(FetchedCard(card: card, etag: "\"1\""))])
@@ -411,31 +447,35 @@ import Testing
         await editVM.runningTask?.value
         #expect(editVM.state.phase == .editing)
 
-        // A draft with many defects: a long error list (several lines per
-        // variant, the usage notes, the meaning, and the origin note).
+        // A draft with a defect in every text field and none in any count:
+        // meaning, every phrase, register, note, example, usage note, and the
+        // origin note. The card's lists are already full enough
+        // (`makeRoomyCard`) because adding an entry would stop at the
+        // structure guard instead of reaching validation (PR 23 review
+        // finding 1).
         var bad = try #require(editVM.state.draft)
         bad.meaning = ""
-        bad.usageNotes = Array(repeating: "", count: 5)
+        bad.usageNotes = Array(repeating: "", count: bad.usageNotes.count)
         for index in bad.targets.indices {
             var target = bad.targets[index]
-            target.variants.append(
-                CardVariant(phrase: "zwei", register: "r",
-                            closenessNote: "c", example: "e"))
-            target.variants.append(
-                CardVariant(phrase: "drei", register: "r",
-                            closenessNote: "c", example: "e"))
             for variantIndex in target.variants.indices {
+                target.variants[variantIndex].phrase = ""
                 target.variants[variantIndex].register = ""
                 target.variants[variantIndex].closenessNote = ""
                 target.variants[variantIndex].example = ""
+            }
+            for warningIndex in target.warnings.indices {
+                target.warnings[warningIndex].phrase = ""
+                target.warnings[warningIndex].note = ""
             }
             bad.targets[index] = target
         }
         bad.origin.note = ""
         editVM.save(draft: bad)
         #expect(editVM.state.phase == .invalid)
-        #expect(editVM.state.validationErrors.count >= 20,
-                "the fixture should produce a long error list, got \(editVM.state.validationErrors.count)")
+        let errors = editVM.state.validationErrors
+        #expect(errors.count >= 20,
+                "the fixture should produce a long error list, got \(errors.count)")
 
         let editorWindow = try #require(panel.attachedSheet)
         let editorView = try #require(editorWindow.contentView as? CardEditorView)
@@ -443,8 +483,13 @@ import Testing
         editorWindow.layoutIfNeeded()
         editorView.layoutSubtreeIfNeeded()
 
+        // Beside **Save**: the short pointer, bounded so the viewport keeps
+        // its height.
         #expect(!editorView.validationLabel.isHidden,
                 "the validation errors are not shown")
+        #expect(editorView.validationLabel.stringValue
+                == CardEditorView.validationSummary(problemCount: errors.count),
+                "the note beside Save is not the short summary: \(editorView.validationLabel.stringValue)")
         #expect(editorView.validationLabel.frame.height
                 <= CardEditorView.maximumStatusMessageHeight + 0.5,
                 "the validation area is unbounded: \(editorView.validationLabel.frame.height)")
@@ -452,6 +497,49 @@ import Testing
         // did not squeeze it away.
         #expect(editorView.scrollView.frame.height >= 100,
                 "the status area squeezed the form's viewport: \(editorView.scrollView.frame.height)")
+
+        // In the scrollable form: the report in full, one line per problem.
+        #expect(!editorView.validationReportStack.isHidden,
+                "the full report is not shown in the form")
+        let reportTexts = editorView.validationReportStack.arrangedSubviews.compactMap {
+            ($0 as? NSTextField)?.stringValue
+        }
+        for problem in errors {
+            #expect(reportTexts.contains("• \(problem)"),
+                    "the report does not carry every problem: missing \(problem)")
+        }
+
+        // And the final problem is reachable. The document is taller than
+        // the viewport, so the whole report cannot show at once; scrolling
+        // has to bring its last line in.
+        let clip = editorView.scrollView.contentView
+        let document = try #require(editorView.scrollView.documentView)
+        #expect(document.frame.height > clip.bounds.height + 0.5,
+                "the fixture should overflow the viewport: document \(document.frame.height), viewport \(clip.bounds.height)")
+        let lastProblem = try #require(errors.last)
+        let lastLine = try #require(
+            editorView.validationReportStack.arrangedSubviews
+                .compactMap { $0 as? NSTextField }
+                .first { $0.stringValue == "• \(lastProblem)" },
+            "the final problem has no line of its own in the report")
+        let lineInDocument = lastLine.convert(lastLine.bounds, to: document)
+        #expect(lineInDocument.height > 0,
+                "the final problem's line collapsed: \(lineInDocument)")
+        // Start at the top of the form, where a rejected save leaves the
+        // viewport: the final problem has to be below the fold there, so
+        // reaching it really does take the scrolling the fix offers rather
+        // than being already in view.
+        clip.scroll(to: NSPoint(x: 0, y: 0))
+        editorView.layoutSubtreeIfNeeded()
+        let atTopOfForm = lastLine.convert(lastLine.bounds, to: clip)
+        #expect(atTopOfForm.minY >= clip.bounds.maxY - 0.5,
+                "the final problem should start below the fold at the top of the form: line \(atTopOfForm), viewport \(clip.bounds)")
+        clip.scroll(to: NSPoint(x: 0,
+                                y: lineInDocument.midY - clip.bounds.height / 2))
+        editorView.layoutSubtreeIfNeeded()
+        let lineInViewport = lastLine.convert(lastLine.bounds, to: clip)
+        #expect(lineInViewport.intersects(clip.bounds),
+                "the final problem is unreachable in the viewport: line \(lineInViewport), viewport \(clip.bounds)")
     }
 
     /// Regression (T-014 review round 2, nice-to-have): the real controls
@@ -556,6 +644,24 @@ import Testing
                 "the Save control should dispatch its configured action")
         await editVM.runningTask?.value
         #expect(editVM.state.phase == .saved)
+
+        // What the **Save** button actually put on the wire (PR 23 review
+        // finding 5): the fake returns the scripted corrected card whatever
+        // the request body holds, so without this assertion the test would
+        // still pass if the button had submitted the *original* text. Exactly
+        // one call, against card B at the revision the editor opened it at,
+        // carrying the form's complete edited content.
+        var submitted = cardB.content
+        submitted.meaning = "Corrected meaning B."
+        let saveCalls = editClient.saveCalls
+        #expect(saveCalls.count == 1,
+                "one Save, one PUT: \(saveCalls.count)")
+        let call = try #require(saveCalls.first)
+        #expect(call.id == cardIDB)
+        #expect(call.revision == 1)
+        #expect(call.content == submitted,
+                "the PUT body is not the form's edited content")
+        #expect(call.content.meaning == "Corrected meaning B.")
 
         // The save applied through the real controls: the open history
         // card shows the saved revision.
@@ -770,6 +876,78 @@ extension CardEditorAppTests {
                                warnings: []),
                 ],
                 usageNotes: ["Common in both languages."],
+                origin: CardOrigin(status: "imagery",
+                                   note: "Shared tall-tale imagery.")
+            )
+        )
+    }
+
+    /// A card whose editable lists already hold everything the form can
+    /// show: two variants and two warnings per target, and four usage notes.
+    ///
+    /// The long-validation-report layout regression builds its error list by
+    /// emptying existing fields, which changes no list count. It cannot add
+    /// entries to get a longer list either: a save refuses a draft whose
+    /// counts differ from the card it replaces (PR 23 review finding 1), so
+    /// the fixture has to start with the room instead.
+    static func makeRoomyCard(id: UUID, revision: Int, meaning: String) -> CardEnvelope {
+        CardEnvelope(
+            id: id,
+            revision: revision,
+            updatedAt: Date(timeIntervalSince1970: 1_765_446_300),
+            provenance: CardProvenance(origin: .generated,
+                                       provider: "fake",
+                                       model: "fake-deterministic",
+                                       promptVersion: "poc-1"),
+            content: CardContent(
+                source: CardSource(phrase: "делать из мухи слона", language: "ru"),
+                meaning: meaning,
+                targets: [
+                    CardTarget(language: "de",
+                               variants: [
+                                   CardVariant(
+                                       phrase: "aus einer Mücke einen Elefanten machen",
+                                       register: "idiomatic",
+                                       closenessNote: "Closest counterpart.",
+                                       example: "Ein Beispiel."),
+                                   CardVariant(
+                                       phrase: "eine Fliege zum Elefanten aufblasen",
+                                       register: "colloquial",
+                                       closenessNote: "Vivid but regional.",
+                                       example: "Er blies eine Fliege auf."),
+                               ],
+                               warnings: [
+                                   CardWarning(phrase: "aus nichts etwas machen",
+                                               note: "Less idiomatic."),
+                                   CardWarning(phrase: "etwas aufbauschen",
+                                               note: "Regional wording."),
+                               ]),
+                    CardTarget(language: "en",
+                               variants: [
+                                   CardVariant(
+                                       phrase: "to make a mountain out of a molehill",
+                                       register: "idiomatic",
+                                       closenessNote: "Standard equivalent.",
+                                       example: "An example."),
+                                   CardVariant(
+                                       phrase: "to make a big deal out of nothing",
+                                       register: "neutral",
+                                       closenessNote: "Plainer, not idiomatic.",
+                                       example: "She made a big deal out of nothing."),
+                               ],
+                               warnings: [
+                                   CardWarning(phrase: "to blow something out of proportion",
+                                               note: "Stronger than the source."),
+                                   CardWarning(phrase: "to make a fuss about nothing",
+                                               note: "British wording."),
+                               ]),
+                ],
+                usageNotes: [
+                    "Common in both languages.",
+                    "The imagery is comic, not neutral.",
+                    "Formal writing prefers a plain paraphrase.",
+                    "Regional variants carry extra connotation.",
+                ],
                 origin: CardOrigin(status: "imagery",
                                    note: "Shared tall-tale imagery.")
             )
