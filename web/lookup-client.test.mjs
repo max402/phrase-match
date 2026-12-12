@@ -52,6 +52,11 @@
 // reports each frame's event and data field counts, so a terminal frame that
 // carries two event lines or splits its parseable payload across two data
 // lines rejects as a protocol error instead of resolving the stored fixture.
+// Round 9 adds: a frame the parser used to drop — a blank-line-terminated
+// lookup_error followed by an empty event line — no longer vanishes behind the
+// stored fixture's valid complete, and a one-event one-data frame whose event
+// name is explicitly empty rejects as a protocol error instead of being
+// delivered under the parser's invented "message" name.
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -1678,6 +1683,74 @@ describe("lookup event frame shape", () => {
       return `${eventLine}\ndata: ${firstValue}\ndata: ${secondValue}`;
     });
     await assertsMalformedTerminal(malformedTerminal);
+  });
+
+  // Review round 9: a frame the parser drops is worse than a frame it rejects,
+  // because the next frame then settles the lookup as though nothing went
+  // wrong. Each case splices one malformed frame between the stored fixture's
+  // accepted and its valid complete, and pushes the whole stream in one chunk
+  // with the body left open, so "the complete after it never arrived" is
+  // observable as exactly one delivered event plus the cleanup on rejection.
+  function storedFrameInsideStream(frame) {
+    const stored = decoder.decode(readBytes("wire/stored.sse"));
+    const [acceptedPart, completePart] = stored.split("\n\n");
+    assert.ok(
+      acceptedPart.includes("event: accepted") && completePart.includes("event: complete"),
+      "test premise: stored.sse is accepted, then complete"
+    );
+
+    const ctl = controlledStream();
+    const { stream, push } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(utf8(`${acceptedPart}\n\n${frame}\n\n${completePart}\n\n`));
+    return { done, events, calls, ctl };
+  }
+
+  async function assertsRejectedAtInsertedFrame({ done, events, calls, ctl }, messageCheck) {
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+      if (messageCheck) messageCheck(error);
+      return true;
+    });
+    assert.deepEqual(
+      events.map(([name]) => name),
+      ["accepted"],
+      "the complete frame after the malformed one is not delivered"
+    );
+    assert.ok(ctl.cancelCount >= 1, "the open body is cancelled");
+    assert.equal(ctl.locked, false, "the reader lock is released");
+    assert.equal(calls.length, 1, "still exactly one POST");
+  }
+
+  it("rejects a lookup_error frame followed by an empty event line instead of resolving", async () => {
+    // Used to be dispatched as nothing at all: two event lines left the name
+    // "" once the empty one overwrote it, the frame looked event-less and
+    // data-less, and the stored fixture's complete resolved the lookup. The
+    // frame now reaches the client, where the two-event zero-data count is the
+    // §4 violation the count guard reports.
+    const inserted = storedFrameInsideStream("event: lookup_error\nevent:");
+    await assertsRejectedAtInsertedFrame(inserted, (error) => {
+      assert.ok(
+        error.message.includes("2 event field(s) and 0 data field(s)"),
+        `rejected by the frame-shape rule, not incidentally: ${error.message}`
+      );
+    });
+  });
+
+  it("rejects a frame whose event name is explicitly empty instead of delivering it", async () => {
+    // The frame is §4's shape — one event line, one data line — so the count
+    // guard passes it, and "" is neither a contract event nor a deliverable
+    // unknown name. Used to reach onEvent as "message", a name the client had
+    // invented for a frame whose own event field named nothing.
+    const inserted = storedFrameInsideStream("event:\ndata: {}");
+    await assertsRejectedAtInsertedFrame(inserted, (error) => {
+      assert.ok(
+        error.message.includes("non-empty event name"),
+        `rejected for its empty event name: ${error.message}`
+      );
+    });
   });
 });
 
