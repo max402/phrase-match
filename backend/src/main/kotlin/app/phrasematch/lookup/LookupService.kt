@@ -75,8 +75,14 @@ import org.springframework.stereotype.Component
  *
  * The reservation is released on every exit from the generation path —
  * success, contention of nothing (it is the contention *answer*), failure,
- * invalid output, a sink that throws mid-stream — through one `finally`. No
- * path holds a slot.
+ * invalid output, a sink that throws mid-stream — through one `finally`, and
+ * released *before* the path's terminal event is written: the generation path
+ * records its decision as a [GenerationOutcome] while it holds the slot, the
+ * `finally` gives the key and the slot back, and only then does
+ * [deliverGenerationOutcome] send `complete` or `lookup_error`. A transport
+ * parked on one lookup's terminal write therefore parks that request alone —
+ * never another key's reservation, never a generation slot (PR 24 review
+ * follow-up). No path holds a slot once its data decision is final.
  *
  * Failures answer with the §4 stream codes and never persist a trace:
  * nothing invalid or failed reaches the store, so there is no partial card
@@ -158,43 +164,57 @@ class LookupService internal constructor(
         return when (admit(key)) {
             Admission.IN_PROGRESS -> rejected(sink, LookupStreamErrorCode.LOOKUP_IN_PROGRESS)
             Admission.FULL -> rejected(sink, LookupStreamErrorCode.BUSY)
-            Admission.ACQUIRED ->
-                try {
+            Admission.ACQUIRED -> {
+                // The generation path decides its terminal outcome while it
+                // holds the slot; this `finally` gives the key and the slot
+                // back first, and only then is the outcome written, so a
+                // transport parked on one lookup's terminal event cannot hold
+                // another key's capacity (PR 24 review follow-up).
+                val outcome = try {
                     generateWithinSlot(request, key, deadline, sink)
                 } finally {
                     release(key)
                 }
+                deliverGenerationOutcome(outcome, sink)
+            }
         }
     }
 
     /**
-     * The generation path, holding this key's reservation for its whole
-     * body. The caller's `finally` releases the slot on every exit,
-     * including the sink-failure paths that end in [LookupResult.Interrupted].
+     * The generation path, holding this key's reservation for its whole body
+     * and *deciding* its terminal outcome without writing it: what the
+     * recheck, the provider, the validators, and the store answered comes
+     * back as a [GenerationOutcome], and the caller's `finally` releases the
+     * slot before [deliverGenerationOutcome] turns that outcome into the
+     * terminal event — including the sink-failure path that ends in
+     * [GenerationOutcome.Interrupted], which gets no terminal event at all.
+     * The one write that stays inside this body is the *preview*: mid-stream
+     * content that must reach the client while the provider still runs, and
+     * a preview write that fails is itself the decision this path records.
      */
     private fun generateWithinSlot(
         request: LookupRequest,
         key: LookupKey,
         deadline: MonotonicDeadline,
         sink: LookupEventSink,
-    ): LookupResult {
+    ): GenerationOutcome {
         // Architect note on T-005: recheck storage after acquiring the slot
         // and before calling the provider. recordStoredLookup is the recheck
         // and the history write at once, and its card is the canonical winner.
         val recheck = try {
             store.recordStoredLookup(key, request.phrase, writeStamp())
         } catch (e: RuntimeException) {
-            return storageFailure(sink)
+            return GenerationOutcome.Rejected(LookupStreamErrorCode.STORAGE_FAILURE)
         } catch (e: IOException) {
-            return storageFailure(sink)
+            return GenerationOutcome.Rejected(LookupStreamErrorCode.STORAGE_FAILURE)
         }
         if (recheck != null) {
-            return completeThrough(sink, recheck, ServedFrom.STORED)
+            return GenerationOutcome.Completed(recheck, ServedFrom.STORED)
         }
 
         val stream = PreviewStreamState()
         if (cancellationReached(deadline)) {
-            return rejected(sink, LookupStreamErrorCode.PROVIDER_TIMEOUT)
+            return GenerationOutcome.Rejected(LookupStreamErrorCode.PROVIDER_TIMEOUT)
         }
 
         // One provider attempt, and separately whatever its preview callback
@@ -229,7 +249,7 @@ class LookupService internal constructor(
         } catch (e: IOException) {
             null
         }
-        return decideAfterProvider(stream, result, request, key, deadline, sink)
+        return decideAfterProvider(stream, result, request, key, deadline)
     }
 
     /**
@@ -246,7 +266,9 @@ class LookupService internal constructor(
      * shape, whether the adapter reported it, swallowed the refusal, or wrapped
      * it. An attempt that recorded nothing and never returned is the adapter's
      * own failure: retryable `provider_unavailable`. Only an attempt that both
-     * answered and kept its preview contract reaches the persist.
+     * answered and kept its preview contract reaches the persist. What each
+     * verdict decides is returned, not sent: the terminal event waits until the
+     * caller's `finally` has given the slot back.
      */
     private fun decideAfterProvider(
         stream: PreviewStreamState,
@@ -254,12 +276,11 @@ class LookupService internal constructor(
         request: LookupRequest,
         key: LookupKey,
         deadline: MonotonicDeadline,
-        sink: LookupEventSink,
-    ): LookupResult = when {
-        stream.streamBroken -> LookupResult.Interrupted
-        stream.previewRejected -> rejected(sink, LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT)
-        result == null -> rejected(sink, LookupStreamErrorCode.PROVIDER_UNAVAILABLE)
-        else -> finishGeneration(result, request, key, deadline, sink)
+    ): GenerationOutcome = when {
+        stream.streamBroken -> GenerationOutcome.Interrupted
+        stream.previewRejected -> GenerationOutcome.Rejected(LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT)
+        result == null -> GenerationOutcome.Rejected(LookupStreamErrorCode.PROVIDER_UNAVAILABLE)
+        else -> finishGeneration(result, request, key, deadline)
     }
 
     /**
@@ -281,11 +302,10 @@ class LookupService internal constructor(
         request: LookupRequest,
         key: LookupKey,
         deadline: MonotonicDeadline,
-        sink: LookupEventSink,
-    ): LookupResult =
+    ): GenerationOutcome =
         when (result) {
-            is ProviderResult.Failed -> rejected(sink, result.failure.streamCode)
-            is ProviderResult.Generated -> generatedOutcome(result, request, key, deadline, sink)
+            is ProviderResult.Failed -> GenerationOutcome.Rejected(result.failure.streamCode)
+            is ProviderResult.Generated -> generatedOutcome(result, request, key, deadline)
         }
 
     /**
@@ -308,20 +328,22 @@ class LookupService internal constructor(
      * insert loses that conflict the outcome still reports `generated`: the
      * label describes the path this lookup ran and paid for (§6 measures the two
      * cohorts by path), while the card and the history row it wrote carry the
-     * store's canonical winner.
+     * store's canonical winner. Every verdict here is recorded as a
+     * [GenerationOutcome] for [deliverGenerationOutcome] to send after the slot
+     * is back, so neither a slow commit nor a parked terminal write extends the
+     * reservation's life.
      */
     private fun generatedOutcome(
         result: ProviderResult.Generated,
         request: LookupRequest,
         key: LookupKey,
         deadline: MonotonicDeadline,
-        sink: LookupEventSink,
-    ): LookupResult {
+    ): GenerationOutcome {
         if (cancellationReached(deadline)) {
-            return rejected(sink, LookupStreamErrorCode.PROVIDER_TIMEOUT)
+            return GenerationOutcome.Rejected(LookupStreamErrorCode.PROVIDER_TIMEOUT)
         }
         if (CardContentValidator.validateGeneratedContent(result.content, key).isNotEmpty()) {
-            return rejected(sink, LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT)
+            return GenerationOutcome.Rejected(LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT)
         }
         val submission = GeneratedCard(
             key = key,
@@ -331,17 +353,33 @@ class LookupService internal constructor(
             lookedUpAt = writeStamp(),
         )
         if (cancellationReached(deadline)) {
-            return rejected(sink, LookupStreamErrorCode.PROVIDER_TIMEOUT)
+            return GenerationOutcome.Rejected(LookupStreamErrorCode.PROVIDER_TIMEOUT)
         }
         val card = try {
             store.insertGeneratedCard(submission)
         } catch (e: RuntimeException) {
-            return storageFailure(sink)
+            return GenerationOutcome.Rejected(LookupStreamErrorCode.STORAGE_FAILURE)
         } catch (e: IOException) {
-            return storageFailure(sink)
+            return GenerationOutcome.Rejected(LookupStreamErrorCode.STORAGE_FAILURE)
         }
-        return completeThrough(sink, card, ServedFrom.GENERATED)
+        return GenerationOutcome.Completed(card, ServedFrom.GENERATED)
     }
+
+    /**
+     * Deliver the [outcome] the generation path recorded, once its `finally`
+     * has released the reservation: [completeThrough] or [rejected] writes the
+     * terminal event exactly as they always did — including what a failing
+     * terminal write reports, `terminalEventEmitted = false` over a result the
+     * data outcome still describes — and [GenerationOutcome.Interrupted]
+     * returns [LookupResult.Interrupted] without putting anything else on the
+     * transport that already refused a write.
+     */
+    private fun deliverGenerationOutcome(outcome: GenerationOutcome, sink: LookupEventSink): LookupResult =
+        when (outcome) {
+            is GenerationOutcome.Completed -> completeThrough(sink, outcome.card, outcome.servedFrom)
+            is GenerationOutcome.Rejected -> rejected(sink, outcome.code)
+            GenerationOutcome.Interrupted -> LookupResult.Interrupted
+        }
 
     /** Nonblocking §5 step 2 admission: reserve [key], or report why it cannot run now. */
     private fun admit(key: LookupKey): Admission =
@@ -498,6 +536,28 @@ class LookupService internal constructor(
 
 /** What §5 step 2 admission decided about one key. */
 private enum class Admission { ACQUIRED, IN_PROGRESS, FULL }
+
+/**
+ * The terminal decision an acquired generation path reached, *recorded* while
+ * the key's reservation was still held and written only after that reservation
+ * came back. The split from the public [LookupResult] is the point:
+ * [LookupService.lookup] releases the slot in its `finally`, then
+ * [deliverGenerationOutcome] turns this into the §4 terminal event and the
+ * [LookupResult], so a transport parked on one lookup's terminal write keeps
+ * neither this key reserved nor a generation slot occupied (PR 24 review
+ * follow-up). Nothing here has been sent yet; whether the send succeeds is
+ * what the delivered result's `terminalEventEmitted` reports.
+ */
+private sealed interface GenerationOutcome {
+    /** A card won the key — freshly inserted, or found by the after-slot recheck. */
+    data class Completed(val card: Card, val servedFrom: ServedFrom) : GenerationOutcome
+
+    /** A §4 rejection this path decided: a deadline, provider, output, or storage failure. Contention and capacity are decided at admission, before any outcome exists. */
+    data class Rejected(val code: LookupStreamErrorCode) : GenerationOutcome
+
+    /** The preview write broke mid-provider: the lookup stops and no terminal event is sent. */
+    data object Interrupted : GenerationOutcome
+}
 
 /** What one provider attempt's preview callback recorded. */
 private class PreviewStreamState {
