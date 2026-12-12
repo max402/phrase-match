@@ -16,7 +16,12 @@
 //   line has arrived; event data must be one JSON object, and a frame whose
 //   data field is missing or empty rejects instead of vanishing (review
 //   rounds 4–5), so an omitted `data:` on a terminal event cannot let a
-//   later terminal resolve the lookup. Every contract event envelope is
+//   later terminal resolve the lookup. The frame must also match §4's shape
+//   of exactly one `event:` line and one `data:` line: the parser reports
+//   both field counts and any other count rejects with ProtocolLookupError
+//   before the payload is parsed, because a second `event:` line otherwise
+//   overwrites the name and a second parseable `data:` line joins invisibly
+//   (review round 8). Every contract event envelope is
 //   validated against the schemas the contract tests compile before onEvent
 //   sees it (review rounds 2–5), via validateEvent() of
 //   web/contract-validate.mjs: `accepted` carries {requestId} as a UUID,
@@ -66,11 +71,14 @@
 //   ref'd so the deadline fires even when the event loop has nothing else
 //   pending (an isolated stalled-body lookup must not exit early). The same
 //   budget is rechecked on a monotonic clock after the fetch resolves, after
-//   every body read and before every frame is delivered (review round 7): a
-//   timer callback runs only once the loop yields to it, so a frame handed on
-//   by a busy onEvent handler, or a read that completed just after the
-//   deadline, would otherwise be delivered — and a late `complete` would
-//   resolve a lookup that had already spent its budget.
+//   every body read, before every frame is delivered (review round 7), and on
+//   the paths where the fetch or a body read rejects — before that failure
+//   picks its fallback error, because a rejection that lands after the budget
+//   was spent is the timeout it followed, not a transport or HTTP error
+//   (review round 8): a timer callback runs only once the loop yields to it,
+//   so a frame handed on by a busy onEvent handler, a read that completed or
+//   failed just after the deadline, or a late `complete` would otherwise be
+//   delivered past a budget §6 has already called spent.
 //
 // This module is transport only: proxying, UI state and card rendering live
 // elsewhere (T-015, T-020, T-022).
@@ -110,9 +118,11 @@ function lookupRequest(phrase) {
  *                                           whether the timer fired or a check
  *                                           on the monotonic clock saw the
  *                                           budget spent.
- * - "protocol"     ProtocolLookupError    — a frame's data was missing, not
- *                                           one JSON object, or violated its
- *                                           contract event schema
+ * - "protocol"     ProtocolLookupError    — a frame carried a field count
+ *                                           outside the contract's one-event
+ *                                           one-data frame shape, its data was
+ *                                           missing, not one JSON object, or
+ *                                           violated its contract event schema
  *                                           (validateEvent) or the known-event
  *                                           sequence, or a 2xx response was
  *                                           not the contract's 200
@@ -395,7 +405,7 @@ export function lookup(phrase, options = {}) {
   }
   signal?.addEventListener("abort", onExternalAbort, { once: true });
 
-  function handleFrame({ event, data }) {
+  function handleFrame({ event, data, eventCount, dataCount }) {
     // Aborted, timed-out or already-terminalled lookups stop delivering.
     if (finished) return;
     // A frame is delivered only while the lookup still has budget. The timer
@@ -406,6 +416,23 @@ export function lookup(phrase, options = {}) {
     // already called timed out.
     if (deadlineExpired()) {
       finish(new TimeoutLookupError());
+      return;
+    }
+    // The §4 frame rule is exactly one `event:` line and one `data:` line,
+    // as the fixture checker reads it. The parser's {event, data} pair alone
+    // cannot show a violation — a second `event:` line overwrites the name
+    // and a second `data:` line joins invisibly into the payload — so the
+    // parser reports the counts and they are enforced before the frame is
+    // parsed or delivered: a terminal frame with two event names must not
+    // resolve the lookup under whichever name the overwrite happened to
+    // leave (review round 8).
+    if (eventCount !== 1 || dataCount !== 1) {
+      finish(
+        new ProtocolLookupError(
+          `A "${event}" event frame must carry exactly one event field and one data field; ` +
+            `it carried ${eventCount} event field(s) and ${dataCount} data field(s).`
+        )
+      );
       return;
     }
     // A frame closed by a blank line whose data field is missing or empty
@@ -454,6 +481,15 @@ export function lookup(phrase, options = {}) {
       finish(new ProtocolLookupError(sequenceViolation));
       return;
     }
+    // The budget is asked once more, after validation and immediately before
+    // the frame reaches onEvent or the terminal settle: parsing and schema
+    // validation cost time, and a frame this lookup cannot afford to deliver
+    // must not be delivered just because its clock check happened before the
+    // validation burned the rest (review round 8).
+    if (deadlineExpired()) {
+      finish(new TimeoutLookupError());
+      return;
+    }
     if (typeof onEvent === "function") {
       try {
         onEvent(event, payload);
@@ -490,7 +526,15 @@ export function lookup(phrase, options = {}) {
       });
     } catch (cause) {
       // An abort/timeout that landed while the POST was in flight already
-      // settled; its fetch rejection is expected noise.
+      // settled; its fetch rejection is expected noise. A POST that instead
+      // fails after the budget was spent is the timeout that budget
+      // represents, not a transport error: the deadline timer could not have
+      // run, because this rejection is what woke the loop (review round 8).
+      if (finished) return;
+      if (deadlineExpired()) {
+        finish(new TimeoutLookupError());
+        return;
+      }
       finish(
         new TransportLookupError("The lookup request could not be sent.", { cause })
       );
@@ -531,7 +575,13 @@ export function lookup(phrase, options = {}) {
           try {
             read = await reader.read();
           } catch {
-            break; // a failing error body still yields a typed HTTP error
+            // A failing error body within budget still yields a typed HTTP
+            // error; one that fails after the budget was spent is the
+            // timeout it represents (review round 8), and the finished
+            // check below keeps the HTTP fallback from settling over it.
+            if (finished) break;
+            if (deadlineExpired()) finish(new TimeoutLookupError());
+            break;
           }
           // The budget covers the error body too: a 503 whose body trickles in
           // past the deadline is a lookup that timed out, not an HTTP error the
@@ -603,7 +653,14 @@ export function lookup(phrase, options = {}) {
       try {
         read = await reader.read();
       } catch (cause) {
-        finish(new TransportLookupError("The lookup stream failed.", { cause }));
+        // A rejected read picks its error by the budget, not by reflex: a
+        // read that fails after the deadline was spent is a timed-out
+        // lookup, exactly like a read that completes after it (review
+        // round 8). The timer could not have run — this rejection is what
+        // woke the loop — so the monotonic clock answers here too.
+        if (finished) break;
+        if (deadlineExpired()) finish(new TimeoutLookupError());
+        else finish(new TransportLookupError("The lookup stream failed.", { cause }));
         break;
       }
       // The read that a stalled stream finally answered is checked the same

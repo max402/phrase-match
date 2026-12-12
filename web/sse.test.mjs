@@ -29,18 +29,31 @@ const readText = (rel) => readFileSync(path.join(fixturesDir, rel), "utf8");
 // comments). Data stays a string here; callers parse it. A frame dispatches
 // when it carries at least one data field, even an empty one (review round
 // 4), or an event name even with no data field at all (review round 5); a
-// blank line with neither pending dispatches nothing.
+// blank line with neither pending dispatches nothing. Each dispatched frame
+// carries the number of "event:" and "data:" lines it accumulated, counting
+// duplicates and empty values, the same rule the fixture checker applies
+// (contract/tests/contract.test.mjs, review round 8).
 function referenceParse(text) {
   const frames = [];
   let event = "";
+  let eventCount = 0;
   let dataLines = [];
   const dispatch = () => {
     const data = dataLines.join("\n");
     const hasData = dataLines.length > 0;
     const hasEvent = event !== "";
+    const dataCount = dataLines.length;
     dataLines = [];
-    if (hasData || hasEvent) frames.push({ event: event === "" ? "message" : event, data });
+    if (hasData || hasEvent) {
+      frames.push({
+        event: event === "" ? "message" : event,
+        data,
+        eventCount,
+        dataCount,
+      });
+    }
     event = "";
+    eventCount = 0;
   };
   for (const line of text.split(/\r\n|\n|\r/)) {
     if (line === "") dispatch();
@@ -49,8 +62,10 @@ function referenceParse(text) {
       const field = colon === -1 ? line : line.slice(0, colon);
       let value = colon === -1 ? "" : line.slice(colon + 1);
       if (value.startsWith(" ")) value = value.slice(1);
-      if (field === "event") event = value;
-      else if (field === "data") dataLines.push(value);
+      if (field === "event") {
+        event = value;
+        eventCount += 1;
+      } else if (field === "data") dataLines.push(value);
     }
   }
   if (dataLines.length > 0) dispatch();
@@ -284,7 +299,9 @@ describe("SseParser comments, unknown events and field rules", () => {
     parser.push(utf8("data: {\"requestId\":\"r\"}\n\r\n: trailing comment\n"));
     parser.end();
 
-    assert.deepEqual(frames, [{ event: "accepted", data: "{\"requestId\":\"r\"}" }]);
+    assert.deepEqual(frames, [
+      { event: "accepted", data: "{\"requestId\":\"r\"}", eventCount: 1, dataCount: 1 },
+    ]);
   });
 
   it("delivers a comment-only stream as no frames", () => {
@@ -298,14 +315,34 @@ describe("SseParser comments, unknown events and field rules", () => {
     const { parser, frames } = makeParser();
     parser.push(utf8("event: future_widget\ndata: {\"anything\":[1,2]}\n\n"));
     parser.end();
-    assert.deepEqual(frames, [{ event: "future_widget", data: "{\"anything\":[1,2]}" }]);
+    assert.deepEqual(frames, [
+      { event: "future_widget", data: "{\"anything\":[1,2]}", eventCount: 1, dataCount: 1 },
+    ]);
   });
 
   it("joins multiple data lines, strips one leading space and defaults the name to message", () => {
     const { parser, frames } = makeParser();
     parser.push(utf8("data: first\ndata:  second\n\n"));
     parser.end();
-    assert.deepEqual(frames, [{ event: "message", data: "first\n second" }]);
+    assert.deepEqual(frames, [
+      { event: "message", data: "first\n second", eventCount: 0, dataCount: 2 },
+    ]);
+  });
+
+  it("keeps duplicate field counts a later event name cannot hide", () => {
+    // Review round 8: a second "event:" line overwrites the accumulated name
+    // and extra "data:" lines join into one payload, so {event, data} alone
+    // cannot show that the frame is not the contract's one-event one-data
+    // shape — a terminal frame with two event names used to resolve the
+    // lookup under whichever name won. The dispatched frame therefore carries
+    // both counts, counting duplicates and an empty-valued event field, so
+    // the client can enforce the fixture checker's frame rule.
+    const { parser, frames } = makeParser();
+    parser.push(utf8("event: lookup_error\nevent:\nevent: complete\ndata: one\ndata: two\n\n"));
+    parser.end();
+    assert.deepEqual(frames, [
+      { event: "complete", data: "one\ntwo", eventCount: 3, dataCount: 2 },
+    ]);
   });
 
   it("dispatches a blank-line-terminated frame that omits the data field", () => {
@@ -317,7 +354,9 @@ describe("SseParser comments, unknown events and field rules", () => {
     const { parser, frames } = makeParser();
     parser.push(utf8("event: named\n\n"));
     parser.end();
-    assert.deepEqual(frames, [{ event: "named", data: "" }]);
+    assert.deepEqual(frames, [
+      { event: "named", data: "", eventCount: 1, dataCount: 0 },
+    ]);
   });
 
   it("resets the event name after a data-less frame dispatches", () => {
@@ -331,8 +370,8 @@ describe("SseParser comments, unknown events and field rules", () => {
     parser.push(utf8("data: x\n\n"));
     parser.end();
     assert.deepEqual(frames, [
-      { event: "named", data: "" },
-      { event: "message", data: "x" },
+      { event: "named", data: "", eventCount: 1, dataCount: 0 },
+      { event: "message", data: "x", eventCount: 0, dataCount: 1 },
     ]);
   });
 
@@ -344,20 +383,26 @@ describe("SseParser comments, unknown events and field rules", () => {
     const { parser, frames } = makeParser();
     parser.push(utf8("event: lookup_error\ndata:\n\n"));
     parser.end();
-    assert.deepEqual(frames, [{ event: "lookup_error", data: "" }]);
+    assert.deepEqual(frames, [
+      { event: "lookup_error", data: "", eventCount: 1, dataCount: 1 },
+    ]);
 
     // The bare "data" line (no colon) is the same empty field.
     const bare = makeParser();
     bare.parser.push(utf8("event: named\ndata\n\n"));
     bare.parser.end();
-    assert.deepEqual(bare.frames, [{ event: "named", data: "" }]);
+    assert.deepEqual(bare.frames, [
+      { event: "named", data: "", eventCount: 1, dataCount: 1 },
+    ]);
   });
 
   it("ignores unknown field names and keeps id/retry out of frames", () => {
     const { parser, frames } = makeParser();
     parser.push(utf8("id: 42\nretry: 5000\nfoo: bar\nevent: accepted\ndata: {\"requestId\":\"r\"}\n\n"));
     parser.end();
-    assert.deepEqual(frames, [{ event: "accepted", data: "{\"requestId\":\"r\"}" }]);
+    assert.deepEqual(frames, [
+      { event: "accepted", data: "{\"requestId\":\"r\"}", eventCount: 1, dataCount: 1 },
+    ], "id, retry and unknown fields reach neither count");
   });
 });
 
@@ -489,7 +534,7 @@ describe("SseParser on malformed UTF-8", () => {
       parser.end();
       assert.deepEqual(
         frames,
-        [{ event: "message", data: "[\uFFFD\uFFFD\uFFFD]" }],
+        [{ event: "message", data: "[\uFFFD\uFFFD\uFFFD]", eventCount: 0, dataCount: 1 }],
         "three U+FFFDs replace the surrogate sequence, identically for every chunking"
       );
     }
@@ -516,7 +561,9 @@ describe("SseParser on malformed UTF-8", () => {
     parser.push(concatBytes([byte(0x3a, 0xff), utf8(" keep-alive\n\nevent: accepted\ndata: {\"requestId\":\"r\"}\n\n")]));
     parser.end();
 
-    assert.deepEqual(frames, [{ event: "accepted", data: "{\"requestId\":\"r\"}" }]);
+    assert.deepEqual(frames, [
+      { event: "accepted", data: "{\"requestId\":\"r\"}", eventCount: 1, dataCount: 1 },
+    ]);
   });
 
   it("flushes a character truncated at end() without throwing and drops the frame", () => {
