@@ -45,14 +45,18 @@ import org.springframework.web.filter.OncePerRequestFilter
  *   ports folded out). `Origin: null`, any other origin, and two different
  *   values are refused; one value sent twice is one claim the comparison can
  *   answer, so it is allowed.
- * - Body cap (§4: "cap request bodies at 32 KiB before decoding"): for methods
- *   that may carry a body, at most [API_MAX_BODY_BYTES] `+ 1` bytes are read
- *   and a longer body is refused. The read — not the `Content-Length` header,
- *   which is the client's claim — is the verdict for a chunked request (no
- *   length declared) and for a lie about the length; a declared length above
- *   the cap short-circuits without reading, and at most one byte past the cap
- *   is ever buffered. `GET` and `HEAD` have no body in this contract, and
- *   their streams are left to the container.
+ * - Body cap (§4: "cap request bodies at 32 KiB before decoding"): every request
+ *   this guard sees is capped, whatever its method, because a method is not a
+ *   promise about the bytes a client sends — a `GET` that declares 4 MiB costs
+ *   this service the same 4 MiB of attention as a `POST` that does. At most
+ *   [API_MAX_BODY_BYTES] `+ 1` bytes are read and a longer body is refused. The
+ *   read — not the `Content-Length` header, which is the client's claim — is the
+ *   verdict for a chunked request (no length declared) and for a lie about the
+ *   length; a declared length above the cap short-circuits without reading, and
+ *   at most one byte past the cap is ever buffered. A request that turns out to
+ *   carry no body goes downstream as it came: there is nothing buffered to hand
+ *   it back, and no reason for a wrapper to disagree with the container about a
+ *   body that is not there.
  *
  * The authority and origin refusals answer §4's `forbidden_origin` envelope:
  * §4 gives exactly one access code, and a Host that is not this service's own
@@ -75,11 +79,6 @@ class ApiRequestGuard : OncePerRequestFilter() {
             return
         }
 
-        if (!mayCarryBody(request.method)) {
-            chain.doFilter(request, response)
-            return
-        }
-
         // A declared length above the cap is decisive without reading; the read
         // is the verdict whenever the header is absent, unknown, or smaller
         // than what the request actually carries.
@@ -91,6 +90,13 @@ class ApiRequestGuard : OncePerRequestFilter() {
         val body = readCapped(request)
         if (body == null) {
             writeEnvelope(response, apiErrorEnvelope(ApiErrorCode.PAYLOAD_TOO_LARGE, BODY_MESSAGE))
+            return
+        }
+        // A request that carried no body needs no replacement: what it has to
+        // hand downstream is its own empty stream, and a wrapper over it could
+        // only disagree with the container about a body that is not there.
+        if (body.isEmpty()) {
+            chain.doFilter(request, response)
             return
         }
         chain.doFilter(BufferedBodyRequest(request, body), response)
@@ -122,11 +128,6 @@ class ApiRequestGuard : OncePerRequestFilter() {
         const val ORIGIN_MESSAGE =
             "this service accepts requests with no Origin header, or with its own origin"
         const val BODY_MESSAGE = "a request body is limited to $API_MAX_BODY_BYTES bytes before decoding"
-
-        /** Methods whose requests may carry a body, and are capped because of it. */
-        private val BODY_METHODS = setOf("POST", "PUT", "PATCH", "DELETE", "OPTIONS")
-
-        private fun mayCarryBody(method: String): Boolean = method.uppercase() in BODY_METHODS
     }
 }
 
