@@ -4,14 +4,11 @@ import app.phrasematch.domain.Card
 import app.phrasematch.domain.CardContentValidator
 import app.phrasematch.domain.LookupComplete
 import app.phrasematch.domain.LookupKey
-import app.phrasematch.domain.LookupPreview
 import app.phrasematch.domain.LookupRequest
 import app.phrasematch.domain.LookupStreamError
 import app.phrasematch.domain.LookupStreamErrorCode
-import app.phrasematch.domain.PhraseNormalization
 import app.phrasematch.domain.RequestValidator
 import app.phrasematch.domain.ServedFrom
-import app.phrasematch.domain.TargetLanguage
 import app.phrasematch.provider.LookupProvider
 import app.phrasematch.provider.ProviderRequest
 import app.phrasematch.provider.ProviderResult
@@ -51,11 +48,15 @@ import org.springframework.stereotype.Component
  * 3. The provider runs under one monotonic deadline — [providerTimeout] from
  *    the moment the lookup starts, §6's six-second budget, tracked as elapsed
  *    time by [MonotonicDeadline] — passed to the port unchanged. Its preview
- *    is validated against the §3 field rules before it reaches the sink,
- *    because a preview is the client's first useful content and a malformed
- *    one is not content. What that validation and the send decide is
- *    *recorded* before the callback unwinds the adapter's stack, so an adapter
- *    that wraps the exception it was handed cannot change the lookup's answer.
+ *    is validated with [CardContentValidator.validatePreview] — the card
+ *    contract's own field rules, read from the same schema the completed card is
+ *    validated against, plus the rule that the preview's target is one the
+ *    request selected — before it reaches the sink, because a preview is the
+ *    client's first useful content, a malformed one is not content, and one the
+ *    client would refuse is no preview at all. What that validation and the send
+ *    decide is *recorded* before the callback unwinds the adapter's stack, so
+ *    an adapter that wraps the exception it was handed cannot change the
+ *    lookup's answer.
  * 4. A `Generated` result is validated with
  *    [CardContentValidator.validateGeneratedContent] before the store sees
  *    it, the submission — content, provenance, phrase and its [writeStamp]
@@ -235,7 +236,7 @@ class LookupService internal constructor(
                     throw PreviewContractViolationException()
                 }
                 stream.previewSeen = true
-                if (previewViolations(preview, request.targetLanguages).isNotEmpty()) {
+                if (CardContentValidator.validatePreview(preview, request.targetLanguages).isNotEmpty()) {
                     stream.previewRejected = true
                     throw PreviewContractViolationException()
                 }
@@ -477,48 +478,12 @@ class LookupService internal constructor(
     private fun streamError(code: LookupStreamErrorCode): LookupStreamError =
         LookupStreamError(code, MESSAGES.getValue(code), code.retryable)
 
-    /**
-     * The §3 rules a preview must satisfy before the client ever sees it:
-     * the same field types, limits, and single-line text rules as the card
-     * content it previews, and a target the request actually asked for.
-     */
-    private fun previewViolations(preview: LookupPreview, targetLanguages: List<TargetLanguage>): List<String> {
-        val violations = mutableListOf<String>()
-        if (preview.language !in targetLanguages) {
-            violations += "language: must be one of the target languages the request selected"
-        }
-        val fields = listOf(
-            TripleOf("meaning", preview.meaning, MAX_NOTE_CODE_POINTS),
-            TripleOf("variant.phrase", preview.variant.phrase, MAX_PHRASE_CODE_POINTS),
-            TripleOf("variant.register", preview.variant.register, MAX_REGISTER_CODE_POINTS),
-            TripleOf("variant.closenessNote", preview.variant.closenessNote, MAX_NOTE_CODE_POINTS),
-            TripleOf("variant.example", preview.variant.example, MAX_NOTE_CODE_POINTS),
-        )
-        for (field in fields) {
-            val length = PhraseNormalization.codePointLength(field.value)
-            when {
-                length == 0 || length > field.maxCodePoints ->
-                    violations += "${field.path}: must contain 1-${field.maxCodePoints} characters, got $length"
-                PhraseNormalization.hasControlCharacter(field.value) ->
-                    violations += "${field.path}: contains control characters"
-                PhraseNormalization.normalize(field.value).isEmpty() ->
-                    violations += "${field.path}: empty after normalization"
-            }
-        }
-        return violations.toList()
-    }
-
     companion object {
         /** §6: provider work is limited to six seconds elapsed. */
         internal val DEFAULT_PROVIDER_TIMEOUT: Duration = Duration.ofSeconds(6)
 
         /** §6: two generation slots; a third cold key is refused, not queued. */
         internal const val MAX_CONCURRENT_GENERATIONS: Int = 2
-
-        // The §3 field limits a preview mirrors (note, phrase, register).
-        private const val MAX_NOTE_CODE_POINTS = 400
-        private const val MAX_PHRASE_CODE_POINTS = 160
-        private const val MAX_REGISTER_CODE_POINTS = 60
 
         /** §4: user-safe messages — never SQL, stack traces, or provider responses. */
         private val MESSAGES = mapOf(
@@ -617,6 +582,3 @@ private class PreviewContractViolationException : RuntimeException("provider pre
  * already refused one.
  */
 private class StreamBreakException : RuntimeException("the event sink failed mid-stream")
-
-/** One preview field paired with its §3 ceiling, for the uniform field check. */
-private class TripleOf(val path: String, val value: String, val maxCodePoints: Int)
