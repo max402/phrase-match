@@ -187,7 +187,7 @@ Run commands from the repository root unless a subshell changes directory. Port 
 | `web/` | Local browser companion. `node --test web/*.test.mjs`, `node web/server.mjs` |
 | `compose.yaml` | PostgreSQL on loopback port 55432. `docker compose up -d --wait db`. Then `(cd backend && ./gradlew bootRun)`. |
 | `scripts/` | Disposable acceptance stack and diagnostics. `./scripts/poc-smoke.sh`. |
-| `docs/plan/`, `docs/backlog/` | Architecture and worker task specs. |
+| `docs/plan/`, `docs/backlog/` | Architecture; the backlog index points to the GitHub Project board, where tickets live as issues. |
 
 Backend overrides are `PHRASEMATCH_PORT` and `PHRASEMATCH_DB_URL` (JDBC URL). Compose supports `PHRASEMATCH_DB_PORT`. The app and browser server accept a loopback `PHRASEMATCH_BASE_URL` override. The normal packaged app opens with `open macos/.build/PhraseMatch.app`. After dependencies are cached, offline tests need Docker for PostgreSQL and require no live inference credential.
 
