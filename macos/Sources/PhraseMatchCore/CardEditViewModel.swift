@@ -58,9 +58,11 @@ public enum CardEditPhase: Equatable, Sendable {
     /// Client-side validation rejected the draft; `CardEditState
     /// .validationErrors` lists the problems and the draft is retained.
     case invalid
-    /// The save failed at the transport level or with a non-conflict HTTP
-    /// status; the draft is retained and can be resubmitted against the
-    /// same revision.
+    /// The save failed: at the transport level, with a non-conflict HTTP
+    /// status, or because the client refused the body it was about to send
+    /// as over the request cap. The draft is retained and can be
+    /// resubmitted against the same revision — for an oversized body, after
+    /// shortening it.
     case failed
 }
 
@@ -156,21 +158,24 @@ public final class CardEditViewModel {
     /// - the requested card must have populated the draft — a failed
     ///   initial open carries none, and Save must not be enabled against
     ///   a form the reused editor never filled;
-    /// - whenever a persisted comparison is on review, its list structure
-    ///   must match the draft's: the form cannot add, remove, or reorder
-    ///   entries (T-014 out of scope), so a changed structure blocks
-    ///   submission and the draft is preserved for manual recovery. The
-    ///   guard stays active in *every* submittable phase (T-014 review
-    ///   round 2 MUST_FIX 2): a conflict keeps the re-read card in
-    ///   `persistedForReview` through a failed resubmission (`.invalid`,
-    ///   `.failed`), and the next PUT still replaces the full content, so
-    ///   dropping the guard with the phase would let a structurally
-    ///   different draft slip past it.
+    /// - the draft's list structure must match the persisted card the next
+    ///   PUT would replace: the form cannot add, remove, or reorder entries
+    ///   (T-014 out of scope), so a changed structure blocks submission and
+    ///   the draft is preserved for manual recovery. The guard stays active
+    ///   in *every* submittable phase (T-014 review round 2 MUST_FIX 2): a
+    ///   conflict keeps the re-read card in `persistedForReview` through a
+    ///   failed resubmission (`.invalid`, `.failed`), and the next PUT still
+    ///   replaces the full content, so dropping the guard with the phase
+    ///   would let a structurally different draft slip past it. It applies
+    ///   to the *first* save too (PR 23 review finding 1): before any
+    ///   conflict or reload nothing is on review, yet that PUT is still a
+    ///   full replacement of the opened card, so appending an entry there
+    ///   used to slip through and the backend accepted it.
     public var canSubmit: Bool {
         guard state.draft != nil else { return false }
         switch state.phase {
         case .editing, .saved, .invalid, .failed:
-            return state.persistedForReview == nil || structureMatchesPersisted
+            return structureMatchesPersisted
         case .conflict, .reloaded:
             return state.persistedForReview != nil
                 && structureMatchesPersisted
@@ -179,21 +184,38 @@ public final class CardEditViewModel {
         }
     }
 
-    /// Whether the latest persisted card offered for review carries the
+    /// Whether the persisted card the next PUT would replace carries the
     /// same list structure as the draft: the target count, each target's
-    /// variant and warning counts, and the usage-note count. The next PUT
+    /// variant and warning counts, and the usage-note count. The PUT
     /// replaces the *full* content, and the form cannot represent entries
-    /// the re-read card has (or lacks), so a structure change blocks
-    /// resubmission instead of silently overwriting lists the user cannot
-    /// see the form for (T-014 review round 1 MUST_FIX 4). True when no
-    /// card is on review.
+    /// the persisted card has (or lacks), so a structure change blocks
+    /// submission instead of silently overwriting lists the user cannot see
+    /// the form for (T-014 review round 1 MUST_FIX 4, extended to the first
+    /// save by PR 23 review finding 1). True only when nothing is known
+    /// about the persisted card.
     public var structureMatchesPersisted: Bool {
         guard let draft = state.draft else { return true }
-        return Self.structureMatches(draft, persisted: state.persistedForReview)
+        return Self.structureMatches(draft, persisted: persistedComparison)
+    }
+
+    /// The persisted card the next submission compares against and would
+    /// replace: the card put on review by a conflict or an explicit reload,
+    /// and otherwise the card currently being edited.
+    ///
+    /// The two are the same document whenever a submission is possible —
+    /// every path that sets `submitRevision` records the same card: `open`
+    /// and `runReload` store what they fetched, a conflict with a successful
+    /// re-read adopts it, a success adopts the returned card, and a conflict
+    /// whose re-read failed keeps the previous card *and* its revision while
+    /// blocking submission until a reload succeeds. Comparing against it
+    /// therefore covers the first save exactly as it covers a conflict
+    /// retry, which is what PR 23 review finding 1 asks for.
+    private var persistedComparison: CardEnvelope? {
+        state.persistedForReview ?? openedCard
     }
 
     /// Whether `candidate`'s editable list counts match the persisted card
-    /// offered for review (no comparison on review — always true).
+    /// the next PUT would replace (nothing known about it — always true).
     /// `save` validates the *submitted* draft through this rather than
     /// relying on `canSubmit` alone (T-014 review round 3 MUST_FIX 1):
     /// `canSubmit` evaluates the *previous* `state.draft`, so the first
@@ -301,16 +323,19 @@ public final class CardEditViewModel {
     /// the key via a compare-and-set). A no-op while no submission is
     /// allowed — including a stale revision whose re-read failed, which
     /// must be explicitly reloaded first — and when the *submitted*
-    /// draft's list counts differ from the persisted card on review:
-    /// `canSubmit` alone checks the previous `state.draft`, so the first
-    /// conflict retry could otherwise send a structurally changed draft
-    /// and overwrite the stored card (T-014 review round 3 MUST_FIX 1).
+    /// draft's list counts differ from the persisted card the PUT would
+    /// replace: `canSubmit` alone checks the previous `state.draft`, so the
+    /// first conflict retry could otherwise send a structurally changed
+    /// draft and overwrite the stored card (T-014 review round 3 MUST_FIX
+    /// 1). The comparison is against that card rather than only a card on
+    /// review, so an entry appended before the *first* save is blocked as
+    /// firmly as one appended before a conflict retry (PR 23 review finding
+    /// 1).
     public func save(draft: CardContent) {
         guard canSubmit,
               let cardID = state.cardID,
               let revision = state.submitRevision,
-              Self.structureMatches(draft,
-                                    persisted: state.persistedForReview)
+              Self.structureMatches(draft, persisted: persistedComparison)
         else { return }
 
         var next = state
@@ -486,6 +511,19 @@ public final class CardEditViewModel {
                 message: "The backend sent an unreadable response.",
                 retryable: false
             )
+        case .requestBodyTooLarge:
+            // Rejected locally, before the PUT: resubmitting the same draft
+            // would be refused the same way, so the fix is to shorten the
+            // text, not to try again.
+            return LookupFailure(
+                code: "payload_too_large",
+                message: "This correction is too large to save: the card is over the "
+                    + "\(PhraseMatchClient.maxRequestBodyBytes / 1024) KiB limit the "
+                    + "backend accepts. Shorten the longest notes or examples — every "
+                    + "field can be within its own limit and the whole card still too "
+                    + "long — then save again. Your draft is kept.",
+                retryable: false
+            )
         case .http:
             return LookupFailure(
                 code: "http_error",
@@ -519,7 +557,8 @@ public final class CardEditViewModel {
 /// length caps follow the schema, each target keeps its fixed language and
 /// entry counts, duplicate normalized phrases are rejected within a
 /// target's variants and against its warnings, and the source travels
-/// verbatim.
+/// verbatim — the stored code points, not a canonically equivalent
+/// spelling of them.
 ///
 /// Validation runs before any request, so an invalid draft is caught
 /// without a round trip — and, per the task, never discards the draft.
@@ -597,8 +636,23 @@ public enum CardContentValidator {
                                 originalSource: CardSource? = nil) -> [String] {
         var errors: [String] = []
 
-        if let originalSource, content.source != originalSource {
-            errors.append("The source phrase and language cannot be edited.")
+        // The source travels verbatim, and "verbatim" means the *stored
+        // code points*: Swift's `String ==` is Unicode canonical
+        // equivalence, so it calls the precomposed `ё` (U+0451) equal to `е`
+        // followed by a combining diaeresis (U+0435 U+0308). The backend
+        // compares the source phrase character for character with
+        // normalization playing no role (`CardContentValidator
+        // .validateEditContent`), so it rejects that rewrite while the
+        // editor would happily send it. Phrase and language are compared
+        // separately, in UTF-8 bytes, exactly as the two rules are separate
+        // there (PR 23 review finding 4).
+        if let originalSource,
+           !content.source.phrase.utf8.elementsEqual(originalSource.phrase.utf8) {
+            errors.append("The source phrase cannot be edited.")
+        }
+        if let originalSource,
+           !content.source.language.utf8.elementsEqual(originalSource.language.utf8) {
+            errors.append("The source language cannot be edited.")
         }
         checkSingleLine(content.source.phrase, field: "Source phrase",
                         maxLength: 160, errors: &errors)

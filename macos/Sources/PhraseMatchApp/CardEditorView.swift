@@ -93,13 +93,16 @@ final class CardEditorView: NSView {
         return label
     }()
 
-    /// The form and the read-only conflict review scroll together: a full
-    /// card with warnings and usage notes is taller than the editor
-    /// window. The status area (errors, banners, the recovery control)
-    /// lives *below* this viewport, next to the action buttons, so it
-    /// stays visible without scrolling. Internal so the offscreen layout
-    /// regression can assert the viewport keeps a usable height behind a
-    /// long validation error list (T-014 review round 2, nice-to-have).
+    /// The validation report, the form, and the read-only conflict review
+    /// scroll together: a full card with warnings and usage notes is taller
+    /// than the editor window, and so is a long list of validation
+    /// problems. The status area (the save error, the short validation
+    /// summary, banners, the recovery control) lives *below* this viewport,
+    /// next to the action buttons, so it stays visible without scrolling.
+    /// Internal so the offscreen layout regression can assert the viewport
+    /// keeps a usable height behind a long validation error list (T-014
+    /// review round 2, nice-to-have) and that the last problem in the report
+    /// can be scrolled into view (PR 23 review finding 2).
     let scrollView: NSScrollView = {
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
@@ -110,8 +113,17 @@ final class CardEditorView: NSView {
         return scroll
     }()
 
-    private let contentContainer: NSView = {
-        let view = NSView()
+    /// The scroll viewport's document: the validation report (when a save
+    /// was rejected), then the editable form, then the read-only review of
+    /// the current card.
+    ///
+    /// Flipped, exactly as `ResultCardView` is: as a scroll view's document
+    /// an *unflipped* view opens at its bottom, so the viewport origin
+    /// `(0, 0)` would be the end of the form rather than its top — which is
+    /// where the source line and the validation report live, and where a
+    /// writer whose save was rejected has to start.
+    private let contentContainer: CardEditorDocumentView = {
+        let view = CardEditorDocumentView()
         view.translatesAutoresizingMaskIntoConstraints = false
         return view
     }()
@@ -157,8 +169,13 @@ final class CardEditorView: NSView {
         return label
     }()
 
-    /// Internal so the offscreen regression tests can assert the
-    /// validation list stays bounded (T-014 review round 2, nice-to-have).
+    /// The short note by **Save** when a save is rejected: how many problems
+    /// there are and where to read them. It is short *by construction*
+    /// (`validationSummary`), so nothing the writer has to fix is hidden
+    /// behind the status area's height cap — the full list is the scrollable
+    /// report at the top of the form. Internal so the offscreen regression
+    /// tests can assert it stays bounded (T-014 review round 2,
+    /// nice-to-have; PR 23 review finding 2).
     let validationLabel: NSTextField = {
         let label = NSTextField(wrappingLabelWithString: "")
         label.font = NSFont.systemFont(ofSize: 11)
@@ -170,14 +187,47 @@ final class CardEditorView: NSView {
         return label
     }()
 
+    /// Every validation problem in full, as the first thing in the
+    /// *scrollable* form (PR 23 review finding 2).
+    ///
+    /// The status area is bounded by `maximumStatusMessageHeight`, which
+    /// used to clip a long report out of existence: the problems below the
+    /// cap were not merely scrolled away, they were unreachable, and they
+    /// are the ones the writer has to fix. Splitting the report in two
+    /// places the whole of it where the form already scrolls — one line per
+    /// problem, reachable by scrolling — and leaves a short pointer by
+    /// **Save**. Internal so the offscreen layout regression can read the
+    /// lines and scroll the last one into view.
+    let validationReportStack: NSStackView = {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 2
+        stack.isHidden = true
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        return stack
+    }()
+
     /// The height cap on the status area's wrapped message labels (T-014
     /// review round 2, nice-to-have). The status area sits between the
     /// form's scroll viewport and the action buttons; without a bound, a
     /// long validation error list would squeeze the viewport away and the
     /// form would stop scrolling. The cap keeps the form scrollable —
     /// messages longer than the cap are clipped, and the full text stays
-    /// in the view model's state.
+    /// in the view model's state. The validation report is deliberately not
+    /// one of them any more (PR 23 review finding 2): the summary beside
+    /// **Save** is short by construction and the full report scrolls with
+    /// the form, so the cap no longer hides a problem the writer has to fix.
     static let maximumStatusMessageHeight: CGFloat = 120
+
+    /// The short line beside **Save** when a save is rejected: the count and
+    /// where to read the whole list. Bounded by construction, whatever the
+    /// number of problems, so the cap above cannot clip it.
+    static func validationSummary(problemCount: Int) -> String {
+        "The correction was not saved — \(problemCount) "
+            + "\(problemCount == 1 ? "problem" : "problems"). "
+            + "The full list is at the top of the form."
+    }
 
     /// The explanation appended whenever a persisted comparison is on
     /// review and its list structure blocks the resubmission (T-014
@@ -277,12 +327,14 @@ final class CardEditorView: NSView {
         addSubview(subtitleLabel)
         addSubview(scrollView)
         scrollView.documentView = contentContainer
-        // The form and the read-only review of the current card scroll
-        // together: both are long. The *status* area (loading, save
-        // errors, validation, conflict banners, success, and the recovery
-        // control) lives *below* the viewport, next to the action
-        // buttons, so a failure or a conflict stays visible on a card
-        // long enough to scroll (T-014 review round 1, nice-to-have).
+        // The validation report, the form, and the read-only review of the
+        // current card scroll together: each is long. The *status* area
+        // (loading, the save error, the short validation summary, conflict
+        // banners, success, and the recovery control) lives *below* the
+        // viewport, next to the action buttons, so a failure or a conflict
+        // stays visible on a card long enough to scroll (T-014 review round
+        // 1, nice-to-have).
+        contentContainer.addSubview(validationReportStack)
         contentContainer.addSubview(formStack)
         contentContainer.addSubview(reviewStack)
         addSubview(statusStack)
@@ -359,9 +411,17 @@ final class CardEditorView: NSView {
             // they stay visible on a long card.
             scrollView.bottomAnchor.constraint(equalTo: statusStack.topAnchor, constant: -8),
 
+            // The validation report is the first thing in the scrolled
+            // document (PR 23 review finding 2). Cleared, it holds no
+            // arranged subviews and so no height, and the form starts at the
+            // viewport's origin as it did before.
+            validationReportStack.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+            validationReportStack.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
+            validationReportStack.topAnchor.constraint(equalTo: contentContainer.topAnchor),
+
             formStack.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
             formStack.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
-            formStack.topAnchor.constraint(equalTo: contentContainer.topAnchor),
+            formStack.topAnchor.constraint(equalTo: validationReportStack.bottomAnchor, constant: 10),
             contentWidth,
 
             // The read-only review of the current card scrolls with the
@@ -497,16 +557,28 @@ final class CardEditorView: NSView {
         }
         errorLabel.isHidden = !showsError
 
+        // A rejected save: a short pointer beside **Save**, and every
+        // problem in full at the top of the scrolled document, where each
+        // line is reachable (PR 23 review finding 2 — the status area's
+        // height cap used to clip the problems below it out of reach).
         let showsValidation = state.phase == .invalid && !state.validationErrors.isEmpty
         validationLabel.isHidden = !showsValidation
+        validationReportStack.isHidden = !showsValidation
         if showsValidation {
             validationLabel.stringValue =
-                "The correction was not saved:\n• "
-                + state.validationErrors.joined(separator: "\n• ")
-            if structureBlocked {
-                validationLabel.stringValue +=
-                    "\n\n" + Self.structureMismatchNote
-            }
+                Self.validationSummary(problemCount: state.validationErrors.count)
+            buildValidationReport(state.validationErrors,
+                                  structureNote: structureBlocked
+                                      ? Self.structureMismatchNote
+                                      : nil)
+            // Bring the report into view. The viewport keeps its offset
+            // across renders, so a save rejected while the writer had
+            // scrolled down the form would otherwise leave the whole report
+            // above the visible area — reachable, but not shown. The
+            // document is flipped, so its origin *is* its top.
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: 0))
+        } else {
+            clearValidationReport()
         }
 
         // Conflict / reload banners and the review of the current card.
@@ -767,6 +839,48 @@ final class CardEditorView: NSView {
         )
     }
 
+    // MARK: - Validation report building
+
+    /// Rebuild the full validation report at the top of the scrolled form:
+    /// one line per problem, plus the entry-count explanation when a
+    /// persisted comparison blocks the resubmission (T-014 review round 2
+    /// MUST_FIX 2, which put that note in the same capped label the report
+    /// lived in — it moves here with the rest of the text).
+    private func buildValidationReport(_ errors: [String], structureNote: String?) {
+        clearValidationReport()
+        validationReportStack.addArrangedSubview(label(
+            "Fix these before saving (\(errors.count)):",
+            font: NSFont.systemFont(ofSize: 11, weight: .bold),
+            color: .systemRed))
+        for problem in errors {
+            validationReportStack.addArrangedSubview(label(
+                "• \(problem)",
+                font: NSFont.systemFont(ofSize: 11),
+                color: .systemRed))
+        }
+        if let structureNote {
+            validationReportStack.addArrangedSubview(label(
+                structureNote,
+                font: NSFont.systemFont(ofSize: 11, weight: .medium),
+                color: .systemOrange))
+        }
+        // Wrap the lines at the form's width instead of letting their
+        // single-line intrinsic widths widen the document (the same
+        // treatment the read-only review gets).
+        for view in validationReportStack.arrangedSubviews {
+            view.widthAnchor.constraint(
+                lessThanOrEqualTo: validationReportStack.widthAnchor
+            ).isActive = true
+        }
+    }
+
+    private func clearValidationReport() {
+        for subview in validationReportStack.arrangedSubviews {
+            validationReportStack.removeArrangedSubview(subview)
+            subview.removeFromSuperview()
+        }
+    }
+
     // MARK: - Review building
 
     /// The review of the latest persisted card, shown below the form
@@ -903,4 +1017,17 @@ final class CardEditorView: NSView {
             lessThanOrEqualTo: formStack.widthAnchor
         ).isActive = true
     }
+}
+
+/// The card editor's scrolled document: flipped, the way `ResultCardView`
+/// is, so the viewport origin `(0, 0)` is the *top* of the content.
+///
+/// The validation report is the first thing in that document, and Auto
+/// Layout places it from its anchors either way — the flip is what makes
+/// `contentView.scroll(to: .zero)` mean "back to the report" rather than
+/// "the bottom of the review", the same distinction that made an unflipped
+/// result surface open below its own meaning (T-013 review round 2).
+@MainActor
+private final class CardEditorDocumentView: NSView {
+    override var isFlipped: Bool { true }
 }
