@@ -300,14 +300,44 @@ class ApiRequestGuardTest {
         assertEquals(0, checkNotNull(run.downstreamRequest).inputStream.readAllBytes().size)
     }
 
+    /**
+     * The cap is a rule about bytes, not about methods: a `GET` or `HEAD` that
+     * declares or carries a body above the cap is refused exactly as a `POST` is,
+     * by the declared length when the declaration is already over the cap (with
+     * no body byte read) and by the bounded read when the request declares no
+     * length at all (review round 1: exempting these methods left an oversized
+     * body on a real API route uncapped).
+     */
     @Test
-    fun `GET and HEAD are not read, so their streams stay untouched`() {
+    fun `a declared or unknown-length body above the cap is refused on GET and HEAD too`() {
         for (method in listOf("GET", "HEAD")) {
-            val request = ReadCountingRequest(host = "127.0.0.1:8080", localPort = 8080, method = method)
-                .apply { setContent(ByteArray(4 * API_MAX_BODY_BYTES) { 'a'.code.toByte() }) }
-            val run = filter(request)
-            assertTrue(run.allowed, "$method has no body in this contract, so the cap does not apply to it")
-            assertEquals(0, request.reads, "$method must not have its stream consumed by the guard")
+            val declared = ReadCountingRequest(host = "127.0.0.1:8080", localPort = 8080, method = method)
+                .apply { setContent(ByteArray(API_MAX_BODY_BYTES + 4096) { 'a'.code.toByte() }) }
+            val declaredRun = filter(declared)
+            assertFalse(declaredRun.allowed, "$method declares a body above the cap, so the cap applies to it")
+            assertEnvelope(declaredRun, "payload_too_large", 413, retryable = false) { "$method with a declared length" }
+            assertEquals(0, declared.reads, "$method whose declared length is already over the cap must not be read at all")
+
+            val oversized = ByteArray(API_MAX_BODY_BYTES + 4096) { 'a'.code.toByte() }
+            val unknownLengthRun = filter(chunkedRequest(host = "127.0.0.1:8080", localPort = 8080, method = method, body = oversized))
+            assertFalse(unknownLengthRun.allowed, "$method with no declared length is capped by the read of what it carries")
+            assertEnvelope(unknownLengthRun, "payload_too_large", 413, retryable = false) { "$method with no declared length" }
+        }
+    }
+
+    /**
+     * The other side of the same rule: a request that carries no body is capped
+     * by a read that finds nothing, and it goes downstream as it came — the
+     * card and history `GET`s are served exactly as they were before the cap
+     * covered every method.
+     */
+    @Test
+    fun `a bodyless GET or HEAD still reaches the controller`() {
+        for (method in listOf("GET", "HEAD")) {
+            val run = filter(request(path = "/api/v1/history", method = method, host = "127.0.0.1:8080", localPort = 8080))
+            assertTrue(run.allowed, "$method with no body is served as before")
+            assertNotARefusal(run)
+            assertEquals(0, checkNotNull(run.downstreamRequest).inputStream.readAllBytes().size, "$method has no body to hand downstream")
         }
     }
 
@@ -366,7 +396,12 @@ class ApiRequestGuardTest {
     }
 
     /** A request that reports "no length declared", as a chunked request does. */
-    private class ChunkedRequest(host: String, localPort: Int, body: ByteArray) : MockHttpServletRequest("POST", "/api/v1/lookups") {
+    private class ChunkedRequest(
+        host: String,
+        localPort: Int,
+        body: ByteArray,
+        method: String = "POST",
+    ) : MockHttpServletRequest(method, "/api/v1/lookups") {
         init {
             setLocalPort(localPort)
             addHeader("Host", host)
@@ -378,7 +413,8 @@ class ApiRequestGuardTest {
         override fun getContentLength(): Int = -1
     }
 
-    private fun chunkedRequest(host: String, localPort: Int, body: ByteArray) = ChunkedRequest(host, localPort, body)
+    private fun chunkedRequest(host: String, localPort: Int, body: ByteArray, method: String = "POST") =
+        ChunkedRequest(host, localPort, body, method)
 
     /** A request whose declared length is fixed regardless of the bytes it carries. */
     private class DeclaredLengthRequest(private val declared: Long, host: String, localPort: Int) : MockHttpServletRequest("POST", "/api/v1/lookups") {
