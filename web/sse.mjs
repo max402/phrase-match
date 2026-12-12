@@ -18,9 +18,16 @@
 // - Lines starting with ":" are comments and are ignored anywhere.
 // - Field lines follow the SSE wire format: "field: value" with one optional
 //   leading space stripped; a bare field name means an empty value.
-// - A blank line dispatches the accumulated frame as {event, data}, where
-//   data joins multiple "data:" lines with "\n". A frame is dispatched
-//   whenever it carries a "data:" field — even one with an empty value
+// - A blank line dispatches the accumulated frame as {event, data,
+//   eventCount, dataCount}, where data joins multiple "data:" lines with
+//   "\n", eventCount counts every "event:" line — an empty-valued one
+//   included — and dataCount every "data:" line. A later "event:" line
+//   overwrites the name and extra "data:" lines join, but neither hides the
+//   duplicate it introduces: the contract's frame rule is exactly one event
+//   field and one data field (contract/tests/contract.test.mjs), and the
+//   lookup client rejects any other count from these counts (review round 8).
+//   Comment lines and ignored field names are in neither count. A frame is
+//   dispatched whenever it carries a "data:" field — even one with an empty value
 //   (review round 4) — or an "event:" line, even with no "data:" field at
 //   all (review round 5); in the latter case data is "". The frame must not
 //   silently disappear: a terminal `complete` or `lookup_error` that omits
@@ -40,6 +47,7 @@ export class SseParser {
   #buffer = "";
   #pendingCR = false;
   #eventName = "";
+  #eventCount = 0;
   #dataLines = [];
   #ended = false;
 
@@ -145,7 +153,11 @@ export class SseParser {
 
     switch (field) {
       case "event":
+        // Every "event:" line counts, an empty-valued one included: a later
+        // line overwrites the name but cannot undo the earlier field's
+        // existence (review round 8).
         this.#eventName = value;
+        this.#eventCount += 1;
         break;
       case "data":
         this.#dataLines.push(value);
@@ -160,18 +172,29 @@ export class SseParser {
   #dispatch() {
     const data = this.#dataLines.join("\n");
     const event = this.#eventName;
+    const dataCount = this.#dataLines.length;
+    const eventCount = this.#eventCount;
     // A frame is dispatched when it carries at least one "data:" field, even
     // when every value is empty (review round 4), or when it carries an
     // "event:" line even with no data field at all (review round 5): the
     // frame must reach the client so it can reject the malformed payload —
     // or the missing field — instead of the frame vanishing and a later
     // terminal event silently resolving the lookup. A blank line with
-    // neither pending dispatches nothing.
-    const hasData = this.#dataLines.length > 0;
-    const hasEvent = this.#eventName !== "";
+    // neither pending dispatches nothing. The dispatched frame carries both
+    // field counts so the client can apply the contract's one-event-one-data
+    // frame rule even where a duplicate field is invisible in {event, data}
+    // alone (review round 8).
+    const hasData = dataCount > 0;
+    const hasEvent = event !== "";
     this.#dataLines = [];
     this.#eventName = "";
+    this.#eventCount = 0;
     if (!hasData && !hasEvent) return;
-    this.#onFrame({ event: event === "" ? "message" : event, data });
+    this.#onFrame({
+      event: event === "" ? "message" : event,
+      data,
+      eventCount,
+      dataCount,
+    });
   }
 }

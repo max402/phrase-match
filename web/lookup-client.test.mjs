@@ -44,7 +44,14 @@
 // read and before each frame, because a timer callback cannot run while
 // onEvent holds the loop (mocked and never ticked in that regression, so only
 // the check can answer it). The empty-200 case is now an empty *event stream*:
-// a 200 with no media type is the protocol error above.
+// a 200 with no media type is the protocol error above. Round 8 adds: the
+// deadline recheck also answers on the paths where the fetch or a body read
+// rejects — a POST, a 200 stream read or a 503 error-body read that fails
+// after the budget was spent rejects as a timeout rather than as transport or
+// HTTP (the within-budget cases above keep their types) — and the parser
+// reports each frame's event and data field counts, so a terminal frame that
+// carries two event lines or splits its parseable payload across two data
+// lines rejects as a protocol error instead of resolving the stored fixture.
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -1495,6 +1502,182 @@ describe("lookup cancellation and timeout", () => {
     assert.ok(ctl.cancelCount >= 1, "the open body is cancelled");
     assert.equal(ctl.locked, false, "the reader is released");
     assert.equal(calls.length, 1, "still exactly one POST");
+  });
+
+  it("rejects an expired pending fetch as a timeout, not a transport error", async (t) => {
+    // Regression (review round 8): the round-7 recheck asked the budget of
+    // fetches that resolved after expiry, but a POST that rejected after the
+    // budget was spent fell through to TransportLookupError — the timer is a
+    // macrotask the rejection itself outruns, so only the clock can answer,
+    // and it is mocked here and never ticked.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
+    let nowMs = 1_000;
+    let rejectFetch;
+    const { fetchImpl, calls } = fetchStub(
+      () => new Promise((_, reject) => { rejectFetch = reject; })
+    );
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, {
+      onEvent,
+      fetchImpl,
+      deadlineMs: 15,
+      nowImpl: () => nowMs,
+    });
+    nowMs = 1_015; // the budget is spent; the mocked timer is never ticked
+    rejectFetch(new TypeError("connection reset"));
+
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "timeout", (e) => assert.ok(e instanceof TimeoutLookupError));
+      return true;
+    });
+    assert.deepEqual(events, [], "nothing was delivered");
+    assert.equal(calls.length, 1, "still exactly one POST");
+  });
+
+  it("rejects an expired 200 body read as a timeout, not a transport error", async (t) => {
+    // The 200 half of the review's reproduction: the stream errors while the
+    // client is parked on its first read, after the deadline has passed. The
+    // within-budget transport case in "lookup failure typing" is untouched —
+    // the difference is only the clock, and the mock timer never runs here.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
+    let nowMs = 1_000;
+    const ctl = controlledStream();
+    const { stream, error: failStream } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, {
+      onEvent,
+      fetchImpl,
+      deadlineMs: 15,
+      nowImpl: () => nowMs,
+    });
+    await settleRead(); // the client is parked on its pending body read
+    nowMs = 1_015; // the budget is spent; the mocked timer is never ticked
+    failStream(new TypeError("connection reset"));
+
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "timeout", (e) => assert.ok(e instanceof TimeoutLookupError));
+      return true;
+    });
+    assert.deepEqual(events, [], "no event is delivered");
+    assert.equal(ctl.locked, false, "the reader lock is released");
+    assert.equal(calls.length, 1, "still exactly one POST");
+  });
+
+  it("rejects an expired 503 error-body read as a timeout, not an HTTP error", async (t) => {
+    // The 503 half: a stalled error body whose read rejects after the budget
+    // was spent reported HTTP 503, making the caller parse an error the
+    // deadline had already retired. Within budget the HTTP fallback above
+    // still stands; here the finished check keeps that fallback from
+    // settling over the timeout.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
+    let nowMs = 1_000;
+    const ctl = controlledStream();
+    const { stream, error: failStream } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => new Response(stream, { status: 503 }));
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, {
+      onEvent,
+      fetchImpl,
+      deadlineMs: 15,
+      nowImpl: () => nowMs,
+    });
+    await settleRead(); // the client is parked reading the 503 error body
+    nowMs = 1_015; // the budget is spent; the mocked timer is never ticked
+    failStream(new TypeError("connection reset"));
+
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "timeout", (e) => assert.ok(e instanceof TimeoutLookupError));
+      return true;
+    });
+    assert.deepEqual(events, [], "no event is delivered");
+    assert.equal(ctl.locked, false, "the error body's reader lock is released");
+    assert.equal(calls.length, 1, "still exactly one POST");
+  });
+});
+
+// --- SSE frame shape (review round 8) ----------------------------------------------------
+
+describe("lookup event frame shape", () => {
+  // The fixture checker reads every frame as exactly one `event:` line, one
+  // `data:` line and a blank line (contract/tests/contract.test.mjs), and the
+  // parser now reports both counts per frame because {event, data} alone
+  // cannot show a violation: a second `event:` line overwrites the name and a
+  // second `data:` line joins invisibly into the payload. Each case edits only
+  // the stored fixture's terminal frame and pushes the stream in one chunk,
+  // leaving the body open so the cleanup on rejection is observable.
+  function storedFrameCase(mutate) {
+    const stored = decoder.decode(readBytes("wire/stored.sse"));
+    const [acceptedPart, completePart] = stored.split("\n\n");
+    assert.ok(
+      acceptedPart.includes("event: accepted") && completePart.includes("event: complete"),
+      "test premise: stored.sse is accepted, then complete"
+    );
+
+    const ctl = controlledStream();
+    const { stream, push } = ctl;
+    const { fetchImpl, calls } = fetchStub(() => sseResponse(stream));
+    const { events, onEvent } = recordedEvents();
+    const done = lookup(PHRASE, { onEvent, fetchImpl });
+    push(utf8(`${acceptedPart}\n\n${mutate(completePart)}\n\n`));
+    return { done, events, calls, ctl };
+  }
+
+  async function assertsMalformedTerminal({ done, events, calls, ctl }) {
+    await assert.rejects(done, (error) => {
+      assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+      return true;
+    });
+    assert.deepEqual(
+      events.map(([name]) => name),
+      ["accepted"],
+      "the malformed terminal is not delivered"
+    );
+    assert.ok(ctl.cancelCount >= 1, "the open body is cancelled");
+    assert.equal(ctl.locked, false, "the reader lock is released");
+    assert.equal(calls.length, 1, "still exactly one POST");
+  }
+
+  it("rejects a terminal frame carrying two event lines", async () => {
+    // The review's probe: `event: lookup_error` arrives first and
+    // `event: complete` overwrites it, so the frame dispatched as a clean
+    // complete with contract-valid data and resolved the lookup under
+    // whichever name the overwrite happened to leave. Only the event count
+    // tells the frame is not §4's shape.
+    const malformedTerminal = storedFrameCase(
+      (complete) => `event: lookup_error\n${complete}`
+    );
+    await assertsMalformedTerminal(malformedTerminal);
+  });
+
+  it("rejects a terminal frame whose payload is split across two data lines", async () => {
+    // Cutting the data line just before its `,"servedFrom"` tail and
+    // rejoining with the parser's "\n" leaves the JSON parseable — the
+    // premise below pins that — so a client without the data count would
+    // parse the joined payload, validate it as the stored complete and
+    // resolve the lookup on a two-data-line frame.
+    const malformedTerminal = storedFrameCase((complete) => {
+      const [eventLine, dataLine] = complete.split("\n");
+      const servedFrom = dataLine.indexOf('"servedFrom"');
+      assert.ok(servedFrom > 0, "test premise: the complete payload carries servedFrom");
+      const comma = dataLine.lastIndexOf(",", servedFrom);
+      const value = dataLine.slice("data: ".length);
+      const firstValue = value.slice(0, comma - "data: ".length + 1);
+      const secondValue = value.slice(comma - "data: ".length + 1);
+      assert.deepEqual(
+        JSON.parse(`${firstValue}\n${secondValue}`),
+        JSON.parse(value),
+        "test premise: the split payload still parses to the fixture complete"
+      );
+      return `${eventLine}\ndata: ${firstValue}\ndata: ${secondValue}`;
+    });
+    await assertsMalformedTerminal(malformedTerminal);
   });
 });
 
