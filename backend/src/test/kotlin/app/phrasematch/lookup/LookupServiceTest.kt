@@ -76,7 +76,9 @@ import org.springframework.context.ApplicationContext
  * Concurrency is gated, not raced: a gated provider blocks inside
  * [LookupProvider.generate] while the calling thread holds the reservation,
  * and the test releases the gate only after it has observed the contended
- * answer. Latches bound every wait, so a broken interaction fails with a
+ * answer; the blocked-terminal-write test gates the *sink* the same way,
+ * parking a lookup thread inside one event's write until the test opens that
+ * latch. Latches bound every wait, so a broken interaction fails with a
  * message instead of hanging.
  */
 class LookupServiceTest {
@@ -311,12 +313,7 @@ class LookupServiceTest {
         var failWithIo: Boolean = false
 
         override fun emit(event: LookupEvent) {
-            val token = when (event) {
-                is LookupEvent.Accepted -> "accepted"
-                is LookupEvent.Preview -> "preview"
-                is LookupEvent.Complete -> "complete"
-                is LookupEvent.Error -> "error:${event.error.code.wireValue}"
-            }
+            val token = eventToken(event)
             events += event
             tokens += token
             log += token
@@ -325,6 +322,40 @@ class LookupServiceTest {
                 failOn = null
                 if (failWithIo) throw IOException("client disconnected mid-stream")
                 throw IllegalStateException("client disconnected mid-stream")
+            }
+        }
+    }
+
+    /**
+     * A sink that parks the lookup thread *inside* the write of one event kind
+     * — the stand-in for a transport whose client stopped draining its socket
+     * mid-frame. [blocked] fires the moment the gated write is attempted,
+     * before the wait, so the test can observe and act while only that write
+     * is outstanding; [opened] is what lets the parked write finish. Whether
+     * the reservation was already back when the write parked is then
+     * something the test's next lookup answers, not a timing argument.
+     */
+    private class BlockingSink(private val log: MutableList<String>) : LookupEventSink {
+        val tokens = mutableListOf<String>()
+
+        /** Fires once, when the gated write is attempted, before waiting on [opened]. */
+        val blocked = CountDownLatch(1)
+
+        /** The test counts this down to let the parked write finish. */
+        val opened = CountDownLatch(1)
+
+        /** An event whose token starts with this prefix parks its write, once. */
+        var blockOn: String? = null
+
+        override fun emit(event: LookupEvent) {
+            val token = eventToken(event)
+            tokens += token
+            log += token
+            val pattern = blockOn
+            if (pattern != null && token.startsWith(pattern)) {
+                blockOn = null
+                blocked.countDown()
+                check(opened.await(10, TimeUnit.SECONDS)) { "the test never opened the parked '$token' write" }
             }
         }
     }
@@ -666,6 +697,96 @@ class LookupServiceTest {
         assertTrue(fourth is LookupResult.GeneratedHit, "a released slot admits a new key: $fourth")
         assertTrue(fifth is LookupResult.GeneratedHit, "so does the second released slot: $fifth")
         assertTrue(provider.requests.any { it.key == key4 } && provider.requests.any { it.key == key5 }, "both new keys were generated, not refused")
+    }
+
+    @Test
+    fun `blocked terminal writes leave generation slots and failed keys available`() = withPool(3) { pool ->
+        val log = newLog()
+        val store = RecordingStore(log)
+        val keyA = keyOf("ключ альфа запись заблокирована")
+        val keyB = keyOf("ключ бета запись заблокирована")
+        val keyC = keyOf("ключ гамма холодный")
+        // Per-key attempt counter: only the *first* attempt at B fails, so the
+        // retry proving it reached the provider proves the failed lookup's key
+        // and slot came back — a stored answer or a refusal could not.
+        val attempts = ConcurrentHashMap<String, Int>()
+        val provider = ScriptedProvider { request, onPreview ->
+            onPreview.onPreview(validPreview())
+            val attempt = attempts.merge(request.key.normalizedPhrase, 1) { _, prior -> prior + 1 }
+            if (request.key == keyB && attempt == 1) {
+                ProviderResult.Failed(ProviderFailure.Unavailable)
+            } else {
+                ProviderResult.Generated(generatedContentFor(request.key), DOUBLE_PROVENANCE)
+            }
+        }
+        val subject = service(store, provider)
+
+        // A's generation ends in a commit and B's in a provider failure, and
+        // each then parks its own transport writing the terminal event — A's
+        // `complete` after the insert, B's first attempt's `lookup_error`.
+        // Only the writes are outstanding: the provider calls and store
+        // exchanges are over, so the slot and the failed key must be back.
+        val sinkA = BlockingSink(log).apply { blockOn = "complete" }
+        val sinkB = BlockingSink(log).apply { blockOn = "error:" }
+        val futureA = pool.submit(Callable { subject.lookup(validRequest("ключ альфа запись заблокирована"), sinkA) })
+        val futureB = pool.submit(Callable { subject.lookup(validRequest("ключ бета запись заблокирована"), sinkB) })
+        await(sinkA.blocked, "A's complete write to reach its gate after the insert")
+        await(sinkB.blocked, "B's lookup_error write to reach its gate after the provider failure")
+
+        try {
+            // AC1: while both terminal writes are still parked, a third distinct
+            // cold key must generate rather than get busy — admission only sees
+            // `busy` if A's or B's slot leaked past its finally.
+            val futureC = pool.submit(Callable { subject.lookup(validRequest("ключ гамма холодный"), RecordingSink(log)) })
+            val third = futureC.get(10, TimeUnit.SECONDS)
+            assertTrue(
+                third is LookupResult.GeneratedHit && third.terminalEventEmitted,
+                "a cold key generates while two lookups are parked writing terminal events: $third",
+            )
+            assertTrue(provider.requests.any { it.key == keyC }, "the third key reached the provider rather than being refused")
+
+            // AC2: the failed key can be admitted again while its lookup_error
+            // write is still parked, and its retry must reach the provider.
+            val retry = subject.lookup(validRequest("ключ бета запись заблокирована"), RecordingSink(log))
+            assertTrue(
+                retry is LookupResult.GeneratedHit && retry.terminalEventEmitted,
+                "the failed key is admitted again while its first error write is parked: $retry",
+            )
+            val retryCard = (retry as LookupResult.GeneratedHit).card
+            assertEquals(
+                2,
+                provider.requests.count { it.key == keyB },
+                "the retry really reached the provider: the failed attempt held neither the key nor a slot",
+            )
+            assertEquals(
+                3,
+                store.history.size,
+                "the parked writes persisted nothing more: one history row each for A, C, and B's retry, none for B's failed attempt",
+            )
+            assertEquals(1, store.history.count { it.cardId == retryCard.id }, "B's retry persisted exactly one history row")
+            assertTrue(
+                !futureA.isDone && !futureB.isDone,
+                "A and B are still parked in their terminal writes while the third key and the retry ran",
+            )
+        } finally {
+            sinkA.opened.countDown()
+            sinkB.opened.countDown()
+        }
+
+        val firstA = futureA.get(10, TimeUnit.SECONDS)
+        val firstB = futureB.get(10, TimeUnit.SECONDS)
+        assertTrue(
+            firstA is LookupResult.GeneratedHit && firstA.terminalEventEmitted,
+            "A's parked complete write lands when its gate opens: $firstA",
+        )
+        assertEquals(
+            LookupResult.Rejected(LookupStreamErrorCode.PROVIDER_UNAVAILABLE, true),
+            firstB,
+            "B's parked lookup_error write lands when its gate opens",
+        )
+        assertEquals(listOf("accepted", "preview", "complete"), sinkA.tokens)
+        assertEquals(listOf("accepted", "preview", "error:provider_unavailable"), sinkB.tokens)
+        assertEquals(store.cardFor(keyA), (firstA as LookupResult.GeneratedHit).card, "A completed with the card its insert wrote")
     }
 
     // ── acceptance: failures leave no trace and release the slot ────────────
@@ -1439,6 +1560,14 @@ class LookupServiceTest {
         /** A monotonic reading close enough to the ceiling that adding six seconds to it wraps. */
         const val NEAR_MONOTONIC_CEILING_NANOS: Long = Long.MAX_VALUE - 1_000
     }
+}
+
+/** The §4 recording token the two sink doubles log for one event. */
+private fun eventToken(event: LookupEvent): String = when (event) {
+    is LookupEvent.Accepted -> "accepted"
+    is LookupEvent.Preview -> "preview"
+    is LookupEvent.Complete -> "complete"
+    is LookupEvent.Error -> "error:${event.error.code.wireValue}"
 }
 
 /** The three [CardStore] exchanges [LookupService] calls, named so a test can fail exactly one. */
