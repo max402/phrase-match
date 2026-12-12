@@ -28,7 +28,7 @@ const readText = (rel) => readFileSync(path.join(fixturesDir, rel), "utf8");
 // rule (one "event:" line, one "data:" line, blank line; ":" lines are
 // comments). Data stays a string here; callers parse it. A frame dispatches
 // when it carries at least one data field, even an empty one (review round
-// 4), or an event name even with no data field at all (review round 5); a
+// 4), or an event field even with an empty value and no data field at all. A
 // blank line with neither pending dispatches nothing. Each dispatched frame
 // carries the number of "event:" and "data:" lines it accumulated, counting
 // duplicates and empty values, the same rule the fixture checker applies
@@ -41,12 +41,12 @@ function referenceParse(text) {
   const dispatch = () => {
     const data = dataLines.join("\n");
     const hasData = dataLines.length > 0;
-    const hasEvent = event !== "";
+    const hasEvent = eventCount > 0;
     const dataCount = dataLines.length;
     dataLines = [];
     if (hasData || hasEvent) {
       frames.push({
-        event: event === "" ? "message" : event,
+        event: eventCount === 0 ? "message" : event,
         data,
         eventCount,
         dataCount,
@@ -343,6 +343,40 @@ describe("SseParser comments, unknown events and field rules", () => {
     assert.deepEqual(frames, [
       { event: "complete", data: "one\ntwo", eventCount: 3, dataCount: 2 },
     ]);
+  });
+
+  it("dispatches a frame whose last event line is explicitly empty", () => {
+    // Review round 9: this frame counted two event lines, but the surviving
+    // name was "", so the truthiness test treated it as a frame with no event
+    // at all and dropped it — a blank-line-terminated lookup_error in the
+    // middle of the stored fixture vanished and the later complete resolved
+    // the lookup. Whether an event line was present is answered by the count,
+    // so the frame dispatches, and its empty name is preserved rather than
+    // defaulted so the client can reject it.
+    const text = "event: lookup_error\nevent:\n\n";
+    const { parser, frames } = makeParser();
+    parser.push(utf8(text));
+    parser.end();
+    assert.deepEqual(frames, [
+      { event: "", data: "", eventCount: 2, dataCount: 0 },
+    ]);
+    assert.deepEqual(referenceParse(text), frames);
+  });
+
+  it("keeps an explicitly empty event name instead of defaulting it to message", () => {
+    // The "message" default belongs to a frame with no "event:" line (the one
+    // case the SSE wire format defines it for). An "event:" line with an empty
+    // value names no event, so "" must reach the client: renaming it to
+    // "message" delivered the frame as an unknown event instead of rejecting
+    // it (review round 9).
+    const text = "event:\ndata: {}\n\n";
+    const { parser, frames } = makeParser();
+    parser.push(utf8(text));
+    parser.end();
+    assert.deepEqual(frames, [
+      { event: "", data: "{}", eventCount: 1, dataCount: 1 },
+    ]);
+    assert.deepEqual(referenceParse(text), frames);
   });
 
   it("dispatches a blank-line-terminated frame that omits the data field", () => {
