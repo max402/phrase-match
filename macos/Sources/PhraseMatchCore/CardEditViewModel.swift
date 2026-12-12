@@ -55,8 +55,12 @@ public enum CardEditPhase: Equatable, Sendable {
     /// The explicit reload failed; the draft is retained and reload can be
     /// retried.
     case reloadFailed
-    /// Client-side validation rejected the draft; `CardEditState
-    /// .validationErrors` lists the problems and the draft is retained.
+    /// Validation rejected the draft, and `CardEditState.validationErrors`
+    /// lists the problems while the draft is retained. Either the client's own
+    /// checks caught it before any request, or the backend rejected the body it
+    /// was sent with `400 invalid_request`, which is how the rules this client
+    /// defers to it come back — duplicate phrases above all. See
+    /// `CardContentValidator` and `runSave`.
     case invalid
     /// The save failed: at the transport level, with a non-conflict HTTP
     /// status, or because the client refused the body it was about to send
@@ -400,6 +404,24 @@ public final class CardEditViewModel {
                     next.submitRevision = current.revision
                 }
                 setState(&next)
+            } else if let clientError = error as? PhraseMatchClientError,
+                      case .http(status: 400, error: .some(let envelope)) = clientError,
+                      envelope.code == "invalid_request" {
+                // The backend rejected the body it was sent. That is the rule
+                // this client leaves to it — whether one phrase duplicates
+                // another (`CardContentValidator`'s type doc comment) — and the
+                // verdict is the same kind of problem the client's own checks
+                // report, so it takes the same path: the backend's message
+                // goes into the validation report the editor already renders,
+                // while the draft, the revision it submits against, and any
+                // card on review for comparison all stay put. The writer fixes
+                // the phrase the backend named and saves again against the
+                // revision it already had (PR 23 review round 2 P1).
+                var next = state
+                next.phase = .invalid
+                next.validationErrors = [envelope.message]
+                next.failure = nil
+                setState(&next)
             } else {
                 var next = state
                 next.phase = .failed
@@ -477,8 +499,10 @@ public final class CardEditViewModel {
     // MARK: - Failure mapping
 
     /// Map a thrown error onto a user-presentable failure, mirroring
-    /// `HistoryViewModel.failure(from:)` with save-aware wording. The
-    /// conflict case never reaches here — `runSave` handles it separately.
+    /// `HistoryViewModel.failure(from:)` with save-aware wording. Two cases
+    /// never reach here because `runSave` handles them separately: the
+    /// conflict, and a `400 invalid_request`, which is a validation error
+    /// rather than a failure to report.
     static func failure(from error: any Error) -> LookupFailure {
         guard let clientError = error as? PhraseMatchClientError else {
             return LookupFailure(
@@ -552,34 +576,66 @@ public final class CardEditViewModel {
 // MARK: - Client-side content validation
 
 /// Client-side validation of edited card content, mirroring the plan §3
-/// invariants the backend enforces on `PUT /cards/{id}`: whitespace-only
-/// text and control characters in single-line fields are rejected, text
-/// length caps follow the schema, each target keeps its fixed language and
-/// entry counts, duplicate normalized phrases are rejected within a
-/// target's variants and against its warnings — except a comparison involving
-/// a capital Greek sigma, which the two runtimes lowercase differently (see
-/// `duplicateKey`) — and the source travels verbatim: the stored code points,
-/// not a canonically equivalent spelling of them.
+/// invariants the backend enforces on `PUT /cards/{id}` that this client can
+/// decide alone: whitespace-only text and control characters in single-line
+/// fields are rejected, text length caps follow the schema, each target keeps
+/// its fixed language and entry counts, and the source travels verbatim: the
+/// stored code points, not a canonically equivalent spelling of them.
 ///
-/// Validation runs before any request, so an invalid draft is caught
-/// without a round trip — and, per the task, never discards the draft.
+/// Whether one phrase duplicates another — within a target's variants, or one
+/// of its warnings against a ranked variant — is **not** checked here. The
+/// rule is the backend's `CardContentValidator.invariantViolations` applied
+/// with the backend's `PhraseNormalization`, and this client cannot reproduce
+/// that normalization: the two runtimes build theirs on different Unicode
+/// versions, so a pair one folds together the other keeps apart. Probed side
+/// by side on 2026-12-12 (swift 6.4.2 on macOS 27 Foundation against the
+/// backend's pinned OpenJDK 21.0.11):
+///
+/// - `Α-Σ` and `α-σ`: the POSIX-locale lowercasing `normalize` below folds
+///   both to `α-σ`; `Locale.ROOT` lowercasing applies the final-sigma rule to
+///   the first and yields `α-ς` (`Normalization.kt:46`), so the backend
+///   accepts a card holding both.
+/// - CYRILLIC CAPITAL LETTER TJE (U+1C89) and CYRILLIC SMALL LETTER TJE
+///   (U+1C8A): Foundation's tables assign the pair and lowercase the capital
+///   to the small, so the two normalize alike; the pinned JDK predates both
+///   code points — unassigned there, so no case mapping applies and they stay
+///   distinct.
+///
+/// A stored target may therefore hold either pair as two entries the backend
+/// accepted, and a local verdict on such a pair rejected an edit of an
+/// unrelated field — the *meaning* — so the correction never reached the PUT
+/// at all. Deferring every phrase comparison instead costs one round trip on
+/// a genuine duplicate and gains a client that cannot be wrong about the
+/// backend's own rule: `400 invalid_request` comes back through `runSave`,
+/// which reports the backend's message as a validation error and leaves the
+/// draft and its revision in place for the writer to fix the phrase named.
+///
+/// Validation runs before any request for the invariants it does own, so
+/// those are caught without a round trip — and, per the task, no rejection
+/// ever discards the draft.
 public enum CardContentValidator {
     /// Canonical phrase normalization per plan §3 and the backend's
     /// `PhraseNormalization`: Unicode NFC, Unicode whitespace collapsed
-    /// (NBSP included) by *Unicode scalars*, trimmed, root-lowercased,
-    /// then NFC again. Punctuation, accents, and distinctions such as е/ё
-    /// survive.
+    /// (NBSP included) by *Unicode scalars*, trimmed, lowercased as
+    /// root-like as this runtime gets, then NFC again. Punctuation, accents,
+    /// and distinctions such as е/ё survive.
+    ///
+    /// What this is used for now is required-field detection — a field is
+    /// blank when it normalizes to nothing, which is the backend's own test
+    /// (`Normalization.kt:46`) — not phrase comparison: case-mapping
+    /// differences between the runtimes make this normalization unfit to
+    /// decide duplicates with, so that rule goes to the backend (see the
+    /// type's doc comment).
     ///
     /// The whitespace collapse runs on scalars, not `Character`s (T-014
     /// review round 2 MUST_FIX 3): a combining mark that follows a space
     /// joins that space into a single grapheme cluster whose
     /// `isWhitespace` follows the space, so a character-based split drops
     /// the mark together with the separator — `"a \u{0301}b"` normalized
-    /// to `"a b"` and flagged as a duplicate of it, although the backend
-    /// collapses whitespace by scalars and preserves the mark. The final
-    /// NFC is applied *after* lowercasing: lowercasing can produce
-    /// decomposable sequences, and the canonical form is what duplicate
-    /// detection must compare. The *initial* NFC pass matches the
+    /// to `"a b"` — although the backend collapses whitespace by scalars and
+    /// preserves the mark. The final NFC is applied *after* lowercasing:
+    /// lowercasing can produce decomposable sequences, and the backend
+    /// compares the canonical form. The *initial* NFC pass matches the
     /// backend's documented sequence (T-014 review round 3
     /// NICE_TO_HAVE): uppercase `J` + U+030C has no composed uppercase
     /// form, so the first pass leaves it decomposed and lowercasing
@@ -689,15 +745,14 @@ public enum CardContentValidator {
         var errors: [String] = []
         let name = target.language == "de" ? "German" : "English"
 
+        // Whether one phrase duplicates another in this target — another
+        // variant, or one of the warnings against a ranked variant — is the
+        // backend's decision, not a check here: see the type's doc comment
+        // for why, and `runSave` for where its verdict lands.
         guard (1...3).contains(target.variants.count) else {
             errors.append("\(name) must have between 1 and 3 variants.")
             return errors
         }
-        // Duplicate keys paired with the variant they came from: deferring a
-        // phrase to the backend (see `duplicateKey`) removes it from the list,
-        // and an index-free list would report the collision against the wrong
-        // entry.
-        var variantKeys: [(index: Int, key: String)] = []
         for (index, variant) in target.variants.enumerated() {
             let label = "\(name) variant \(index + 1)"
             checkSingleLine(variant.phrase, field: "\(label) phrase",
@@ -708,69 +763,18 @@ public enum CardContentValidator {
                       errors: &errors)
             checkNote(variant.example, field: "\(label) example",
                       errors: &errors)
-            if let key = duplicateKey(of: variant.phrase) {
-                variantKeys.append((index, key))
-            }
-        }
-        // Duplicate normalized phrases within the target's variants
-        // (plan §3).
-        var seen = Set<String>()
-        for entry in variantKeys {
-            if !seen.insert(entry.key).inserted {
-                errors.append(
-                    "Duplicate \(name) variant phrase: "
-                    + "\"\(target.variants[entry.index].phrase)\"."
-                )
-            }
         }
 
         if target.warnings.count > 3 {
             errors.append("\(name) must have at most 3 warnings.")
         }
-        // A closure, not `\.key`: a key path cannot name a tuple element.
-        let variantKeySet = Set(variantKeys.map { $0.key })
         for (index, warning) in target.warnings.enumerated() {
             let label = "\(name) warning \(index + 1)"
             checkSingleLine(warning.phrase, field: "\(label) phrase",
                             maxLength: 160, errors: &errors)
             checkNote(warning.note, field: "\(label) note", errors: &errors)
-            // A warning must not duplicate a ranked variant for the same
-            // target (plan §3). A nil key — a capital-sigma phrase, or one
-            // with nothing to match because it is blank — is the backend's
-            // call, not this one's.
-            if let key = duplicateKey(of: warning.phrase),
-               variantKeySet.contains(key) {
-                errors.append(
-                    "\(name) warning duplicates a variant: "
-                    + "\"\(warning.phrase)\"."
-                )
-            }
         }
         return errors
-    }
-
-    /// The duplicate-detection key of one phrase, or nil when this client must
-    /// not decide whether it duplicates another entry.
-    ///
-    /// A phrase carrying a capital Greek sigma (U+03A3) is left to the backend
-    /// because the two runtimes apply *different context rules* to it: the
-    /// POSIX-locale lowercasing `normalize` above applies maps "Α-Σ" to "α-σ",
-    /// while the `Locale.ROOT` lowercasing the backend's
-    /// `PhraseNormalization.normalize` applies maps the same input to "α-ς"
-    /// (probed side by side on 2026-12-12 with swift 6.4.2 and OpenJDK 21.0.11).
-    /// A stored target may therefore hold "Α-Σ" and "α-σ" as two entries the
-    /// backend keeps apart, and judging that pair here rejected an edit of an
-    /// unrelated field — the *meaning* — so the correction never reached the
-    /// PUT at all. A genuine capital-sigma duplicate is still caught: the
-    /// backend reports it through the same validation-error path any rejected
-    /// body takes, which keeps the draft editable.
-    ///
-    /// An empty normalized value has no duplicate to find either: a blank entry
-    /// is already reported as a required-field problem by `checkSingleLine`.
-    private static func duplicateKey(of phrase: String) -> String? {
-        if phrase.unicodeScalars.contains("\u{03A3}") { return nil }
-        let key = normalize(phrase)
-        return key.isEmpty ? nil : key
     }
 
     /// A single-line field: required (non-whitespace), within `maxLength`

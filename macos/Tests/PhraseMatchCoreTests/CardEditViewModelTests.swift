@@ -169,11 +169,11 @@ private func makeContent(meaning: String = "To blow up a trivial matter.",
 /// The same invariants as `makeContent()`, with room in the editable lists:
 /// two variants and two warnings per target, and four usage notes.
 ///
-/// Duplicate detection has to be exercised by rewriting an *existing* entry
+/// A phrase comparison has to be exercised by rewriting an *existing* entry
 /// rather than appending one: a save refuses any draft whose list counts
-/// differ from the card it replaces (PR 23 review finding 1), and a test
-/// about duplicate phrases should reach validation instead of stopping at
-/// that guard.
+/// differ from the card it replaces (PR 23 review finding 1), and a test about
+/// duplicate phrases has to reach the request path — the rule is the backend's
+/// (PR 23 review round 2 P1) — instead of stopping at that guard.
 private func makeWideContent() -> CardContent {
     CardContent(
         source: CardSource(phrase: "делать из мухи слона", language: "ru"),
@@ -292,6 +292,44 @@ private func openAndAwait(_ model: CardEditViewModel,
     #expect(await waitUntil { model.state.phase == .editing })
     await model.runningTask?.value
     return try #require(model.state.draft)
+}
+
+/// Open `stored` at revision 1, change only its meaning, and assert that the
+/// editor submits: the stored card must pass client-side validation, and one
+/// PUT must carry the full edited content at revision 1 — the revision the
+/// editor opened with. `label` names the fixture in the failure messages, and
+/// the response is drained so no fake request outlives the test.
+@MainActor
+private func assertMeaningOnlyEditIsSubmitted(_ stored: CardContent,
+                                              label: String) async throws {
+    let client = GatedCardEditClient()
+    let model = CardEditViewModel(client: client)
+    let opened = try await openAndAwait(model, client: client,
+                                        cardID: cardID, revision: 1,
+                                        content: stored)
+
+    // Nothing else about this content is wrong, so a phrase rule alone would
+    // have decided the outcome — and no phrase rule applies here any more.
+    #expect(CardContentValidator.validate(opened,
+                                         originalSource: opened.source).isEmpty,
+            "\(label): the stored card must validate cleanly")
+
+    var draft = opened
+    draft.meaning = "Corrected meaning."
+    model.save(draft: draft)
+    #expect(model.state.phase == .saving, "\(label): the edit must reach the request path")
+    #expect(await waitForSaveCall(client, count: 1),
+            "\(label): the edit must issue one PUT")
+    let call = try #require(client.saveCalls.first)
+    #expect(client.saveCallCount == 1,
+            "\(label): one PUT, and no automatic resubmission")
+    #expect(call.id == cardID)
+    #expect(call.revision == 1, "the PUT must carry the revision the editor opened with")
+    #expect(call.content == draft, "the PUT must carry the full edited content")
+
+    client.drainRemainingGates(
+        with: makeFetchedCard(id: cardID, revision: 2, content: draft))
+    await model.runningTask?.value
 }
 
 // MARK: - Tests
@@ -498,158 +536,137 @@ struct CardEditViewModelTests {
         await model.runningTask?.value
     }
 
-    /// Duplicate normalized phrases within a target's variants are
-    /// rejected using the canonical normalization (NFC, collapsed Unicode
-    /// whitespace including NBSP, root-lowercased — plan §3), and a
-    /// warning that duplicates a ranked variant is rejected too.
-    @Test func duplicateDetectionUsesCanonicalNormalization() async throws {
+    /// Regression (PR 23 review round 2 P1): the editor does not decide whether
+    /// two phrases duplicate each other. That rule is the backend's
+    /// `CardContentValidator.invariantViolations`, applied with the backend's
+    /// `PhraseNormalization`, and this client cannot reproduce that
+    /// normalization — the two runtimes build theirs on different Unicode
+    /// versions, so a pair one side folds together the other side keeps apart.
+    /// Judging such a pair locally rejected an edit of an unrelated field, the
+    /// meaning, and the card holding it became uneditable.
+    ///
+    /// Both fixtures are such a pair, and each is first asserted to still be
+    /// one: `CardContentValidator.normalize` must still collide the two
+    /// spellings, while the backend's pinned JDK 21 keeps them apart. Probed
+    /// side by side on 2026-12-12 with swift 6.4.2 and OpenJDK 21.0.11:
+    /// Foundation lowercases CYRILLIC CAPITAL LETTER TJE (U+1C89) to CYRILLIC
+    /// SMALL LETTER TJE (U+1C8A), and knows both code points, whereas the
+    /// pinned JDK knows neither — they are unassigned there, so it maps neither
+    /// and they stay distinct. POSIX lowercasing likewise maps "Α-Σ" to "α-σ"
+    /// while the backend's `Locale.ROOT` lowercasing applies its final-sigma
+    /// rule and maps it to "α-ς" (`Normalization.kt:46`).
+    ///
+    /// The pair is placed in both shapes the rule covers — two variants of one
+    /// target, and a warning against a ranked variant of one — and each time the
+    /// writer changes only the **meaning**: the stored card validates cleanly,
+    /// one PUT carries the full edited content at the revision the editor opened
+    /// with, and the backend decides whether the pair collides.
+    @Test func storedPairsTheBackendKeepsApartAreNotJudgedLocally() async throws {
+        let pairs: [(label: String, first: String, second: String)] = [
+            ("U+1C89 / U+1C8A", "\u{1C89}", "\u{1C8A}"),
+            ("Α-Σ / α-σ", "\u{0391}-\u{03A3}", "\u{03B1}-\u{03C3}"),
+        ]
+        for pair in pairs {
+            // A fixture is only worth having while it reproduces the
+            // disagreement this client cannot settle.
+            #expect(CardContentValidator.normalize(pair.first)
+                        == CardContentValidator.normalize(pair.second),
+                    "\(pair.label) must still collide under this runtime's normalization")
+
+            // Two variants of one target, as a stored target may hold them.
+            var variants = makeWideContent()
+            variants.targets[0].variants[0].phrase = pair.first
+            variants.targets[0].variants[1].phrase = pair.second
+            try await assertMeaningOnlyEditIsSubmitted(variants, label: pair.label)
+
+            // The other shape the rule covers: a warning spelling what a ranked
+            // variant spells.
+            var warning = makeWideContent()
+            warning.targets[1].variants[0].phrase = pair.first
+            warning.targets[1].warnings[1].phrase = pair.second
+            try await assertMeaningOnlyEditIsSubmitted(warning, label: pair.label)
+        }
+    }
+
+    /// Where a deferred comparison lands when the pair really is a duplicate:
+    /// the backend rejects the body with `400 invalid_request`, and that verdict
+    /// is the same kind of problem the client's own checks report, so it arrives
+    /// as a validation error rather than a save failure — the backend's message
+    /// in full, with the draft, the revision it submits against, and Save all
+    /// retained so the writer can fix the phrase the backend named and save
+    /// again (PR 23 review round 2 P1).
+    ///
+    /// This pair is one the two runtimes *do* agree on — case, NBSP, and extra
+    /// spacing only — so the editor used to reject it without a round trip. It
+    /// is the control for the deferred path: an ordinary duplicate travels to
+    /// the backend and back, and the answer lands in the validation report the
+    /// editor already renders.
+    @Test func backendDuplicateRejectionBecomesAValidationError() async throws {
         let client = GatedCardEditClient()
         let model = CardEditViewModel(client: client)
         let original = try await openAndAwait(model, client: client,
                                                cardID: cardID, revision: 1,
                                                content: makeWideContent())
 
-        // NBSP between the words and different case and spacing: the same
-        // normalized phrase as this target's first variant. The rewrite
-        // replaces an entry the opened card already has instead of
-        // appending one, so the list counts still match the card the PUT
-        // replaces and the draft reaches validation rather than stopping at
-        // the structure guard (PR 23 review finding 1).
         var duplicate = original
         duplicate.targets[0].variants[1] = CardVariant(
             phrase: "Aus einer \u{00A0}Mücke einen  elefanten machen",
             register: "colloquial",
             closenessNote: "Rewritten to duplicate variant 1.",
             example: "Another example.")
+        duplicate.meaning = "Corrected meaning."
         model.save(draft: duplicate)
-        #expect(model.state.phase == .invalid)
-        #expect(client.saveCallCount == 0)
-        #expect(model.state.validationErrors.contains {
-            $0.contains("Duplicate") && $0.contains("German")
-        })
-
-        // A warning rewriting a ranked variant's phrase is rejected too, and
-        // likewise rewritten in place so only the text changes.
-        var warningClash = original
-        warningClash.targets[1].warnings[1] = CardWarning(
-            phrase: "  To Make a MOUNTAIN out of a MOLEHILL ",
-            note: "Duplicates the ranked variant.")
-        model.save(draft: warningClash)
-        #expect(model.state.phase == .invalid)
-        #expect(client.saveCallCount == 0)
-        #expect(model.state.validationErrors.contains {
-            $0.contains("duplicates a variant") && $0.contains("English")
-        })
-    }
-
-    /// Regression (PR 23 review round 1, AC7): a capital Greek sigma is mapped
-    /// differently by the two runtimes, so the Mac must not decide whether a
-    /// phrase carrying one duplicates another entry.
-    ///
-    /// Foundation's POSIX lowercasing — the casing `CardContentValidator
-    /// .normalize` applies — maps the two spellings of one notation, "Α-Σ" and
-    /// "α-σ", to the *same* phrase. The backend lowercases with `Locale.ROOT`
-    /// (`PhraseNormalization.normalize`, `Normalization.kt:46`), which maps
-    /// "Α-Σ" to "α-ς" and so keeps the two apart (probed side by side on
-    /// 2026-12-12: swift 6.4.2 and OpenJDK 21.0.11). A stored card may hold both
-    /// spellings as two entries the backend accepts, and judging the pair here
-    /// rejected the whole draft: editing only the *meaning* failed validation
-    /// and never sent the PUT.
-    ///
-    /// Such a comparison now goes to the backend, whose rejection travels the
-    /// validation-error path `runSave` already has and leaves the draft
-    /// editable. `duplicateDetectionUsesCanonicalNormalization` is the control
-    /// for the pairs both runtimes agree on: those are still rejected here, with
-    /// no round trip.
-    @Test func capitalSigmaDuplicateChecksGoToTheBackend() async throws {
-        // The two spellings of the notation the stored card records as two
-        // entries: a fixture is only worth having while it reproduces the
-        // disagreement this client cannot settle.
-        let capital = "\u{0391}-\u{03A3}"
-        let lower = "\u{03B1}-\u{03C3}"
-        #expect(CardContentValidator.normalize(capital) == CardContentValidator.normalize(lower),
-                "the fixture must still collide under the Mac's normalization")
-
-        // The pair as two variants of one target, exactly as a stored target may
-        // hold them — rewritten into entries the opened card already has, so the
-        // list counts still match the card the PUT replaces and the draft
-        // reaches validation (PR 23 review finding 1).
-        var variantPair = makeWideContent()
-        variantPair.targets[0].variants[0].phrase = capital
-        variantPair.targets[0].variants[1].phrase = lower
-        let client = GatedCardEditClient()
-        let model = CardEditViewModel(client: client)
-        let opened = try await openAndAwait(model, client: client,
-                                            cardID: cardID, revision: 1,
-                                            content: variantPair)
-
-        // Nothing else about this content is wrong, so the duplicate rule alone
-        // decided the outcome: the card was uneditable.
-        #expect(CardContentValidator.validate(opened,
-                                             originalSource: opened.source).isEmpty)
-
-        var draft = opened
-        draft.meaning = "Corrected meaning."
-        model.save(draft: draft)
+        // No local duplicate rule stopped it: the pair went out as submitted.
         #expect(model.state.phase == .saving)
         #expect(await waitForSaveCall(client, count: 1))
-        #expect(client.saveCallCount == 1, "the valid pair must reach the backend once")
         let call = try #require(client.saveCalls.first)
         #expect(call.id == cardID)
         #expect(call.revision == 1)
-        #expect(call.content == draft, "the PUT must carry the full draft")
-        client.drainRemainingGates(
-            with: makeFetchedCard(id: cardID, revision: 2, content: draft))
-        await model.runningTask?.value
+        #expect(call.content == duplicate, "the PUT must carry the full draft")
 
-        // Where a deferred comparison lands when it really is a duplicate: the
-        // backend's rejection keeps the draft editable, the same path any
-        // rejected body takes.
-        var genuine = draft
-        genuine.targets[0].variants[1].phrase = capital
-        model.save(draft: genuine)
-        #expect(await waitForSaveCall(client, count: 2))
-        // The first save's continuation (index 0) was drained already; this
-        // failure answers index 1.
-        let rejected = PhraseMatchClientError.http(
+        // The backend's verdict on that body: `CardController` reports the
+        // violations of `CardContentValidator.invariantViolations` as one
+        // `400 invalid_request` message naming the entries that collide.
+        let message = "the card content does not satisfy the contract: "
+            + "targets[0]: variants[1] duplicates the normalized phrase of variants[0]"
+        client.failSave(PhraseMatchClientError.http(
             status: 400,
-            error: ErrorEnvelope(code: "validation_failed",
-                                 message: "Duplicate German target phrase.",
-                                 retryable: false))
-        client.failSave(rejected, call: 1)
-        #expect(await waitUntil { model.state.phase == .failed })
+            error: ErrorEnvelope(code: "invalid_request",
+                                 message: message,
+                                 retryable: false)))
+        #expect(await waitUntil { model.state.phase == .invalid })
         await model.runningTask?.value
-        #expect(model.state.draft == genuine, "the rejected draft must stay editable")
-        let rejection = try #require(model.state.failure)
-        #expect(rejection.code == "validation_failed")
-        #expect(model.canSubmit)
 
-        // The same pair across the two entry kinds: a warning spelling what a
-        // ranked variant spells. Deferred for the same reason — the backend, not
-        // this client, knows whether it collides.
-        var variantAndWarning = makeWideContent()
-        variantAndWarning.targets[1].variants[0].phrase = lower
-        variantAndWarning.targets[1].warnings[1].phrase = capital
-        let mixedClient = GatedCardEditClient()
-        let mixedModel = CardEditViewModel(client: mixedClient)
-        let mixedOpened = try await openAndAwait(mixedModel, client: mixedClient,
-                                                 cardID: cardID, revision: 1,
-                                                 content: variantAndWarning)
-        #expect(CardContentValidator.validate(mixedOpened,
-                                              originalSource: mixedOpened.source).isEmpty)
+        // The backend's own words, in full, in the report the editor shows
+        // above the draft — not recast as a save failure.
+        #expect(model.state.validationErrors == [message],
+                "the report must carry the backend's full message")
+        #expect(model.state.failure == nil,
+                "a rejected body is a validation problem, not a failed save")
+        #expect(model.state.draft == duplicate, "the rejected draft must stay editable")
+        #expect(model.state.submitRevision == 1,
+                "the retry carries the revision the rejected one submitted against")
+        #expect(model.state.persistedForReview == nil,
+                "a rejected body is not a conflict, so nothing new goes on review")
+        #expect(client.saveCallCount == 1, "the rejection must not resubmit on its own")
+        #expect(model.canSubmit,
+                "fixing the phrase the backend named and saving again stays open")
 
-        var mixedDraft = mixedOpened
-        mixedDraft.meaning = "Corrected meaning."
-        mixedModel.save(draft: mixedDraft)
-        #expect(mixedModel.state.phase == .saving)
-        #expect(await waitForSaveCall(mixedClient, count: 1))
-        let mixedCall = try #require(mixedClient.saveCalls.first)
-        #expect(mixedCall.id == cardID)
-        #expect(mixedCall.revision == 1)
-        #expect(mixedCall.content == mixedDraft)
-        mixedClient.drainRemainingGates(
-            with: makeFetchedCard(id: cardID, revision: 2, content: mixedDraft))
-        await mixedModel.runningTask?.value
+        // The retry, against the same revision, with a phrase that does not
+        // collide with variant 1.
+        var fixed = duplicate
+        fixed.targets[0].variants[1].phrase = "eine Fliege zum Elefanten aufblasen"
+        model.save(draft: fixed)
+        #expect(await waitForSaveCall(client, count: 2))
+        let retry = try #require(client.saveCalls.last)
+        #expect(retry.revision == 1)
+        #expect(retry.content == fixed)
+
+        // The rejection resumed save continuation 0; the retry's is index 1.
+        client.completeSave(makeFetchedCard(id: cardID, revision: 2, content: fixed),
+                            call: 1)
+        #expect(await waitUntil { model.state.phase == .saved })
+        await model.runningTask?.value
     }
 
     /// A connectivity failure preserves the draft and the submit revision;
@@ -1322,28 +1339,16 @@ struct CardEditViewModelTests {
     /// collapsed by Unicode scalars and the final NFC is applied after
     /// lowercasing, so a combining mark attached to a space survives —
     /// the backend preserves the mark. The character-based split dropped
-    /// the mark together with the separator and treated "a \u{0301}b" and
-    /// "a b" as duplicates.
+    /// the mark together with the separator, which made "a \u{0301}b" and
+    /// "a b" normalize alike: the test's name records that collision, which
+    /// is what the mark's survival prevents. Whether two phrases are
+    /// duplicates is the backend's verdict now, so nothing here asserts one.
     @Test func combiningMarkAttachedToSpaceIsNotADuplicate() {
         let marked = CardContentValidator.normalize("a \u{0301}b")
         let plain = CardContentValidator.normalize("a b")
         #expect(marked != plain)
         #expect(marked.unicodeScalars.contains("\u{0301}"),
                 "the combining mark was dropped by normalization")
-
-        // Duplicate detection uses the same normalization: the pair is
-        // not flagged as duplicates within a target's variants.
-        var content = makeContent()
-        content.targets[1].variants[0].phrase = "a \u{0301}b"
-        content.targets[1].variants.append(
-            CardVariant(phrase: "a b",
-                        register: "literal",
-                        closenessNote: "Plain spelling.",
-                        example: "An example."))
-        let errors = CardContentValidator.validate(content,
-                                                   originalSource: content.source)
-        #expect(!errors.contains { $0.contains("Duplicate") },
-                "unexpected duplicate errors: \(errors)")
     }
 
     /// The canonical normalization follows plan §3 and the backend's
