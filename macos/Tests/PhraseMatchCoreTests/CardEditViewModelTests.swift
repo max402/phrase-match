@@ -542,6 +542,116 @@ struct CardEditViewModelTests {
         })
     }
 
+    /// Regression (PR 23 review round 1, AC7): a capital Greek sigma is mapped
+    /// differently by the two runtimes, so the Mac must not decide whether a
+    /// phrase carrying one duplicates another entry.
+    ///
+    /// Foundation's POSIX lowercasing — the casing `CardContentValidator
+    /// .normalize` applies — maps the two spellings of one notation, "Α-Σ" and
+    /// "α-σ", to the *same* phrase. The backend lowercases with `Locale.ROOT`
+    /// (`PhraseNormalization.normalize`, `Normalization.kt:46`), which maps
+    /// "Α-Σ" to "α-ς" and so keeps the two apart (probed side by side on
+    /// 2026-12-12: swift 6.4.2 and OpenJDK 21.0.11). A stored card may hold both
+    /// spellings as two entries the backend accepts, and judging the pair here
+    /// rejected the whole draft: editing only the *meaning* failed validation
+    /// and never sent the PUT.
+    ///
+    /// Such a comparison now goes to the backend, whose rejection travels the
+    /// validation-error path `runSave` already has and leaves the draft
+    /// editable. `duplicateDetectionUsesCanonicalNormalization` is the control
+    /// for the pairs both runtimes agree on: those are still rejected here, with
+    /// no round trip.
+    @Test func capitalSigmaDuplicateChecksGoToTheBackend() async throws {
+        // The two spellings of the notation the stored card records as two
+        // entries: a fixture is only worth having while it reproduces the
+        // disagreement this client cannot settle.
+        let capital = "\u{0391}-\u{03A3}"
+        let lower = "\u{03B1}-\u{03C3}"
+        #expect(CardContentValidator.normalize(capital) == CardContentValidator.normalize(lower),
+                "the fixture must still collide under the Mac's normalization")
+
+        // The pair as two variants of one target, exactly as a stored target may
+        // hold them — rewritten into entries the opened card already has, so the
+        // list counts still match the card the PUT replaces and the draft
+        // reaches validation (PR 23 review finding 1).
+        var variantPair = makeWideContent()
+        variantPair.targets[0].variants[0].phrase = capital
+        variantPair.targets[0].variants[1].phrase = lower
+        let client = GatedCardEditClient()
+        let model = CardEditViewModel(client: client)
+        let opened = try await openAndAwait(model, client: client,
+                                            cardID: cardID, revision: 1,
+                                            content: variantPair)
+
+        // Nothing else about this content is wrong, so the duplicate rule alone
+        // decided the outcome: the card was uneditable.
+        #expect(CardContentValidator.validate(opened,
+                                             originalSource: opened.source).isEmpty)
+
+        var draft = opened
+        draft.meaning = "Corrected meaning."
+        model.save(draft: draft)
+        #expect(model.state.phase == .saving)
+        #expect(await waitForSaveCall(client, count: 1))
+        #expect(client.saveCallCount == 1, "the valid pair must reach the backend once")
+        let call = try #require(client.saveCalls.first)
+        #expect(call.id == cardID)
+        #expect(call.revision == 1)
+        #expect(call.content == draft, "the PUT must carry the full draft")
+        client.drainRemainingGates(
+            with: makeFetchedCard(id: cardID, revision: 2, content: draft))
+        await model.runningTask?.value
+
+        // Where a deferred comparison lands when it really is a duplicate: the
+        // backend's rejection keeps the draft editable, the same path any
+        // rejected body takes.
+        var genuine = draft
+        genuine.targets[0].variants[1].phrase = capital
+        model.save(draft: genuine)
+        #expect(await waitForSaveCall(client, count: 2))
+        // The first save's continuation (index 0) was drained already; this
+        // failure answers index 1.
+        let rejected = PhraseMatchClientError.http(
+            status: 400,
+            error: ErrorEnvelope(code: "validation_failed",
+                                 message: "Duplicate German target phrase.",
+                                 retryable: false))
+        client.failSave(rejected, call: 1)
+        #expect(await waitUntil { model.state.phase == .failed })
+        await model.runningTask?.value
+        #expect(model.state.draft == genuine, "the rejected draft must stay editable")
+        let rejection = try #require(model.state.failure)
+        #expect(rejection.code == "validation_failed")
+        #expect(model.canSubmit)
+
+        // The same pair across the two entry kinds: a warning spelling what a
+        // ranked variant spells. Deferred for the same reason — the backend, not
+        // this client, knows whether it collides.
+        var variantAndWarning = makeWideContent()
+        variantAndWarning.targets[1].variants[0].phrase = lower
+        variantAndWarning.targets[1].warnings[1].phrase = capital
+        let mixedClient = GatedCardEditClient()
+        let mixedModel = CardEditViewModel(client: mixedClient)
+        let mixedOpened = try await openAndAwait(mixedModel, client: mixedClient,
+                                                 cardID: cardID, revision: 1,
+                                                 content: variantAndWarning)
+        #expect(CardContentValidator.validate(mixedOpened,
+                                              originalSource: mixedOpened.source).isEmpty)
+
+        var mixedDraft = mixedOpened
+        mixedDraft.meaning = "Corrected meaning."
+        mixedModel.save(draft: mixedDraft)
+        #expect(mixedModel.state.phase == .saving)
+        #expect(await waitForSaveCall(mixedClient, count: 1))
+        let mixedCall = try #require(mixedClient.saveCalls.first)
+        #expect(mixedCall.id == cardID)
+        #expect(mixedCall.revision == 1)
+        #expect(mixedCall.content == mixedDraft)
+        mixedClient.drainRemainingGates(
+            with: makeFetchedCard(id: cardID, revision: 2, content: mixedDraft))
+        await mixedModel.runningTask?.value
+    }
+
     /// A connectivity failure preserves the draft and the submit revision;
     /// an explicit retry resubmits against the same revision and succeeds.
     @Test func connectivityFailurePreservesDraftAndRetryResubmits() async throws {

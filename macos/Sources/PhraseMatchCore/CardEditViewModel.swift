@@ -556,9 +556,10 @@ public final class CardEditViewModel {
 /// text and control characters in single-line fields are rejected, text
 /// length caps follow the schema, each target keeps its fixed language and
 /// entry counts, duplicate normalized phrases are rejected within a
-/// target's variants and against its warnings, and the source travels
-/// verbatim — the stored code points, not a canonically equivalent
-/// spelling of them.
+/// target's variants and against its warnings — except a comparison involving
+/// a capital Greek sigma, which the two runtimes lowercase differently (see
+/// `duplicateKey`) — and the source travels verbatim: the stored code points,
+/// not a canonically equivalent spelling of them.
 ///
 /// Validation runs before any request, so an invalid draft is caught
 /// without a round trip — and, per the task, never discards the draft.
@@ -692,7 +693,11 @@ public enum CardContentValidator {
             errors.append("\(name) must have between 1 and 3 variants.")
             return errors
         }
-        var variantKeys: [String] = []
+        // Duplicate keys paired with the variant they came from: deferring a
+        // phrase to the backend (see `duplicateKey`) removes it from the list,
+        // and an index-free list would report the collision against the wrong
+        // entry.
+        var variantKeys: [(index: Int, key: String)] = []
         for (index, variant) in target.variants.enumerated() {
             let label = "\(name) variant \(index + 1)"
             checkSingleLine(variant.phrase, field: "\(label) phrase",
@@ -703,16 +708,18 @@ public enum CardContentValidator {
                       errors: &errors)
             checkNote(variant.example, field: "\(label) example",
                       errors: &errors)
-            variantKeys.append(normalize(variant.phrase))
+            if let key = duplicateKey(of: variant.phrase) {
+                variantKeys.append((index, key))
+            }
         }
         // Duplicate normalized phrases within the target's variants
         // (plan §3).
         var seen = Set<String>()
-        for (index, key) in variantKeys.enumerated() where !key.isEmpty {
-            if !seen.insert(key).inserted {
+        for entry in variantKeys {
+            if !seen.insert(entry.key).inserted {
                 errors.append(
                     "Duplicate \(name) variant phrase: "
-                    + "\"\(target.variants[index].phrase)\"."
+                    + "\"\(target.variants[entry.index].phrase)\"."
                 )
             }
         }
@@ -720,16 +727,19 @@ public enum CardContentValidator {
         if target.warnings.count > 3 {
             errors.append("\(name) must have at most 3 warnings.")
         }
-        let variantKeySet = Set(variantKeys)
+        // A closure, not `\.key`: a key path cannot name a tuple element.
+        let variantKeySet = Set(variantKeys.map { $0.key })
         for (index, warning) in target.warnings.enumerated() {
             let label = "\(name) warning \(index + 1)"
             checkSingleLine(warning.phrase, field: "\(label) phrase",
                             maxLength: 160, errors: &errors)
             checkNote(warning.note, field: "\(label) note", errors: &errors)
             // A warning must not duplicate a ranked variant for the same
-            // target (plan §3).
-            if variantKeySet.contains(normalize(warning.phrase)),
-               !normalize(warning.phrase).isEmpty {
+            // target (plan §3). A nil key — a capital-sigma phrase, or one
+            // with nothing to match because it is blank — is the backend's
+            // call, not this one's.
+            if let key = duplicateKey(of: warning.phrase),
+               variantKeySet.contains(key) {
                 errors.append(
                     "\(name) warning duplicates a variant: "
                     + "\"\(warning.phrase)\"."
@@ -737,6 +747,30 @@ public enum CardContentValidator {
             }
         }
         return errors
+    }
+
+    /// The duplicate-detection key of one phrase, or nil when this client must
+    /// not decide whether it duplicates another entry.
+    ///
+    /// A phrase carrying a capital Greek sigma (U+03A3) is left to the backend
+    /// because the two runtimes apply *different context rules* to it: the
+    /// POSIX-locale lowercasing `normalize` above applies maps "Α-Σ" to "α-σ",
+    /// while the `Locale.ROOT` lowercasing the backend's
+    /// `PhraseNormalization.normalize` applies maps the same input to "α-ς"
+    /// (probed side by side on 2026-12-12 with swift 6.4.2 and OpenJDK 21.0.11).
+    /// A stored target may therefore hold "Α-Σ" and "α-σ" as two entries the
+    /// backend keeps apart, and judging that pair here rejected an edit of an
+    /// unrelated field — the *meaning* — so the correction never reached the
+    /// PUT at all. A genuine capital-sigma duplicate is still caught: the
+    /// backend reports it through the same validation-error path any rejected
+    /// body takes, which keeps the draft editable.
+    ///
+    /// An empty normalized value has no duplicate to find either: a blank entry
+    /// is already reported as a required-field problem by `checkSingleLine`.
+    private static func duplicateKey(of phrase: String) -> String? {
+        if phrase.unicodeScalars.contains("\u{03A3}") { return nil }
+        let key = normalize(phrase)
+        return key.isEmpty ? nil : key
     }
 
     /// A single-line field: required (non-whitespace), within `maxLength`

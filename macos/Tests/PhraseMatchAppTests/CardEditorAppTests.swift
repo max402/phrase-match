@@ -798,6 +798,172 @@ import Testing
                 .contains(CardEditorView.structureMismatchNote),
                 "a genuine mismatch must still show the warning: \(mismatchEditor.errorLabel.stringValue)")
     }
+
+    // MARK: - PR 23 review round 1 regression (the reads after a save)
+
+    /// Regression (PR 23 review round 1, AC5): a correction has to reach the
+    /// *reads*, not only the surface that submitted it. Every other save test
+    /// here asserts against cards its fakes scripted independently of the
+    /// request — the lookup and history fakes return fixed cards whatever the
+    /// save did — so a regression that answered a later lookup, or a reopened
+    /// history row, with the **original** revision passed them all.
+    ///
+    /// One in-memory store sits behind all three clients here, so the second
+    /// lookup of the phrase and a fresh selection of the original history row
+    /// can only report revision 2 if the save actually persisted it: `saveCard`
+    /// checks the card ID and the expected revision, stores the submitted
+    /// content at the next revision, and returns the stored card, and both reads
+    /// return the store's current state. The controls are driven as everywhere
+    /// in this suite — `sendAction(_:to:)` — and the sheet is released on every
+    /// exit path with `defer`.
+    @Test func saveUpdatesFreshLookupAndReopenedHistory() async throws {
+        let cardID = UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!
+        let epoch = Date(timeIntervalSince1970: 1_765_446_300)
+        let phrase = "выражение"
+        let original = Self.makeCard(id: cardID, revision: 1,
+                                     meaning: "Original meaning.")
+
+        // Revision 1, and the submission that references it.
+        let store = SharedCardStore(
+            seed: original,
+            page: HistoryPage(
+                items: [HistoryItem(id: "77", cardId: cardID, phrase: phrase,
+                                    sourceLanguage: "ru", lookedUpAt: epoch)],
+                nextBefore: nil))
+
+        let lookupVM = LookupViewModel(client: store)
+        let historyVM = HistoryViewModel(client: store)
+        let editVM = CardEditViewModel(client: store)
+
+        let panel = Self.makePanel(
+            with: RootView(viewModel: lookupVM,
+                           historyViewModel: historyVM,
+                           cardEditViewModel: editVM))
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let rootView = try #require(panel.contentView as? RootView)
+        defer {
+            if panel.attachedSheet != nil {
+                rootView.dismissCardEditor()
+            }
+        }
+
+        // The first lookup serves the seeded revision.
+        lookupVM.submit(phrase: phrase)
+        await lookupVM.lookupTask?.value
+        guard case .complete(let first) = lookupVM.state else {
+            Issue.record("expected the seeded card, got \(lookupVM.state)")
+            return
+        }
+        #expect(first.card.id == cardID)
+        #expect(first.card.revision == 1)
+        #expect(first.card.content.meaning == "Original meaning.")
+
+        // History, then the seeded row: the card page opens at revision 1.
+        #expect(Self.dispatchAction(of: rootView.historyButton))
+        await historyVM.runningListTask?.value
+        let row = try #require(
+            rootView.historyView.rowStack.arrangedSubviews.first as? NSButton)
+        #expect(Self.dispatchAction(of: row))
+        await historyVM.runningCardTask?.value
+        guard case .loaded(let selectedID, let selectedCard) = historyVM.cardState
+        else {
+            Issue.record("expected the selected card to load, got \(historyVM.cardState)")
+            return
+        }
+        #expect(selectedID == cardID)
+        #expect(selectedCard.revision == 1)
+
+        // The real Edit… and Save controls make the correction.
+        let editButton = try #require(
+            Self.findButton(in: rootView.historyView.resultCardView, title: "Edit…"),
+            "the history card page should expose an Edit… control")
+        #expect(Self.dispatchAction(of: editButton),
+                "the Edit… control should dispatch its configured action")
+        await editVM.runningTask?.value
+        #expect(editVM.state.phase == .editing)
+        #expect(editVM.state.submitRevision == 1)
+        let editorWindow = try #require(panel.attachedSheet)
+        let editorView = try #require(editorWindow.contentView as? CardEditorView)
+        let meaningField = try #require(editorView.meaningField)
+        meaningField.stringValue = "Corrected meaning."
+        #expect(editorView.saveButton.isEnabled)
+        #expect(Self.dispatchAction(of: editorView.saveButton),
+                "the Save control should dispatch its configured action")
+        await editVM.runningTask?.value
+        #expect(editVM.state.phase == .saved)
+
+        // What the store was asked to do, and what it ended up holding: one PUT,
+        // the card's ID at the revision the editor opened it at, the form's
+        // edited text, and the store carrying that text one revision on.
+        let saveCalls = store.saveCalls
+        #expect(saveCalls.count == 1, "one Save, one PUT: \(saveCalls.count)")
+        let call = try #require(saveCalls.first)
+        #expect(call.id == cardID)
+        #expect(call.revision == 1)
+        #expect(call.content.meaning == "Corrected meaning.")
+        #expect(store.storedCard.revision == 2)
+        #expect(store.storedCard.content.meaning == "Corrected meaning.")
+
+        // Done dismisses the sheet through its configured action; the `defer`
+        // above is the safety net for every other exit path.
+        #expect(Self.dispatchAction(of: editorView.cancelButton))
+        #expect(panel.attachedSheet == nil)
+
+        // Back to the lookup page and the *same phrase again*: a later lookup of
+        // the key now serves the saved revision and the saved text.
+        #expect(Self.dispatchAction(of: rootView.historyView.backButton))
+        lookupVM.submit(phrase: phrase)
+        await lookupVM.lookupTask?.value
+        guard case .complete(let repeated) = lookupVM.state else {
+            Issue.record("expected the repeated lookup to complete, got \(lookupVM.state)")
+            return
+        }
+        #expect(repeated.card.id == cardID)
+        #expect(repeated.card.revision == 2,
+                "a later lookup of the key must serve the saved revision")
+        #expect(repeated.card.content.meaning == "Corrected meaning.")
+
+        // The same through the history path: reopening History and selecting the
+        // original row resolves it to the saved revision rather than the revision
+        // the submission happened at.
+        #expect(Self.dispatchAction(of: rootView.historyButton))
+        await historyVM.runningListTask?.value
+        let reopenedRow = try #require(
+            rootView.historyView.rowStack.arrangedSubviews.first as? NSButton)
+        #expect(Self.dispatchAction(of: reopenedRow))
+        await historyVM.runningCardTask?.value
+        guard case .loaded(_, let reopenedCard) = historyVM.cardState else {
+            Issue.record("expected the reopened card to load, got \(historyVM.cardState)")
+            return
+        }
+        #expect(reopenedCard.id == cardID)
+        #expect(reopenedCard.revision == 2,
+                "the reopened history row must resolve to the saved revision")
+        #expect(reopenedCard.content.meaning == "Corrected meaning.")
+
+        // The fake really does enforce the precondition it mirrors — otherwise
+        // the assertions above would pass on a fake that ignored what it was
+        // handed. The revision the successful save superseded is stale, so a
+        // save against it is a typed conflict that leaves the stored card alone.
+        var stale: (any Error)?
+        do {
+            _ = try await store.saveCard(id: cardID, revision: 1,
+                                         content: original.content)
+        } catch {
+            stale = error
+        }
+        if case PhraseMatchClientError.conflict(let current)? = stale {
+            #expect(current?.revision == 2, "a stale save must report the winning card")
+            #expect(current?.content.meaning == "Corrected meaning.")
+        } else {
+            // One interpolated literal, not a `+` continuation: a comment
+            // string built by `+` does not convert to `Comment`.
+            let outcome = String(describing: stale)
+            Issue.record("a stale save must be a typed conflict, got \(outcome)")
+        }
+        #expect(store.storedCard.revision == 2,
+                "a rejected save must leave the stored card intact")
+    }
 }
 
 // MARK: - Fixtures and fakes
@@ -1011,6 +1177,105 @@ final class ScriptedCardEditClient: CardEditClient, @unchecked Sendable {
     var saveCalls: [(id: UUID, revision: Int, content: CardContent)] {
         lock.lock(); defer { lock.unlock() }
         return recordedSaveCalls
+    }
+}
+
+/// One in-memory card behind *all three* clients the panel uses
+/// (`LookupClient`, `HistoryClient`, `CardEditClient`), so a read after a save
+/// shows the saved revision because the save wrote it (PR 23 review round 1: the
+/// scripted fakes each answered their own calls with a card of their own, so a
+/// regression that kept serving the pre-save card to a later lookup or a
+/// reopened history row went unnoticed).
+///
+/// `saveCard` is the compare-and-set the T-011 client performs: the card ID and
+/// the expected revision are checked against the stored card, a mismatch is the
+/// typed conflict carrying the current card (the stored card untouched), and a
+/// match stores the submitted content at the next revision and returns the stored
+/// card. The lookup and both fetches read that stored state. The history page is
+/// fixed by the test, so the seeded row stays the row a reopened selection
+/// resolves.
+///
+/// The lock is only ever held inside synchronous helpers: `NSLock`'s
+/// `lock()`/`unlock()` are unavailable from an async context, so an async method
+/// delegates to a throwing sync one (`commit`) instead of locking around a
+/// suspension.
+private final class SharedCardStore: LookupClient, HistoryClient, CardEditClient,
+                                     @unchecked Sendable {
+    private let lock = NSLock()
+    /// The seeded page: fixed, so the test's row is always the one it selects.
+    private let page: HistoryPage
+    private var stored: CardEnvelope
+    private var recordedSaveCalls: [(id: UUID, revision: Int, content: CardContent)] = []
+
+    init(seed: CardEnvelope, page: HistoryPage) {
+        self.page = page
+        self.stored = seed
+    }
+
+    /// The card the store currently holds, revision included.
+    var storedCard: CardEnvelope {
+        lock.lock(); defer { lock.unlock() }
+        return stored
+    }
+
+    /// The `(id, revision, content)` arguments of every `saveCard` call.
+    var saveCalls: [(id: UUID, revision: Int, content: CardContent)] {
+        lock.lock(); defer { lock.unlock() }
+        return recordedSaveCalls
+    }
+
+    // MARK: LookupClient
+
+    func lookup(phrase: String) -> LookupStream {
+        // The state at the moment the lookup arrives, read outside the stream's
+        // builder closure (which runs synchronously during `LookupStream.init`).
+        let card = storedCard
+        return LookupStream { continuation in
+            continuation.yield(.complete(CompleteEvent(card: card, servedFrom: .stored)))
+            continuation.finish()
+        }
+    }
+
+    // MARK: HistoryClient and CardEditClient
+
+    func fetchHistory(limit: Int?, before: String?) async throws -> HistoryPage {
+        page
+    }
+
+    /// The card with its current ETag. `HistoryClient` and `CardEditClient`
+    /// declare the same call, so one implementation serves both — as
+    /// `PhraseMatchClient` does.
+    func fetchCard(id: UUID) async throws -> FetchedCard {
+        let card = storedCard
+        guard card.id == id else {
+            throw PhraseMatchClientError.http(
+                status: 404,
+                error: ErrorEnvelope(code: "not_found",
+                                     message: "No such card.",
+                                     retryable: false))
+        }
+        return FetchedCard(card: card, etag: "\"\(card.revision)\"")
+    }
+
+    func saveCard(id: UUID, revision: Int, content: CardContent) async throws -> FetchedCard {
+        try commit(id: id, revision: revision, content: content)
+    }
+
+    /// The compare-and-set, in a synchronous context so the lock is never held
+    /// across a suspension. A failed precondition stores nothing.
+    private func commit(id: UUID, revision: Int, content: CardContent) throws -> FetchedCard {
+        lock.lock()
+        defer { lock.unlock() }
+        recordedSaveCalls.append((id, revision, content))
+        guard id == stored.id, revision == stored.revision else {
+            throw PhraseMatchClientError.conflict(current: stored)
+        }
+        stored = CardEnvelope(id: stored.id,
+                              revision: stored.revision + 1,
+                              updatedAt: stored.updatedAt.addingTimeInterval(60),
+                              provenance: stored.provenance,
+                              content: content)
+        return FetchedCard(card: stored, etag: "\"\(stored.revision)\"")
     }
 }
 
