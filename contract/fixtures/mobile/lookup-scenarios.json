@@ -1,0 +1,112 @@
+[
+  {
+    "id": "stored-success",
+    "fixture": "stored.sse",
+    "stimulus": "normal",
+    "states": ["submitting", "complete"],
+    "failureCode": null,
+    "retryable": null,
+    "cacheWrites": 1,
+    "deviceHistoryWrites": 1
+  },
+  {
+    "id": "generated-success",
+    "fixture": "generated.sse",
+    "stimulus": "normal",
+    "states": ["submitting", "provisional", "complete"],
+    "failureCode": null,
+    "retryable": null,
+    "cacheWrites": 1,
+    "deviceHistoryWrites": 1
+  },
+  {
+    "id": "generated-without-preview",
+    "fixture": "generated.sse",
+    "stimulus": "omit-preview",
+    "states": ["submitting", "complete"],
+    "failureCode": null,
+    "retryable": null,
+    "cacheWrites": 1,
+    "deviceHistoryWrites": 1
+  },
+  {
+    "id": "unsupported-phrase",
+    "fixture": "error.sse",
+    "stimulus": "normal",
+    "states": ["submitting", "failed"],
+    "failureCode": "unsupported_phrase",
+    "retryable": false,
+    "cacheWrites": 0,
+    "deviceHistoryWrites": 0
+  },
+  {
+    "id": "preview-then-error",
+    "fixture": "generated.sse",
+    "stimulus": "error-after-preview",
+    "states": ["submitting", "provisional", "failed"],
+    "failureCode": "unsupported_phrase",
+    "retryable": false,
+    "cacheWrites": 0,
+    "deviceHistoryWrites": 0
+  },
+  {
+    "id": "interrupted",
+    "fixture": "generated.sse",
+    "stimulus": "eof-after-preview",
+    "states": ["submitting", "provisional", "failed"],
+    "failureCode": null,
+    "retryable": true,
+    "cacheWrites": 0,
+    "deviceHistoryWrites": 0
+  },
+  {
+    "id": "cancelled",
+    "fixture": "generated.sse",
+    "stimulus": "cancel-after-preview",
+    "states": ["submitting", "provisional", "idle"],
+    "failureCode": null,
+    "retryable": null,
+    "cacheWrites": 0,
+    "deviceHistoryWrites": 0
+  },
+  {
+    "id": "superseded",
+    "fixture": "generated.sse",
+    "stimulus": "supersede-after-preview",
+    "states": ["submitting", "provisional"],
+    "failureCode": null,
+    "retryable": null,
+    "cacheWrites": 0,
+    "deviceHistoryWrites": 0
+  },
+  {
+    "id": "provider-timeout",
+    "fixture": "error.sse",
+    "stimulus": "provider-timeout",
+    "states": ["submitting", "failed"],
+    "failureCode": "provider_timeout",
+    "retryable": true,
+    "cacheWrites": 0,
+    "deviceHistoryWrites": 0
+  },
+  {
+    "id": "offline-hit",
+    "fixture": null,
+    "stimulus": "offline-cached",
+    "states": ["submitting", "complete"],
+    "failureCode": null,
+    "retryable": null,
+    "cacheWrites": 1,
+    "deviceHistoryWrites": 1
+  },
+  {
+    "id": "offline-miss",
+    "fixture": null,
+    "stimulus": "offline-empty",
+    "states": ["submitting", "failed"],
+    "failureCode": null,
+    "retryable": true,
+    "cacheWrites": 0,
+    "deviceHistoryWrites": 0
+  }
+]
