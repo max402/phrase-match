@@ -345,6 +345,36 @@ describe("SseParser comments, unknown events and field rules", () => {
     ]);
   });
 
+  it("dispatches a frame whose last event line is explicitly empty", () => {
+    // Review round 9: this frame counted two event lines, but the surviving
+    // name was "", so the truthiness test treated it as a frame with no event
+    // at all and dropped it — a blank-line-terminated lookup_error in the
+    // middle of the stored fixture vanished and the later complete resolved
+    // the lookup. Whether an event line was present is answered by the count,
+    // so the frame dispatches, and its empty name is preserved rather than
+    // defaulted so the client can reject it.
+    const { parser, frames } = makeParser();
+    parser.push(utf8("event: lookup_error\nevent:\n\n"));
+    parser.end();
+    assert.deepEqual(frames, [
+      { event: "", data: "", eventCount: 2, dataCount: 0 },
+    ]);
+  });
+
+  it("keeps an explicitly empty event name instead of defaulting it to message", () => {
+    // The "message" default belongs to a frame with no "event:" line (the one
+    // case the SSE wire format defines it for). An "event:" line with an empty
+    // value names no event, so "" must reach the client: renaming it to
+    // "message" delivered the frame as an unknown event instead of rejecting
+    // it (review round 9).
+    const { parser, frames } = makeParser();
+    parser.push(utf8("event:\ndata: {}\n\n"));
+    parser.end();
+    assert.deepEqual(frames, [
+      { event: "", data: "{}", eventCount: 1, dataCount: 1 },
+    ]);
+  });
+
   it("dispatches a blank-line-terminated frame that omits the data field", () => {
     // Review round 5: "event: complete\n\n" used to disappear entirely, and
     // a later complete frame silently resolved the lookup. A frame closed by
