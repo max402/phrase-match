@@ -1,2 +1,5 @@
 /.idea/
 .DS_Store
+# Private eval data and tools live outside this public repo (see coordination/eval/README.md); never commit them here
+coordination/eval/results/
+coordination/eval/page/
