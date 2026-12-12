@@ -738,6 +738,22 @@ class CardValidationTest {
         )
     }
 
+    @Test
+    fun previewAndCardReportBothMeaningViolationsInOrder() {
+        val meaning = "\u0085" // NEXT LINE is both a control character and Unicode whitespace.
+        val preview = validPreview().copy(meaning = meaning)
+        val card = fixture("fake/make-mountain.json").deepCopy<ObjectNode>().put("meaning", meaning)
+
+        assertEquals(
+            listOf("/meaning: contains control characters", "/meaning: empty after normalization"),
+            CardContentValidator.validatePreview(preview, listOf(TargetLanguage.DE)),
+        )
+        assertEquals(
+            listOf("meaning: contains control characters", "meaning: empty after normalization"),
+            CardContentValidator.validateContent(card),
+        )
+    }
+
     // ── normalization ───────────────────────────────────────────────────────
 
     @Test
