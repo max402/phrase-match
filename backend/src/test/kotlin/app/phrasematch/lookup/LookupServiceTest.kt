@@ -2,6 +2,7 @@ package app.phrasematch.lookup
 
 import app.phrasematch.domain.Card
 import app.phrasematch.domain.CardContent
+import app.phrasematch.domain.CardContentSchema
 import app.phrasematch.domain.CardContentValidator
 import app.phrasematch.domain.CardSource
 import app.phrasematch.domain.DomainJson
@@ -124,6 +125,18 @@ class LookupServiceTest {
             language = TargetLanguage.DE,
             variant = fixtureContent.targets.first().variants.first(),
         )
+
+    /**
+     * A ceiling the contract pins, read from the packaged schema rather than
+     * repeated here, so a preview built from it is over the line the validator
+     * actually enforces rather than over a number this test remembers.
+     */
+    private fun schemaLimit(pointer: String, keyword: String): Int {
+        val text = checkNotNull(javaClass.classLoader.getResourceAsStream(CardContentSchema.CONTENT_CLASSPATH)) {
+            "${CardContentSchema.CONTENT_CLASSPATH} is not on the test classpath — backend/build.gradle.kts packages contract/ from the repository root"
+        }.use { it.readBytes().toString(Charsets.UTF_8) }
+        return DomainJson.readDocument(text).at(pointer).get(keyword).asInt()
+    }
 
     private fun seededCard(key: LookupKey, displayPhrase: String): Card =
         Card(
@@ -515,10 +528,16 @@ class LookupServiceTest {
 
     @Test
     fun `an invalid preview is never emitted and fails the lookup as invalid provider output`() {
+        val registerMax = schemaLimit("/\$defs/variant/properties/register", "maxLength")
         val badPreviews = listOf(
             validPreview().copy(meaning = "\u0001" + validPreview().meaning),
             validPreview().copy(variant = validPreview().variant.copy(example = "   ")),
             validPreview().copy(variant = validPreview().variant.copy(phrase = "a".repeat(161))),
+            // One code point past the register ceiling the packaged schema pins,
+            // spelled in supplementary characters, which are two UTF-16 units
+            // apiece: this preview fails the card's own limit, and fails it for
+            // counting code points rather than the units the string carries in.
+            validPreview().copy(variant = validPreview().variant.copy(register = "😀".repeat(registerMax + 1))),
         )
         for (bad in badPreviews) {
             val log = newLog()

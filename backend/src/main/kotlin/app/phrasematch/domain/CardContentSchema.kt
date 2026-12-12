@@ -1,8 +1,10 @@
 package app.phrasematch.domain
 
 import com.fasterxml.jackson.databind.JsonNode
+import com.networknt.schema.JsonNodePath
 import com.networknt.schema.JsonSchema
 import com.networknt.schema.JsonSchemaFactory
+import com.networknt.schema.PathType
 import com.networknt.schema.SchemaValidatorsConfig
 import com.networknt.schema.SpecVersion
 import com.networknt.schema.resource.DisallowSchemaLoader
@@ -36,6 +38,16 @@ import java.util.Locale
  * Length keywords here count Unicode code points, matching §4's
  * "above 160 Unicode characters" (pinned in `CardValidationTest`); code-point
  * semantics are the contract's, not an accident of this library.
+ *
+ * [validatePreviewFields] reaches into this *same* compiled document for the
+ * two definitions a preview is made of — `/$defs/note` for the meaning and
+ * `/$defs/variant` for the whole variant — so a limit change in the contract
+ * moves the preview rule and the card rule together, and a preview can never be
+ * accepted by one rule and refused by the other. The subschemas are taken from
+ * the compiled root with `getSubSchema`, which keeps the root as their
+ * resolution context: `#/$defs/phrase` inside the variant definition still
+ * resolves, and nothing here compiles the document twice or resolves anything
+ * remotely.
  */
 object CardContentSchema {
     /** The `$id` of the content schema document. */
@@ -100,4 +112,51 @@ object CardContentSchema {
                 "$location: ${message.message.removePrefix("$location: ")}"
             }
             .sorted()
+
+    /** The path rooted at the compiled document that names [segments] within it. */
+    private fun documentPath(vararg segments: String): JsonNodePath {
+        var path = JsonNodePath(PathType.JSON_POINTER)
+        for (segment in segments) {
+            path = path.append(segment)
+        }
+        return path
+    }
+
+    /**
+     * The `/$defs/note` definition — the schema's single note field — taken
+     * from the already compiled [contentSchema] rather than compiled again, so
+     * a preview's meaning is measured by the same node the card's `meaning`,
+     * `usageNotes[]`, and `origin.note` are measured by.
+     */
+    private val noteSubSchema: JsonSchema by lazy { contentSchema.getSubSchema(documentPath("\$defs", "note")) }
+
+    /** The `/$defs/variant` definition, in the root's resolution context for its own `#/$defs/phrase` reference. */
+    private val variantSubSchema: JsonSchema by lazy { contentSchema.getSubSchema(documentPath("\$defs", "variant")) }
+
+    /**
+     * The §3 structural rules [preview]'s meaning and variant share with the
+     * card they preview, run through the card schema's own `note` and `variant`
+     * definitions: one code-point length window per text field, the variant's
+     * four required properties, and no extras. Locations are qualified with the
+     * field of the preview they describe — `/meaning`, or `/variant` and its
+     * children — so they read like [validateContent]'s pointers and say which
+     * half of the preview the complaint is about. An empty list means the
+     * shared structural rules pass.
+     */
+    internal fun validatePreviewFields(preview: LookupPreview): List<String> {
+        val violations = mutableListOf<String>()
+        violations += subschemaViolations("/meaning", noteSubSchema, DomainJson.mapper.valueToTree<JsonNode>(preview.meaning))
+        violations += subschemaViolations("/variant", variantSubSchema, DomainJson.mapper.valueToTree<JsonNode>(preview.variant))
+        return violations.sorted()
+    }
+
+    /** [schema]'s complaints about [instance], each re-pointed at [prefix] plus the library's own location. */
+    private fun subschemaViolations(prefix: String, schema: JsonSchema, instance: JsonNode): List<String> =
+        schema.validate(instance).map { message ->
+            // The instance location is relative to the value handed to the
+            // subschema — the note string itself, or the variant object — and
+            // the prefix is what puts it back where the preview carries it.
+            val location = message.instanceLocation.toString()
+            "$prefix$location: ${message.message.removePrefix("$location: ")}"
+        }
 }
