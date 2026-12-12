@@ -14,3 +14,15 @@ spring:
     password: phrasematch
   flyway:
     enabled: true
+  # This API's bodies are JSON (§4), so no route ever asks for a decoded form:
+  # Boot's default FormContentFilter would wrap and percent-decode every
+  # PUT/PATCH/DELETE `application/x-www-form-urlencoded` body before the route is
+  # consulted, which reads a body the route only refuses on its media type (and
+  # fails outright on a form that cannot be decoded) instead of answering §4's
+  # `unsupported_media_type` envelope. Switching it off is the urlencoded form of
+  # what StreamingHttpConfiguration's multipart resolver already does for
+  # `multipart/form-data`; §4's body cap stays with the request guard.
+  mvc:
+    formcontent:
+      filter:
+        enabled: false

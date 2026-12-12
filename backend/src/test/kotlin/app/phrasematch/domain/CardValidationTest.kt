@@ -10,11 +10,14 @@ import com.fasterxml.jackson.databind.exc.ValueInstantiationException
 import com.fasterxml.jackson.databind.node.NullNode
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTimeoutPreemptively
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.function.ThrowingSupplier
 import java.math.BigDecimal
 import java.text.Normalizer
 import java.time.DateTimeException
+import java.time.Duration
 import java.time.Instant
 import java.util.UUID
 
@@ -248,27 +251,31 @@ class CardValidationTest {
         // value for its fraction or its digits before its magnitude would expand
         // those digits to learn the revision cannot be a `Long` — measured on this
         // Mac, asking `1e10000` for its fraction takes 41 ms, `1e100000` takes 3 s,
-        // and `1e1000000` takes nearly 5 min. So the magnitude is compared, and these
-        // refusals are timed and read by message: expanding the digits is what they
-        // must not do, and an out-of-range revision must be named as one.
-        val overflowStart = System.nanoTime()
-        for (text in listOf("1e1000000", "1e1000000000", "-1e1000000000")) {
-            val thrown = assertThrows(JacksonException::class.java, {
-                cardWithRevision(text)
-            }, "revision $text is a whole number past the range a Long revision can hold")
-            // the reader's own wording, wherever Jackson wrapped it: the refusal came
-            // from the magnitude comparison, not from a parser refusing the token
-            val chain = causeChain(thrown)
-            assertTrue(
-                "too wide for a Long revision" in chain,
-                "$text must be refused by name as a number too wide for a Long, got $chain",
-            )
-        }
-        val overflowMillis = (System.nanoTime() - overflowStart) / 1_000_000L
-        assertTrue(
-            overflowMillis < 2_000,
-            "refusing three whole numbers no Long can hold took ${overflowMillis} ms, which means reading " +
-                "them wrote out the digits they stand for instead of comparing their magnitude",
+        // and `1e1000000` takes nearly 5 min. So the magnitude is compared, and the
+        // budget for these refusals is a *hard* timeout (architect note on T-004):
+        // a reader that expanded the digits instead of comparing their magnitude
+        // must fail this test — and a reader that hangs on them must fail it too,
+        // which measuring elapsed time only after decoding returns cannot do. The
+        // per-case message checks run inside the timed block, so a refusal that
+        // arrives in time for the wrong reason still fails.
+        assertTimeoutPreemptively(
+            Duration.ofMillis(2_000),
+            ThrowingSupplier {
+                for (text in listOf("1e1000000", "1e1000000000", "-1e1000000000")) {
+                    val thrown = assertThrows(JacksonException::class.java, {
+                        cardWithRevision(text)
+                    }, "revision $text is a whole number past the range a Long revision can hold")
+                    // the reader's own wording, wherever Jackson wrapped it: the refusal came
+                    // from the magnitude comparison, not from a parser refusing the token
+                    val chain = causeChain(thrown)
+                    assertTrue(
+                        "too wide for a Long revision" in chain,
+                        "$text must be refused by name as a number too wide for a Long, got $chain",
+                    )
+                }
+            },
+            "refusing three whole numbers no Long can hold must compare magnitudes, not expand digits — " +
+                "spending 2 seconds here means the digits were written out",
         )
 
         // the range rule stays the type's own, not this reader's: a whole 0 is a
