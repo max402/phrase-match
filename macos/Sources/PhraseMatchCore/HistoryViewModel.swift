@@ -267,6 +267,18 @@ public final class HistoryViewModel {
         setCardState(.idle)
     }
 
+    /// Apply a saved correction to the open history card (T-014 review
+    /// round 1 MUST_FIX 1): when the card page currently shows the
+    /// corrected card, replace it with the saved revision, so the open
+    /// history card is not left stale and reopening the entry later shows
+    /// the corrected text. Another selection — or no selection — is left
+    /// untouched.
+    public func applyCorrection(_ card: CardEnvelope) {
+        guard case .loaded(let cardID, _) = cardState, cardID == card.id
+        else { return }
+        setCardState(.loaded(cardID: cardID, card: card))
+    }
+
     private func runSelect(selectionID: Int, cardID: UUID) async {
         guard let client else {
             applySelectFailure(selectionID, notConfigured: true, cardID: cardID)

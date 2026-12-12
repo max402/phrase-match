@@ -329,6 +329,84 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
     abs(a.timeIntervalSince1970 - b.timeIntervalSince1970) < 1e-6
 }
 
+// MARK: - Request-size fixtures
+//
+// The 32 KiB request cap (plan §4) counts *bytes of the body*; the field
+// caps count *Unicode code points*. Multibyte text is what lets a document
+// satisfy every field rule and still be refused, so these fixtures are
+// multibyte on purpose: `ё`/`ü`-bearing tags and U+1F998 KANGAROO (one
+// scalar, four UTF-8 bytes) for the bulk.
+
+/// 400 code points — the longest note the contract allows — of 4-byte text,
+/// i.e. 1,600 UTF-8 bytes. `tag` is the ASCII head that keeps otherwise
+/// identical notes distinguishable, and never pushes the total past 400.
+private func longNote(_ tag: String = "") -> String {
+    tag + String(repeating: "\u{1F998}", count: 400 - tag.count)
+}
+
+/// 160 code points — the longest phrase the contract allows — of 4-byte
+/// text, i.e. 640 UTF-8 bytes. The ASCII tag keeps each phrase distinct,
+/// which the no-duplicate rule requires within a target.
+private func longPhrase(_ tag: String) -> String {
+    tag + " " + String(repeating: "\u{1F998}", count: 160 - tag.count - 1)
+}
+
+/// One target whose lists are filled to the requested sizes with
+/// max-length multibyte text.
+private func multibyteTarget(language: String,
+                             variants: Int,
+                             warnings: Int) -> CardTarget {
+    let variantTag = language == "de" ? "variante" : "variant"
+    let warningTag = language == "de" ? "warnung" : "caution"
+    return CardTarget(
+        language: language,
+        variants: (1...variants).map { index in
+            CardVariant(phrase: longPhrase("\(variantTag) \(index)"),
+                        register: "idiomatic",
+                        closenessNote: longNote("closeness "),
+                        example: longNote("example "))
+        },
+        warnings: (1...warnings).map { index in
+            CardWarning(phrase: longPhrase("\(warningTag) \(index)"),
+                        note: longNote("warning "))
+        }
+    )
+}
+
+/// A draft that satisfies every length, count, duplicate, and control
+/// character rule the editor and the backend enforce, and still encodes to
+/// more than the 32 KiB the request cap allows: three variants and three
+/// warnings per target, four usage notes, and a maximum-length note in every
+/// note-shaped field.
+func makeOversizedContent() -> CardContent {
+    CardContent(
+        source: CardSource(phrase: "делать из мухи слона", language: "ru"),
+        meaning: longNote("meaning "),
+        targets: [
+            multibyteTarget(language: "de", variants: 3, warnings: 3),
+            multibyteTarget(language: "en", variants: 3, warnings: 3),
+        ],
+        usageNotes: (1...4).map { index in longNote("usage note \(index) ") },
+        origin: CardOrigin(status: "imagery", note: longNote("origin "))
+    )
+}
+
+/// `makeOversizedContent()` at two variants and one warning per target: the
+/// same kind of document, comfortably inside the byte cap. The control that
+/// the size check is a cap and not a refusal to save anything at all.
+func makeFittingContent() -> CardContent {
+    CardContent(
+        source: CardSource(phrase: "делать из мухи слона", language: "ru"),
+        meaning: longNote("meaning "),
+        targets: [
+            multibyteTarget(language: "de", variants: 2, warnings: 1),
+            multibyteTarget(language: "en", variants: 2, warnings: 1),
+        ],
+        usageNotes: (1...4).map { index in longNote("usage note \(index) ") },
+        origin: CardOrigin(status: "imagery", note: longNote("origin "))
+    )
+}
+
 // MARK: - Tests
 
 @Suite(.serialized) struct PhraseMatchClientTests {
@@ -482,6 +560,96 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
             }
             #expect(decoded.code == "not_found")
             #expect(decoded.retryable == false)
+        }
+    }
+
+    /// Regression (T-014 review round 2 MUST_FIX 1): the *current card*
+    /// fetch — the one the editor open, the explicit conflict reload, and
+    /// the history selection all read through — bypasses the local HTTP
+    /// cache with the same policy the automatic post-conflict re-read
+    /// uses, so a cached revision can never be served as current.
+    @Test func fetchCardBypassesTheLocalCache() async throws {
+        let content = try JSONDecoder().decode(
+            CardContent.self, from: fixtureData("contract/fixtures/fake/make-mountain.json")
+        )
+        let contentJSON = String(data: try WireCoding.makeEncoder().encode(content), encoding: .utf8)!
+        let body = Data("""
+        {"id":"\(cardID.uuidString)","revision":4,"updatedAt":"2026-12-11T13:00:00Z",\
+        "provenance":{"origin":"generated","provider":"fake","model":"fake-deterministic","promptVersion":"poc-1"},\
+        "content":\(contentJSON)}
+        """.utf8)
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 200,
+                          headers: ["Content-Type": "application/json", "ETag": "\"4\""],
+                          body: body)
+        }
+        let client = try makeClient()
+        _ = try await client.fetchCard(id: cardID)
+        let recorded = try #require(MockURLProtocol.recordedRequests.first)
+        #expect(recorded.httpMethod == "GET")
+        #expect(recorded.cachePolicy == .reloadIgnoringLocalCacheData)
+    }
+
+    /// Regression (T-014 review round 2 MUST_FIX 1), end to end through
+    /// the real client and the real view model: every *current card* read
+    /// the editor drives — the open fetch, the automatic post-conflict
+    /// re-read, and the explicit reload — bypasses the local HTTP cache.
+    @Test @MainActor func everyEditorCurrentCardReadBypassesTheCache() async throws {
+        let content = try JSONDecoder().decode(
+            CardContent.self, from: fixtureData("contract/fixtures/fake/make-mountain.json")
+        )
+        let contentJSON = String(data: try WireCoding.makeEncoder().encode(content), encoding: .utf8)!
+        let current = Data("""
+        {"id":"\(cardID.uuidString)","revision":4,"updatedAt":"2026-12-11T13:00:00Z",\
+        "provenance":{"origin":"generated","provider":"fake","model":"fake-deterministic","promptVersion":"poc-1"},\
+        "content":\(contentJSON)}
+        """.utf8)
+        MockURLProtocol.handler = { request, proto in
+            if request.httpMethod == "PUT" {
+                proto.respond(status: 412,
+                              headers: ["Content-Type": "application/json"],
+                              body: Data("""
+                              {"code":"stale_revision","message":"The card changed since it was loaded.","retryable":true}
+                              """.utf8))
+            } else {
+                proto.respond(status: 200,
+                              headers: ["Content-Type": "application/json", "ETag": "\"4\""],
+                              body: current)
+            }
+        }
+        let client = try makeClient()
+        let model = CardEditViewModel(client: client)
+
+        // Poll the main-actor state: the sleeps yield the main actor, so
+        // the transport-driven view model tasks make progress.
+        func settle(_ phase: CardEditPhase) async -> Bool {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while model.state.phase != phase {
+                if ContinuousClock.now >= deadline { return false }
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            return true
+        }
+
+        model.open(cardID: cardID)
+        #expect(await settle(.editing))
+        await model.runningTask?.value
+
+        var draft = try #require(model.state.draft)
+        draft.meaning = "Corrected meaning."
+        model.save(draft: draft)
+        #expect(await settle(.conflict))
+        await model.runningTask?.value
+
+        model.reloadCurrent()
+        #expect(await settle(.reloaded))
+        await model.runningTask?.value
+
+        let gets = MockURLProtocol.recordedRequests.filter { $0.httpMethod == "GET" }
+        #expect(gets.count == 3,
+                "expected the open fetch, the conflict re-read, and the explicit reload")
+        for request in gets {
+            #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
         }
     }
 
@@ -648,6 +816,78 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
         #expect(MockURLProtocol.recordedRequests.map(\.httpMethod) == ["PUT", "GET"])
     }
 
+    /// Regression (PR 23 review finding 3): the save path has to honour the
+    /// same 32 KiB request cap the backend enforces on the raw bytes — before
+    /// decoding, before the `If-Match` precondition, so an oversized body
+    /// earns a 413 whatever the revision is and can never be saved as
+    /// submitted. A draft can satisfy every field rule and still be over it,
+    /// because the field caps count Unicode code points and the cap counts
+    /// UTF-8 bytes, so the client measures the exact body it is about to send
+    /// and refuses it: no request at all, and the draft survives.
+    @Test func oversizedCardBodyIsRefusedBeforeTheRequest() async throws {
+        let content = makeOversizedContent()
+        // Within every rule the editor and the backend apply to the content...
+        #expect(CardContentValidator.validate(content,
+                                              originalSource: content.source).isEmpty,
+                "the fixture should be a *valid* card that is merely too large")
+        // ...and still over the request cap, because it is multibyte.
+        let body = try WireCoding.makeEncoder().encode(content)
+        #expect(body.count > PhraseMatchClient.maxRequestBodyBytes)
+
+        MockURLProtocol.handler = { request, proto in
+            Issue.record("an oversized body reached the transport: \(request.httpMethod ?? "?") \(request.url?.path ?? "?")")
+            proto.fail(URLError(.unsupportedURL))
+        }
+        let client = try makeClient()
+        do {
+            _ = try await client.saveCard(id: cardID, revision: 1, content: content)
+            Issue.record("expected an oversized-body rejection")
+        } catch let error as PhraseMatchClientError {
+            guard case .requestBodyTooLarge(let byteCount, let limit) = error else {
+                Issue.record("expected .requestBodyTooLarge, got \(error)")
+                return
+            }
+            // The limit the backend applies, and the length of the very body
+            // this PUT would have sent.
+            #expect(limit == 32 * 1024)
+            #expect(byteCount == body.count)
+        }
+        #expect(MockURLProtocol.recordedRequests.isEmpty,
+                "an oversized body must not reach the transport")
+    }
+
+    /// Control for the same rule (PR 23 review finding 3): the same kind of
+    /// multibyte document, inside the cap, is still sent — the check is a cap
+    /// and not a refusal to save anything with non-ASCII text in it.
+    @Test func multibyteBodyInsideTheCapIsSent() async throws {
+        let content = makeFittingContent()
+        let body = try WireCoding.makeEncoder().encode(content)
+        #expect(body.count <= PhraseMatchClient.maxRequestBodyBytes)
+        #expect(CardContentValidator.validate(content,
+                                              originalSource: content.source).isEmpty)
+
+        let contentJSON = String(data: body, encoding: .utf8)!
+        let updated = Data("""
+        {"id":"\(cardID.uuidString)","revision":2,"updatedAt":"2026-12-11T12:00:00.250000Z",\
+        "provenance":{"origin":"generated","provider":"fake","model":"fake-deterministic","promptVersion":"poc-1"},\
+        "content":\(contentJSON)}
+        """.utf8)
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 200,
+                          headers: ["Content-Type": "application/json", "ETag": "\"2\""],
+                          body: updated)
+        }
+        let client = try makeClient()
+        let saved = try await client.saveCard(id: cardID, revision: 1, content: content)
+        #expect(saved.card.revision == 2)
+        #expect(MockURLProtocol.recordedRequests.count == 1,
+                "a body within the cap must still be PUT")
+        let sent = try #require(MockURLProtocol.recordedRequests.first)
+        #expect(sent.httpMethod == "PUT")
+        let sentBody = try #require(MockURLProtocol.body(of: sent))
+        #expect(sentBody.count == body.count)
+    }
+
     /// Cancelling an in-flight JSON request surfaces cancellation, not
     /// `.timeout`: the deadline timer must not
     /// swallow the `Task.sleep` cancellation and win the race against the
@@ -685,8 +925,15 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
             Issue.record("expected CancellationError, got \(outcomeError)")
             return
         }
+        // Cancellation reaches the caller before the transport teardown is
+        // necessarily observable by the mock: `stopLoading` is delivered to
+        // the `URLProtocol` asynchronously, and under load that delivery can
+        // lag the caller's resumption. Poll for the stop (as the other
+        // teardown checks here do, T-011c) instead of asserting it the
+        // instant the call returns; a fetch that is never stopped still
+        // fails after the timeout.
         let proto = try #require(box.value)
-        #expect(proto.didStop)
+        #expect(await waitUntil({ proto.didStop }, timeout: .seconds(5)))
     }
 
     /// Cancelling during the 412 conflict re-read surfaces cancellation, not
@@ -737,8 +984,15 @@ private func datesEqual(_ a: Date, _ b: Date) -> Bool {
             Issue.record("expected CancellationError, got \(outcomeError)")
             return
         }
+        // Cancellation reaches the caller before the transport teardown is
+        // necessarily observable by the mock: the re-read's network task is
+        // cancelled, but `stopLoading` is delivered to the `URLProtocol`
+        // asynchronously, and under load that delivery can lag the caller's
+        // resumption. Poll for the stop (as the other teardown checks here
+        // do) instead of asserting it the instant the call returns; a re-read
+        // that is never stopped still fails after the timeout.
         let proto = try #require(box.value)
-        #expect(proto.didStop)
+        #expect(await waitUntil({ proto.didStop }, timeout: .seconds(5)))
     }
 
     // MARK: Lookup stream
