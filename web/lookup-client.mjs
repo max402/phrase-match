@@ -120,9 +120,10 @@ function lookupRequest(phrase) {
  *                                           budget spent.
  * - "protocol"     ProtocolLookupError    — a frame carried a field count
  *                                           outside the contract's one-event
- *                                           one-data frame shape, its data was
- *                                           missing, not one JSON object, or
- *                                           violated its contract event schema
+ *                                           one-data frame shape or an empty
+ *                                           event name, its data was missing,
+ *                                           not one JSON object, or violated
+ *                                           its contract event schema
  *                                           (validateEvent) or the known-event
  *                                           sequence, or a 2xx response was
  *                                           not the contract's 200
@@ -433,6 +434,18 @@ export function lookup(phrase, options = {}) {
             `it carried ${eventCount} event field(s) and ${dataCount} data field(s).`
         )
       );
+      return;
+    }
+    // An `event:` line with an empty value names no event (review round 9):
+    // the frame cannot be matched to a contract event or a forward-compatible
+    // unknown one, and delivering it under the parser's default name would let
+    // a malformed frame reach onEvent. Reject it before the payload is parsed,
+    // so an explicitly empty event name on a terminal frame ends the lookup
+    // instead of leaving it open for a later terminal to resolve. A data-only
+    // frame already failed the count guard above, so this name is only ever
+    // seen with an `event:` line present.
+    if (event === "") {
+      finish(new ProtocolLookupError("A lookup event frame must have a non-empty event name."));
       return;
     }
     // A frame closed by a blank line whose data field is missing or empty

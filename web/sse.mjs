@@ -32,10 +32,14 @@
 //   all (review round 5); in the latter case data is "". The frame must not
 //   silently disappear: a terminal `complete` or `lookup_error` that omits
 //   its data field has to reach the client so it can reject the malformed
-//   frame instead of letting a later terminal resolve the lookup. A blank
-//   line with neither an event name nor a data field pending dispatches
-//   nothing. Unknown field names and unknown event names pass through
-//   untouched (forward compatibility, poc-plan §4).
+//   frame instead of letting a later terminal resolve the lookup. Whether an
+//   "event:" line was present is answered by the event count, never by the
+//   surviving name: an explicitly empty "event:" line is a field, so a frame
+//   carrying one dispatches with an empty event name — the name defaults to
+//   "message" only when no "event:" line was seen — and the client rejects the
+//   empty name (review round 9). A blank line with neither an event name nor a
+//   data field pending dispatches nothing. Unknown field names and unknown
+//   event names pass through untouched (forward compatibility, poc-plan §4).
 // - A frame is dispatched only once its terminating blank line has arrived:
 //   end() flushes a pending decoder tail and processes an unterminated final
 //   line, but a frame accumulated without a trailing blank line is dropped,
@@ -174,24 +178,27 @@ export class SseParser {
     const event = this.#eventName;
     const dataCount = this.#dataLines.length;
     const eventCount = this.#eventCount;
-    // A frame is dispatched when it carries at least one "data:" field, even
-    // when every value is empty (review round 4), or when it carries an
-    // "event:" line even with no data field at all (review round 5): the
-    // frame must reach the client so it can reject the malformed payload —
-    // or the missing field — instead of the frame vanishing and a later
-    // terminal event silently resolving the lookup. A blank line with
-    // neither pending dispatches nothing. The dispatched frame carries both
-    // field counts so the client can apply the contract's one-event-one-data
-    // frame rule even where a duplicate field is invisible in {event, data}
-    // alone (review round 8).
-    const hasData = dataCount > 0;
-    const hasEvent = event !== "";
+    // A frame is dispatched when it carried at least one "data:" field, even
+    // when every value is empty (review round 4), or at least one "event:"
+    // line even with no data field at all (review round 5): the frame must
+    // reach the client so it can reject the malformed payload — or the
+    // missing field — instead of the frame vanishing and a later terminal
+    // event silently resolving the lookup. Whether an "event:" line was
+    // present is answered by the count, not by the surviving name: an
+    // explicitly empty "event:" line names no event, and dropping it as
+    // though it were absent let a blank-line-terminated "lookup_error" end
+    // with no frame at all (review round 9). A blank line with neither
+    // pending dispatches nothing. The name defaults to "message" only when
+    // no "event:" line was seen, so an empty name stays empty for the client
+    // to reject. The dispatched frame carries both field counts so the client
+    // can apply the contract's one-event-one-data frame rule even where a
+    // duplicate field is invisible in {event, data} alone (review round 8).
     this.#dataLines = [];
     this.#eventName = "";
     this.#eventCount = 0;
-    if (!hasData && !hasEvent) return;
+    if (eventCount === 0 && dataCount === 0) return;
     this.#onFrame({
-      event: event === "" ? "message" : event,
+      event: eventCount === 0 ? "message" : event,
       data,
       eventCount,
       dataCount,
