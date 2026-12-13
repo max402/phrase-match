@@ -1,0 +1,40 @@
+<!doctype html>
+<!-- Phrase Match browser lookup companion (T-015). English page; the
+     Russian source phrase is entered into a labelled input marked lang="ru"
+     and submitted explicitly. #status is the accessible status region; #result
+     receives the provisional preview and then the completed card. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Phrase Match — browser lookup companion</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <script type="module" src="/app.mjs"></script>
+  </head>
+  <body>
+    <main>
+      <h1>Phrase Match</h1>
+      <p class="subtitle">Browser lookup companion — Russian idioms to German and English.</p>
+
+      <form id="lookup-form" action="/api/v1/lookups" method="post">
+        <label for="phrase">Russian phrase</label>
+        <input
+          id="phrase"
+          name="phrase"
+          type="text"
+          lang="ru"
+          dir="auto"
+          required
+          maxlength="160"
+          autocomplete="off"
+          placeholder="делать из мухи слона"
+        />
+        <button type="submit" id="submit">Look up</button>
+      </form>
+
+      <p id="status" role="status" aria-live="polite"></p>
+
+      <div id="result"></div>
+    </main>
+  </body>
+</html>
