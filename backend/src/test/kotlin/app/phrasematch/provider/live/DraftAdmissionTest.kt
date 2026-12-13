@@ -153,14 +153,29 @@ class DraftAdmissionTest {
             )
         }
 
-        // The alias was refused without dropping the real lease: a process
+        // A hard link names the same inode under a different real pathname, so
+        // it keys a separate reservation and could open a second channel whose
+        // close drops the held OS lock; a file with more than one hard link
+        // must be refused before any channel is opened.
+        val aliasDir = privateDirectory("hard-link")
+        val hardAlias = Files.createLink(aliasDir.resolve(lockFileName), lockFile)
+        val linked = DraftAdmission(hardAlias).tryAcquire()
+        assertEquals(
+            DraftAdmission.Acquisition.Unavailable,
+            linked,
+            "a hard link to the locked inode must be refused before the channel opens (AC1)",
+        )
+        assertNoPathLeakage(linked)
+        Files.delete(hardAlias)
+
+        // Every alias was refused without dropping the real lease: a process
         // from outside this JVM is still excluded while it is held.
         val outside = startProbe(lockFile)
         try {
             assertEquals(
                 "busy",
                 signalLine(outside),
-                "refusing the aliased spelling must have left the held OS lock in place (AC1)",
+                "refusing the aliased spellings, hard link included, must have left the held OS lock in place (AC2)",
             )
         } finally {
             endProcess(outside)
@@ -303,6 +318,26 @@ class DraftAdmissionTest {
         assertEquals(DraftAdmission.Acquisition.Unavailable, fileRefused, "a non-private lock file fails closed (AC5)")
         assertEquals("rw-r--r--", permissions(groupReadable), "the foreign-mode lock file must be left as found")
         assertNoPathLeakage(fileRefused)
+
+        // A plain private file with a second hard link is refused too, even
+        // with no lease held: the alias would key a separate reservation, and
+        // its channel close could drop an OS lock another spelling holds.
+        val linkDir = privateDirectory("two-link")
+        val twoLink = Files.createFile(linkDir.resolve(lockFileName))
+        setPermissions(twoLink, "rw-------")
+        Files.createLink(linkDir.resolve("twin.lock"), twoLink)
+        val twoLinkRefused = DraftAdmission(twoLink).tryAcquire()
+        assertEquals(
+            DraftAdmission.Acquisition.Unavailable,
+            twoLinkRefused,
+            "a lock file with two hard links is refused before the channel opens (AC1, AC5)",
+        )
+        assertEquals("rw-------", permissions(twoLink), "the two-link lock file must be left as found")
+        assertNoPathLeakage(twoLinkRefused)
+        Files.delete(linkDir.resolve("twin.lock"))
+        val singleAgain = DraftAdmission(twoLink).tryAcquire()
+        assertTrue(singleAgain is DraftAdmission.Acquisition.Acquired, "removing the alias must let the single-linked file be locked")
+        (singleAgain as DraftAdmission.Acquisition.Acquired).lease.close()
 
         val dirAsLock = privateDirectory("dir-lock").resolve(lockFileName)
         Files.createDirectory(dirAsLock)
