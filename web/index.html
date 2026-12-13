@@ -1,8 +1,15 @@
 <!doctype html>
 <!-- Phrase Match browser lookup companion (T-015). English page; the
      Russian source phrase is entered into a labelled input marked lang="ru"
-     and submitted explicitly. #status is the accessible status region; #result
-     receives the provisional preview and then the completed card. -->
+     and submitted explicitly. #status is the accessible status region and the
+     only place a message is written, so a failure's detailed explanation
+     stays on screen; #result receives the provisional preview and then the
+     completed card. The input has no maxlength: the attribute counts UTF-16
+     code units while the contract caps the phrase at 160 Unicode code points,
+     so a maxlength of 160 would block a phrase of 100 emoji (100 code points
+     the backend accepts, 200 UTF-16 units the attribute counts). The typed
+     length refusal is the contract's, and the proxy's 32 KiB body cap bounds
+     the request either way. -->
 <html lang="en">
   <head>
     <meta charset="utf-8" />
@@ -25,7 +32,6 @@
           lang="ru"
           dir="auto"
           required
-          maxlength="160"
           autocomplete="off"
           placeholder="делать из мухи слона"
         />
