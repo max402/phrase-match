@@ -69,7 +69,7 @@ internal class DraftAdmission(private val lockPath: Path) {
      * A [lockPath] whose container or lock file exists but is not private to
      * this OS account — a symlink at either managed path, a container another
      * uid owns or that group or other may access, anything other than a
-     * 0700-directory holding a plain 0600 file — is
+     * 0700-directory holding a plain single-linked 0600 file — is
      * [Acquisition.Unavailable], and so is any path the filesystem refuses.
      * Ownership is decided by comparing the filesystem owner uid with the uid
      * the operating system reports for this process, never by the mutable
@@ -199,12 +199,33 @@ internal class DraftAdmission(private val lockPath: Path) {
         return created
     }
 
+    /**
+     * The lock file this account may hang its lease on: a plain, owner-owned,
+     * 0600 file with exactly one hard link. A second hard link names the same
+     * inode under a different pathname, so it keys a separate reservation and
+     * the alias's channel close could drop the OS lock this lease holds; a
+     * link count above one — or one that cannot be read — is a refusal before
+     * any channel is opened.
+     */
     private fun lockFileIsSafe(managed: Path): Boolean {
         if (Files.isSymbolicLink(managed)) return false
         if (!Files.isRegularFile(managed, LinkOption.NOFOLLOW_LINKS)) return false
+        if (linkCount(managed) != 1) return false
         val attrs = posixAttributes(managed) ?: return false
         return isOwnedByCaller(managed) && attrs.permissions() == LOCK_MODE
     }
+
+    /** The inode's hard-link count, read without following links; null when the filesystem cannot report it. */
+    private fun linkCount(path: Path): Int? =
+        try {
+            (Files.getAttribute(path, "unix:nlink", LinkOption.NOFOLLOW_LINKS) as? Number)?.toInt()
+        } catch (_: IOException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
 
     private fun posixAttributes(path: Path): java.nio.file.attribute.PosixFileAttributes? =
         try {
