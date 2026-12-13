@@ -18,7 +18,7 @@ The local macOS PoC can start now with SwiftPM, loopback services and the determ
 - **Payload.** One owner-submitted `LookupRequest` and nothing else: exactly the explicitly submitted `phrase`, its `sourceLanguage`, and its `targetLanguages`, plus the separately configured external system prompt. Synthetic example: `{"phrase":"  Делать из мухи слона  ","sourceLanguage":"ru","targetLanguages":["de","en"]}` sent as one non-streaming request to `http://<mac-studio-lan-host>:<port>/v1/chat/completions`. No history, clipboard content, or other apps' text is included.
 - **Credential.** A required bearer key is read from `PHRASEMATCH_DRAFT_API_KEY` and sent as `Authorization: Bearer <PHRASEMATCH_DRAFT_API_KEY>`; a request without it fails before any network call. The endpoint, model, prompt file, and prompt version are configured separately, and the private prompt text and the LAN endpoint itself stay out of this repository.
 - **Attempts and concurrency.** One attempt per explicit request or re-request. One active owner draft at a time; a second request while one is active is refused rather than queued. A model failure is a terminal outcome for that attempt, and a later explicit re-request is a new attempt.
-- **Spend and limits.** No aggregate usage cap. Per attempt: a combined 16,000-token cap, a ten-minute deadline, and body limits of 64 KiB for the request and 1 MiB for the response.
+- **Spend and limits.** No aggregate usage cap. Per attempt: a cap of 16,000 completion tokens total, including reasoning and answer tokens, a ten-minute deadline, and body limits of 64 KiB for the request and 1 MiB for the response.
 
 ## D2. Pilot audience, hosting, and distribution
 

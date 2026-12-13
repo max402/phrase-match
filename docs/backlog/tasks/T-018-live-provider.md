@@ -13,15 +13,15 @@ Read [§2](../../plan/poc-plan.md#2-system-and-components), [§5–§6](../../pl
 Follow issue #40. In summary:
 
 - Environment-only configuration from `PHRASEMATCH_DRAFT_BASE_URL`, `PHRASEMATCH_DRAFT_MODEL`, `PHRASEMATCH_DRAFT_PROMPT_FILE`, `PHRASEMATCH_DRAFT_PROMPT_VERSION`, and `PHRASEMATCH_DRAFT_API_KEY`. Invalid settings fail clearly before any network call, and the adapter never silently falls back to another paid model.
-- One POST per admitted request to the configured base path `chat/completions` with streaming off, the combined 16,000-token cap, reasoning enabled, the required bearer key from `PHRASEMATCH_DRAFT_API_KEY`, the configured external system prompt, and the original `LookupRequest` (phrase spelling preserved) as the user message. No redirect following, application retry, or vendor failover.
+- One POST per admitted, sendable request to the configured base path `chat/completions` with streaming off, the 16,000 completion-token cap covering reasoning and answer tokens together, reasoning enabled, the required bearer key from `PHRASEMATCH_DRAFT_API_KEY`, the configured external system prompt, and the original `LookupRequest` (phrase spelling preserved) as the user message. An admitted request whose serialized UTF-8 body exceeds 64 KiB fails before sending with zero POSTs. No redirect following, application retry, or vendor failover.
 - One active owner draft at a time through per-owner admission; a concurrent attempt is refused as busy rather than queued.
-- One elapsed budget of ten minutes across admission, transport, body receipt, and validation, with body limits of 64 KiB for the request and 1 MiB for the response.
-- Bounded decoding of the model's structured output into the shared card contract, with typed failure codes, terminal failure outcomes, and redaction of prompt, phrase, key, reasoning, and response content.
+- One elapsed budget of ten minutes that starts after admission, before serialization, and covers transport, full body receipt, and validation, with body limits of 64 KiB for the request and 1 MiB for the response.
+- Bounded decoding of the model's structured output through `DraftCardDecoder` against the private draft schema defined by #92; success returns validated draft JSON with provider provenance, with typed failure codes, terminal failure outcomes, and redaction of prompt, phrase, key, reasoning, and response content.
 - Loopback-only tests in `backend/src/test/kotlin/app/phrasematch/provider/LiveLookupProviderTest.kt` plus the decoder and admission suites named by #40. Document exact setup and exit behavior in `backend/README.md`.
 
 ## Out of scope
 
-Owner CLI and review queue (#90), catalog publication, live calls during ordinary lookup tests, committing credentials, web research during lookup, and provider-specific client behavior.
+Owner CLI and review queue (#90), conversion of validated draft JSON into `CardContent`, catalog publication, live calls during ordinary lookup tests, committing credentials, web research during lookup, and provider-specific client behavior.
 
 ## Acceptance criteria
 
