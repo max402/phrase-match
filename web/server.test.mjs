@@ -954,6 +954,9 @@ if (process.argv.includes("--serve-mock")) {
 
         // B: the full fixture stream. Nothing but this submission touches A.
         submitOnPage(page, "make-mountain");
+        assert.equal(page.status.textContent, "Looking up…");
+        assert.equal(page.result.textContent, "", "submitting B clears A's preview immediately");
+        assert.equal(page.result.dataset.state, undefined, "submitting B removes the provisional state");
         await withDeadline(
           mock.heldConnections[0].closedPromise,
           "submitting the second lookup did not close the first upstream stream"
@@ -1133,7 +1136,7 @@ if (process.argv.includes("--serve-mock")) {
         1,
         "the explanation is the final status, written once"
       );
-      assert.ok(log.some((entry) => entry[0] === "clear"), "the provisional display was cleared");
+      assert.deepEqual(log.at(-2), ["clear"], "the redirect failure clears the result before its status");
     });
   });
 
@@ -1155,7 +1158,9 @@ if (process.argv.includes("--serve-mock")) {
       });
 
       const first = session.submit("первый запрос");
+      calls[0].onEvent("preview", previewPayload("first"));
       const second = session.submit("второй запрос");
+      assert.deepEqual(log.slice(-2), [["clear"], ["status", "Looking up…"]]);
       assert.equal(calls.length, 2);
       // Supersession aborts the earlier submission's own controller.
       assert.equal(calls[0].signal.aborted, true);
@@ -1171,7 +1176,7 @@ if (process.argv.includes("--serve-mock")) {
       // Late frames and the late abort rejection of the superseded lookup
       // arrive now; none of them may touch the current result.
       calls[0].onEvent("accepted", { requestId: "00000000-0000-4000-8000-00000000000a" });
-      calls[0].onEvent("preview", previewPayload("first"));
+      calls[0].onEvent("preview", previewPayload("late"));
       calls[0].onEvent("complete", { card: cardPayload("первый запрос"), servedFrom: "stored" });
       calls[0].reject(new AbortLookupError());
       await first;
@@ -1180,7 +1185,7 @@ if (process.argv.includes("--serve-mock")) {
       assert.deepEqual(cards, ["второй запрос"]);
       assert.deepEqual(
         log.filter((entry) => entry[0] === "preview").map((entry) => entry[1]),
-        ["second"]
+        ["first", "second"]
       );
       assert.ok(!log.some((entry) => String(entry[1] ?? "").includes("первый")));
       assert.equal(log.at(-1)[0], "status");
@@ -1215,7 +1220,7 @@ if (process.argv.includes("--serve-mock")) {
 
       const kinds = log.map((entry) => entry[0]);
       assert.ok(kinds.includes("preview"), "the preview was shown first");
-      assert.ok(kinds.indexOf("clear") > kinds.indexOf("preview"), "the failure cleared the preview");
+      assert.ok(kinds.lastIndexOf("clear") > kinds.indexOf("preview"), "the failure cleared the preview");
       // The explanation is the last thing written, and it is written once: the
       // rejection that follows the terminal event must not overwrite it with a
       // bare failure line.
@@ -1246,7 +1251,7 @@ if (process.argv.includes("--serve-mock")) {
       await session.submit("break");
       const kinds = log.map((entry) => entry[0]);
       assert.ok(kinds.includes("preview") && kinds.includes("clear"));
-      assert.ok(kinds.indexOf("clear") > kinds.indexOf("preview"));
+      assert.ok(kinds.lastIndexOf("clear") > kinds.indexOf("preview"));
       assert.deepEqual(log.at(-1), ["status", "Lookup failed: The lookup stream failed."]);
     });
   });

@@ -74,6 +74,7 @@ export function createSession({
     const controller = new AbortController();
     activeController = controller;
 
+    clearResult();
     setStatus("Looking up…");
 
     try {
