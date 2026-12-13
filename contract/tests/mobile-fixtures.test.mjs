@@ -446,7 +446,26 @@ const PUT_STATUSES = new Set([200, 400, 404, 412, 428]);
  *   still matches" — never on a 200, never after a failed re-read, never on a
  *   diverged structure, and never on 400, 404 or 428. A 412 never triggers a second
  *   automatic PUT; the retry is explicit.
+ * - the four named save scenarios are present, and each carries exactly the
+ *   `putStatus`, the `currentRevision` relationship to `baseRevision` and the
+ *   three booleans its row in the ADR edit table fixes.
  */
+
+// The four save outcomes the ADR edit table fixes, each pinned to the revision
+// relationship and the three booleans its name describes. `revision` says how
+// `currentRevision` must relate to `baseRevision`: "advanced" is exactly one more
+// (the card a 200 returns), "newer" is strictly greater (a 412 re-read found a
+// fresher card), "lost" is null (the re-read failed). Pinning the named ids keeps
+// a vector from renaming an outcome out from under the name that documents it: the
+// generic rules alone still accept a stale-save-reread-succeeded whose re-read
+// found nothing, or one wearing that name on a 400.
+const REQUIRED_EDIT_CASES = [
+  { id: "successful-save", putStatus: 200, revision: "advanced", structureMatches: true, draftRetained: false, canResubmit: false },
+  { id: "stale-save-reread-succeeded", putStatus: 412, revision: "newer", structureMatches: true, draftRetained: true, canResubmit: true },
+  { id: "stale-save-reread-failed", putStatus: 412, revision: "lost", structureMatches: true, draftRetained: true, canResubmit: false },
+  { id: "stale-save-structure-changed", putStatus: 412, revision: "newer", structureMatches: false, draftRetained: true, canResubmit: false },
+];
+
 export function validateEditScenarios(scenarios) {
   assertArray(scenarios, "edit scenarios");
   for (const [index, scenario] of scenarios.entries()) {
@@ -472,6 +491,41 @@ export function validateEditScenarios(scenarios) {
     }
   }
   assertUniqueIds(scenarios, "edit");
+
+  for (const required of REQUIRED_EDIT_CASES) {
+    const scenario = scenarios.find((candidate) => candidate.id === required.id);
+    assert.ok(scenario, `edit: the vectors must define the "${required.id}" outcome`);
+    assert.equal(
+      scenario.putStatus,
+      required.putStatus,
+      `scenario "${required.id}": this outcome answers HTTP ${required.putStatus}`,
+    );
+    if (required.revision === "advanced") {
+      assert.equal(
+        scenario.currentRevision,
+        scenario.baseRevision + 1,
+        `scenario "${required.id}": a 200 returns the card at ${scenario.baseRevision} + 1`,
+      );
+    } else if (required.revision === "newer") {
+      assert.ok(
+        typeof scenario.currentRevision === "number" && scenario.currentRevision > scenario.baseRevision,
+        `scenario "${required.id}": this outcome's re-read found a revision newer than ${scenario.baseRevision}`,
+      );
+    } else {
+      assert.equal(
+        scenario.currentRevision,
+        null,
+        `scenario "${required.id}": this outcome's re-read failed, so it holds no revision`,
+      );
+    }
+    for (const field of ["structureMatches", "draftRetained", "canResubmit"]) {
+      assert.equal(
+        scenario[field],
+        required[field],
+        `scenario "${required.id}": the edit table fixes ${field} at ${required[field]} for this outcome`,
+      );
+    }
+  }
 
   for (const scenario of scenarios) {
     const { id, baseRevision, putStatus, currentRevision, structureMatches, draftRetained, canResubmit } = scenario;
@@ -815,6 +869,8 @@ describe("mobile fixtures: negative cases mutate in-memory copies (AC8)", () => 
 
   const clone = (value) => structuredClone(value);
   const throwsAssertion = (fn, label) => assert.throws(fn, assert.AssertionError, label);
+  const throwsAssertionMessage = (fn, needle, label) =>
+    assert.throws(fn, (err) => err instanceof assert.AssertionError && err.message.includes(needle), label);
 
   it("normalization: a wrong normalized string, a wrong valid flag, and a non-fixed point all fail", () => {
     let mutated = clone(normalization);
@@ -851,14 +907,33 @@ describe("mobile fixtures: negative cases mutate in-memory copies (AC8)", () => 
     throwsAssertion(() => validateNormalizationCases(notAnArray), "the fixture is a JSON array");
   });
 
-  it("lookup: an invalid fixture reference fails (AC8)", () => {
-    const mutated = clone(lookupScenarios);
-    mutated.find((s) => s.id === "stored-success").fixture = "missing.sse";
-    throwsAssertion(() => validateLookupScenarios(mutated), "a fixture that does not exist under contract/fixtures/wire/");
+  it("lookup: an invalid fixture reference reaches the filesystem check (AC8)", () => {
+    // Mutating a required id trips the required-pair check before the fixture file
+    // is ever opened, so clone a valid row under a fresh id — one no required pair
+    // pins — and break only its fixture path, so the filesystem rule is what fails.
+    const missing = clone(lookupScenarios);
+    missing.push({
+      ...clone(missing.find((s) => s.id === "stored-success")),
+      id: "missing-fixture-ref",
+      fixture: "missing.sse",
+    });
+    throwsAssertionMessage(
+      () => validateLookupScenarios(missing),
+      "does not exist",
+      "a wire fixture that does not exist fails the filesystem check",
+    );
 
     const traversal = clone(lookupScenarios);
-    traversal.find((s) => s.id === "generated-success").fixture = "../seed/dirty-laundry.json";
-    throwsAssertion(() => validateLookupScenarios(traversal), "a fixture must sit under contract/fixtures/wire/");
+    traversal.push({
+      ...clone(traversal.find((s) => s.id === "stored-success")),
+      id: "traversal-fixture-ref",
+      fixture: "../seed/dirty-laundry.json",
+    });
+    throwsAssertionMessage(
+      () => validateLookupScenarios(traversal),
+      "must sit under contract/fixtures/wire/",
+      "a fixture path that escapes contract/fixtures/wire/ is rejected",
+    );
   });
 
   it("lookup: duplicate ids fail (AC8)", () => {
@@ -1040,5 +1115,27 @@ describe("mobile fixtures: negative cases mutate in-memory copies (AC8)", () => 
     mutated = clone(editScenarios);
     mutated.find((s) => s.id === "stale-save-reread-failed").baseRevision = 0;
     throwsAssertion(() => validateEditScenarios(mutated), "revisions start at 1");
+
+    // The named-outcome checks close the two gaps the generic invariants leave: a
+    // stale-save-reread-succeeded whose re-read actually found nothing, and one
+    // wearing that name on a status that is not a revision conflict at all.
+    mutated = clone(editScenarios);
+    const rereadFoundNothing = mutated.find((s) => s.id === "stale-save-reread-succeeded");
+    rereadFoundNothing.currentRevision = null;
+    rereadFoundNothing.canResubmit = false;
+    throwsAssertion(
+      () => validateEditScenarios(mutated),
+      "named outcome: stale-save-reread-succeeded must hold a newer revision, not null",
+    );
+
+    mutated = clone(editScenarios);
+    const notAConflict = mutated.find((s) => s.id === "stale-save-reread-succeeded");
+    notAConflict.putStatus = 400;
+    notAConflict.currentRevision = 3;
+    notAConflict.canResubmit = false;
+    throwsAssertion(
+      () => validateEditScenarios(mutated),
+      "named outcome: stale-save-reread-succeeded answers 412, not 400",
+    );
   });
 });
