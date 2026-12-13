@@ -9,8 +9,9 @@
 // §3 (card data model) and §4 (SSE events).
 //
 // The only DOM APIs used are createElement, createTextNode, appendChild,
-// removeChild, firstChild, the textContent setter and the lang property, so a
-// minimal test double can stand in for a real document.
+// removeChild, firstChild, the textContent setter, the lang property and —
+// for the optional T-022 Copy controls only — a button's type property and
+// a click listener, so a minimal test double can stand in for a real document.
 
 const LANGUAGE_NAMES = Object.freeze({ de: "German", en: "English" });
 
@@ -85,8 +86,15 @@ export function renderPreview(container, preview) {
  * target in contract order (de, en) with ranked variants — register, closeness
  * note and example per variant — followed by that target's warnings, then
  * usage notes and origin. Empty usageNotes and warnings sections are omitted.
+ *
+ * @param {object} [options]
+ * @param {(phrase: string) => void} [options.onCopy] When supplied, every
+ *   completed variant carries one native `type="button"` Copy control whose
+ *   accessible name identifies its language and one-based rank; activating
+ *   it invokes the callback with exactly `variant.phrase`. Callers that
+ *   omit it (the T-020 contract) render without Copy controls.
  */
-export function renderCard(container, card) {
+export function renderCard(container, card, { onCopy } = {}) {
   const doc = documentOf(container);
   clear(container);
 
@@ -105,12 +113,24 @@ export function renderCard(container, card) {
 
     // Variant list position is the rank (poc-plan §3).
     const variants = doc.createElement("ol");
-    for (const variant of target.variants ?? []) {
+    const variantList = target.variants ?? [];
+    for (const [rank, variant] of variantList.entries()) {
       const item = doc.createElement("li");
       item.appendChild(element(doc, "strong", variant.phrase, lang));
       item.appendChild(element(doc, "p", `Register: ${variant.register}`));
       item.appendChild(element(doc, "p", variant.closenessNote));
       item.appendChild(exampleParagraph(doc, lang, variant.example));
+      if (typeof onCopy === "function") {
+        // One Copy control per completed variant (T-022). Its visible text
+        // is its accessible name and identifies the language and the
+        // one-based rank; a native <button type="button"> is keyboard
+        // operable without leaving the list.
+        const copy = doc.createElement("button");
+        copy.type = "button";
+        copy.appendChild(doc.createTextNode(`Copy ${languageName(lang)} variant ${rank + 1}`));
+        copy.addEventListener("click", () => onCopy(variant.phrase));
+        item.appendChild(copy);
+      }
       variants.appendChild(item);
     }
     section.appendChild(variants);
