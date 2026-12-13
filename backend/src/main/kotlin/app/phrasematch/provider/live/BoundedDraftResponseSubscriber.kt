@@ -22,21 +22,25 @@ internal class DraftResponseTooLargeException : IOException("Draft response exce
  * at end of stream, and fails with [DraftResponseTooLargeException] at the
  * first byte over the cap.
  *
- * Demand is incremental: one buffer is requested at a time — [onSubscribe]
+ * Demand is incremental: one delivery is requested at a time — [onSubscribe]
  * and each consumed [onNext] request exactly one more — so a stalled or
- * oversized reply costs at most one in-flight buffer beyond the cap. [onNext]
- * counts a buffer's bytes before copying any of them: a buffer that would
- * carry the response past [maxBytes] fails the body and cancels the
- * subscription without copying a single one of its bytes (AC2), while
- * exactly [maxBytes] bytes across any number of buffers is the exact body
- * (AC1).
+ * oversized reply costs at most one in-flight delivery beyond the cap. The
+ * JDK hands [onNext] a list of buffers per delivery; the whole delivery is
+ * measured before any of it is copied: a delivery that would carry the
+ * response past [maxBytes] fails the body and cancels the subscription
+ * without copying a single byte of it (AC2), while exactly [maxBytes] bytes
+ * across any number of buffers is the exact body (AC1).
  *
  * [cancel] is the adapter's disposal hook — the attempt deadline, a busy
  * rejection, or a failed send calls it. It is safe from any thread at any
  * point of the lifecycle: a [cancel] that arrives before [onSubscribe] still
  * cancels the subscription when it registers, and a [cancel] after a
  * terminal event is a no-op, so no ordering can leave an active subscription
- * behind (AC3). The buffered bytes are released on every failure and on
+ * behind (AC3). A producer [onError] fails [getBody] with a fresh
+ * [IOException] whose message is fixed and which carries no cause and no
+ * suppressed exception: the producer's own throwable, any of whose message,
+ * cause chain, or suppressed exceptions can hold response text, is dropped
+ * (AC4). The buffered bytes are released on every failure and on
  * cancellation, and the terminal outcome — completion, failure, or
  * cancellation of [getBody] — happens exactly once, however the producer,
  * the error path, and [cancel] interleave.
@@ -45,6 +49,14 @@ internal class DraftResponseTooLargeException : IOException("Draft response exce
  * deadline are out of this class's scope; the adapter (#40) owns them.
  */
 internal class BoundedDraftResponseSubscriber(private val maxBytes: Int) : HttpResponse.BodySubscriber<ByteArray> {
+
+    companion object {
+        // The producer failure the body future sees: fixed, content-free,
+        // with no producer throwable attached — message, cause, and
+        // suppressed exceptions of the producer's own error can all carry
+        // response text (AC4).
+        private const val PRODUCER_FAILURE_MESSAGE = "Draft response body failed."
+    }
 
     private val body = CompletableFuture<ByteArray>()
 
@@ -95,23 +107,32 @@ internal class BoundedDraftResponseSubscriber(private val maxBytes: Int) : HttpR
         }
     }
 
-    override fun onNext(item: ByteBuffer) {
+    override fun onNext(items: List<ByteBuffer>) {
         synchronized(this) {
             if (terminated) {
                 return
             }
-            val remaining = item.remaining()
-            if (remaining > maxBytes - totalBytes) {
-                // The first byte over the cap is in this buffer: fail and
-                // cancel without copying any of it (AC2). The buffer's
-                // position is left untouched.
-                terminateWith(DraftResponseTooLargeException())
-                return
+            // Measure the whole delivery first: the JDK publishes a list of
+            // buffers per call, and the first buffer that would carry the
+            // response past the cap fails the body before a single byte of
+            // the delivery is copied (AC2). The buffers' positions are left
+            // untouched.
+            var delivered = 0
+            for (buffer in items) {
+                val remaining = buffer.remaining()
+                if (delivered + remaining > maxBytes - totalBytes) {
+                    terminateWith(DraftResponseTooLargeException())
+                    return
+                }
+                delivered += remaining
             }
-            val chunk = ByteArray(remaining)
-            item.get(chunk)
-            checkNotNull(buffered).write(chunk)
-            totalBytes += remaining
+            for (buffer in items) {
+                val chunk = ByteArray(buffer.remaining())
+                buffer.get(chunk)
+                checkNotNull(buffered).write(chunk)
+            }
+            totalBytes += delivered
+            // One further delivery only after the whole list succeeded.
             subscription?.request(1L)
         }
     }
@@ -121,10 +142,13 @@ internal class BoundedDraftResponseSubscriber(private val maxBytes: Int) : HttpR
             if (terminated) {
                 return
             }
-            // The producer's own error is passed through untouched; the
-            // subscription is cancelled defensively so no terminal ordering
-            // can leave an active subscription behind.
-            terminateWith(error)
+            // The producer's throwable is dropped, not forwarded: its
+            // message, cause, and suppressed exceptions can each carry
+            // response text into getBody (AC4). A fresh content-free
+            // IOException is reported instead; the subscription is cancelled
+            // defensively so no terminal ordering can leave an active
+            // subscription behind.
+            terminateWith(IOException(PRODUCER_FAILURE_MESSAGE))
         }
     }
 
