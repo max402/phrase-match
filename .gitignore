@@ -7,5 +7,5 @@
 /ios/.build/
 DerivedData/
 xcuserdata/
-/ios/*.mobileprovision
-/ios/*.provisionprofile
+/ios/**/*.mobileprovision
+/ios/**/*.provisionprofile
