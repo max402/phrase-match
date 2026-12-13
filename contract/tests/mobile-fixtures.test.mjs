@@ -208,7 +208,10 @@ function readStreamFrames(fixture) {
  *   lookup_error frame from error.sse in place of complete;
  * - `eof-after-preview` truncates after preview: EOF with no terminal event;
  * - `cancel-after-preview` ends in idle; `supersede-after-preview` stops
- *   observation of the retired request at provisional;
+ *   observation of the retired request at provisional. In both the shared
+ *   harness still delivers the fixture's complete event, queued after the
+ *   cancellation or retirement, and that late callback may change neither
+ *   the visible state nor a write count (ADR 0001, lookup vocabulary);
  * - `provider-timeout` substitutes the {provider_timeout, retryable:true}
  *   envelope into the fixture's lookup_error frame;
  * - the offline stimuli have no fixture: the request itself cannot reach the
