@@ -1301,7 +1301,7 @@ func makeFittingContent() -> CardContent {
         }
         // The deadline cancelled the transfer itself: the mock observed
         // teardown of the network task while the response was still open.
-        #expect(proto.didStop)
+        #expect(await waitUntil({ proto.didStop }, timeout: .seconds(5)))
         #expect(!proto.didComplete)
     }
 
@@ -1344,7 +1344,7 @@ func makeFittingContent() -> CardContent {
             Issue.record("expected .timeout, got \(String(describing: outcome.error))")
             return
         }
-        #expect(proto.didStop)
+        #expect(await waitUntil({ proto.didStop }, timeout: .seconds(5)))
         #expect(!proto.didComplete)
     }
 
