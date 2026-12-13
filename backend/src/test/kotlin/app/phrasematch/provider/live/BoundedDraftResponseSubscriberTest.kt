@@ -317,6 +317,39 @@ class BoundedDraftResponseSubscriberTest {
     }
 
     @Test
+    fun `the overflow failure is published before the subscription is cancelled`() {
+        // Cancelling the JDK's own subscription can, on JDK 21 HTTP/1.1,
+        // synchronously fail the exchange with a generic IOException. A
+        // subscriber that cancels first loses that race, and the adapter sees
+        // a transport failure where it must classify the oversized response.
+        // So the failure — and the buffer release — must already stand at the
+        // moment cancel() runs: the subscription itself observes the body
+        // future and the buffer from inside its cancel().
+        val subscriber = BoundedDraftResponseSubscriber(8)
+        val buffered = BoundedDraftResponseSubscriber::class.java.getDeclaredField("buffered")
+        buffered.isAccessible = true
+        var failedAtCancel = false
+        var releasedAtCancel = false
+        val subscription = object : Flow.Subscription {
+            override fun request(n: Long) {
+                // Demand is irrelevant here: the overflow test never re-requests.
+            }
+
+            override fun cancel() {
+                failedAtCancel = subscriber.getBody().isCompletedExceptionally
+                releasedAtCancel = buffered.get(subscriber) == null
+            }
+        }
+        subscriber.onSubscribe(subscription)
+        subscriber.onNext(listOf(filledBuffer(9, 0x41)))
+
+        assertTrue(failedAtCancel, "the body future must carry the failure when cancel() runs")
+        assertTrue(releasedAtCancel, "the buffered bytes must be released when cancel() runs")
+        assertTooLarge(subscriber.getBody())
+        assertEquals(1, subscription.cancelCount)
+    }
+
+    @Test
     fun `the overflow outcome is not repeated by later terminal events`() {
         val subscriber = BoundedDraftResponseSubscriber(8)
         val subscription = ControlledSubscription()

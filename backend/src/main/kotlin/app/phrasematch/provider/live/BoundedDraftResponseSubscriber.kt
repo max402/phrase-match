@@ -31,7 +31,13 @@ internal class DraftResponseTooLargeException : IOException("Draft response exce
  * across any number of buffers is the exact body (AC1). The measurement
  * compares each buffer with the bytes still unused instead of summing the
  * delivery, so a delivery that itself measures more than Int.MAX_VALUE bytes
- * is caught as an overflow rather than wrapping to a negative.
+ * is caught as an overflow rather than wrapping to a negative. A failure the
+ * producer callbacks publish reaches [getBody] before the subscription is
+ * cancelled — cancelling the JDK's own subscription can synchronously fail
+ * the exchange with its own transport error (JDK 21 HTTP/1.1), and publishing
+ * first keeps this subscriber's classification the body future's outcome,
+ * which is what the adapter (#40) must consult when classifying a failed
+ * send.
  *
  * [cancel] is the adapter's disposal hook — the attempt deadline, a busy
  * rejection, or a failed send calls it. It is safe from any thread at any
@@ -182,12 +188,26 @@ internal class BoundedDraftResponseSubscriber(private val maxBytes: Int) : HttpR
         }
     }
 
-    /** Ends the body with [failure], cancelling the subscription and releasing the buffered bytes. */
+    /**
+     * Ends the body with [failure]: releases the buffered bytes, completes
+     * [getBody] exceptionally, and only then cancels the subscription.
+     *
+     * The completion precedes the cancellation deliberately: cancelling the
+     * JDK's own subscription can, on JDK 21 HTTP/1.1, synchronously fail the
+     * exchange with a generic IOException while the body future is still
+     * pending. A subscriber that cancels first loses that race, and the
+     * adapter would see a transport failure where it must classify the
+     * oversized response. Publishing [failure] first pins it as the future's
+     * outcome; a cancellation error the JDK surfaces afterwards cannot
+     * replace it. When classifying a failed HTTP send, #40 must therefore
+     * consult this subscriber's completed body future rather than the
+     * exchange's own error.
+     */
     private fun terminateWith(failure: Throwable) {
         terminated = true
-        subscription?.cancel()
         releaseBuffer()
         body.completeExceptionally(failure)
+        subscription?.cancel()
     }
 
     private fun releaseBuffer() {
