@@ -150,11 +150,15 @@ internal sealed interface DraftDecodeResult {
  */
 internal object DraftCardDecoder {
     /**
-     * Decodes [body] — the already-bounded response body — for the lookup whose
-     * expected source language is [expectedSource], treating [tokenCap] as the
-     * completion-token ceiling at or above which the run counts as capped.
+     * Decodes [body] — the response body, which the caller bounds and which this
+     * decoder itself refuses above [MAX_ENVELOPE_BYTES] bytes — for the lookup
+     * whose expected source language is [expectedSource], treating [tokenCap] as
+     * the completion-token ceiling at or above which the run counts as capped.
      */
     fun decodeResponse(body: ByteArray, expectedSource: DraftLanguage, tokenCap: Int): DraftDecodeResult {
+        // The envelope parser's name-length and nesting caps are sized to MAX_ENVELOPE_BYTES,
+        // so a body above that bound is refused here, before it could meet those caps.
+        if (body.size > MAX_ENVELOPE_BYTES) return DraftDecodeResult.InvalidOutput
         val text = decodeUtf8OrNull(body) ?: return DraftDecodeResult.InvalidOutput
         val envelope = readEnvelope(text) ?: return DraftDecodeResult.InvalidOutput
 
@@ -454,9 +458,25 @@ internal object DraftCardDecoder {
         .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
         .disable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
 
-    // The caller already bounds the envelope, and its numeric tokens are never converted to values.
+    /**
+     * The envelope parser's own bounds, set to [MAX_ENVELOPE_BYTES] — the body cap
+     * [decodeResponse] enforces — instead of Jackson's defaults, because no name
+     * or nesting level inside a body of that size can exceed the body itself: a
+     * 1,001-deep array under `metrics` or a 50,001-character ignored key is then
+     * a fact about ignored metadata, not a parser rejection that outranks a cap
+     * signal. The caps stay real (they are the byte bound, not unbounded): they
+     * just no longer bite below it. Number length is unlimited for the same reason
+     * the scan never converts numerics, and the default string-value cap already
+     * sits far above the body bound.
+     */
     private val envelopeFactory = strictMapper.factory.copy()
-        .setStreamReadConstraints(strictMapper.factory.streamReadConstraints().rebuild().maxNumberLength(Int.MAX_VALUE).build())
+        .setStreamReadConstraints(
+            strictMapper.factory.streamReadConstraints().rebuild()
+                .maxNumberLength(Int.MAX_VALUE)
+                .maxNestingDepth(MAX_ENVELOPE_BYTES)
+                .maxNameLength(MAX_ENVELOPE_BYTES)
+                .build(),
+        )
 
     /** Reads one complete, duplicate-free JSON document as a tree: the inner draft. */
     private val documentReader: ObjectReader = strictMapper.readerFor(JsonNode::class.java)
@@ -481,6 +501,9 @@ internal object DraftCardDecoder {
         } catch (@Suppress("SwallowedException") notOneDocument: JacksonException) {
             null
         }
+
+    /** Byte ceiling for one envelope body: [decodeResponse] refuses larger inputs, and the envelope parser's name-length and nesting caps are sized to it. */
+    private const val MAX_ENVELOPE_BYTES = 1_048_576
 
     private const val FINISH_STOP = "stop"
     private const val FINISH_LENGTH = "length"
