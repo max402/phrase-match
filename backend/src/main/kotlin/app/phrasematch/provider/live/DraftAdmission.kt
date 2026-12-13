@@ -7,8 +7,8 @@ import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
-import java.nio.file.LinkOption
 import java.nio.file.InvalidPathException
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardOpenOption
@@ -59,13 +59,23 @@ internal class DraftAdmission(private val lockPath: Path) {
      * answers immediately: an overlapping lock and a null tryLock result are
      * both [Acquisition.Busy].
      *
+     * Once the container has been validated it is resolved with
+     * [toRealPath] and the lock basename appended; that one managed path
+     * keys the in-process reservation and is the only path any channel is
+     * opened on. Aliased spellings of the same file therefore collide on the
+     * same reservation and never open — above all never close — a second
+     * channel whose death would drop the held lock.
+     *
      * A [lockPath] whose container or lock file exists but is not private to
      * this OS account — a symlink at either managed path, a container another
-     * user owns or that group or other may access, anything other than a
+     * uid owns or that group or other may access, anything other than a
      * 0700-directory holding a plain 0600 file — is
      * [Acquisition.Unavailable], and so is any path the filesystem refuses.
-     * The check runs before the file is opened, so a foreign world-writable
-     * lock file is never locked through, nor its mode rewritten.
+     * Ownership is decided by comparing the filesystem owner uid with the uid
+     * the operating system reports for this process, never by the mutable
+     * `user.name` property. The check runs before the file is opened, so a
+     * foreign world-writable lock file is never locked through, nor its mode
+     * rewritten.
      *
      * Filesystem access starts here: [forCurrentUser] resolves nothing beyond
      * the `user.home` property, so constructing an admission never touches the
@@ -85,10 +95,13 @@ internal class DraftAdmission(private val lockPath: Path) {
             if (!containerIsSafe(container)) return Acquisition.Unavailable
             if (Files.isSymbolicLink(lockPath)) return Acquisition.Unavailable
 
-            // Canonicalize before reserving so same-JVM attempts collide on one
-            // key however differently their paths were spelled.
-            val key = try {
-                lockPath.toAbsolutePath().normalize().toFile().canonicalPath
+            // One canonical spelling for both the reservation and every
+            // channel operation: lexical normalization alone can name two
+            // different keys for paths the OS resolves to the same file, and
+            // a second channel opened under a second key would take the
+            // holder's OS lock down with its own close.
+            val managed = try {
+                container.toRealPath().resolve(lockPath.fileName.toString())
             } catch (_: IOException) {
                 return Acquisition.Unavailable
             } catch (_: InvalidPathException) {
@@ -99,14 +112,19 @@ internal class DraftAdmission(private val lockPath: Path) {
             // this file, so a second attempt inside this JVM never opens, and
             // above all never closes, a channel whose death would drop the
             // first holder's lock.
+            val key = managed.toString()
             val token = Any()
             if (reservations.putIfAbsent(key, token) != null) return Acquisition.Busy
 
             var channel: FileChannel? = null
             var leased = false
             try {
-                val opened = openLockChannel() ?: return Acquisition.Unavailable
+                val opened = openLockChannel(managed) ?: return Acquisition.Unavailable
                 channel = opened
+                // tryLock does not consult the interrupt flag itself, so it is
+                // checked on both sides of it: an interrupt that arrived
+                // during the filesystem work must not be published as a lease.
+                if (Thread.currentThread().isInterrupted()) return Acquisition.Interrupted
                 // Both faces of "someone else holds it" answer Busy: the null
                 // tryLock result and an overlapping-lock refusal.
                 val lock = try {
@@ -114,6 +132,17 @@ internal class DraftAdmission(private val lockPath: Path) {
                 } catch (_: OverlappingFileLockException) {
                     null
                 } ?: return Acquisition.Busy
+                if (Thread.currentThread().isInterrupted()) {
+                    // Hand the lock straight back; the failed-acquisition
+                    // cleanup below drops the channel and the reservation, and
+                    // the interrupt flag stays set for the caller.
+                    try {
+                        lock.release()
+                    } catch (_: OverlappingFileLockException) {
+                    } catch (_: IOException) {
+                    }
+                    return Acquisition.Interrupted
+                }
                 leased = true
                 return Acquisition.Acquired(Lease(lock, opened, key, token))
             } catch (_: ClosedByInterruptException) {
@@ -138,7 +167,7 @@ internal class DraftAdmission(private val lockPath: Path) {
 
     /**
      * The lock file's container, created 0700 if missing. Only this account's
-     * own directory is accepted: a symlink, a foreign owner, or any access bit
+     * own directory is accepted: a symlink, a foreign uid, or any access bit
      * for group or other is a refusal, never a repair — an unsafe path is
      * someone else's file until its owner says otherwise.
      */
@@ -169,23 +198,27 @@ internal class DraftAdmission(private val lockPath: Path) {
             }
         }
         val attrs = posixAttributes(container) ?: return false
-        return isOwnedByCaller(attrs.owner().name) && attrs.permissions() == DIR_MODE
+        return isOwnedByCaller(container) && attrs.permissions() == DIR_MODE
     }
 
     /**
-     * Opens the channel the lock hangs on. A missing file is created 0600; an
-     * existing one is accepted only as this account's own plain private file,
-     * checked before the open rather than fixed after it.
+     * Opens the channel the lock hangs on. A missing file is created with the
+     * 0600 mode asked for at the open itself — never world-readable in a gap
+     * before a later chmod — and both a created and an existing file are
+     * accepted only as this account's own plain private file.
      */
-    private fun openLockChannel(): FileChannel? {
-        if (Files.notExists(lockPath, LinkOption.NOFOLLOW_LINKS)) {
+    private fun openLockChannel(managed: Path): FileChannel? {
+        if (Files.notExists(managed, LinkOption.NOFOLLOW_LINKS)) {
             val created = try {
                 FileChannel.open(
-                    lockPath,
-                    StandardOpenOption.READ,
-                    StandardOpenOption.WRITE,
-                    StandardOpenOption.CREATE_NEW,
-                    LinkOption.NOFOLLOW_LINKS,
+                    managed,
+                    setOf(
+                        StandardOpenOption.READ,
+                        StandardOpenOption.WRITE,
+                        StandardOpenOption.CREATE_NEW,
+                        LinkOption.NOFOLLOW_LINKS,
+                    ),
+                    PosixFilePermissions.asFileAttribute(LOCK_MODE),
                 )
             } catch (_: FileAlreadyExistsException) {
                 null
@@ -195,23 +228,19 @@ internal class DraftAdmission(private val lockPath: Path) {
                 return null
             }
             if (created != null) {
-                // The file is ours by right of creation; force 0600 past the
-                // umask before anyone else can see it.
-                try {
-                    Files.setPosixFilePermissions(lockPath, LOCK_MODE)
-                } catch (e: IOException) {
+                // Right of creation is not proof: the file must read back as
+                // this account's own plain 0600 file before it may carry a
+                // lease, and it is never chmodded into shape behind that check.
+                if (!lockFileIsSafe(managed)) {
                     closeQuietly(created)
-                    throw e
-                } catch (_: RuntimeException) {
-                    closeQuietly(created)
-                    throw UnusableLockPath()
+                    return null
                 }
                 return created
             }
         }
-        return if (lockFileIsSafe()) {
+        return if (lockFileIsSafe(managed)) {
             try {
-                FileChannel.open(lockPath, StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+                FileChannel.open(managed, StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
             } catch (_: IOException) {
                 null
             } catch (_: RuntimeException) {
@@ -222,11 +251,11 @@ internal class DraftAdmission(private val lockPath: Path) {
         }
     }
 
-    private fun lockFileIsSafe(): Boolean {
-        if (Files.isSymbolicLink(lockPath)) return false
-        if (!Files.isRegularFile(lockPath, LinkOption.NOFOLLOW_LINKS)) return false
-        val attrs = posixAttributes(lockPath) ?: return false
-        return isOwnedByCaller(attrs.owner().name) && attrs.permissions() == LOCK_MODE
+    private fun lockFileIsSafe(managed: Path): Boolean {
+        if (Files.isSymbolicLink(managed)) return false
+        if (!Files.isRegularFile(managed, LinkOption.NOFOLLOW_LINKS)) return false
+        val attrs = posixAttributes(managed) ?: return false
+        return isOwnedByCaller(managed) && attrs.permissions() == LOCK_MODE
     }
 
     private fun posixAttributes(path: Path): java.nio.file.attribute.PosixFileAttributes? =
@@ -238,8 +267,26 @@ internal class DraftAdmission(private val lockPath: Path) {
             null
         }
 
-    private fun isOwnedByCaller(ownerName: String): Boolean =
-        ownerName.equals(System.getProperty("user.name"), ignoreCase = true)
+    /**
+     * POSIX uid equality. `user.name` is a mutable JVM property and case
+     * folding conflates distinct account names, so ownership is verified
+     * against the uid the operating system reports for this process; a path
+     * whose uid cannot be read, or a runtime that cannot report this
+     * process's uid, is not verifiable and fails closed.
+     */
+    private fun isOwnedByCaller(path: Path): Boolean {
+        val callerUid = PROCESS_UID ?: return false
+        val ownerUid = try {
+            (Files.getAttribute(path, "unix:uid", LinkOption.NOFOLLOW_LINKS) as? Number)?.toLong()
+        } catch (_: IOException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
+        return ownerUid != null && ownerUid == callerUid
+    }
 
     private fun closeQuietly(channel: FileChannel?) {
         if (channel == null) return
@@ -285,9 +332,6 @@ internal class DraftAdmission(private val lockPath: Path) {
         }
     }
 
-    /** Marker for "the path exists but this JVM cannot use it"; never surfaces as an outcome. */
-    private class UnusableLockPath : IOException()
-
     companion object {
         private const val DIR_NAME = ".phrasematch-draft"
         private const val FILE_NAME = "draft.lock"
@@ -298,18 +342,41 @@ internal class DraftAdmission(private val lockPath: Path) {
         private val reservations = ConcurrentHashMap<String, Any>()
 
         /**
-         * The admission for the OS account running this process, at
-         * `<user.home>/.phrasematch-draft/draft.lock`. Touches no filesystem
-         * path until the returned instance's [tryAcquire].
+         * The POSIX uid of the account running this process, asked of the
+         * operating system through `com.sun.security.auth.module.UnixSystem`
+         * rather than trusted to the mutable `user.name` property. Null when
+         * the uid cannot be verified, which makes every ownership check
+         * unverifiable and admission fail closed.
          */
-        fun forCurrentUser(): DraftAdmission = DraftAdmission(
-            try {
-                Paths.get(System.getProperty("user.home", ""), DIR_NAME, FILE_NAME)
-            } catch (_: InvalidPathException) {
-                DraftAdmission.UNUSABLE_PATH
-            },
-        )
+        private val PROCESS_UID: Long? = try {
+            val systemClass = Class.forName("com.sun.security.auth.module.UnixSystem")
+            val system = systemClass.getDeclaredConstructor().newInstance()
+            (systemClass.getMethod("getUid").invoke(system) as Long).takeIf { it >= 0L }
+        } catch (_: ReflectiveOperationException) {
+            null
+        }
 
-        private val UNUSABLE_PATH: Path = Paths.get(System.getProperty("java.io.tmpdir", "."), "phrasematch-draft-unusable")
+        /**
+         * The admission for the OS account running this process, at
+         * `<user.home>/.phrasematch-draft/draft.lock`. Only a nonblank,
+         * spellable, absolute `user.home` is accepted: an unusable one maps
+         * to a parentless stand-in path that [tryAcquire] rejects before any
+         * filesystem access, never to a lock under the working directory or a
+         * temporary one. Touches no filesystem path until the returned
+         * instance's [tryAcquire].
+         */
+        fun forCurrentUser(): DraftAdmission = try {
+            val home = Paths.get(System.getProperty("user.home", ""))
+            if (home.isAbsolute) {
+                DraftAdmission(home.resolve(DIR_NAME).resolve(FILE_NAME))
+            } else {
+                DraftAdmission(UNUSABLE_PATH)
+            }
+        } catch (_: InvalidPathException) {
+            DraftAdmission(UNUSABLE_PATH)
+        }
+
+        /** Parentless stand-in for an unusable `user.home`; [tryAcquire] refuses it untouched. */
+        private val UNUSABLE_PATH: Path = Paths.get("phrasematch-draft-unusable")
     }
 }

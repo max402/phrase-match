@@ -12,6 +12,7 @@ import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * T-018's suite: one local draft attempt per OS account, enforced with an
@@ -35,7 +36,7 @@ class DraftAdmissionTest {
 
     @Test
     @Timeout(120)
-    fun `a second JVM cannot hold the lease another JVM already holds, and gets in after it exits`() {
+    fun `a second JVM cannot hold the lease another JVM already holds, and gets in after the holder is killed`() {
         val container = privateDirectory(containerName)
         val lockFile = container.resolve(lockFileName)
 
@@ -75,16 +76,18 @@ class DraftAdmissionTest {
                 "contention must answer immediately, took ${elapsedNanos / 1_000_000} ms (AC3)",
             )
 
-            // EOF on its stdin ends the holder probe; process exit drops the OS lock.
-            holder.outputStream.close()
-            assertTrue(holder.waitFor(30, TimeUnit.SECONDS), "the holder probe must exit on stdin EOF")
-            assertEquals(0, holder.exitValue(), "the holder must exit cleanly after closing its lease")
+            // Kill the holder while it still holds the lease and its stdin is
+            // still open: only process death exercises recovery from a holder
+            // that never released anything, where an explicit close would have
+            // proved the already-covered graceful path again (AC4).
+            holder.destroyForcibly()
+            assertTrue(holder.waitFor(30, TimeUnit.SECONDS), "the killed holder probe must exit")
 
-            // AC4 after holder-process exit, and recovery after this JVM's own
+            // AC4 after holder-process death, and recovery after this JVM's own
             // failed attempts: the Busy answer above left no channel open and
             // no reservation behind.
             val reacquired = checkNotNull(pollUntilAcquired(lockFile)) {
-                "the next invocation must get in after the holder process exited"
+                "the next invocation must get in after the holder process died holding the lock"
             }
             assertEquals("rwx------", permissions(container), "the lock ran through the persistent private directory")
             assertEquals("rw-------", permissions(lockFile), "the same persistent lock file served every process")
@@ -98,9 +101,10 @@ class DraftAdmissionTest {
     // ── acceptance: same-JVM attempts (AC2, AC3) ────────────────────────────
 
     @Test
-    @Timeout(30)
+    @Timeout(120)
     fun `a second instance in the same JVM is refused without releasing the first lease`() {
-        val lockFile = privateDirectory(containerName).resolve(lockFileName)
+        val container = privateDirectory(containerName)
+        val lockFile = container.resolve(lockFileName)
 
         val first = DraftAdmission(lockFile).tryAcquire() as DraftAdmission.Acquisition.Acquired
 
@@ -121,6 +125,33 @@ class DraftAdmissionTest {
             DraftAdmission(lockFile).tryAcquire(),
             "the refused attempt must not have taken the reservation: only the first lease holds the path",
         )
+
+        // An aliased spelling of the very same file — a private subdirectory
+        // plus a symlink hopping back through `..` — must collide on the same
+        // reservation instead of opening, and above all closing, a second
+        // channel on the locked file.
+        val hop = Files.createDirectory(lockFile.resolveSibling("hop"))
+        setPermissions(hop, "rwx------")
+        Files.createSymbolicLink(lockFile.resolveSibling("loop"), hop.toAbsolutePath())
+        val aliased = DraftAdmission(lockFile.resolveSibling("loop").resolve("..").resolve(lockFileName)).tryAcquire()
+        assertEquals(
+            DraftAdmission.Acquisition.Busy,
+            aliased,
+            "an aliased spelling of the locked file must be refused against the same reservation (AC2)",
+        )
+
+        // The alias was refused without dropping the real lease: a process
+        // from outside this JVM is still excluded while it is held.
+        val outside = startProbe(lockFile)
+        try {
+            assertEquals(
+                "busy",
+                signalLine(outside),
+                "refusing the aliased spelling must have left the held OS lock in place (AC1)",
+            )
+        } finally {
+            endProcess(outside)
+        }
 
         first.lease.close()
         val afterRelease = DraftAdmission(lockFile).tryAcquire()
@@ -276,11 +307,17 @@ class DraftAdmissionTest {
             assertTrue(acquired is DraftAdmission.Acquisition.Acquired, "the factory path must serve a real lease on first use")
             val lockFile = managed.resolve(lockFileName)
             assertEquals("rwx------", permissions(managed), "the managed directory is created 0700")
-            assertEquals("rw-------", permissions(lockFile), "the lock file is created 0600")
+            assertEquals("rw-------", permissions(lockFile), "the lock file is created 0600 at the open itself")
             assertEquals(0L, Files.size(lockFile), "the lock file is created and kept empty")
-            assertTrue(
-                Files.getOwner(managed).name.equals(System.getProperty("user.name"), ignoreCase = true),
-                "the managed directory belongs to the OS account running the process",
+            assertEquals(
+                processUid(),
+                ownerUid(managed),
+                "the managed directory belongs to the account whose uid the admission verifies against",
+            )
+            assertEquals(
+                processUid(),
+                ownerUid(lockFile),
+                "the lock file belongs to the account whose uid the admission verifies against",
             )
 
             (acquired as DraftAdmission.Acquisition.Acquired).lease.close()
@@ -289,6 +326,36 @@ class DraftAdmissionTest {
             val again = DraftAdmission.forCurrentUser().tryAcquire()
             assertTrue(again is DraftAdmission.Acquisition.Acquired, "the persistent path serves the next invocation too")
             (again as DraftAdmission.Acquisition.Acquired).lease.close()
+        } finally {
+            if (previousHome != null) {
+                System.setProperty("user.home", previousHome)
+            } else {
+                System.clearProperty("user.home")
+            }
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    fun `an unusable user home is refused instead of relocating the owner lock`() {
+        val previousHome = System.getProperty("user.home")
+        try {
+            for (unusable in listOf("", "   ", "relative/home")) {
+                System.setProperty("user.home", unusable)
+                val result = DraftAdmission.forCurrentUser().tryAcquire()
+                assertEquals(
+                    DraftAdmission.Acquisition.Unavailable,
+                    result,
+                    "a blank or relative user.home must refuse, not root the lock under the working directory (AC5)",
+                )
+                assertNoPathLeakage(result)
+            }
+            System.setProperty("user.home", "ab\u0000cd")
+            assertEquals(
+                DraftAdmission.Acquisition.Unavailable,
+                DraftAdmission.forCurrentUser().tryAcquire(),
+                "a user.home this filesystem cannot spell is refused too",
+            )
         } finally {
             if (previousHome != null) {
                 System.setProperty("user.home", previousHome)
@@ -327,13 +394,35 @@ class DraftAdmissionTest {
         return Paths.get(location.toURI()).toString()
     }
 
-    /** The probe's single outcome line, skipping any JVM chatter that precedes it; null once the pipe is at EOF. */
+    /**
+     * The probe's single outcome line, skipping any JVM chatter that precedes
+     * it; null once the pipe is at EOF. The read runs on its own thread and
+     * the caller's wait is bounded: a child that stays alive without printing
+     * gets killed, which is what lets its own stalled pipe read finish instead
+     * of hanging the test.
+     */
     private fun signalLine(process: Process): String? {
-        val reader = process.inputStream.bufferedReader()
-        while (true) {
-            val line = reader.readLine() ?: return null
-            if (line in setOf("acquired", "busy", "interrupted", "unavailable")) return line
+        val answer = AtomicReference<String?>()
+        val reader = Thread {
+            process.inputStream.bufferedReader().useLines { lines ->
+                for (line in lines) {
+                    if (line in SIGNAL_WORDS) {
+                        answer.set(line)
+                        return@useLines
+                    }
+                }
+            }
         }
+        reader.isDaemon = true
+        reader.start()
+        try {
+            reader.join(TimeUnit.SECONDS.toMillis(SIGNAL_TIMEOUT_SECONDS))
+        } finally {
+            if (reader.isAlive) process.destroyForcibly()
+        }
+        reader.join(TimeUnit.SECONDS.toMillis(SIGNAL_TIMEOUT_SECONDS))
+        assertFalse(reader.isAlive, "the probe's output pipe must end once its process is gone")
+        return answer.get()
     }
 
     /** Retries admission until it succeeds or 30 s run out — the OS lock should already be gone once the holder process has exited. */
@@ -369,10 +458,25 @@ class DraftAdmissionTest {
         Files.setPosixFilePermissions(path, PosixFilePermissions.fromString(mode))
     }
 
+    /** The uid the operating system reports for this process, read the same way the production ownership check reads it. */
+    private fun processUid(): Long {
+        val systemClass = Class.forName("com.sun.security.auth.module.UnixSystem")
+        val system = systemClass.getDeclaredConstructor().newInstance()
+        return systemClass.getMethod("getUid").invoke(system) as Long
+    }
+
+    private fun ownerUid(path: Path): Long =
+        (Files.getAttribute(path, "unix:uid", java.nio.file.LinkOption.NOFOLLOW_LINKS) as Number).toLong()
+
     /** Outcomes are fixed values: a string form carrying a path segment would already be a leak (AC5). */
     private fun assertNoPathLeakage(outcome: DraftAdmission.Acquisition) {
         val text = outcome.toString()
         assertFalse(text.contains(temp.fileName.toString()), "the outcome must carry no path detail, got '$text'")
         assertFalse(text.contains(temp.toString()), "the outcome must carry no path detail, got '$text'")
+    }
+
+    private companion object {
+        private const val SIGNAL_TIMEOUT_SECONDS = 60L
+        private val SIGNAL_WORDS = setOf("acquired", "busy", "interrupted", "unavailable")
     }
 }
