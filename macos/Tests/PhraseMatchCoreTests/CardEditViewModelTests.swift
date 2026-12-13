@@ -267,14 +267,20 @@ private func waitUntil(
     return true
 }
 
+// A loaded CI runner may delay scheduling the view model's task, so the
+// gated fake records the call some seconds after `open`/`save` returns.
+// These two helpers poll with an explicit 30-second ceiling — the timeout
+// bounds the wait, it does not add one: `waitUntil` still returns as soon
+// as the call count is observed, and only gives up `false` if the count
+// never reaches it within 30 seconds.
 @MainActor
 private func waitForFetchCall(_ client: GatedCardEditClient, count: Int) async -> Bool {
-    await waitUntil { client.fetchCallCount >= count }
+    await waitUntil({ client.fetchCallCount >= count }, timeout: .seconds(30))
 }
 
 @MainActor
 private func waitForSaveCall(_ client: GatedCardEditClient, count: Int) async -> Bool {
-    await waitUntil { client.saveCallCount >= count }
+    await waitUntil({ client.saveCallCount >= count }, timeout: .seconds(30))
 }
 
 /// Open the editor for `cardID` and wait until the fetched card arrives.
@@ -1181,6 +1187,40 @@ struct CardEditViewModelTests {
         #expect(model.state.phase == .idle)
         #expect(client.saveCallCount == 0)
         #expect(client.fetchCallCount == 1)
+    }
+
+    // MARK: Call-count waits
+
+    /// Ticket #103: the gated-client call-count waits poll the fake instead
+    /// of sleeping for a fixed delay. A count already recorded is observed
+    /// on the first check — the helper returns `true` without waiting out
+    /// its 30-second ceiling — and a count the fake never reaches gives up
+    /// `false` at the ceiling rather than hanging.
+    @Test func callCountWaitsObserveRecordedCallsAndExpireWhenTheyAreNot() async throws {
+        let client = GatedCardEditClient()
+
+        // Record one fetch and one save; both continuations stay gated.
+        let fetch = Task { _ = try? await client.fetchCard(id: cardID) }
+        let save = Task { _ = try? await client.saveCard(id: cardID, revision: 1,
+                                                         content: makeContent()) }
+
+        // The recorded calls are observed on the first check.
+        #expect(await waitForFetchCall(client, count: 1))
+        #expect(await waitForSaveCall(client, count: 1))
+        // Still satisfied: a repeated wait for the same count returns
+        // immediately too — the timeout bounds the wait, it adds no delay.
+        #expect(await waitForFetchCall(client, count: 1))
+        #expect(await waitForSaveCall(client, count: 1))
+
+        // A second save never arrives: the wait for it expires at its
+        // 30-second ceiling and returns `false` instead of hanging.
+        #expect(!(await waitForSaveCall(client, count: 2)))
+
+        // Resolve the gated requests so no fake continuation outlives the
+        // test, then await the operations' exits.
+        client.drainRemainingGates(with: makeFetchedCard(id: cardID, revision: 2))
+        await fetch.value
+        await save.value
     }
 
     // MARK: Validator
