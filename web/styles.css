@@ -1,11 +1,20 @@
-/* Phrase Match browser lookup companion (T-015). Minimal, readable styling
-   for the PoC smoke check: one column, visible focus, provisionally marked
-   preview distinguished from the completed card. */
+/* Phrase Match browser lookup companion (T-015, extended by T-022). Minimal,
+   readable styling: one column, visible focus, provisionally marked preview
+   distinguished from the completed card. T-022 makes the page practical at
+   360 CSS px as well as 1280: the form controls stack and the example
+   buttons wrap, and long phrases, variant text, examples and warning text
+   break inside the viewport so nothing forces a horizontal page scroll. */
 
 :root {
   color-scheme: light dark;
   --border: color-mix(in srgb, currentColor 25%, transparent);
   --muted: color-mix(in srgb, currentColor 65%, transparent);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
 }
 
 body {
@@ -14,6 +23,9 @@ body {
   padding: 2rem 1rem 4rem;
   font-family: system-ui, sans-serif;
   line-height: 1.5;
+  /* Long Russian phrases, German variants and warnings break within the
+     viewport instead of widening the page (AC3 at 360 CSS px). */
+  overflow-wrap: break-word;
 }
 
 h1 {
@@ -26,10 +38,14 @@ h1 {
   color: var(--muted);
 }
 
+/* The form is a single-column grid: the labelled field, the example row and
+   the submit button stack at every width (AC3), and the grid children may
+   shrink below their content size so a long phrase cannot widen the page. */
 #lookup-form {
   display: grid;
   gap: 0.5rem;
   margin: 1.5rem 0 1rem;
+  min-width: 0;
 }
 
 #lookup-form label {
@@ -37,12 +53,25 @@ h1 {
 }
 
 #phrase {
+  width: 100%;
+  min-width: 0;
   padding: 0.5rem;
   font: inherit;
 }
 
+/* The example buttons wrap instead of overflowing a narrow viewport. */
+#examples {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
 #phrase:focus-visible,
-#submit:focus-visible {
+#submit:focus-visible,
+#examples button:focus-visible,
+#retry:focus-visible,
+#result button:focus-visible {
   outline: 3px solid currentColor;
   outline-offset: 2px;
 }
@@ -55,10 +84,23 @@ h1 {
   cursor: pointer;
 }
 
+#examples button,
+#retry,
+#result button {
+  padding: 0.375rem 0.75rem;
+  font: inherit;
+  cursor: pointer;
+}
+
 #status {
   min-height: 1.5em;
   margin: 0.5rem 0;
   font-weight: 600;
+}
+
+#copy-status {
+  margin: 0.25rem 0;
+  color: var(--muted);
 }
 
 #result section {
@@ -80,6 +122,10 @@ h1 {
 #result ol li,
 #result ul li {
   margin-bottom: 0.75rem;
+  /* Variant text, examples and warnings wrap within the viewport even when
+     a single word is longer than the column (AC3 at 360 CSS px). */
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 
 /* The provisional preview is marked provisional by its own heading (see
