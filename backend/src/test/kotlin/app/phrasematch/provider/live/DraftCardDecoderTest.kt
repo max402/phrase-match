@@ -416,6 +416,7 @@ class DraftCardDecoderTest {
             "\"latency\":1e+2147483647",
             "\"latency\":-1e-2147483648",
             "\"latency\":12345678901234567890123456789012345678901234567890",
+            "\"latency\":" + "9".repeat(1_001),
         )
         for (metrics in wildMetadata) {
             assertTrue(
@@ -543,7 +544,12 @@ class DraftCardDecoderTest {
         // conversion cannot even produce answer it like any other: `100e2147483647` and
         // `1e+2147483647` are far over the cap, `1.6e4` is exactly 16000, `1e4` is 1000,
         // `1.5999e4` is 15999, and `0e-2147483648` is zero.
-        for (tokensJson in listOf("100e2147483647", "1e+2147483647", "1E999999999", "1.6e4", "16e3", "160e2")) {
+        val hugeExponent = "9".repeat(1_001)
+        val atOrAboveCap = listOf(
+            "100e2147483647", "1e+2147483647", "1E999999999", "1.6e4", "16e3", "160e2", "0.16e5",
+            "9".repeat(1_001), "1e+$hugeExponent",
+        )
+        for (tokensJson in atOrAboveCap) {
             assertEquals(DraftDecodeResult.OutputLimit, decode(englishDraftInner, tokensJson = tokensJson), "tokens=$tokensJson")
             assertEquals(
                 DraftDecodeResult.OutputLimit,
@@ -551,7 +557,7 @@ class DraftCardDecoderTest {
                 "tokens=$tokensJson with a non-stop finish",
             )
         }
-        for (tokensJson in listOf("1e4", "1.5999e4", "0e-2147483648", "-0", "0.0", "0", "15999", "15999.0")) {
+        for (tokensJson in listOf("1e4", "1.5999e4", "0.15999e5", "0e-2147483648", "-0", "0.0", "0", "15999", "15999.0")) {
             assertTrue(
                 decode(englishDraftInner, tokensJson = tokensJson) is DraftDecodeResult.Card,
                 "tokens=$tokensJson is a whole count below the cap",
@@ -564,7 +570,7 @@ class DraftCardDecoderTest {
         // AC3 — finish=length wins before any count is read, usable or not.
         assertEquals(DraftDecodeResult.OutputLimit, decode(englishDraftInner, finish = "length", tokensJson = "1e-2147483648"))
         // A fraction the exponent cannot absorb is no count at all, however it is spelled.
-        for (tokensJson in listOf("1e-1", "1.5e-1", "15e-1", "15999.99", "1e-2147483648")) {
+        for (tokensJson in listOf("1e-1", "1.5e-1", "15e-1", "15999.99", "1e-2147483648", "0.5", "0.015e2", "1e-$hugeExponent")) {
             assertEquals(DraftDecodeResult.InvalidOutput, decode(englishDraftInner, tokensJson = tokensJson), "tokens=$tokensJson")
         }
         // A whole count the exponent moves left of the point is still whole: 15e1 is 150, 150e-1 is 15.
@@ -584,6 +590,35 @@ class DraftCardDecoderTest {
         // A token at the cap still wins over a missing finish/content path.
         val capNoChoices = """{"usage":{"completion_tokens":16000}}""".toByteArray(StandardCharsets.UTF_8)
         assertEquals(DraftDecodeResult.OutputLimit, DraftCardDecoder.decodeResponse(capNoChoices, DraftLanguage.ENGLISH, 16_000))
+    }
+
+    @Test
+    fun onlyTheExactEnvelopeStructureCanSupplyConsumedFields() {
+        val content = json.writeValueAsString(unsupportedInner)
+        val message = """"message":{"content":$content}"""
+        val usage = """"usage":{"completion_tokens":10}"""
+        val stopChoice = """{"finish_reason":"stop",$message}"""
+        fun decodeEnvelope(envelope: String): DraftDecodeResult =
+            DraftCardDecoder.decodeResponse(envelope.toByteArray(StandardCharsets.UTF_8), DraftLanguage.ENGLISH, 16_000)
+
+        val invalidEnvelopes = listOf(
+            """{"choices":{"0":$stopChoice},$usage}""",
+            """{"choices":[null,$stopChoice],$usage}""",
+            """{"choices":[{$message}],$usage,"choices/0/finish_reason":"stop"}""",
+            """{"choices":[{"finish_reason":"stop"}],$usage,"choices/0/message/content":$content}""",
+            """{"choices":[$stopChoice],"usage/completion_tokens":10}""",
+        )
+        for (envelope in invalidEnvelopes) {
+            assertEquals(DraftDecodeResult.InvalidOutput, decodeEnvelope(envelope), envelope)
+        }
+        assertEquals(
+            DraftDecodeResult.OutputLimit,
+            decodeEnvelope("""{"choices":[{"finish_reason":"length",$message}],$usage,"choices/0/finish_reason":"stop"}"""),
+        )
+        assertEquals(
+            DraftDecodeResult.InvalidOutput,
+            decodeEnvelope("""{"choices":[{"finish_reason":"content_filter",$message}],$usage,"choices/0/finish_reason":"length"}"""),
+        )
     }
 
     // ── analog exact sets and delimiter boundaries ──────────────────────────
@@ -619,7 +654,6 @@ class DraftCardDecoderTest {
     fun meaningMustBeExactlyOneSentence() {
         assertEquals(DraftDecodeResult.InvalidOutput, decode(draftText { it.put("смысл", "Первое предложение. Второе предложение.") }), "two sentences")
         assertEquals(DraftDecodeResult.InvalidOutput, decode(draftText { it.put("смысл", "Одно! Два? Три.") }), "three sentences")
-        // Whitespace-only meaning passes the schema (minLength 1) yet has no sentence.
         assertEquals(DraftDecodeResult.InvalidOutput, decode(draftText { it.put("смысл", "   ") }), "a blank meaning has no sentence")
         assertTrue(decode(draftText { it.put("смысл", "\n  Умереть.  \n") }) is DraftDecodeResult.Card, "surrounding whitespace is still one sentence")
     }
