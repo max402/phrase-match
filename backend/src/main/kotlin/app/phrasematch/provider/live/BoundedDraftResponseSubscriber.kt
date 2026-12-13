@@ -1,6 +1,5 @@
 package app.phrasematch.provider.live
 
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.http.HttpResponse
 import java.nio.ByteBuffer
@@ -66,7 +65,7 @@ internal class BoundedDraftResponseSubscriber(private val maxBytes: Int) : HttpR
     // Every field below is guarded by this instance's monitor: the JDK
     // delivers the subscriber callbacks on a transport thread while
     // [cancel] runs on the attempt's own thread.
-    private var buffered: ByteArrayOutputStream? = ByteArrayOutputStream()
+    private var buffered: ByteArray? = ByteArray(0)
     private var totalBytes = 0
     private var subscription: Flow.Subscription? = null
     private var terminated = false
@@ -135,12 +134,21 @@ internal class BoundedDraftResponseSubscriber(private val maxBytes: Int) : HttpR
                 }
                 delivered += remaining
             }
-            for (buffer in items) {
-                val chunk = ByteArray(buffer.remaining())
-                buffer.get(chunk)
-                checkNotNull(buffered).write(chunk)
+            val required = totalBytes + delivered
+            var storage = checkNotNull(buffered)
+            if (required > storage.size) {
+                val capacity = maxOf(required.toLong(), storage.size.toLong() * 2)
+                    .coerceAtMost(maxBytes.toLong()).toInt()
+                storage = storage.copyOf(capacity)
+                buffered = storage
             }
-            totalBytes += delivered
+            var offset = totalBytes
+            for (buffer in items) {
+                val length = buffer.remaining()
+                buffer.get(storage, offset, length)
+                offset += length
+            }
+            totalBytes = required
             // One further delivery only after the whole list succeeded.
             subscription?.request(1L)
         }
@@ -167,7 +175,8 @@ internal class BoundedDraftResponseSubscriber(private val maxBytes: Int) : HttpR
                 return
             }
             terminated = true
-            val result = checkNotNull(buffered).toByteArray()
+            val storage = checkNotNull(buffered)
+            val result = if (storage.size == totalBytes) storage else storage.copyOf(totalBytes)
             releaseBuffer()
             body.complete(result)
         }

@@ -190,6 +190,26 @@ class BoundedDraftResponseSubscriberTest {
         assertTrue(subscription.requested.all { it == 1L })
     }
 
+    @Test
+    fun `buffer capacity stays within one mebibyte before EOF`() {
+        val cap = 1_048_576
+        val subscriber = BoundedDraftResponseSubscriber(cap)
+        subscriber.onSubscribe(ControlledSubscription())
+        subscriber.onNext(listOf(filledBuffer(600_000, 0x61)))
+        subscriber.onNext(listOf(bufferOf(0x62)))
+
+        val field = BoundedDraftResponseSubscriber::class.java.getDeclaredField("buffered")
+        field.isAccessible = true
+        val storage = field.get(subscriber) as ByteArray
+        assertTrue(storage.size <= cap, "retained capacity ${storage.size} exceeds cap $cap")
+
+        subscriber.onComplete()
+
+        val expected = ByteArray(600_001) { 0x61 }
+        expected[600_000] = 0x62
+        assertArrayEquals(expected, completedBody(subscriber.getBody()))
+    }
+
     // ── AC2: overflow cancels without copying the offending bytes ───────────
 
     @Test
