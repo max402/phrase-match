@@ -1,0 +1,92 @@
+/* Phrase Match browser lookup companion (T-015). Minimal, readable styling
+   for the PoC smoke check: one column, visible focus, provisionally marked
+   preview distinguished from the completed card. */
+
+:root {
+  color-scheme: light dark;
+  --border: color-mix(in srgb, currentColor 25%, transparent);
+  --muted: color-mix(in srgb, currentColor 65%, transparent);
+}
+
+body {
+  margin: 0 auto;
+  max-width: 46rem;
+  padding: 2rem 1rem 4rem;
+  font-family: system-ui, sans-serif;
+  line-height: 1.5;
+}
+
+h1 {
+  margin-bottom: 0.25rem;
+  font-size: 1.6rem;
+}
+
+.subtitle {
+  margin-top: 0;
+  color: var(--muted);
+}
+
+#lookup-form {
+  display: grid;
+  gap: 0.5rem;
+  margin: 1.5rem 0 1rem;
+}
+
+#lookup-form label {
+  font-weight: 600;
+}
+
+#phrase {
+  padding: 0.5rem;
+  font: inherit;
+}
+
+#phrase:focus-visible,
+#submit:focus-visible {
+  outline: 3px solid currentColor;
+  outline-offset: 2px;
+}
+
+#submit {
+  justify-self: start;
+  padding: 0.5rem 1.25rem;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#status {
+  min-height: 1.5em;
+  margin: 0.5rem 0;
+  font-weight: 600;
+}
+
+#result section {
+  margin-top: 1.5rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--border);
+}
+
+#result h2 {
+  font-size: 1.2rem;
+}
+
+#result h3 {
+  margin-bottom: 0.25rem;
+  font-size: 1rem;
+  color: var(--muted);
+}
+
+#result ol li,
+#result ul li {
+  margin-bottom: 0.75rem;
+}
+
+/* The provisional preview is marked provisional by its own heading (see
+   renderPreview) and by the data-state attribute app.mjs sets while the
+   preview is on screen; the muted style is an extra visible cue that the
+   completed card replaces. */
+#result[data-state="provisional"] h2 {
+  color: var(--muted);
+  font-style: italic;
+}
