@@ -35,7 +35,16 @@ Run from the worktree root on Maxim's Mac.
 
 ```bash
 (cd backend && ./gradlew test --tests '*LiveLookupProviderTest' --tests '*DraftCardDecoderTest' --tests '*DraftAdmissionTest')
-./scripts/poc-smoke.sh
+```
+
+The fixture smoke check requires the harness from #38, which blocks prerequisite #39. Run it with all draft settings unset.
+
+```bash
+(
+  unset PHRASEMATCH_DRAFT_BASE_URL PHRASEMATCH_DRAFT_MODEL PHRASEMATCH_DRAFT_PROMPT_FILE \
+    PHRASEMATCH_DRAFT_PROMPT_VERSION PHRASEMATCH_DRAFT_API_KEY
+  ./scripts/poc-smoke.sh
+)
 ```
 
 ## Dependencies
