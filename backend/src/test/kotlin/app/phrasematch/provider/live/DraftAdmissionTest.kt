@@ -34,7 +34,7 @@ class DraftAdmissionTest {
     private val containerName = "owner-lock"
     private val lockFileName = "draft.lock"
 
-    // ── acceptance: two JVMs, one lock (AC1, AC3, AC4) ──────────────────────
+    // ── acceptance: two JVMs, one lock ──────────────────────
 
     @Test
     @Timeout(120)
@@ -71,23 +71,23 @@ class DraftAdmissionTest {
             assertEquals(
                 DraftAdmission.Acquisition.Busy,
                 fromTestJvm,
-                "this JVM must be refused while the holder JVM keeps the lease on the same path (AC1)",
+                "this JVM must be refused while the holder JVM keeps the lease on the same path",
             )
             assertTrue(
                 elapsedNanos < TimeUnit.SECONDS.toNanos(5),
-                "contention must answer immediately, took ${elapsedNanos / 1_000_000} ms (AC3)",
+                "contention must answer immediately, took ${elapsedNanos / 1_000_000} ms",
             )
 
             // Kill the holder while it still holds the lease and its stdin is
             // still open: only process death exercises recovery from a holder
             // that never released anything, where an explicit close would have
-            // proved the already-covered graceful path again (AC4).
+            // proved the already-covered graceful path again.
             holder.destroyForcibly()
             assertTrue(holder.waitFor(30, TimeUnit.SECONDS), "the killed holder probe must exit")
 
-            // AC4 after holder-process death, and recovery after this JVM's own
-            // failed attempts: the Busy answer above left no channel open and
-            // no reservation behind.
+            // Reacquisition checks recovery from holder-process death and from
+            // this JVM's own failed attempt. The Busy answer above left no
+            // channel open and no reservation behind.
             val reacquired = DraftAdmission(lockFile).tryAcquire()
             assertTrue(
                 reacquired is DraftAdmission.Acquisition.Acquired,
@@ -103,7 +103,7 @@ class DraftAdmissionTest {
         }
     }
 
-    // ── acceptance: same-JVM attempts (AC2, AC3) ────────────────────────────
+    // ── acceptance: same-JVM attempts ────────────────────────────
 
     @Test
     @Timeout(120)
@@ -119,11 +119,11 @@ class DraftAdmissionTest {
         assertEquals(
             DraftAdmission.Acquisition.Busy,
             contention,
-            "a second instance on the same path in this JVM must be refused, not nested (AC2)",
+            "a second instance on the same path in this JVM must be refused, not nested",
         )
         assertTrue(
             elapsedNanos < TimeUnit.SECONDS.toNanos(5),
-            "the in-process refusal must answer immediately, took ${elapsedNanos / 1_000_000} ms (AC3)",
+            "the in-process refusal must answer immediately, took ${elapsedNanos / 1_000_000} ms",
         )
         assertEquals(
             DraftAdmission.Acquisition.Busy,
@@ -142,14 +142,14 @@ class DraftAdmissionTest {
         assertEquals(
             DraftAdmission.Acquisition.Busy,
             aliased,
-            "an aliased spelling of the locked file must be refused against the same reservation (AC2)",
+            "an aliased spelling of the locked file must be refused against the same reservation",
         )
         val caseAlias = lockFile.resolveSibling(lockFileName.uppercase())
         if (Files.exists(caseAlias) && Files.isSameFile(lockFile, caseAlias)) {
             assertEquals(
                 DraftAdmission.Acquisition.Busy,
                 DraftAdmission(caseAlias).tryAcquire(),
-                "a case alias must use the reservation for the existing file (AC2)",
+                "a case alias must use the reservation for the existing file",
             )
         }
 
@@ -163,7 +163,7 @@ class DraftAdmissionTest {
         assertEquals(
             DraftAdmission.Acquisition.Unavailable,
             linked,
-            "a hard link to the locked inode must be refused before the channel opens (AC1)",
+            "a hard link to the locked inode must be refused before the channel opens",
         )
         assertNoPathLeakage(linked)
         Files.delete(hardAlias)
@@ -175,7 +175,7 @@ class DraftAdmissionTest {
             assertEquals(
                 "busy",
                 signalLine(outside),
-                "refusing the aliased spellings, hard link included, must have left the held OS lock in place (AC2)",
+                "refusing the aliased spellings, hard link included, must have left the held OS lock in place",
             )
         } finally {
             endProcess(outside)
@@ -228,14 +228,14 @@ class DraftAdmissionTest {
         first.lease.close() // idempotent: a second close changes nothing and throws nothing
 
         val second = admission.tryAcquire()
-        assertTrue(second is DraftAdmission.Acquisition.Acquired, "closing a lease must free the path for the next attempt (AC4)")
+        assertTrue(second is DraftAdmission.Acquisition.Acquired, "closing a lease must free the path for the next attempt")
         (second as DraftAdmission.Acquisition.Acquired).lease.close()
 
         assertTrue(Files.exists(lockFile), "release drops the lock, never the persistent file")
         assertEquals(0L, Files.size(lockFile), "the lock file stays empty across acquire and release")
     }
 
-    // ── acceptance: interruption and unsafe paths (AC5) ──────────────────────
+    // ── acceptance: interruption and unsafe paths ──────────────────────
 
     @Test
     @Timeout(30)
@@ -267,7 +267,7 @@ class DraftAdmissionTest {
         val symlinkedFile = privateDirectory("symlinked-file").resolve(lockFileName)
         Files.createSymbolicLink(symlinkedFile, realFile)
         val atFile = DraftAdmission(symlinkedFile).tryAcquire()
-        assertEquals(DraftAdmission.Acquisition.Unavailable, atFile, "a symlink at the lock path must be refused (AC5)")
+        assertEquals(DraftAdmission.Acquisition.Unavailable, atFile, "a symlink at the lock path must be refused")
         assertEquals(0L, Files.size(realFile), "refusal must not have written anything through the link to the target")
         assertNoPathLeakage(atFile)
 
@@ -300,7 +300,7 @@ class DraftAdmissionTest {
         // never chmodded behind its owner's back.
         val openDir = privateDirectory("open-dir").also { setPermissions(it, "rwxr-xr-x") }
         val refused = DraftAdmission(openDir.resolve(lockFileName)).tryAcquire()
-        assertEquals(DraftAdmission.Acquisition.Unavailable, refused, "a group- or world-accessible container fails closed (AC5)")
+        assertEquals(DraftAdmission.Acquisition.Unavailable, refused, "a group- or world-accessible container fails closed")
         assertEquals("rwxr-xr-x", permissions(openDir), "a refused unsafe path must be left as found, not silently repaired")
         assertNoPathLeakage(refused)
 
@@ -315,7 +315,7 @@ class DraftAdmissionTest {
         val groupReadable = Files.createFile(modeDir.resolve(lockFileName))
         setPermissions(groupReadable, "rw-r--r--")
         val fileRefused = DraftAdmission(groupReadable).tryAcquire()
-        assertEquals(DraftAdmission.Acquisition.Unavailable, fileRefused, "a non-private lock file fails closed (AC5)")
+        assertEquals(DraftAdmission.Acquisition.Unavailable, fileRefused, "a non-private lock file fails closed")
         assertEquals("rw-r--r--", permissions(groupReadable), "the foreign-mode lock file must be left as found")
         assertNoPathLeakage(fileRefused)
 
@@ -330,7 +330,7 @@ class DraftAdmissionTest {
         assertEquals(
             DraftAdmission.Acquisition.Unavailable,
             twoLinkRefused,
-            "a lock file with two hard links is refused before the channel opens (AC1, AC5)",
+            "a lock file with two hard links is refused before the channel opens",
         )
         assertEquals("rw-------", permissions(twoLink), "the two-link lock file must be left as found")
         assertNoPathLeakage(twoLinkRefused)
@@ -353,7 +353,7 @@ class DraftAdmissionTest {
     fun `an unusable parent path is refused`() {
         val parentFile = Files.createFile(temp.resolve("parent-is-a-file"))
         val underFile = DraftAdmission(parentFile.resolve(lockFileName)).tryAcquire()
-        assertEquals(DraftAdmission.Acquisition.Unavailable, underFile, "a regular file where the container should be fails closed (AC5)")
+        assertEquals(DraftAdmission.Acquisition.Unavailable, underFile, "a regular file where the container should be fails closed")
         assertNoPathLeakage(underFile)
 
         assertEquals(
@@ -363,7 +363,7 @@ class DraftAdmissionTest {
         )
     }
 
-    // ── acceptance: the production factory (AC5, AC6 support) ───────────────
+    // ── acceptance: the production factory ───────────────
 
     @Test
     @Timeout(30)
@@ -418,7 +418,7 @@ class DraftAdmissionTest {
                 assertEquals(
                     DraftAdmission.Acquisition.Unavailable,
                     result,
-                    "a blank or relative user.home must refuse, not root the lock under the working directory (AC5)",
+                    "a blank or relative user.home must refuse, not root the lock under the working directory",
                 )
                 assertNoPathLeakage(result)
             }
@@ -529,7 +529,7 @@ class DraftAdmissionTest {
     private fun ownerUid(path: Path): Long =
         (Files.getAttribute(path, "unix:uid", java.nio.file.LinkOption.NOFOLLOW_LINKS) as Number).toLong()
 
-    /** Outcomes are fixed values: a string form carrying a path segment would already be a leak (AC5). */
+    /** Outcomes are fixed values: a string form carrying a path segment would already be a leak. */
     private fun assertNoPathLeakage(outcome: DraftAdmission.Acquisition) {
         val text = outcome.toString()
         assertFalse(text.contains(temp.fileName.toString()), "the outcome must carry no path detail, got '$text'")
