@@ -9,6 +9,7 @@ import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardOpenOption
@@ -59,12 +60,11 @@ internal class DraftAdmission(private val lockPath: Path) {
      * answers immediately: an overlapping lock and a null tryLock result are
      * both [Acquisition.Busy].
      *
-     * Once the container has been validated it is resolved with
-     * [toRealPath] and the lock basename appended; that one managed path
-     * keys the in-process reservation and is the only path any channel is
-     * opened on. Aliased spellings of the same file therefore collide on the
-     * same reservation and never open — above all never close — a second
-     * channel whose death would drop the held lock.
+     * The resolved lock file keys the in-process reservation. For a missing
+     * file, the key is its basename under the resolved container and the
+     * channel may only create the file. If another caller creates it first,
+     * retry with the existing file's real path before opening a channel.
+     * This prevents a second channel from releasing the held OS lock on close.
      *
      * A [lockPath] whose container or lock file exists but is not private to
      * this OS account — a symlink at either managed path, a container another
@@ -93,71 +93,59 @@ internal class DraftAdmission(private val lockPath: Path) {
         val container = lockPath.parent ?: return Acquisition.Unavailable
         try {
             if (!containerIsSafe(container)) return Acquisition.Unavailable
-            if (Files.isSymbolicLink(lockPath)) return Acquisition.Unavailable
+            val managed = container.toRealPath().resolve(lockPath.fileName)
 
-            // One canonical spelling for both the reservation and every
-            // channel operation: lexical normalization alone can name two
-            // different keys for paths the OS resolves to the same file, and
-            // a second channel opened under a second key would take the
-            // holder's OS lock down with its own close.
-            val managed = try {
-                container.toRealPath().resolve(lockPath.fileName.toString())
-            } catch (_: IOException) {
-                return Acquisition.Unavailable
-            } catch (_: InvalidPathException) {
-                return Acquisition.Unavailable
-            }
-
-            // The process-wide reservation is taken before any channel opens on
-            // this file, so a second attempt inside this JVM never opens, and
-            // above all never closes, a channel whose death would drop the
-            // first holder's lock.
-            val key = managed.toString()
-            val token = Any()
-            if (reservations.putIfAbsent(key, token) != null) return Acquisition.Busy
-
-            var channel: FileChannel? = null
-            var leased = false
-            try {
-                val opened = openLockChannel(managed) ?: return Acquisition.Unavailable
-                channel = opened
-                // tryLock does not consult the interrupt flag itself, so it is
-                // checked on both sides of it: an interrupt that arrived
-                // during the filesystem work must not be published as a lease.
-                if (Thread.currentThread().isInterrupted()) return Acquisition.Interrupted
-                // Both faces of "someone else holds it" answer Busy: the null
-                // tryLock result and an overlapping-lock refusal.
-                val lock = try {
-                    opened.tryLock(0, Long.MAX_VALUE, false)
-                } catch (_: OverlappingFileLockException) {
+            for (attempt in 0..1) {
+                if (Files.isSymbolicLink(managed)) return Acquisition.Unavailable
+                val existing = try {
+                    managed.toRealPath()
+                } catch (_: NoSuchFileException) {
                     null
-                } ?: return Acquisition.Busy
-                if (Thread.currentThread().isInterrupted()) {
-                    // Hand the lock straight back; the failed-acquisition
-                    // cleanup below drops the channel and the reservation, and
-                    // the interrupt flag stays set for the caller.
-                    try {
-                        lock.release()
-                    } catch (_: OverlappingFileLockException) {
-                    } catch (_: IOException) {
-                    }
-                    return Acquisition.Interrupted
                 }
-                leased = true
-                return Acquisition.Acquired(Lease(lock, opened, key, token))
-            } catch (_: ClosedByInterruptException) {
-                Thread.currentThread().interrupt()
-                return Acquisition.Interrupted
-            } catch (_: IOException) {
-                return Acquisition.Unavailable
-            } catch (_: RuntimeException) {
-                return Acquisition.Unavailable
-            } finally {
-                if (!leased) {
-                    channel?.let { closeQuietly(it) }
-                    reservations.remove(key, token)
+                if (existing == null && attempt > 0) return Acquisition.Unavailable
+
+                val key = (existing ?: managed).toString()
+                val token = Any()
+                if (reservations.putIfAbsent(key, token) != null) return Acquisition.Busy
+
+                var channel: FileChannel? = null
+                var leased = false
+                try {
+                    val opened = try {
+                        openLockChannel(managed, create = existing == null) ?: return Acquisition.Unavailable
+                    } catch (_: FileAlreadyExistsException) {
+                        continue
+                    }
+                    channel = opened
+                    // tryLock does not consult the interrupt flag itself.
+                    if (Thread.currentThread().isInterrupted()) return Acquisition.Interrupted
+                    val lock = try {
+                        opened.tryLock(0, Long.MAX_VALUE, false)
+                    } catch (_: OverlappingFileLockException) {
+                        null
+                    }
+                    if (Thread.currentThread().isInterrupted()) {
+                        try {
+                            lock?.release()
+                        } catch (_: OverlappingFileLockException) {
+                        } catch (_: IOException) {
+                        }
+                        return Acquisition.Interrupted
+                    }
+                    if (lock == null) return Acquisition.Busy
+                    leased = true
+                    return Acquisition.Acquired(Lease(lock, opened, key, token))
+                } finally {
+                    if (!leased) {
+                        closeQuietly(channel)
+                        reservations.remove(key, token)
+                    }
                 }
             }
+            return Acquisition.Unavailable
+        } catch (_: ClosedByInterruptException) {
+            Thread.currentThread().interrupt()
+            return Acquisition.Interrupted
         } catch (_: IOException) {
             return Acquisition.Unavailable
         } catch (_: RuntimeException) {
@@ -172,33 +160,15 @@ internal class DraftAdmission(private val lockPath: Path) {
      * someone else's file until its owner says otherwise.
      */
     private fun containerIsSafe(container: Path): Boolean {
-        if (Files.isSymbolicLink(container)) return false
         if (!Files.isDirectory(container, LinkOption.NOFOLLOW_LINKS)) {
-            if (Files.exists(container, LinkOption.NOFOLLOW_LINKS)) return false
-            val created = try {
+            try {
                 Files.createDirectory(container, PosixFilePermissions.asFileAttribute(DIR_MODE))
-                true
             } catch (_: FileAlreadyExistsException) {
-                false
-            } catch (_: IOException) {
-                return false
-            } catch (_: RuntimeException) {
-                return false
-            }
-            if (created) {
-                // mkdir(2) is umask-filtered; set the mode outright so a
-                // permissive umask cannot leave the managed directory open.
-                try {
-                    Files.setPosixFilePermissions(container, DIR_MODE)
-                } catch (_: IOException) {
-                    return false
-                } catch (_: RuntimeException) {
-                    return false
-                }
+                // A concurrent caller may have created the directory.
             }
         }
         val attrs = posixAttributes(container) ?: return false
-        return isOwnedByCaller(container) && attrs.permissions() == DIR_MODE
+        return attrs.isDirectory && isOwnedByCaller(container) && attrs.permissions() == DIR_MODE
     }
 
     /**
@@ -207,48 +177,26 @@ internal class DraftAdmission(private val lockPath: Path) {
      * before a later chmod — and both a created and an existing file are
      * accepted only as this account's own plain private file.
      */
-    private fun openLockChannel(managed: Path): FileChannel? {
-        if (Files.notExists(managed, LinkOption.NOFOLLOW_LINKS)) {
-            val created = try {
-                FileChannel.open(
-                    managed,
-                    setOf(
-                        StandardOpenOption.READ,
-                        StandardOpenOption.WRITE,
-                        StandardOpenOption.CREATE_NEW,
-                        LinkOption.NOFOLLOW_LINKS,
-                    ),
-                    PosixFilePermissions.asFileAttribute(LOCK_MODE),
-                )
-            } catch (_: FileAlreadyExistsException) {
-                null
-            } catch (_: IOException) {
-                return null
-            } catch (_: RuntimeException) {
-                return null
-            }
-            if (created != null) {
-                // Right of creation is not proof: the file must read back as
-                // this account's own plain 0600 file before it may carry a
-                // lease, and it is never chmodded into shape behind that check.
-                if (!lockFileIsSafe(managed)) {
-                    closeQuietly(created)
-                    return null
-                }
-                return created
-            }
+    private fun openLockChannel(managed: Path, create: Boolean): FileChannel? {
+        if (!create) {
+            if (!lockFileIsSafe(managed)) return null
+            return FileChannel.open(managed, StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
         }
-        return if (lockFileIsSafe(managed)) {
-            try {
-                FileChannel.open(managed, StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
-            } catch (_: IOException) {
-                null
-            } catch (_: RuntimeException) {
-                null
-            }
-        } else {
-            null
+        val created = FileChannel.open(
+            managed,
+            setOf(
+                StandardOpenOption.READ,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.CREATE_NEW,
+                LinkOption.NOFOLLOW_LINKS,
+            ),
+            PosixFilePermissions.asFileAttribute(LOCK_MODE),
+        )
+        if (!lockFileIsSafe(managed)) {
+            closeQuietly(created)
+            return null
         }
+        return created
     }
 
     private fun lockFileIsSafe(managed: Path): Boolean {
