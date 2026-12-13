@@ -22,16 +22,22 @@
 //   the persisted card; `lookup_error` clears the provisional display and
 //   presents the error. Unknown event names are ignored (forward
 //   compatibility).
-// - A 307/308 from the backend reaches the browser's fetch as an
-//   opaqueredirect response with status 0 and an empty body (the lookup
-//   client deliberately does not replay the POST, and the companion proxy
-//   forwards the redirect as-is). That surfaces as an HttpLookupError with
-//   status 0, which is rendered as a useful redirect error instead of a
-//   bare "HTTP 0".
+// - A failure keeps its details in the page's one status region: the detailed
+//   message is the *last* thing written there, so the backend's explanation,
+//   the unknown-phrase explanation and the redirect guidance all stay on
+//   screen instead of being overwritten by a bare "Lookup failed." #status is
+//   the only live region, so a second error element would only duplicate it.
+// - A 307/308 from the backend reaches the caller as a redirect the lookup
+//   client deliberately did not replay (the companion proxy forwards the
+//   redirect as-is). Chrome's native fetch reports it as an opaqueredirect
+//   response with status 0; other native fetch implementations report the
+//   redirect status itself. Both are rendered as the same useful redirect
+//   error instead of a bare "HTTP 0".
 //
-// The module is import-safe in Node: createSession() is exported for the
-// tests in web/server.test.mjs and touches no DOM until startFromDocument()
-// finds the page elements.
+// The module is import-safe in Node: createSession() and startFromDocument()
+// are exported for the tests in web/server.test.mjs, and nothing touches the
+// DOM until startFromDocument() is handed a document or the module finds one
+// in globalThis.
 
 import { AbortLookupError, HttpLookupError, StreamLookupError, lookup } from "./lookup-client.mjs";
 import { renderCard, renderPreview } from "./card.mjs";
@@ -40,8 +46,10 @@ import { renderCard, renderPreview } from "./card.mjs";
  * The supersession-safe submission controller.
  *
  * @param {object} [view] UI callbacks, all optional:
- *   setStatus(text), showPreview(preview), showCard(card),
- *   clearResult(), showError(text).
+ *   setStatus(text), showPreview(preview), showCard(card), clearResult().
+ *   Every message the user has to read — including each failure's detailed
+ *   explanation — goes through setStatus, because the page has exactly one
+ *   live region and a second write would erase the first.
  * @param {typeof lookup} [lookupImpl=lookup] Injected lookup (tests).
  * @returns {{submit: (phrase: string) => Promise<void>}}
  */
@@ -51,10 +59,12 @@ export function createSession({
   showPreview = () => {},
   showCard = () => {},
   clearResult = () => {},
-  showError = () => {},
 } = {}) {
   let activeId = 0;
   let activeController = null;
+
+  /** A failure keeps its details in the page's one status region. */
+  const fail = (detail) => setStatus(`Lookup failed: ${detail}`);
 
   async function submit(phrase) {
     // Each submission gets its own identity and its own AbortController;
@@ -92,10 +102,12 @@ export function createSession({
               );
               break;
             case "lookup_error":
-              // Clear the provisional display and present the error.
+              // Clear the provisional display and present the error. This is
+              // this submission's last status write: the rejection that
+              // follows the terminal event is the same failure, reported
+              // twice, and the catch below leaves it alone.
               clearResult();
-              showError(formatStreamError(data));
-              setStatus("Lookup failed.");
+              fail(formatStreamError(data));
               break;
             default:
               // Unknown event names are ignored (forward compatibility).
@@ -114,30 +126,43 @@ export function createSession({
       }
       if (error instanceof StreamLookupError) {
         // The terminal `lookup_error` event already cleared the provisional
-        // display and presented the error; the rejection that follows it is
-        // the same failure, so only the status is updated here.
-        setStatus("Lookup failed.");
+        // display and wrote its detailed message into the status region. This
+        // rejection is the same failure reported twice, so nothing is written
+        // over the explanation the user needs to read.
         return;
       }
-      if (error instanceof HttpLookupError && error.status === 0) {
-        // Native fetch reports a 307/308 redirect as an opaqueredirect
-        // response with status 0; the POST was not replayed.
+      if (error instanceof HttpLookupError && REDIRECT_STATUSES.has(error.status)) {
+        // A 307/308 the client refused to replay, seen at the caller: native
+        // fetch reports it as an opaqueredirect response with status 0, or as
+        // the redirect status itself. Both mean the same thing, and the POST
+        // was not replayed either way.
         clearResult();
-        showError(
-          "The backend answered the lookup with a redirect (HTTP 307 or 308). " +
-            "The browser did not resend the request — check that the backend " +
-            "(PHRASEMATCH_BASE_URL) is running and not redirecting the lookup route."
-        );
-        setStatus("Lookup failed.");
+        fail(redirectMessage(error.status));
         return;
       }
       clearResult();
-      showError(error instanceof Error && error.message !== "" ? error.message : "The lookup failed.");
-      setStatus("Lookup failed.");
+      fail(error instanceof Error && error.message !== "" ? error.message : "The lookup failed.");
     }
   }
 
   return { submit };
+}
+
+/**
+ * The HTTP statuses that mean "the backend redirected and the client did not
+ * replay the POST": 307 and 308 as the response status, and 0 for the
+ * opaqueredirect response a native fetch reports instead of either.
+ */
+const REDIRECT_STATUSES = new Set([0, 307, 308]);
+
+/** The redirect explanation shown to the user for those statuses. */
+function redirectMessage(status) {
+  const seen = status === 0 ? "HTTP 307 or 308" : `HTTP ${status}`;
+  return (
+    `The backend answered the lookup with a redirect (${seen}). The browser ` +
+    "did not resend the request — check that the backend (PHRASEMATCH_BASE_URL) " +
+    "is running and not redirecting the lookup route."
+  );
 }
 
 /** Present a terminal `lookup_error` payload ({code, message, retryable}). */
@@ -149,8 +174,18 @@ function formatStreamError(data) {
   return `${message} (${code}.${retry})`;
 }
 
-/** Wire the exported session to the real page elements. */
-function startFromDocument(doc) {
+/**
+ * Wire the session to the real page elements of web/index.html. Exported so
+ * that web/server.test.mjs can drive the actual form wiring against a DOM
+ * double: which element each message lands in is this function's choice, and
+ * the tests must see it.
+ *
+ * @param {Document} doc The document holding the page elements.
+ * @param {object} [options]
+ * @param {typeof lookup} [options.lookupImpl] Injected lookup, for tests; the
+ *   page itself uses the real one.
+ */
+export function startFromDocument(doc, { lookupImpl } = {}) {
   const form = doc.getElementById("lookup-form");
   const input = doc.getElementById("phrase");
   const status = doc.getElementById("status");
@@ -158,6 +193,7 @@ function startFromDocument(doc) {
   if (form === null || input === null || status === null || result === null) return;
 
   const session = createSession({
+    lookupImpl,
     setStatus: (text) => {
       status.textContent = text;
     },
@@ -172,9 +208,6 @@ function startFromDocument(doc) {
     clearResult: () => {
       delete result.dataset.state;
       while (result.firstChild !== null) result.removeChild(result.firstChild);
-    },
-    showError: (text) => {
-      status.textContent = text;
     },
   });
 

@@ -1,21 +1,35 @@
 // Tests for the browser companion (T-015): web/server.mjs, the proxy
 // behaviour the ticket requires, and the supersession-safe submission
-// session in web/app.mjs. Runs offline on Node 24:
+// session and page wiring in web/app.mjs. Runs offline on Node 24:
 //
 //   node --test web/server.test.mjs        (or web/*.test.mjs)
 //
 // Every proxy test runs against a controlled mock upstream started on an
 // ephemeral port, which records the requests that reach it (method, path,
-// headers, parsed phrase), holds chosen streams open, counts hits on its
-// redirect destination, and reports when a held connection closes. The
-// standalone manual-browser mode is:
+// headers, parsed phrase), holds chosen streams open, and reports when a
+// held connection closes. Its redirect phrases answer 307/308 with
+// Location set to the lookup route itself: that is the only path the proxy
+// forwards, so a client that wrongly replayed the POST arrives back at this
+// mock and is counted, in Node and in a browser alike.
+//
+// Cases that depend on a stream *not* closing are given a deadline
+// (withDeadline): a buffering or cancellation regression must fail the suite
+// quickly, not hang it, and must not hold withProxy's two servers open.
+//
+// The page wiring in web/app.mjs is tested against a minimal DOM double (the
+// same DOM APIs web/card.mjs and web/app.mjs use) driven through
+// startFromDocument and a real form submit, so the assertions are about the
+// text a user would actually read in the live region.
+//
+// The standalone manual-browser mode is:
 //
 //   node web/server.test.mjs --serve-mock
 //
 // which serves the real companion on http://127.0.0.1:4173 against the mock
-// upstream, so supersession and redirect checks can be repeated in a real
-// browser: the phrases "hold…" hold their stream open, and
-// "redirect307"/"redirect308" answer with that redirect.
+// upstream, printing every POST the upstream sees so a redirect check can be
+// verified by its exact POST count in a real browser: the phrases "hold…"
+// hold their stream open, and "redirect307"/"redirect308" answer with that
+// redirect.
 
 import { createServer, request as httpRequest } from "node:http";
 import { connect } from "node:net";
@@ -32,7 +46,7 @@ import {
   parseBackendUrl,
   startProxy,
 } from "./server.mjs";
-import { createSession } from "./app.mjs";
+import { createSession, startFromDocument } from "./app.mjs";
 import { AbortLookupError, HttpLookupError, StreamLookupError, lookup } from "./lookup-client.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -56,6 +70,32 @@ async function waitFor(predicate, { timeoutMs = 3000, intervalMs = 5 } = {}) {
     if (predicate()) return;
     if (Date.now() >= deadline) throw new Error("waitFor: the condition never became true");
     await delay(intervalMs);
+  }
+}
+
+/**
+ * How long a case may wait for a stream that is supposed to close: these
+ * operations take milliseconds, so 4s is room to spare on a loaded machine
+ * and far short of hanging the suite (or withProxy's two servers) when a
+ * buffering or cancellation regression keeps the stream open.
+ */
+const HOLD_DEADLINE_MS = 4000;
+
+/** Await `promise` under `label`, giving up after `ms` and naming the wait. */
+async function withDeadline(promise, label, ms = HOLD_DEADLINE_MS) {
+  // A promise that loses the race must not report its own late rejection as
+  // an unhandled rejection on top of the timeout this call raises.
+  promise.catch(() => {});
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label}: timed out after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -100,19 +140,23 @@ const HOLD_PREVIEW = {
  *   - "hold…": accepted + preview, then held open until the client goes
  *     away; each held connection records `closed` and a promise that
  *     resolves when the upstream sees the connection close.
- *   - "redirect307"/"redirect308": a 307/308 to /redirected.
+ *   - "redirect307"/"redirect308": a 307/308 whose Location is the lookup
+ *     route itself. The proxy forwards that route and no other, so this is
+ *     the one redirect destination at which a wrongly replayed POST would
+ *     show up here as an extra request — in a browser as well as in Node.
  *   - "fail503": the contract's busy envelope.
  *   - anything else: the shared generated.sse fixture, frame by frame.
- * - POST /redirected: counted, so a replayed POST is visible.
  *
  * Every arriving request is recorded in `requests` with its method, path,
- * headers and parsed phrase, so tests can assert what never reached here.
+ * headers and parsed phrase, so tests can assert what never reached here; the
+ * `onRequest` hook lets the manual --serve-mock mode print the running POST
+ * count, which is how a redirect check is verified in a browser.
  */
-function createMockUpstream() {
+function createMockUpstream({ onRequest, onUpstreamClosed } = {}) {
   const requests = [];
-  const redirectHits = [];
   const heldConnections = [];
   let heldOpen = 0;
+  let lookupPosts = 0;
 
   const server = createServer((req, res) => {
     const chunks = [];
@@ -126,7 +170,10 @@ function createMockUpstream() {
       } catch {
         // A non-JSON body is recorded as null; routing falls through.
       }
+      const isLookupPost = req.method === "POST" && pathname === LOOKUP_ROUTE;
       requests.push({ method: req.method, pathname, headers: req.headers, phrase });
+      if (isLookupPost) lookupPosts += 1;
+      onRequest?.({ method: req.method, pathname, phrase, lookupPosts });
 
       const json = (status, payload) => {
         const text = JSON.stringify(payload);
@@ -141,12 +188,7 @@ function createMockUpstream() {
         json(200, { status: "ok" });
         return;
       }
-      if (req.method === "POST" && pathname === "/redirected") {
-        redirectHits.push({ method: req.method, headers: req.headers });
-        json(200, { redirected: true });
-        return;
-      }
-      if (req.method !== "POST" || pathname !== LOOKUP_ROUTE) {
+      if (!isLookupPost) {
         json(404, { code: "not_found", message: "Mock: no such route.", retryable: false });
         return;
       }
@@ -171,14 +213,23 @@ function createMockUpstream() {
           connection.closed = true;
           heldOpen -= 1;
           connection.resolveClosed();
+          // The manual --serve-mock mode prints this, which is how the
+          // supersession check (AC6) is visible at the upstream in a browser.
+          onUpstreamClosed?.({ phrase: phraseText, heldOpen });
         });
         // Held open: no end() until the client (the proxy) goes away.
         return;
       }
 
       if (phraseText === "redirect307" || phraseText === "redirect308") {
+        // The destination is the lookup route itself, because that is the only
+        // path the companion forwards: a client that wrongly replayed the POST
+        // comes back here and lands in `requests` / `lookupPosts`, which is
+        // what makes "no second POST" a check rather than an assumption. A
+        // relative Location resolves against the companion in a browser, so
+        // the same holds there.
         res.writeHead(phraseText === "redirect307" ? 307 : 308, {
-          location: "/redirected",
+          location: LOOKUP_ROUTE,
           "content-type": "text/plain; charset=utf-8",
         });
         res.end("redirecting");
@@ -218,10 +269,12 @@ function createMockUpstream() {
   return {
     server,
     requests,
-    redirectHits,
     heldConnections,
     get heldOpen() {
       return heldOpen;
+    },
+    get lookupPosts() {
+      return lookupPosts;
     },
     close: () => close(server),
   };
@@ -359,7 +412,145 @@ function postWithoutHost(port, body) {
 }
 
 
-// --- test doubles for the session tests ---------------------------------------
+/** The real lookup client aimed at a running companion proxy. */
+function proxiedLookup(proxyPort) {
+  const fetchImpl = (url, init) => fetch(`http://127.0.0.1:${proxyPort}${url}`, init);
+  return (phrase, options) => lookup(phrase, { ...options, fetchImpl });
+}
+
+// --- test doubles for the session and page-wiring tests ------------------------
+
+// What the card the mock streams by default displays, taken from
+// contract/fixtures/wire/generated.sse: the source phrase, the first ranked
+// German variant and the first ranked English variant.
+const FIXTURE_SOURCE_PHRASE = "делать из мухи слона";
+const FIXTURE_GERMAN = "aus einer Mücke einen Elefanten machen";
+const FIXTURE_ENGLISH = "to make a mountain out of a molehill";
+const FIXTURE_WARNING = "aus einer Fliege einen Elefanten machen";
+
+/**
+ * Wrap a lookup so a test can see the events the page was handed, in order.
+ * The page does not await its own submission, so this is how a test proves a
+ * provisional frame arrived before the completed card instead of hoping a
+ * poll happens to land between the two.
+ */
+function recordingLookup(inner, events) {
+  return (phrase, options) =>
+    inner(phrase, {
+      ...options,
+      onEvent: (name, data) => {
+        events.push(name);
+        options.onEvent?.(name, data);
+      },
+    });
+}
+
+/**
+ * A DOM double for web/app.mjs's page wiring: only the DOM APIs app.mjs and
+ * card.mjs use (createElement, createTextNode, appendChild, removeChild,
+ * firstChild, textContent, lang — the set card.test.mjs relies on) plus
+ * getElementById, dataset and an event listener, so the real
+ * startFromDocument can be driven without a browser.
+ */
+class DomText {
+  constructor(data) {
+    this.nodeType = 3;
+    this._data = String(data);
+  }
+  get textContent() {
+    return this._data;
+  }
+}
+
+class DomElement {
+  constructor(tagName, doc) {
+    this.nodeType = 1;
+    this.tagName = tagName.toUpperCase();
+    this.ownerDocument = doc;
+    this.childNodes = [];
+    this.dataset = {};
+    this.lang = "";
+    this.value = "";
+    this.listeners = new Map();
+  }
+  get firstChild() {
+    return this.childNodes[0] ?? null;
+  }
+  appendChild(node) {
+    this.childNodes.push(node);
+    return node;
+  }
+  removeChild(node) {
+    const index = this.childNodes.indexOf(node);
+    if (index === -1) throw new Error("removeChild: node is not a child");
+    this.childNodes.splice(index, 1);
+    return node;
+  }
+  get textContent() {
+    return this.childNodes.map((child) => child.textContent).join("");
+  }
+  set textContent(value) {
+    this.childNodes = [new DomText(value)];
+  }
+  addEventListener(type, handler) {
+    const handlers = this.listeners.get(type) ?? [];
+    handlers.push(handler);
+    this.listeners.set(type, handlers);
+  }
+  /** Fire the listeners for `type` with a preventable event; return it. */
+  dispatch(type) {
+    const event = {
+      type,
+      defaultPrevented: false,
+      preventDefault: () => {
+        event.defaultPrevented = true;
+      },
+    };
+    for (const handler of this.listeners.get(type) ?? []) handler(event);
+    return event;
+  }
+}
+
+/** The page web/index.html provides, as far as app.mjs needs it. */
+function makePage() {
+  const doc = {
+    createElement: (tagName) => new DomElement(tagName, doc),
+    createTextNode: (data) => new DomText(data),
+    getElementById: (id) => page.elements.get(id) ?? null,
+  };
+  const elements = new Map();
+  for (const [id, tagName] of [
+    ["lookup-form", "form"],
+    ["phrase", "input"],
+    ["status", "p"],
+    ["result", "div"],
+  ]) {
+    const el = new DomElement(tagName, doc);
+    el.id = id;
+    elements.set(id, el);
+  }
+  const page = {
+    doc,
+    elements,
+    form: elements.get("lookup-form"),
+    input: elements.get("phrase"),
+    status: elements.get("status"),
+    result: elements.get("result"),
+  };
+  return page;
+}
+
+/**
+ * Wire a page double to a session and submit `phrase` through the real form
+ * listener. The page does not await its own submission, so the caller waits
+ * for the visible result with waitFor.
+ */
+function submitOnPage(page, phrase) {
+  page.input.value = phrase;
+  const event = page.form.dispatch("submit");
+  assert.equal(event.defaultPrevented, true, "the page drives the lookup itself");
+  return event;
+}
 
 function recordingView(log) {
   return {
@@ -367,7 +558,6 @@ function recordingView(log) {
     showPreview: (preview) => log.push(["preview", preview.meaning]),
     showCard: (card) => log.push(["card", card.content.source.phrase]),
     clearResult: () => log.push(["clear"]),
-    showError: (text) => log.push(["error", text]),
   };
 }
 
@@ -399,7 +589,20 @@ function cardPayload(phrase) {
 // --- standalone --serve-mock mode ----------------------------------------------
 
 async function serveMockMode() {
-  const mock = createMockUpstream();
+  const mock = createMockUpstream({
+    // The two manual checks the ticket asks for are counted here, so a human
+    // in a real browser can read the POST count and the upstream close off the
+    // terminal instead of guessing: redirect307/308 must leave the count at 1,
+    // and supersessioning a held phrase must print its close line.
+    onRequest: ({ method, pathname, phrase, lookupPosts }) => {
+      console.log(
+        `[upstream] ${method} ${pathname} → POST #${lookupPosts} phrase=${JSON.stringify(phrase ?? "")}`
+      );
+    },
+    onUpstreamClosed: ({ phrase, heldOpen }) => {
+      console.log(`[upstream] stream for ${JSON.stringify(phrase)} closed, ${heldOpen} held open`);
+    },
+  });
   const mockPort = await listen(mock.server);
   let proxy;
   try {
@@ -417,8 +620,10 @@ async function serveMockMode() {
   console.log("  hold…           sends accepted + preview, then holds the stream open");
   console.log("                  (submit one held phrase, then another: the first");
   console.log("                  upstream stream must close and only the second can update)");
-  console.log("  redirect307     answers 307 to /redirected (zero POSTs there)");
-  console.log("  redirect308     answers 308 to /redirected (zero POSTs there)");
+  console.log(`  redirect307     answers 307 with Location: ${LOOKUP_ROUTE} (one POST only)`);
+  console.log(`  redirect308     answers 308 with Location: ${LOOKUP_ROUTE} (one POST only)`);
+  console.log("                  the page must show the redirect explanation, and");
+  console.log("                  [upstream] must stay at POST #1 — no replayed POST");
   console.log("  fail503         answers the busy envelope");
   const shutdown = () => {
     Promise.allSettled([proxy.close(), mock.close()]).then(() => process.exit(0));
@@ -482,6 +687,22 @@ if (process.argv.includes("--serve-mock")) {
         // None of the above ever reached the upstream.
         assert.deepEqual(mock.requests, []);
       });
+    });
+
+    it("serves a phrase input with no maxlength: the cap is in code points", async () => {
+      // HTML maxlength counts UTF-16 code units while the contract caps the
+      // phrase at 160 Unicode code points (web/contract-validate.mjs counts
+      // code points, and its emoji cases are tested), so a maxlength here
+      // would block a phrase of 100 emoji — 100 code points the backend
+      // accepts, 200 UTF-16 units the attribute counts. The refusal belongs to
+      // the contract's typed error path, not to the attribute.
+      const html = readFileSync(path.join(here, "index.html"), "utf8");
+      const input = html.match(/<input[\s\S]*?\/>/);
+      assert.ok(input !== null, "the page has the phrase input");
+      assert.ok(!/\bmaxlength=/i.test(input[0]), `length must stay the contract's call, got:\n${input[0]}`);
+      assert.ok(/\bid="phrase"/.test(input[0]), "the input keeps its id");
+      assert.ok(/\blang="ru"/.test(input[0]), "the input stays marked as Russian");
+      assert.ok(/\brequired\b/.test(input[0]), "an empty submission stays refused");
     });
 
     it("refuses an oversized lookup body with the contract envelope", async () => {
@@ -625,11 +846,11 @@ if (process.argv.includes("--serve-mock")) {
     it("delivers one complete frame while the upstream stays open (AC4)", async () => {
       await withProxy(async ({ mock, proxyPort }) => {
         const stream = streamPost(proxyPort, { phrase: "hold-one" });
-        const res = await stream.responsePromise;
+        const res = await withDeadline(stream.responsePromise, "the proxy never answered the held stream");
         assert.equal(res.statusCode, 200);
         assert.equal(res.headers["content-type"], "text/event-stream; charset=utf-8");
 
-        const frame = await stream.firstFrame;
+        const frame = await withDeadline(stream.firstFrame, "no complete frame reached the client");
         // One complete frame (blank-line terminated) reached the client…
         assert.match(frame, /event: accepted\ndata: \{.+\}\n\n/);
         assert.ok(frame.includes("event: accepted"));
@@ -644,12 +865,12 @@ if (process.argv.includes("--serve-mock")) {
     it("closing the client closes the upstream stream (AC6)", async () => {
       await withProxy(async ({ mock, proxyPort }) => {
         const stream = streamPost(proxyPort, { phrase: "hold-two" });
-        await stream.responsePromise;
-        await stream.firstFrame;
+        await withDeadline(stream.responsePromise, "the proxy never answered the held stream");
+        await withDeadline(stream.firstFrame, "no complete frame reached the client");
         assert.equal(mock.heldOpen, 1);
 
         stream.destroy(); // the browser went away mid-stream
-        await mock.heldConnections[0].closedPromise;
+        await withDeadline(mock.heldConnections[0].closedPromise, "closing the client did not close upstream");
         assert.equal(mock.heldConnections[0].closed, true);
         assert.equal(mock.heldOpen, 0);
         assert.equal(mock.requests.length, 1); // no second POST, no replay
@@ -658,37 +879,47 @@ if (process.argv.includes("--serve-mock")) {
 
     it("an aborted lookup() closes the upstream stream (AC6)", async () => {
       await withProxy(async ({ mock, proxyPort }) => {
-        const fetchImpl = (url, init) => fetch(`http://127.0.0.1:${proxyPort}${url}`, init);
         const controller = new AbortController();
-        const pending = lookup("hold-three", { signal: controller.signal, fetchImpl });
+        const pending = lookup("hold-three", {
+          signal: controller.signal,
+          fetchImpl: (url, init) => fetch(`http://127.0.0.1:${proxyPort}${url}`, init),
+        });
         await waitFor(() => mock.heldOpen === 1);
 
         controller.abort();
-        await assert.rejects(pending, (error) => error instanceof AbortLookupError);
-        await mock.heldConnections[0].closedPromise;
+        await withDeadline(
+          assert.rejects(pending, (error) => error instanceof AbortLookupError),
+          "the aborted lookup never settled"
+        );
+        await withDeadline(mock.heldConnections[0].closedPromise, "aborting did not close the upstream stream");
         assert.equal(mock.heldConnections[0].closed, true);
       });
     });
 
-    it("supersession closes the earlier upstream while the later completes (AC6)", async () => {
+    it("supersessioning a held lookup closes its upstream (AC6, AC7)", async () => {
       await withProxy(async ({ mock, proxyPort }) => {
-        // A: held open. B: the full fixture stream.
-        const a = streamPost(proxyPort, { phrase: "hold-a" });
-        await a.responsePromise;
-        await a.firstFrame;
-        assert.equal(mock.heldOpen, 1);
+        // Both submissions go through the page wiring (createSession and the
+        // real lookup client) against the real proxy: the only thing the test
+        // does after submitting B is read what the page displays. If the app
+        // stopped cancelling the superseded lookup, A's stream would stay
+        // open and the deadline below would fail the test.
+        const page = makePage();
+        startFromDocument(page.doc, { lookupImpl: proxiedLookup(proxyPort) });
 
-        const b = streamPost(proxyPort, { phrase: "make-mountain" });
-        const bRes = await b.responsePromise;
-        const bBody = await b.bodyPromise;
-        assert.equal(bRes.statusCode, 200, `B should be served, got:\n${bBody.slice(0, 400)}`);
-        assert.ok(bBody.includes("event: accepted"), `B body:\n${bBody.slice(0, 400)}`);
-        assert.ok(bBody.includes("event: preview"));
-        assert.ok(bBody.includes("event: complete"));
+        // A: accepted + preview, then held open by the mock.
+        submitOnPage(page, "hold-a");
+        await waitFor(() => mock.heldOpen === 1 && page.result.dataset.state === "provisional");
+        assert.ok(page.result.textContent.includes(HOLD_PREVIEW.meaning), "A painted its provisional preview");
+        assert.equal(mock.requests.length, 1);
 
-        // The browser supersedes A: its connection is destroyed.
-        a.destroy();
-        await mock.heldConnections[0].closedPromise;
+        // B: the full fixture stream. Nothing but this submission touches A.
+        submitOnPage(page, "make-mountain");
+        await withDeadline(
+          mock.heldConnections[0].closedPromise,
+          "submitting the second lookup did not close the first upstream stream"
+        );
+        await waitFor(() => page.status.textContent === "Lookup complete.");
+
         assert.equal(mock.heldConnections[0].closed, true);
         assert.equal(mock.heldOpen, 0);
         // Exactly two POSTs upstream: A and B, no replays.
@@ -697,6 +928,17 @@ if (process.argv.includes("--serve-mock")) {
           mock.requests.map((request) => request.phrase),
           ["hold-a", "make-mountain"]
         );
+        // What the user sees is B's card, not A's held provisional display, and
+        // A's late frames (none are coming) could not have repainted it.
+        const displayed = page.result.textContent;
+        assert.ok(displayed.includes(FIXTURE_SOURCE_PHRASE), `B's card is displayed, got:\n${displayed}`);
+        assert.ok(displayed.includes(FIXTURE_GERMAN), `B's German variant is displayed, got:\n${displayed}`);
+        assert.ok(displayed.includes(FIXTURE_ENGLISH), `B's English variant is displayed, got:\n${displayed}`);
+        assert.ok(
+          !displayed.includes(HOLD_PREVIEW.meaning),
+          `A's held provisional display is gone, got:\n${displayed}`
+        );
+        assert.equal(page.result.dataset.state, undefined, "the display is no longer provisional");
       });
     });
 
@@ -741,12 +983,16 @@ if (process.argv.includes("--serve-mock")) {
   });
 
   describe("companion proxy: 307/308 without a second POST (AC8)", () => {
+    // Both statuses redirect to the lookup route itself, the only path the
+    // proxy forwards, so the POST counts below are the check: a client or
+    // proxy that followed the redirect would double them.
     it("forwards the redirect as-is and never replays the POST", async () => {
       await withProxy(async ({ mock, proxyPort }) => {
         for (const [phrase, status] of [
           ["redirect307", 307],
           ["redirect308", 308],
         ]) {
+          const postsBefore = mock.lookupPosts;
           const res = await rawRequest(proxyPort, {
             method: "POST",
             pathname: LOOKUP_ROUTE,
@@ -754,11 +1000,11 @@ if (process.argv.includes("--serve-mock")) {
             body: lookupBody(phrase),
           });
           assert.equal(res.status, status, phrase);
-          assert.equal(res.headers.location, "/redirected");
-          // Give any (wrongly) following proxy a chance to issue the second
-          // POST, then check the redirect destination saw nothing.
+          assert.equal(res.headers.location, LOOKUP_ROUTE, phrase);
+          // Give anything that (wrongly) follows the redirect time to arrive,
+          // then check the destination saw no second POST.
           await delay(50);
-          assert.deepEqual(mock.redirectHits, [], `${phrase} was replayed`);
+          assert.equal(mock.lookupPosts, postsBefore + 1, `${phrase} was replayed`);
           assert.ok(
             mock.requests.every((request) => request.pathname === LOOKUP_ROUTE),
             `${phrase} reached a path outside the lookup route`
@@ -767,22 +1013,87 @@ if (process.argv.includes("--serve-mock")) {
       });
     });
 
-    it("an opaqueredirect (status 0) renders a useful redirect error", async () => {
+    it("native fetch through the proxy reports the redirect without a second POST", async () => {
+      await withProxy(async ({ mock, proxyPort }) => {
+        for (const [phrase, status] of [
+          ["redirect307", 307],
+          ["redirect308", 308],
+        ]) {
+          const postsBefore = mock.lookupPosts;
+          // The real lookup client, native fetch, and the real proxy: the same
+          // stack the page runs, without a browser.
+          const error = await proxiedLookup(proxyPort)(phrase).then(
+            (result) => assert.fail(`${phrase} resolved instead of rejecting: ${JSON.stringify(result)}`),
+            (cause) => cause
+          );
+          assert.ok(error instanceof HttpLookupError, `${phrase}: got ${String(error)}`);
+          // Native fetch reports a redirect either as the redirect status
+          // itself or, in Chrome, as an opaqueredirect response with status 0.
+          assert.ok(
+            error.status === status || error.status === 0,
+            `${phrase}: unexpected status ${error.status}`
+          );
+          await delay(50);
+          assert.equal(mock.lookupPosts, postsBefore + 1, `${phrase}: native fetch replayed the POST`);
+          assert.equal(
+            mock.requests.filter((request) => request.phrase === phrase).length,
+            1,
+            `${phrase}: exactly one POST for it should have reached the upstream`
+          );
+        }
+      });
+    });
+
+    it("the page shows the redirect explanation instead of a bare failure", async () => {
+      await withProxy(async ({ mock, proxyPort }) => {
+        for (const [phrase, status] of [
+          ["redirect307", 307],
+          ["redirect308", 308],
+        ]) {
+          const page = makePage();
+          startFromDocument(page.doc, { lookupImpl: proxiedLookup(proxyPort) });
+          submitOnPage(page, phrase);
+
+          await waitFor(() => page.status.textContent.includes("redirect"));
+          assert.match(page.status.textContent, /^Lookup failed: The backend answered the lookup with a redirect/);
+          assert.match(page.status.textContent, /did not resend/);
+          assert.match(page.status.textContent, new RegExp(String(status)));
+          assert.equal(page.result.textContent, "", `${phrase}: the result is empty after the failure`);
+          await delay(50);
+          assert.equal(
+            mock.requests.filter((request) => request.phrase === phrase).length,
+            1,
+            `${phrase}: the page must not replay the POST`
+          );
+        }
+      });
+    });
+
+    it("an opaqueredirect (status 0) renders the same redirect explanation", async () => {
+      // Chrome's native fetch reports a 307/308 as an opaqueredirect response:
+      // status 0, no body, no replay, which the lookup client surfaces as an
+      // HttpLookupError with status 0. Node's fetch reports the status instead,
+      // so this flavour can only be injected.
       const log = [];
       const session = createSession({
         ...recordingView(log),
-        // Native fetch with redirect:"manual" reports a 307/308 as an
-        // opaqueredirect response: status 0, no body, no replay. The lookup
-        // client surfaces that as an HttpLookupError with status 0.
         lookupImpl: () => Promise.reject(new HttpLookupError({ status: 0 })),
       });
       await session.submit("redirect307");
-      const errors = log.filter((entry) => entry[0] === "error").map((entry) => entry[1]);
-      assert.equal(errors.length, 1);
-      assert.match(errors[0], /redirect/i);
-      assert.match(errors[0], /307/);
-      assert.match(errors[0], /308/);
-      assert.ok(log.some((entry) => entry[0] === "status" && entry[1] === "Lookup failed."));
+      const last = log.at(-1);
+      assert.equal(last[0], "status");
+      assert.equal(
+        last[1],
+        "Lookup failed: The backend answered the lookup with a redirect (HTTP 307 or 308). " +
+          "The browser did not resend the request — check that the backend " +
+          "(PHRASEMATCH_BASE_URL) is running and not redirecting the lookup route."
+      );
+      assert.equal(
+        log.filter((entry) => entry[0] === "status" && String(entry[1]).includes("redirect")).length,
+        1,
+        "the explanation is the final status, written once"
+      );
+      assert.ok(log.some((entry) => entry[0] === "clear"), "the provisional display was cleared");
     });
   });
 
@@ -865,15 +1176,24 @@ if (process.argv.includes("--serve-mock")) {
       const kinds = log.map((entry) => entry[0]);
       assert.ok(kinds.includes("preview"), "the preview was shown first");
       assert.ok(kinds.indexOf("clear") > kinds.indexOf("preview"), "the failure cleared the preview");
-      const errors = log.filter((entry) => entry[0] === "error").map((entry) => entry[1]);
-      assert.equal(errors.length, 1);
-      assert.match(errors[0], /Phrase is not in the seed data/);
-      assert.match(errors[0], /unsupported_phrase/);
-      assert.ok(!errors[0].includes("retried"), "a non-retryable error says so");
-      assert.equal(log.at(-1)[1], "Lookup failed.");
+      // The explanation is the last thing written, and it is written once: the
+      // rejection that follows the terminal event must not overwrite it with a
+      // bare failure line.
+      const statuses = log.filter((entry) => entry[0] === "status").map((entry) => entry[1]);
+      assert.equal(
+        statuses.at(-1),
+        "Lookup failed: Phrase is not in the seed data. (unsupported_phrase.)",
+        `the backend's explanation must be the final status, got:\n${statuses.join("\n")}`
+      );
+      assert.equal(
+        statuses.filter((text) => text.includes("Phrase is not in the seed data")).length,
+        1,
+        "the explanation is written once, not overwritten"
+      );
+      assert.ok(!statuses.at(-1).includes("retried"), "a non-retryable error says so");
     });
 
-    it("a transport failure clears the provisional display", async () => {
+    it("a transport failure clears the provisional display and keeps its message", async () => {
       const log = [];
       const session = createSession({
         ...recordingView(log),
@@ -887,6 +1207,66 @@ if (process.argv.includes("--serve-mock")) {
       const kinds = log.map((entry) => entry[0]);
       assert.ok(kinds.includes("preview") && kinds.includes("clear"));
       assert.ok(kinds.indexOf("clear") > kinds.indexOf("preview"));
+      assert.deepEqual(log.at(-1), ["status", "Lookup failed: The lookup stream failed."]);
+    });
+  });
+
+  describe("companion page wiring: what the live region and the result show (AC1, AC2)", () => {
+    it("an explicit submission shows a provisional display, then the full card", async () => {
+      await withProxy(async ({ mock, proxyPort }) => {
+        const events = [];
+        const page = makePage();
+        startFromDocument(page.doc, { lookupImpl: recordingLookup(proxiedLookup(proxyPort), events) });
+
+        submitOnPage(page, "делать из мухи слона");
+        await waitFor(() => page.status.textContent === "Lookup complete.");
+
+        // AC1: the preview frame reached the page before the completed card.
+        assert.deepEqual(events, ["accepted", "preview", "complete"]);
+        assert.ok(
+          events.indexOf("preview") < events.indexOf("complete"),
+          "a provisional frame arrived before completion"
+        );
+        const displayed = page.result.textContent;
+        assert.ok(displayed.includes(FIXTURE_SOURCE_PHRASE), `card displayed, got:\n${displayed}`);
+        assert.ok(displayed.includes(FIXTURE_GERMAN), `German variant displayed, got:\n${displayed}`);
+        assert.ok(displayed.includes(FIXTURE_ENGLISH), `English variant displayed, got:\n${displayed}`);
+        // AC2: warnings, usage notes and origin are all on screen too.
+        assert.ok(displayed.includes(FIXTURE_WARNING), `warning displayed, got:\n${displayed}`);
+        assert.ok(displayed.includes("Usage notes"), `usage notes displayed, got:\n${displayed}`);
+        assert.ok(displayed.includes("Origin: imagery"), `origin displayed, got:\n${displayed}`);
+        assert.equal(page.result.dataset.state, undefined, "the provisional display was replaced");
+        assert.equal(mock.lookupPosts, 1, "one submission is one POST");
+      });
+    });
+
+    it("a failed lookup leaves the backend's explanation in the live region and an empty result", async () => {
+      const page = makePage();
+      const failure = {
+        code: "unsupported_phrase",
+        message: "Phrase is not in the seed data.",
+        retryable: false,
+      };
+      startFromDocument(page.doc, {
+        lookupImpl: (phrase, { onEvent }) => {
+          onEvent("accepted", { requestId: "00000000-0000-4000-8000-00000000000c" });
+          onEvent("preview", previewPayload("provisional"));
+          onEvent("lookup_error", failure);
+          return Promise.reject(new StreamLookupError(failure));
+        },
+      });
+
+      submitOnPage(page, "неизвестная фраза");
+      await waitFor(() => page.status.textContent.startsWith("Lookup failed: "));
+
+      // The live region's final text is the unknown-phrase explanation itself:
+      // nothing writes a bare "Lookup failed." over it afterwards.
+      assert.equal(
+        page.status.textContent,
+        "Lookup failed: Phrase is not in the seed data. (unsupported_phrase.)"
+      );
+      assert.equal(page.result.textContent, "", "the provisional preview was cleared");
+      assert.equal(page.result.dataset.state, undefined);
     });
   });
 }
