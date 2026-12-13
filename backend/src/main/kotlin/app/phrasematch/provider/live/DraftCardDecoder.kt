@@ -3,16 +3,18 @@ package app.phrasematch.provider.live
 import app.phrasematch.domain.DomainJson
 import com.fasterxml.jackson.core.JacksonException
 import com.fasterxml.jackson.core.JsonParser
+import com.fasterxml.jackson.core.JsonToken
 import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.ObjectReader
+import com.fasterxml.jackson.databind.ObjectWriter
 import com.networknt.schema.JsonSchema
 import com.networknt.schema.JsonSchemaFactory
 import com.networknt.schema.SchemaValidatorsConfig
 import com.networknt.schema.SpecVersion
 import com.networknt.schema.resource.DisallowSchemaLoader
-import java.math.BigDecimal
-import java.math.RoundingMode
+import java.math.BigInteger
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
@@ -40,14 +42,6 @@ internal enum class DraftLanguage(val label: String) {
     GERMAN("немецкий"),
     ENGLISH("английский"),
     ;
-
-    companion object {
-        /** The label → language lookup, so a source label never decodes as a fuzzy match. */
-        private val byLabel: Map<String, DraftLanguage> = entries.associateBy { it.label }
-
-        /** The language spelled exactly by [candidate], or null when no language spells itself so. */
-        fun fromLabel(candidate: String): DraftLanguage? = byLabel[candidate]
-    }
 }
 
 /**
@@ -71,10 +65,24 @@ internal enum class DraftLanguage(val label: String) {
  *
  * The three data objects carry no payload precisely so that no content text,
  * unsupported reason, or parser/schema message can reach a failure result or a
- * `toString()`.
+ * `toString()`, and [Card] overrides its own `toString()` for the same reason:
+ * the accepted draft is reachable through [Card.cardJson], never by printing the
+ * result it came in on.
  */
 internal sealed interface DraftDecodeResult {
-    data class Card(val cardJson: String) : DraftDecodeResult
+    /**
+     * A valid draft, as the compact JSON of the validated inner object alone.
+     *
+     * [toString] is a constant: the draft's own text is the model's answer, and a
+     * result logged in ordinary coordinator logging must not carry it — the
+     * ticket's "contents stay out of results and string representations" covers
+     * the accepted card as much as the refused ones. Callers that need the text
+     * read [cardJson].
+     */
+    data class Card(val cardJson: String) : DraftDecodeResult {
+        override fun toString(): String = "Card"
+    }
+
     data object UnsupportedPhrase : DraftDecodeResult
     data object OutputLimit : DraftDecodeResult
     data object InvalidOutput : DraftDecodeResult
@@ -87,10 +95,10 @@ internal sealed interface DraftDecodeResult {
  * `choices[0].finish_reason`, `usage.completion_tokens`, and
  * `choices[0].message.content` — and everything the runtime attaches alongside
  * them (`metrics`, `timings`, `reasoning_content`,
- * `usage.completion_tokens_details`, or any other field) is read as an inert
- * tree and never inspected: a tree has no notion of an unknown property, so
- * "allow runtime metadata outside the consumed fields" needs no relaxation. An
- * answer that lives only in `reasoning_content` is not an answer.
+ * `usage.completion_tokens_details`, or any other field) is read past and never
+ * turned into a value: an answer that lives only in `reasoning_content` is not an
+ * answer, and metadata the decoder never reads must not be able to decide
+ * anything — not even by being a number too wide to convert.
  *
  * ## Pipeline, in the order the acceptance criteria require
  *
@@ -98,33 +106,41 @@ internal sealed interface DraftDecodeResult {
  *    valid UTF-8 fails here ([DraftDecodeResult.InvalidOutput]) rather than
  *    arriving as a replacement character the JSON layer would accept, or report
  *    for the wrong reason.
- * 2. **Parse the envelope** with a strict local mapper ([strictMapper]): one
- *    complete JSON *object*, duplicate properties refused, trailing tokens
- *    refused. Extra runtime fields are allowed by the tree read; a duplicate of
- *    any of them is still refused.
- * 3. **Cap check before any content** (AC3): `finish_reason` exactly `length`,
- *    or `usage.completion_tokens` a *usable* count (a JSON integer, non-negative,
- *    with no fractional part — `1.0` counts, `"1"` and `1.5` do not) at least
- *    [tokenCap]; either one returns [DraftDecodeResult.OutputLimit]. This runs
- *    before the content is even looked at.
- * 4. **The strict stop path** (AC4, AC2): every result that is not capped must
- *    carry `finish_reason` exactly `stop`, a usable completion-token count, and
- *    a textual `message.content`; anything else is [DraftDecodeResult.InvalidOutput].
- *    A non-stop finish under the cap lands here, and so does a missing or
- *    wrong-typed consumed field.
+ * 2. **Scan the envelope** token by token with the strict parser ([strictMapper]):
+ *    one complete JSON *object*, duplicate properties refused at every depth,
+ *    nothing allowed after it. Every token is still visited, so the parser's own
+ *    checks cover the ignored runtime metadata too; only the three consumed paths
+ *    are ever read out, and each of them as *text* — `usage.completion_tokens` as
+ *    the JSON number's own digits and exponent, never as a decimal.
+ * 3. **Cap check before any content** (AC3): `finish_reason` exactly `length`, or
+ *    `usage.completion_tokens` spelling a non-negative whole count that reaches
+ *    [tokenCap] — decided from that count's digits and exponent, so
+ *    `1e-2147483648` and `100e2147483647`, which `BigDecimal` cannot build or
+ *    strip, answer the cap question instead of throwing. Either signal returns
+ *    [DraftDecodeResult.OutputLimit], before the content is even looked at.
+ * 4. **The strict stop path** (AC4): every result that is not capped must carry
+ *    `finish_reason` exactly `stop`, a non-negative whole completion-token count,
+ *    and a textual `message.content`; anything else is
+ *    [DraftDecodeResult.InvalidOutput]. A non-stop finish under the cap lands here,
+ *    and so does a missing or wrong-typed consumed field.
  * 5. **Decode the content** as a second strict complete JSON *object*: a fenced,
  *    trailing, duplicated, or malformed inner document is
  *    [DraftDecodeResult.InvalidOutput]. Fences are never stripped — the runtime puts
  *    bare JSON in `content`, so a fence is a malformed answer.
  * 6. **Validate against the schema** [DraftCardSchema] (AC1): the two disjoint
- *    branches, each forbidding nulls and additional properties. An object
+ *    branches, each forbidding nulls and additional properties. The schema's answer
+ *    is taken as yes-or-no; its messages are diagnostics and stay out. An object
  *    matching the unsupported branch is [DraftDecodeResult.UnsupportedPhrase]; one
  *    matching the draft branch goes on to the semantic layer.
- * 7. **The semantic layer JSON Schema cannot express**: `язык` equals
- *    [expectedSource]'s label; every `аналоги` string splits on the literal
- *    ` / ` into 1–3 segments, each non-blank; `смысл` is exactly one sentence
- *    and 1–25 words by the Russian-locale [BreakIterator]. Accept →
+ * 7. **The three rules JSON Schema cannot state**, as a single yes/no: `язык`
+ *    equals [expectedSource]'s label; every `аналоги` string splits on the literal
+ *    ` / ` into 1–3 segments, none blank; `смысл` is exactly one sentence of 1–25
+ *    words by the Russian-locale [BreakIterator]. Accept →
  *    [DraftDecodeResult.Card] carrying the compact JSON of the inner object, verbatim.
+ *    Nothing else is re-checked: a required field, a null, a wrong type, an array's
+ *    length, `культурный_код`'s emptiness and a non-Russian `дословно`'s non-blankness
+ *    are the schema's guarantees, so a change to the draft shape moves one document
+ *    rather than a document plus a mirror of it here.
  *
  * The prompt and review guidance — keep Russian wording, canonical phrasing, a
  * factually grounded origin, a short `unsupported` reason, and roughly 900
@@ -141,204 +157,175 @@ internal object DraftCardDecoder {
      */
     fun decodeResponse(body: ByteArray, expectedSource: DraftLanguage, tokenCap: Int): DraftDecodeResult {
         val text = decodeUtf8OrNull(body) ?: return DraftDecodeResult.InvalidOutput
-        val envelope = strictMapper().readDocumentOrNull(text) ?: return DraftDecodeResult.InvalidOutput
-        if (!envelope.isObject) return DraftDecodeResult.InvalidOutput
-
-        val finishReason = envelope.childOrNull("choices")?.childOrNull(0)?.path("finish_reason")
-        val completionTokens = envelope.childOrNull("usage")?.childOrNull("completion_tokens")
+        val envelope = readEnvelope(text) ?: return DraftDecodeResult.InvalidOutput
 
         // AC3 — both cap signals are decided before the content is touched.
-        if (finishReason.isExactText("length")) return DraftDecodeResult.OutputLimit
-        val usableTokens = completionTokens.usableCount()
-        if (usableTokens != null && !usableTokens.belowCap(tokenCap)) return DraftDecodeResult.OutputLimit
+        if (envelope.finishReason == FINISH_LENGTH) return DraftDecodeResult.OutputLimit
+        val reportedTokens = TokenCount.ofOrNull(envelope.tokensRaw)
+        if (reportedTokens != null && reportedTokens.atOrAbove(tokenCap)) return DraftDecodeResult.OutputLimit
 
         // AC4 — every non-capped result must be a clean stop with all three consumed fields.
-        if (!finishReason.isExactText("stop")) return DraftDecodeResult.InvalidOutput
-        if (usableTokens == null) return DraftDecodeResult.InvalidOutput
-        val content = envelope.childOrNull("choices")?.childOrNull(0)?.childOrNull("message")?.childOrNull("content")
-        if (content == null || !content.isTextual) return DraftDecodeResult.InvalidOutput
+        if (envelope.finishReason != FINISH_STOP) return DraftDecodeResult.InvalidOutput
+        if (reportedTokens == null) return DraftDecodeResult.InvalidOutput
+        val content = envelope.contentText ?: return DraftDecodeResult.InvalidOutput
 
-        val draft = strictMapper().readDocumentOrNull(content.textValue()) ?: return DraftDecodeResult.InvalidOutput
-        if (!draft.isObject) return DraftDecodeResult.InvalidOutput
+        val draft = readDraft(content) ?: return DraftDecodeResult.InvalidOutput
 
         // AC1 — the two disjoint branches, run through the Draft 2020-12 schema before any semantic rule.
-        if (DraftCardSchema.violations(draft).isNotEmpty()) return DraftDecodeResult.InvalidOutput
+        if (!DraftCardSchema.isValid(draft)) return DraftDecodeResult.InvalidOutput
 
-        return when (branchOf(draft)) {
-            Branch.UNSUPPORTED -> DraftDecodeResult.UnsupportedPhrase
-            Branch.DRAFT ->
-                if (draftViolations(draft, expectedSource).isEmpty()) {
-                    DraftDecodeResult.Card(compactJson(draft))
-                } else {
-                    DraftDecodeResult.InvalidOutput
+        return when {
+            isUnsupportedVerdict(draft) -> DraftDecodeResult.UnsupportedPhrase
+            draftAcceptable(draft, expectedSource) -> DraftDecodeResult.Card(compactWriter.writeValueAsString(draft))
+            else -> DraftDecodeResult.InvalidOutput
+        }
+    }
+
+    // ── envelope scan ───────────────────────────────────────────────────────
+
+    /** The three consumed envelope paths, each captured as the text it arrived as. */
+    private class EnvelopeFacts {
+        /** `choices[0].finish_reason`, when it is a JSON string; any other shape leaves it null. */
+        var finishReason: String? = null
+
+        /** `choices[0].message.content`, when it is a JSON string. */
+        var contentText: String? = null
+
+        /** `usage.completion_tokens` as a JSON number's own text; absent or non-numeric leaves it null. */
+        var tokensRaw: String? = null
+    }
+
+    /**
+     * The envelope as [EnvelopeFacts], or null when [text] is not exactly one
+     * complete, duplicate-free JSON *object*. The parser walks the whole outer
+     * document — every token is requested, so its duplicate detection and the
+     * document's structure are validated inside the ignored metadata as well —
+     * and nothing but the three consumed paths is ever converted: a runtime
+     * metric spelled `1e-2147483648` is a token to step over, not a decimal to
+     * build, which is why a value no `BigDecimal` can hold cannot fail the read
+     * or outrank a cap signal.
+     */
+    private fun readEnvelope(text: String): EnvelopeFacts? =
+        try {
+            strictMapper.createParser(text).use { parser -> scanEnvelope(parser) }
+        } catch (@Suppress("SwallowedException") notOneDocument: JacksonException) {
+            null
+        }
+
+    /**
+     * Walks the whole document [parser] holds and returns its consumed facts. The
+     * root must be an object; every container is tracked by the path it sits at, so
+     * a consumed path is matched exactly and everything else is stepped over as a
+     * token; and the document must end with the root, so `{}{}` and a fence after
+     * it are refused here rather than left for a later layer.
+     */
+    private fun scanEnvelope(parser: JsonParser): EnvelopeFacts? {
+        if (parser.nextToken() != JsonToken.START_OBJECT) return null
+        val facts = EnvelopeFacts()
+        val containers = ArrayList<Container>()
+        containers += Container(isObject = true, path = "")
+        var fieldName = ""
+        while (true) {
+            val token = parser.nextToken() ?: return null // the document ended inside a container
+            val container = containers[containers.lastIndex]
+            if (token == JsonToken.FIELD_NAME) {
+                fieldName = parser.currentName()
+                continue
+            }
+            val path = container.childPath(fieldName)
+            when (token) {
+                JsonToken.START_OBJECT -> containers += Container(isObject = true, path = path)
+                JsonToken.START_ARRAY -> containers += Container(isObject = false, path = path)
+                JsonToken.END_OBJECT, JsonToken.END_ARRAY -> {
+                    containers.removeAt(containers.lastIndex)
+                    // The root just closed: only EOF may follow it.
+                    if (containers.isEmpty()) return if (parser.nextToken() == null) facts else null
+                }
+                else -> facts.capture(path, token, parser)
+            }
+        }
+    }
+
+    /**
+     * Records [token] onto [facts] when it sits at one of the three consumed
+     * paths, reading it as text only. A consumed path holding the wrong JSON type
+     * records nothing, which is what makes a numeric `finish_reason` or a numeric
+     * `message.content` read as a missing field.
+     */
+    private fun EnvelopeFacts.capture(path: String, token: JsonToken, parser: JsonParser) {
+        when (path) {
+            FINISH_PATH -> if (token == JsonToken.VALUE_STRING) finishReason = parser.text
+            CONTENT_PATH -> if (token == JsonToken.VALUE_STRING) contentText = parser.text
+            TOKENS_PATH ->
+                if (token == JsonToken.VALUE_NUMBER_INT || token == JsonToken.VALUE_NUMBER_FLOAT) {
+                    // `text` is the number's own JSON text: digits and exponent, never a value.
+                    tokensRaw = parser.text
                 }
         }
     }
 
-    // ── envelope field reads ────────────────────────────────────────────────
-
-    /** True when this node is exactly the JSON string [expected] — never a trimmed match. */
-    private fun JsonNode?.isExactText(expected: String): Boolean = this != null && isTextual && textValue() == expected
-
-    /** The child named [field], or null when it is absent (a JSON null node counts as absent too). */
-    private fun JsonNode.childOrNull(field: String): JsonNode? = get(field)?.orNullNodeToNull()
-
-    /** The child at array [index], or null when this node is not an array or has no element there. */
-    private fun JsonNode.childOrNull(index: Int): JsonNode? = if (isArray) get(index)?.orNullNodeToNull() else null
-
-    private fun JsonNode.orNullNodeToNull(): JsonNode? = if (isNull) null else this
-
     /**
-     * The completion-token count the cap check and the strict path may read —
-     * its exact value, or null when the node is not a usable count. A usable
-     * count is a JSON integer token (`1` and `1.0`, never `"1"`, `1.5`, or a
-     * boolean) that is non-negative with no fractional part. Absent, null,
-     * textual, negative, or fractional are not usable. Whether a node *is* a
-     * usable count and whether it *reaches the cap* are separate questions:
-     * this answers only the first, so the cap check and the strict path can
-     * differ on the second for the same node.
+     * One open container of the envelope: where it sits, and how many of its
+     * children have been read so far, which is the array index the next one gets.
      */
-    private fun JsonNode?.usableCount(): BigDecimal? {
-        if (this == null || !isNumber) return null
-        val value = decimalValue() ?: return null
-        if (value.signum() < 0) return null
-        // Integrality is decided by the value's *minimal* scale, never by
-        // expanding it: stripTrailingZeros is exact and cheap, and a number with
-        // a huge negative scale — `1e1000000000` — is integral once its scale is
-        // at most zero, with no need to materialize a billion digits.
-        return if (value.stripTrailingZeros().scale() <= 0) value else null
+    private class Container(private val isObject: Boolean, private val path: String) {
+        private var children = -1
+
+        /** The path of the child being read now, counting an array element as it arrives. */
+        fun childPath(fieldName: String): String {
+            if (isObject) return "$path/$fieldName"
+            children += 1
+            return "$path/$children"
+        }
     }
 
-    /**
-     * True when this count is strictly below [tokenCap]. The comparison is done
-     * by decimal magnitude first so a number written with a wild exponent —
-     * `1e1000000000`, which `BigDecimal` keeps as one digit at a huge scale —
-     * is settled without expanding it; only after the magnitudes match are the
-     * digits compared, and a draft token count whose magnitude does match an
-     * [Int] cap is small enough to compare directly.
-     */
-    private fun BigDecimal.belowCap(tokenCap: Int): Boolean {
-        val cap = BigDecimal.valueOf(tokenCap.toLong())
-        val magnitude = precision() - scale()
-        if (magnitude > MAX_LONG_MAGNITUDE) return magnitudeGreaterThanOrEqual(cap) == false
-        return this < cap
-    }
-
-    /** This count's comparison to [cap] by decimal magnitude, without ever materializing an expanded value. */
-    private fun BigDecimal.magnitudeGreaterThanOrEqual(cap: BigDecimal): Boolean {
-        val thisExp = precision() - scale() - 1L
-        val capExp = cap.precision() - cap.scale() - 1L
-        if (thisExp != capExp) return thisExp > capExp
-        val minScale = minOf(scale(), cap.scale())
-        return setScale(minScale, RoundingMode.UNNECESSARY).compareTo(cap.setScale(minScale, RoundingMode.UNNECESSARY)) >= 0
-    }
-
-    // ── content decode ──────────────────────────────────────────────────────
-
-    private enum class Branch { UNSUPPORTED, DRAFT }
+    // ── branch routing and the semantic layer ───────────────────────────────
 
     /**
-     * Which schema branch [draft] took. The schema guarantees exactly one of the
-     * two matches before this runs, and the branches share no property, so the
-     * presence of `unsupported` is a complete test.
+     * Whether the schema-valid [draft] took the unsupported branch — decided by
+     * `unsupported` alone, because the schema admits exactly one of the two
+     * branches, keeps their property sets apart, and forbids nulls, so the key is
+     * either that branch's boolean or absent from a nine-field draft.
      */
-    private fun branchOf(draft: JsonNode): Branch = if (draft.has("unsupported")) Branch.UNSUPPORTED else Branch.DRAFT
+    private fun isUnsupportedVerdict(draft: JsonNode): Boolean = draft.has("unsupported")
 
     /**
-     * Compact JSON for the inner object [draft] alone — no fences, no
-     * indentation, and no reformatting of any accepted value, which is what
-     * "preserve accepted text" and "the validated inner object alone" mean.
+     * Whether a schema-valid [draft] is a sound draft for [expectedSource]: its
+     * `язык` spells [expectedSource]'s label, every `аналоги` string splits into
+     * acceptable segments, and its `смысл` reads as one sentence of an allowed
+     * number of words. Answered as one yes/no because the only thing a caller
+     * does with it is decide between [DraftDecodeResult.Card] and
+     * [DraftDecodeResult.InvalidOutput]; the schema already guarantees every other
+     * property, type and length, so repeating those here would only be a second
+     * place to keep in step with the schema.
      */
-    private fun compactJson(draft: JsonNode): String = strictMapper().writeValueAsString(draft)
-
-    // ── semantic layer (the rules JSON Schema cannot express) ───────────────
-
-    /**
-     * Every semantic complaint about a schema-valid draft [draft], empty when it
-     * is a sound draft for [expectedSource]. Reported by field path so the rules
-     * read like the schema's, though only emptiness is ever tested: a non-empty
-     * list is [DraftDecodeResult.InvalidOutput] and the messages themselves never
-     * surface, honoring "diagnostics stay out."
-     */
-    private fun draftViolations(draft: JsonNode, expectedSource: DraftLanguage): List<String> {
-        val violations = mutableListOf<String>()
-        val language = draft["язык"]?.takeIf { it.isTextual }?.let { DraftLanguage.fromLabel(it.textValue()) }
-        if (language == null) {
-            violations += "язык: not a source label the draft schema admits"
-        } else if (language != expectedSource) {
-            violations += "язык: must be ${expectedSource.label}, the language of the lookup"
-        }
-
-        for ((path, value) in listOf(
-            "выражение" to draft.textValueOrNull("выражение"),
-            "происхождение" to draft.textValueOrNull("происхождение"),
-        )) {
-            if (value.isNullOrBlank()) violations += "$path: must be a non-blank string"
-        }
-
-        // дословно: exactly empty for a Russian draft, non-blank otherwise. The schema pins the Russian
-        // side to "" and only constrains non-blank-ness of the other labels down here.
-        val literal = draft.textValueOrNull("дословно")
-        val languageFound = language
-        if (languageFound != null) {
-            val sourceLabel = languageFound.label
-            if (languageFound == DraftLanguage.RUSSIAN) {
-                if (!literal.isNullOrEmpty()) violations += "дословно: must be empty for a Russian draft"
-            } else if (literal.isNullOrBlank()) {
-                violations += "дословно: must not be blank for a $sourceLabel draft"
-            }
-        }
-
-        for ((path, items) in listOf(
-            "смысловые_узлы" to draft["смысловые_узлы"],
-            "теги" to draft["теги"],
-        )) {
-            items?.elementsList()?.forEachIndexed { index, item ->
-                if (!item.isTextual || item.textValue().isBlank()) {
-                    violations += "$path[$index]: must be a non-blank string"
-                }
-            }
-        }
-
-        violations += analogViolations(draft["аналоги"], language)
-        violations += meaningViolations(draft.textValueOrNull("смысл").orEmpty())
-        return violations
-    }
+    private fun draftAcceptable(draft: JsonNode, expectedSource: DraftLanguage): Boolean =
+        draft.textValueOrNull("язык") == expectedSource.label &&
+            analogSegmentsAcceptable(draft["аналоги"]) &&
+            meaningAcceptable(draft.textValueOrNull("смысл").orEmpty())
 
     private fun JsonNode.textValueOrNull(field: String): String? = get(field)?.takeIf { it.isTextual }?.textValue()
 
-    /** An array's children as a materialized list, so they can be indexed in violation messages. */
-    private fun JsonNode.elementsList(): List<JsonNode> = elements().asSequence().toList()
-
     /**
-     * The `аналоги` rules: the object must name exactly the two source labels
-     * [language] is not — the schema already pins that key set, so this reads as
-     * parity — and every entry (itself a 1–2 item array the schema already
-     * shaped) splits on the literal ` / ` into 1–3 segments, each holding
-     * something other than whitespace. The split keeps empty segments, so a ` / `
-     * at either edge is a blank segment and a failure.
+     * The `аналоги` rule the schema cannot state: every entry — each already a
+     * 1–2 item array of non-blank strings per the schema — splits on the literal
+     * ` / ` into 1–3 segments, none of them blank. The split keeps empty
+     * segments, so a ` / ` at either edge is a blank segment and a failure.
      */
-    private fun analogViolations(analogs: JsonNode?, language: DraftLanguage?): List<String> {
-        if (analogs == null || !analogs.isObject || language == null) return emptyList()
-        val expected = DraftLanguage.entries.map { it.label }.filterNot { it == language.label }.sorted()
-        val actual = analogs.fieldNames().asSequence().toList().sorted()
-        if (actual != expected) {
-            return listOf("аналоги: must carry exactly the two other source labels")
-        }
-        val violations = mutableListOf<String>()
-        for (label in expected) {
-            analogs[label]?.elementsList()?.forEachIndexed { index, item ->
-                if (!item.isTextual) {
-                    violations += "аналоги.$label[$index]: must be a string"
-                } else {
-                    val segments = item.textValue().split(ANALOG_DELIMITER)
-                    if (segments.size !in 1..3 || segments.any { it.isBlank() }) {
-                        violations += "аналоги.$label[$index]: must split into 1-3 non-blank segments"
-                    }
-                }
+    private fun analogSegmentsAcceptable(analogs: JsonNode?): Boolean {
+        if (analogs == null) return false
+        for (entries in analogs.elements()) {
+            for (item in entries.elements()) {
+                if (!item.textValue().segmentSetAcceptable()) return false
             }
         }
-        return violations
+        return true
+    }
+
+    /** True when the literal [ANALOG_DELIMITER] splits this into 1–3 segments, none blank. */
+    private fun String.segmentSetAcceptable(): Boolean {
+        val segments = split(ANALOG_DELIMITER)
+        return segments.size in 1..3 && segments.none { it.isBlankText() }
     }
 
     /**
@@ -349,13 +336,24 @@ internal object DraftCardDecoder {
      * terminal punctuation (the contract's own examples read `… ( … ).`) are
      * never mistaken for words, and `.` inside `…` never inflates the count.
      */
-    private fun meaningViolations(meaning: String): List<String> {
-        val sentences = BreakIterator.getSentenceInstance(RUSSIAN_LOCALE).segmentsOf(meaning).countNot { it.isBlank() }
-        if (sentences != 1) return listOf("смысл: must be exactly one sentence")
+    private fun meaningAcceptable(meaning: String): Boolean {
+        val sentences = BreakIterator.getSentenceInstance(RUSSIAN_LOCALE).segmentsOf(meaning).countNot { it.isBlankText() }
+        if (sentences != 1) return false
         val words = BreakIterator.getWordInstance(RUSSIAN_LOCALE).segmentsOf(meaning).count { it.hasLetterOrDigit() }
-        if (words !in 1..MAX_MEANING_WORDS) return listOf("смысл: must carry 1-$MAX_MEANING_WORDS words")
-        return emptyList()
+        return words in 1..MAX_MEANING_WORDS
     }
+
+    /**
+     * The schema's `$defs/nonBlank` definition read from the other side: this text
+     * is blank exactly when it holds no character outside the set that definition's
+     * pattern enumerates — every character Java and Kotlin report as whitespace or
+     * as a Unicode space ([Character.isWhitespace] union [Character.isSpaceChar]).
+     * The ASCII-only `\s` shorthand would call U+00A0 and U+202F content; both
+     * layers here call them blank, so an `unsupported` reason or an analog segment
+     * made only of them fails in the schema and in these rules alike.
+     */
+    private fun String.isBlankText(): Boolean =
+        codePoints().allMatch { Character.isWhitespace(it) || Character.isSpaceChar(it) }
 
     // ── primitives ──────────────────────────────────────────────────────────
 
@@ -390,40 +388,124 @@ internal object DraftCardDecoder {
 
     private fun String.hasLetterOrDigit(): Boolean = codePoints().anyMatch { Character.isLetterOrDigit(it) }
 
+    // ── the cap read ────────────────────────────────────────────────────────
+
     /**
-     * Parse [text] as exactly one JSON tree with the strict mapper, or return
-     * null when it is not a single complete, duplicate-free JSON document — the
-     * one shape both JSON layers must have. Reading with `reader()` (as
-     * [DomainJson.readDocument] does) is what makes trailing tokens an error
-     * even for a tree, so `{…}{…}` and a fenced `…` never pass.
+     * A reported completion-token count, read from the JSON text it arrived as and
+     * never from a decimal conversion. `1e-2147483648` is not a number
+     * `BigDecimal` can build (its string reader throws on the exponent) and
+     * `100e2147483647` is not one it can strip (its `stripTrailingZeros`
+     * overflows), yet both are simple facts about digits and an exponent — which
+     * is all the cap check ever needs.
+     *
+     * [significant] is the value's digits with every leading and trailing zero
+     * removed, and [pointExponent] is the power of ten that puts the decimal point
+     * after them: the value is exactly `significant × 10^pointExponent`, and an
+     * empty [significant] is zero. A count is whole exactly when the point needs no
+     * shift to the right, and it reaches [atOrAbove] by digit count first, reading
+     * the digits themselves only when the counts tie — so a count with a
+     * billion-digit exponent is settled without materializing one of those digits.
      */
-    private fun ObjectMapper.readDocumentOrNull(text: String): JsonNode? =
+    private class TokenCount private constructor(val significant: String, val pointExponent: BigInteger) {
+        companion object {
+            private val ZERO = TokenCount("", BigInteger.ZERO)
+
+            /**
+             * [raw] — a `usage.completion_tokens` number token's own JSON text — as a
+             * count, or null when it spells no non-negative whole one: no number at
+             * all, a negative value, or a fraction the exponent cannot absorb.
+             */
+            fun ofOrNull(raw: String?): TokenCount? {
+                if (raw == null) return null
+                val unsigned = raw.removePrefix("-")
+                val exponentAt = unsigned.indexOfFirst { it == 'e' || it == 'E' }
+                val mantissa = if (exponentAt < 0) unsigned else unsigned.substring(0, exponentAt)
+                val exponent = BigInteger(if (exponentAt < 0) "0" else unsigned.substring(exponentAt + 1))
+                val fraction = mantissa.substringAfter('.', missingDelimiterValue = "")
+                val digits = mantissa.substringBefore('.') + fraction
+                // 0, -0, 0.0 and 0e-99999999999999 alike: zero is whole and non-negative.
+                if (digits.all { it == '0' }) return ZERO
+                if (unsigned.length != raw.length) return null // a negative count reports no count
+                // The value is `digits × 10^(exponent - fraction.length)`; the zeros the point
+                // shifts back over cancel the shift, and what is left decides wholeness.
+                val significant = digits.trim('0')
+                val shift = BigInteger.valueOf((fraction.length - (digits.length - significant.length)).toLong())
+                val pointExponent = exponent - shift
+                return if (pointExponent.signum() < 0) null else TokenCount(significant, pointExponent)
+            }
+        }
+
+        /** True when this count is at or above [tokenCap]: digit count first, digits only on a tie. */
+        fun atOrAbove(tokenCap: Int): Boolean {
+            if (tokenCap <= 0) return true // every reported count is non-negative
+            if (significant.isEmpty()) return false // zero sits below every positive cap
+            val capDigits = tokenCap.toString() // a positive cap's own digits, never its sign
+            val digitCount = significant.length.toBigInteger().add(pointExponent)
+            val capDigitCount = capDigits.length.toBigInteger()
+            if (digitCount != capDigitCount) return digitCount > capDigitCount
+            // Same length: compare at equal length, spelling out the count's implied low-order
+            // zeros. significant is never longer than capDigits once the digit counts tie.
+            return significant + "0".repeat(capDigits.length - significant.length) >= capDigits
+        }
+    }
+
+    // ── the one mapper, configured once ─────────────────────────────────────
+
+    /**
+     * The single mapper this decoder reads and writes with, built and fully
+     * configured before anything can borrow it, so a decode allocates no mapper of
+     * its own: [strictMapper] scans the envelope, [documentReader] reads the inner
+     * object, [compactWriter] writes the accepted card.
+     *
+     * It adds exactly what decoding needs to [DomainJson.newMapper]'s strictness —
+     * duplicate detection at the parser (so a repeated property is refused whether
+     * a tree builder reads it or this decoder's scan walks past it), the tree's own
+     * duplicate check, and refusal of any trailing token — and drops one thing:
+     * exact-decimal floats. This decoder reads trees, never wire values, and the
+     * draft format has no number-typed field at all, so pinning decimals could only
+     * ever *fail* here — a float token with a wild exponent is not a number
+     * `BigDecimal` can build. Reading floats as doubles instead keeps the inner read
+     * total, and a wrong-typed number is still refused: the schema types every one of
+     * the nine fields, and a double is not a string.
+     */
+    private val strictMapper: ObjectMapper = DomainJson.newMapper()
+        .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+        .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+        .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+        .disable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+
+    /** Reads one complete, duplicate-free JSON document as a tree: the inner draft. */
+    private val documentReader: ObjectReader = strictMapper.readerFor(JsonNode::class.java)
+
+    /**
+     * Writes the accepted inner object alone as compact JSON: no fences, no
+     * indentation, and no reformatting of any accepted value — which is what
+     * "preserve accepted text" and "the validated inner object alone" mean.
+     */
+    private val compactWriter: ObjectWriter = strictMapper.writer()
+
+    /**
+     * The inner draft as a tree, or null when [content] is not a single complete,
+     * duplicate-free JSON document — the one shape both JSON layers must have.
+     * Reading with a reader is what makes trailing tokens an error even for a tree,
+     * so `{…}{…}` and a fenced `…` never pass; a number the draft format has no room
+     * for arrives as a harmless wrong-typed node and the schema refuses it.
+     */
+    private fun readDraft(content: String): JsonNode? =
         try {
-            reader().readValue(text, JsonNode::class.java)
+            documentReader.readValue(content, JsonNode::class.java)
         } catch (@Suppress("SwallowedException") notOneDocument: JacksonException) {
             null
         }
 
-    /**
-     * A mapper fresh for each parse, holding only what decoding requires: exact
-     * decimal numbers, strict duplicate detection at the parser *and* the tree,
-     * and refusal of any trailing token — so "one JSON document per layer" and
-     * "no property repeated in an object" hold identically for the envelope and
-     * the inner content. Built from [DomainJson.newMapper], which already pins
-     * numbers to the decimal their text spells; nothing here needs coercion or a
-     * wire enum, since both layers are read as trees.
-     */
-    private fun strictMapper(): ObjectMapper =
-        DomainJson.newMapper()
-            .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
-            .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
-            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+    private const val FINISH_STOP = "stop"
+    private const val FINISH_LENGTH = "length"
+    private const val FINISH_PATH = "/choices/0/finish_reason"
+    private const val CONTENT_PATH = "/choices/0/message/content"
+    private const val TOKENS_PATH = "/usage/completion_tokens"
 
     private const val ANALOG_DELIMITER = " / "
     private const val MAX_MEANING_WORDS = 25
-
-    /** Decimal digits in the widest value a `Long` holds — the guard that keeps an absurd exponent compact. */
-    private const val MAX_LONG_MAGNITUDE = 19
 
     private val RUSSIAN_LOCALE = Locale.forLanguageTag("ru")
 }
@@ -432,11 +514,17 @@ internal object DraftCardDecoder {
  * The Draft 2020-12 document for the private draft format, compiled once. The
  * packaged classpath copy is the only definition; every `$ref` in it is an
  * internal pointer, and remote resolution is denied without a connection — the
- * same loader sealing [app.phrasematch.domain.CardContentSchema] uses, so a
- * stray external `$ref` is refused rather than fetched. English violation text
- * on any host locale keeps this layer's diagnostics stable.
+ * same loader sealing [app.phrasematch.domain.CardContentSchema] uses, so a stray
+ * external `$ref` is refused rather than fetched.
+ *
+ * The decoder only ever asks [isValid], so the library's violation messages are
+ * collected and dropped: they are diagnostics, and the ticket keeps diagnostics out
+ * of failure results. The English-locale config rides along so that any message the
+ * library does collect reads the same on every host. `DraftCardDecoderTest` reaches
+ * through [isValid] to pin the branches themselves, the way `CardValidationTest`
+ * reaches into [app.phrasematch.domain.CardContentSchema]'s compiled document.
  */
-private object DraftCardSchema {
+internal object DraftCardSchema {
     /** The `$id` of the packaged document, which is also the only IRI the loader will answer. */
     const val IRI: String = "https://schema.phrasematch.local/draft/draft-card.schema.json"
 
@@ -445,14 +533,8 @@ private object DraftCardSchema {
 
     private val schema: JsonSchema by lazy { compile() }
 
-    /** JSON-Pointer violations of [draft], empty when it matches exactly one of the two branches. */
-    fun violations(draft: JsonNode): List<String> =
-        schema.validate(draft)
-            .map { message ->
-                val location = message.instanceLocation.toString()
-                "$location: ${message.message.removePrefix("$location: ")}"
-            }
-            .sorted()
+    /** True when [draft] matches exactly one of the two approved branches. */
+    internal fun isValid(draft: JsonNode): Boolean = schema.validate(draft).isEmpty()
 
     private fun compile(): JsonSchema {
         val document = DomainJson.mapper.readTree(resourceText(CLASSPATH))

@@ -19,8 +19,16 @@ import java.nio.charset.StandardCharsets
  * what a runtime would put in `choices[0].message.content`: the inner draft is
  * serialized to a compact string and embedded as a properly escaped JSON string
  * field, so the decoder's *second* strict parse sees a real inner document.
+ * Spliced token counts and `metrics` contents are spliced as *raw JSON text*, so
+ * a case can hand the decoder `1e-2147483648` — a number no `BigDecimal` can
+ * build — and the draft fields can be replaced by raw numbers the same way.
  * Cyrillic is written as itself (the file is UTF-8); none of it uses `ё`, so no
  * NFC/NFD composition is in play.
+ *
+ * One case reads the compiled schema document through [DraftCardSchema] instead
+ * of through the decoder, the way `CardValidationTest` reads the contract
+ * document, so a rule the schema owns is pinned at that layer as well as at the
+ * layer that uses it.
  */
 class DraftCardDecoderTest {
 
@@ -45,9 +53,17 @@ class DraftCardDecoderTest {
      * [finish] (null omits it) and `usage.completion_tokens` spliced from
      * [tokensJson] — raw JSON text, so a caller passes `15999`, `"15999"`,
      * `15999.5`, `1e100`, or null to omit. Runtime metadata and a valid-JSON
-     * `reasoning_content` are always present so every case proves they are ignored.
+     * `reasoning_content` are always present so every case proves they are
+     * ignored, and [metricsJson] replaces the `metrics` object's contents with raw
+     * JSON text, so a caller can put `1e-2147483648` — a number `BigDecimal`
+     * cannot build — where a runtime would put a latency.
      */
-    private fun envelopeBytes(content: String?, finish: String? = "stop", tokensJson: String? = "100"): ByteArray {
+    private fun envelopeBytes(
+        content: String?,
+        finish: String? = "stop",
+        tokensJson: String? = "100",
+        metricsJson: String = "\"latency\":0.1",
+    ): ByteArray {
         val message = StringBuilder("\"role\":\"assistant\"")
         message.append(",\"reasoning_content\":").append(json.writeValueAsString("""{"unsupported":true,"reason":"ignored"}"""))
         if (content != null) message.append(",\"content\":").append(json.writeValueAsString(content))
@@ -60,7 +76,7 @@ class DraftCardDecoderTest {
 
         val envelope =
             """{"id":"chatcmpl-1","model":"draft-1","timings":{"total_ms":42},""" +
-                """"metrics":{"latency":0.1},"choices":[{$choice}],"usage":{$usage}}"""
+                """"metrics":{$metricsJson},"choices":[{$choice}],"usage":{$usage}}"""
         return envelope.toByteArray(StandardCharsets.UTF_8)
     }
 
@@ -70,8 +86,9 @@ class DraftCardDecoderTest {
         tokenCap: Int = 16_000,
         finish: String? = "stop",
         tokensJson: String? = "100",
+        metricsJson: String = "\"latency\":0.1",
     ): DraftDecodeResult =
-        DraftCardDecoder.decodeResponse(envelopeBytes(inner, finish, tokensJson), expectedSource, tokenCap)
+        DraftCardDecoder.decodeResponse(envelopeBytes(inner, finish, tokensJson, metricsJson), expectedSource, tokenCap)
 
     /** The canonical approved draft as an [ObjectNode], with per-field overrides. */
     private fun draftNode(
@@ -114,6 +131,51 @@ class DraftCardDecoderTest {
 
     private fun analogsWith(vararg entries: Pair<String, List<String>>) =
         json.writeValueAsString(draftNode(аналоги = entries.toList()))
+
+    /** The analog sets a German and a Russian draft must carry. */
+    private val germanAnalogs = listOf(
+        "русский" to listOf("Сыграть в ящик / Отбросить коньки"),
+        "английский" to listOf("kick the bucket"),
+    )
+
+    private val russianAnalogs = listOf(
+        "немецкий" to listOf("den Löffel abgeben / ins Gras beißen"),
+        "английский" to listOf("kick the bucket / kick the habit"),
+    )
+
+    /** The unsupported branch's object, with [reason] as its `reason`. */
+    private fun unsupportedVerdict(reason: String): ObjectNode =
+        json.createObjectNode().put("unsupported", true).put("reason", reason)
+
+    // The canonical draft with one field replaced by the raw JSON text [valueJson] —
+    // raw, so a caller can put a number a tree read cannot build where a string was.
+
+    private fun withLiteral(valueJson: String) =
+        englishDraftInner.replace("\"дословно\":\"пнуть ведро\"", "\"дословно\":$valueJson")
+
+    private fun withExpression(valueJson: String) =
+        englishDraftInner.replace("\"выражение\":\"kick the bucket\"", "\"выражение\":$valueJson")
+
+    private fun withFirstTag(valueJson: String) =
+        englishDraftInner.replace("\"теги\":[\"Разговорное\",\"Эвфемизм\"]", "\"теги\":[$valueJson,\"Эвфемизм\"]")
+
+    private fun withRussianAnalog(valueJson: String) =
+        englishDraftInner.replace(
+            "\"аналоги\":{\"русский\":[\"Сыграть в ящик / Отбросить коньки\"],\"немецкий\":[\"den Löffel abgeben / ins Gras beißen\"]}",
+            "\"аналоги\":{\"русский\":[$valueJson],\"немецкий\":[\"a\"]}",
+        )
+
+    /** The code points `$defs/nonBlank` treats as blank: control blanks and every Unicode space. */
+    private val blankCodePoints = listOf(
+        0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x001C, 0x001F, 0x0020,
+        0x00A0, 0x1680, 0x2000, 0x2007, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
+    )
+
+    /** A one-character string of [codePoint], as the decoder's own text would hold it. */
+    private fun blankOf(codePoint: Int): String = String(Character.toChars(codePoint))
+
+    /** `U+XXXX`, so an assertion names the character it is about. */
+    private fun nameOf(codePoint: Int): String = "U+%04X".format(codePoint)
 
     // ── AC1: the schema accepts exactly the two approved branches ───────────
 
@@ -158,6 +220,73 @@ class DraftCardDecoderTest {
         assertEquals(DraftDecodeResult.InvalidOutput, decode("""{"unsupported":"true","reason":"r"}"""), "unsupported must be a boolean")
         assertEquals(DraftDecodeResult.InvalidOutput, decode("""{"unsupported":true,"reason":"r","extra":1}"""), "no extra key in the unsupported object")
         assertEquals(DraftDecodeResult.InvalidOutput, decode("{}"), "an empty object matches neither branch")
+    }
+
+    @Test
+    fun theSchemaDocumentItselfAdmitsExactlyTheTwoBranchesIncludingTheirBlankRules() {
+        // AC1, read off the packaged document rather than only through the decoder:
+        // every blank the `$defs/nonBlank` pattern enumerates is refused wherever a
+        // non-blank string is required, and nothing else about the two branches moves.
+        for (codePoint in blankCodePoints) {
+            val blank = blankOf(codePoint)
+            val label = nameOf(codePoint)
+            assertFalse(DraftCardSchema.isValid(draftNode(дословно = blank)), "английский дословно $label")
+            assertFalse(
+                DraftCardSchema.isValid(draftNode(язык = "немецкий", дословно = blank, аналоги = germanAnalogs)),
+                "немецкий дословно $label",
+            )
+            assertFalse(DraftCardSchema.isValid(draftNode(выражение = blank)), "выражение $label")
+            assertFalse(DraftCardSchema.isValid(draftNode(смысл = blank)), "смысл $label")
+            assertFalse(DraftCardSchema.isValid(draftNode(происхождение = blank)), "происхождение $label")
+            assertFalse(DraftCardSchema.isValid(draftNode(смысловые_узлы = listOf("Смерть", blank))), "смысловые_узлы item $label")
+            assertFalse(DraftCardSchema.isValid(draftNode(теги = listOf("Разговорное", blank))), "теги item $label")
+            assertFalse(DraftCardSchema.isValid(unsupportedVerdict(blank)), "unsupported reason $label")
+        }
+
+        assertTrue(DraftCardSchema.isValid(draftNode()), "the approved draft branch")
+        assertTrue(DraftCardSchema.isValid(unsupportedVerdict("Это не устойчивое выражение.")), "the approved unsupported branch")
+        assertTrue(DraftCardSchema.isValid(draftNode(культурный_код = "")), "культурный_код may be empty")
+        assertTrue(DraftCardSchema.isValid(draftNode(культурный_код = "   ")), "культурный_код may hold only blanks")
+        assertTrue(DraftCardSchema.isValid(draftNode(дословно = " пнуть ведро")), "a blank ahead of content is still content")
+        assertTrue(
+            DraftCardSchema.isValid(draftNode(язык = "русский", дословно = "", аналоги = russianAnalogs)),
+            "a русский draft pins дословно to exactly empty",
+        )
+        assertFalse(
+            DraftCardSchema.isValid(draftNode(язык = "русский", дословно = "пнуть ведро", аналоги = russianAnalogs)),
+            "a русский draft with a filled дословно matches neither branch",
+        )
+    }
+
+    @Test
+    fun aWhitespaceOnlyUnsupportedReasonOrLiteralIsRefusedThroughTheDecoderAlike() {
+        // AC1/AC5, through the wire: the schema's blank set is the decoder's, so a reason
+        // or a дословно made only of U+00A0, U+202F, U+3000 or a control blank is no verdict
+        // and no literal — which the ASCII-only `\s` shorthand used to read as content.
+        for (codePoint in blankCodePoints) {
+            val reason = json.writeValueAsString(blankOf(codePoint))
+            val label = nameOf(codePoint)
+            assertEquals(
+                DraftDecodeResult.InvalidOutput,
+                decode("""{"unsupported":true,"reason":$reason}"""),
+                "unsupported reason $label must not become a verdict",
+            )
+            assertEquals(
+                DraftDecodeResult.InvalidOutput,
+                decode(withLiteral(reason)),
+                "дословно $label must not become a literal",
+            )
+        }
+        // The analog rule reads the same set: a nonbreaking space is not a segment of an analog.
+        assertEquals(
+            DraftDecodeResult.InvalidOutput,
+            decode(analogsWith("русский" to listOf("eins / ${blankOf(0x00A0)}"), "немецкий" to listOf("a / b"))),
+            "a nonbreaking-space segment is blank",
+        )
+        // A verdict with real content is still a verdict, and дословно with content ahead of a
+        // blank is still a literal.
+        assertEquals(DraftDecodeResult.UnsupportedPhrase, decode(unsupportedInner))
+        assertTrue(decode(withLiteral(json.writeValueAsString(" пнуть ведро"))) is DraftDecodeResult.Card)
     }
 
     // ── AC2: source label must match expectedSource ─────────────────────────
@@ -267,6 +396,58 @@ class DraftCardDecoderTest {
         // Content: a repeated key inside the inner document.
         val duplicatedContent = unsupportedInner.dropLast(1) + ",\"unsupported\":true}"
         assertEquals(DraftDecodeResult.InvalidOutput, decode(duplicatedContent))
+
+        // Ignored metadata is scanned too, so a repeat inside it is refused rather than skipped over.
+        val duplicatedMetrics = decode(englishDraftInner, metricsJson = "\"latency\":0.1,\"latency\":0.2")
+        assertEquals(DraftDecodeResult.InvalidOutput, duplicatedMetrics, "a duplicate in metrics is still a duplicate")
+    }
+
+    @Test
+    fun numbersNoDecimalCanHoldAreSteppedOverInTheEnvelopeAndRefusedInTheDraft() {
+        // AC3, AC4, AC6 — `1e-2147483648` is not a number BigDecimal can build and
+        // `100e2147483647` is not one it can strip, so neither may be *converted* on the
+        // way past it: ignored metadata is stepped over as tokens, which keeps a clean
+        // stop a Card, keeps finish=length the cap signal it is, and keeps a second
+        // document after the envelope an InvalidOutput instead of a throw.
+        val wildMetadata = listOf(
+            "\"latency\":1e-2147483648",
+            "\"latency\":0e-2147483648",
+            "\"latency\":100e2147483647",
+            "\"latency\":1e+2147483647",
+            "\"latency\":-1e-2147483648",
+            "\"latency\":12345678901234567890123456789012345678901234567890",
+        )
+        for (metrics in wildMetadata) {
+            assertTrue(
+                decode(englishDraftInner, metricsJson = metrics) is DraftDecodeResult.Card,
+                "$metrics must not decide anything about a clean stop under cap",
+            )
+            assertEquals(
+                DraftDecodeResult.OutputLimit,
+                decode(englishDraftInner, finish = "length", metricsJson = metrics),
+                "$metrics with finish=length",
+            )
+        }
+
+        val trailingAfterWildMetadata = (
+            String(envelopeBytes(englishDraftInner, metricsJson = "\"latency\":1e-2147483648"), StandardCharsets.UTF_8) +
+                """{"usage":{"completion_tokens":1}}"""
+            ).toByteArray(StandardCharsets.UTF_8)
+        assertEquals(
+            DraftDecodeResult.InvalidOutput,
+            DraftCardDecoder.decodeResponse(trailingAfterWildMetadata, DraftLanguage.ENGLISH, 16_000),
+            "a second document after the envelope is refused whatever the ignored metadata holds",
+        )
+
+        // Inside the draft a number has no branch to fit, whatever its magnitude: the schema
+        // types all nine fields, so the wrong type is the answer, not a failed conversion.
+        val numbers = listOf("1e-2147483648", "0e-2147483648", "100e2147483647", "1e+2147483647", "5", "5.0", "-1e-2147483648")
+        for (number in numbers) {
+            assertEquals(DraftDecodeResult.InvalidOutput, decode(withLiteral(number)), "дословно=$number")
+            assertEquals(DraftDecodeResult.InvalidOutput, decode(withExpression(number)), "выражение=$number")
+            assertEquals(DraftDecodeResult.InvalidOutput, decode(withFirstTag(number)), "теги item=$number")
+            assertEquals(DraftDecodeResult.InvalidOutput, decode(withRussianAnalog(number)), "аналоги item=$number")
+        }
     }
 
     @Test
@@ -357,6 +538,44 @@ class DraftCardDecoderTest {
     }
 
     @Test
+    fun theCapReadsACountFromItsOwnDigitsAndExponentInsteadOfConvertingIt() {
+        // AC3 — the cap question is digits and an exponent, so the two spellings a decimal
+        // conversion cannot even produce answer it like any other: `100e2147483647` and
+        // `1e+2147483647` are far over the cap, `1.6e4` is exactly 16000, `1e4` is 1000,
+        // `1.5999e4` is 15999, and `0e-2147483648` is zero.
+        for (tokensJson in listOf("100e2147483647", "1e+2147483647", "1E999999999", "1.6e4", "16e3", "160e2")) {
+            assertEquals(DraftDecodeResult.OutputLimit, decode(englishDraftInner, tokensJson = tokensJson), "tokens=$tokensJson")
+            assertEquals(
+                DraftDecodeResult.OutputLimit,
+                decode(englishDraftInner, finish = "content_filter", tokensJson = tokensJson),
+                "tokens=$tokensJson with a non-stop finish",
+            )
+        }
+        for (tokensJson in listOf("1e4", "1.5999e4", "0e-2147483648", "-0", "0.0", "0", "15999", "15999.0")) {
+            assertTrue(
+                decode(englishDraftInner, tokensJson = tokensJson) is DraftDecodeResult.Card,
+                "tokens=$tokensJson is a whole count below the cap",
+            )
+        }
+        // AC4 — a zero that a decimal read reports as an overflow is still a usable count, so a
+        // non-stop finish under the cap stays InvalidOutput rather than becoming a throw.
+        assertEquals(DraftDecodeResult.InvalidOutput, decode(englishDraftInner, finish = "content_filter", tokensJson = "0e-2147483648"))
+        assertEquals(DraftDecodeResult.InvalidOutput, decode(englishDraftInner, finish = "tool_calls", tokensJson = "1e-2147483648"))
+        // AC3 — finish=length wins before any count is read, usable or not.
+        assertEquals(DraftDecodeResult.OutputLimit, decode(englishDraftInner, finish = "length", tokensJson = "1e-2147483648"))
+        // A fraction the exponent cannot absorb is no count at all, however it is spelled.
+        for (tokensJson in listOf("1e-1", "1.5e-1", "15e-1", "15999.99", "1e-2147483648")) {
+            assertEquals(DraftDecodeResult.InvalidOutput, decode(englishDraftInner, tokensJson = tokensJson), "tokens=$tokensJson")
+        }
+        // A whole count the exponent moves left of the point is still whole: 15e1 is 150, 150e-1 is 15.
+        assertTrue(decode(englishDraftInner, tokensJson = "15e1") is DraftDecodeResult.Card, "15e1 is 150")
+        assertTrue(decode(englishDraftInner, tokensJson = "150e-1") is DraftDecodeResult.Card, "150e-1 is 15")
+        // A cap of zero caps every run that reports a count, and a cap of zero with no count is not a cap.
+        assertEquals(DraftDecodeResult.OutputLimit, decode(englishDraftInner, tokenCap = 0, tokensJson = "0"), "zero cap, zero count")
+        assertEquals(DraftDecodeResult.InvalidOutput, decode(englishDraftInner, tokenCap = 0, tokensJson = null), "zero cap, no count")
+    }
+
+    @Test
     fun aMissingConsumedChoicePathIsInvalidUnlessACapSignalFires() {
         val noMessage = """{"choices":[{"finish_reason":"stop"}],"usage":{"completion_tokens":10}}""".toByteArray(StandardCharsets.UTF_8)
         assertEquals(DraftDecodeResult.InvalidOutput, DraftCardDecoder.decodeResponse(noMessage, DraftLanguage.ENGLISH, 16_000))
@@ -441,6 +660,19 @@ class DraftCardDecoderTest {
         assertFalse("устойчивое" in unsupported.toString(), "the unsupported reason must not appear")
 
         assertEquals("OutputLimit", decode(englishDraftInner, finish = "length").toString())
+    }
+
+    @Test
+    fun aCardPrintsAsCardAndKeepsItsJsonInOneField() {
+        // The accepted draft is the model's answer: naming the verdict must not print it,
+        // so a coordinator logging a result logs the verdict and not the card.
+        val result = decode(englishDraftInner)
+        assertTrue(result is DraftDecodeResult.Card, "expected a Card")
+        assertEquals("Card", result.toString())
+        assertFalse("kick the bucket" in result.toString(), "the draft stays out of the result's string form")
+        val card = result as DraftDecodeResult.Card
+        assertTrue("kick the bucket" in card.cardJson, "cardJson still carries the accepted object")
+        assertEquals(card, decode(englishDraftInner), "equality still compares the card itself")
     }
 
     @Test
