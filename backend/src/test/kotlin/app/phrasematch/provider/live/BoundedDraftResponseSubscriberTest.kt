@@ -253,6 +253,29 @@ class BoundedDraftResponseSubscriberTest {
     }
 
     @Test
+    fun `a delivery larger than the largest Int is refused instead of wrapping`() {
+        // The delivery's own byte count is what can pass Int.MAX_VALUE, not
+        // the cap: 2,048 one-mebibyte buffers measure 2,147,483,648 bytes,
+        // one more than the largest Int. The buffers share one array, so the
+        // test allocates the 1 MiB they wrap rather than the 2 GiB they
+        // measure, and the failure must come from the measurement alone.
+        val subscriber = BoundedDraftResponseSubscriber(Int.MAX_VALUE)
+        val subscription = ControlledSubscription()
+        subscriber.onSubscribe(subscription)
+        val shared = ByteArray(1_048_576) { 0x61.toByte() }
+        val delivery = List(2_048) { ByteBuffer.wrap(shared) }
+        subscriber.onNext(delivery)
+
+        assertTooLarge(subscriber.getBody())
+
+        // Nothing was copied: no buffer's position moved, so no byte of the
+        // oversized delivery was read into a chunk.
+        assertTrue(delivery.all { it.position() == 0 }, "a refused delivery is never copied")
+        assertEquals(listOf(1L), subscription.requested)
+        assertEquals(1, subscription.cancelCount)
+    }
+
+    @Test
     fun `one mebibyte is accepted and the next byte fails`() {
         // The ticket's example end to end: 1,048,576 received bytes, then the
         // next byte — DraftResponseTooLargeException and cancellation, the
