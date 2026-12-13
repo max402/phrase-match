@@ -357,6 +357,7 @@ export function validateLookupScenarios(scenarios) {
       assert.equal(fixture, null, `scenario "${id}": an offline case has fixture null`);
     } else {
       assert.equal(typeof fixture, "string", `scenario "${id}": a wire case must name a fixture`);
+      assert.ok(!path.isAbsolute(fixture), `scenario "${id}": fixture must be relative to contract/fixtures/wire/`);
       const resolved = path.resolve(wireDir, fixture);
       assert.ok(
         resolved.startsWith(wireDir + path.sep),
@@ -547,13 +548,12 @@ export function validateEditScenarios(scenarios) {
         currentRevision === null || currentRevision > baseRevision,
         `scenario "${id}": a re-read after a 412 either failed (null) or found a revision newer than ${baseRevision}`,
       );
-      if (!structureMatches) {
-        assert.notEqual(
-          currentRevision,
-          null,
-          `scenario "${id}": a diverged structure is known only from a card the re-read actually returned`,
-        );
-      }
+    }
+    if (!structureMatches) {
+      assert.ok(
+        putStatus === 412 && currentRevision !== null,
+        `scenario "${id}": a diverged structure is known only from a card the re-read actually returned`,
+      );
     }
     assert.equal(
       canResubmit,
@@ -934,6 +934,18 @@ describe("mobile fixtures: negative cases mutate in-memory copies (AC8)", () => 
       "must sit under contract/fixtures/wire/",
       "a fixture path that escapes contract/fixtures/wire/ is rejected",
     );
+
+    const absolute = clone(lookupScenarios);
+    absolute.push({
+      ...clone(absolute.find((s) => s.id === "stored-success")),
+      id: "absolute-fixture-ref",
+      fixture: path.join(wireDir, "stored.sse"),
+    });
+    throwsAssertionMessage(
+      () => validateLookupScenarios(absolute),
+      "fixture must be relative to contract/fixtures/wire/",
+      "an absolute path to an existing wire fixture is rejected",
+    );
   });
 
   it("lookup: duplicate ids fail (AC8)", () => {
@@ -1095,6 +1107,21 @@ describe("mobile fixtures: negative cases mutate in-memory copies (AC8)", () => 
     throwsAssertion(
       () => validateEditScenarios(mutated),
       "a diverged structure presupposes a card the re-read actually returned",
+    );
+
+    mutated = clone(editScenarios);
+    mutated.push({
+      ...clone(mutated.find((s) => s.id === "stale-save-reread-succeeded")),
+      id: "bad-request-claims-divergence",
+      putStatus: 400,
+      currentRevision: 3,
+      structureMatches: false,
+      canResubmit: false,
+    });
+    throwsAssertionMessage(
+      () => validateEditScenarios(mutated),
+      "a diverged structure is known only from a card the re-read actually returned",
+      "a bad request cannot report structural divergence",
     );
 
     mutated = clone(editScenarios);
