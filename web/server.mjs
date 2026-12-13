@@ -22,10 +22,13 @@
 //   backend route. Every other route is answered here with the contract's
 //   JSON envelope and never touches the upstream.
 // - The browser request's Host must be this service's own loopback host and
-//   port; an optional Origin, when present, must be this service's own
-//   origin (requests without an Origin — native clients and the proxy — are
-//   accepted, poc-plan §2). A refused Host or Origin is answered 403 without
-//   contacting the upstream.
+//   port; an optional Origin, when present, must equal the origin formed
+//   from that Host. 127.0.0.1 and localhost are different origins, so a
+//   request that combines them — Host 127.0.0.1 with Origin
+//   http://localhost, or the reverse — is refused like any other foreign
+//   Origin. Requests without an Origin (native clients and this proxy send
+//   none) are accepted, poc-plan §2. A refused Host or Origin is answered
+//   403 without contacting the upstream.
 // - The upstream request is rebuilt: its Host comes from the configured
 //   backend URL, the browser's Origin is left off, and only an allowlist of
 //   required headers (Content-Type, Accept) is forwarded.
@@ -161,8 +164,10 @@ export async function startProxy({
   });
 
   /**
-   * The service's own allowed Host values and Origin values, from the port
-   * it actually listens on (so port 0 test instances check themselves).
+   * The service's own allowed Host values, from the port it actually
+   * listens on (so port 0 test instances check themselves). An Origin is
+   * checked against the origin formed from the accepted Host, not against
+   * these, because 127.0.0.1 and localhost are different origins.
    */
   function selfIdentity() {
     const address = server.address();
@@ -170,12 +175,11 @@ export async function startProxy({
     return {
       port: actualPort,
       hosts: new Set([`127.0.0.1:${actualPort}`, `localhost:${actualPort}`]),
-      origins: new Set([`http://127.0.0.1:${actualPort}`, `http://localhost:${actualPort}`]),
     };
   }
 
   async function handleRequest(req, res) {
-    const { hosts, origins } = selfIdentity();
+    const { hosts } = selfIdentity();
 
     // Require the service's own loopback Host and port (poc-plan §2).
     const hostHeader = typeof req.headers.host === "string" ? req.headers.host.toLowerCase() : "";
@@ -185,9 +189,12 @@ export async function startProxy({
     }
 
     // An optional browser Origin: accepted when absent (native clients and
-    // this proxy send none), otherwise it must be this service's own origin.
+    // this proxy send none), otherwise it must equal the origin formed from
+    // the Host accepted above. Host 127.0.0.1 with Origin http://localhost,
+    // or the reverse, pair two different origins and are refused like any
+    // other foreign Origin.
     const origin = req.headers.origin;
-    if (origin !== undefined && !origins.has(origin)) {
+    if (origin !== undefined && origin !== `http://${hostHeader}`) {
       sendJson(res, 403, envelope("forbidden_origin", `The request Origin "${origin}" is not this service.`, false));
       return;
     }
