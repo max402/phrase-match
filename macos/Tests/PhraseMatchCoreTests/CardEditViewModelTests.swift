@@ -1191,36 +1191,52 @@ struct CardEditViewModelTests {
 
     // MARK: Call-count waits
 
-    /// Ticket #103: the gated-client call-count waits poll the fake instead
-    /// of sleeping for a fixed delay. A count already recorded is observed
-    /// on the first check — the helper returns `true` without waiting out
-    /// its 30-second ceiling — and a count the fake never reaches gives up
-    /// `false` at the ceiling rather than hanging.
-    @Test func callCountWaitsObserveRecordedCallsAndExpireWhenTheyAreNot() async throws {
+    /// Ticket #103: the gated-client call-count waits poll the fake with a
+    /// 30-second ceiling, and a shrunken ceiling is invisible to every
+    /// other test — a promptly-recorded call returns `true` and a missing
+    /// one `false` under a five-second timeout too. This test measures both
+    /// wrappers so it fails if either timeout drops below 30 seconds: the
+    /// client is never handed a request, so neither count is reached, and
+    /// each wrapper must return `false` only after at least 30 seconds of
+    /// its own measured wait. The two expiry waits run concurrently, so the
+    /// test spends a single 30-second interval, and the request-free client
+    /// leaves nothing gated to drain at cleanup.
+    @Test func callCountWaitsCheckFirstAndExpireAtTheirMeasuredCeiling() async throws {
         let client = GatedCardEditClient()
+        let clock = ContinuousClock()
 
-        // Record one fetch and one save; both continuations stay gated.
-        let fetch = Task { _ = try? await client.fetchCard(id: cardID) }
-        let save = Task { _ = try? await client.saveCard(id: cardID, revision: 1,
-                                                         content: makeContent()) }
+        // The condition is checked before the first poll delay: an already
+        // satisfied count returns `true` at once, not after the ceiling.
+        let satisfied = clock.now
+        #expect(await waitForFetchCall(client, count: 0))
+        #expect(await waitForSaveCall(client, count: 0))
+        #expect(clock.now - satisfied < .seconds(1))
 
-        // The recorded calls are observed on the first check.
-        #expect(await waitForFetchCall(client, count: 1))
-        #expect(await waitForSaveCall(client, count: 1))
-        // Still satisfied: a repeated wait for the same count returns
-        // immediately too — the timeout bounds the wait, it adds no delay.
-        #expect(await waitForFetchCall(client, count: 1))
-        #expect(await waitForSaveCall(client, count: 1))
+        // Each task measures its own wait from just before the wrapper
+        // call, so a wrapper whose timeout regressed below the ceiling
+        // expires too early for its own elapsed assertion even while the
+        // other wrapper still times out. MainActor isolation makes the two
+        // waits share the interval: both suspend on `waitUntil`'s poll
+        // sleep, so the wall clock advances only one ceiling.
+        let fetchWait = Task<(Bool, Duration), Never> { @MainActor in
+            let start = clock.now
+            let reached = await waitForFetchCall(client, count: 1)
+            return (reached, clock.now - start)
+        }
+        let saveWait = Task<(Bool, Duration), Never> { @MainActor in
+            let start = clock.now
+            let reached = await waitForSaveCall(client, count: 1)
+            return (reached, clock.now - start)
+        }
 
-        // A second save never arrives: the wait for it expires at its
-        // 30-second ceiling and returns `false` instead of hanging.
-        #expect(!(await waitForSaveCall(client, count: 2)))
-
-        // Resolve the gated requests so no fake continuation outlives the
-        // test, then await the operations' exits.
-        client.drainRemainingGates(with: makeFetchedCard(id: cardID, revision: 2))
-        await fetch.value
-        await save.value
+        let (fetchReached, fetchElapsed) = await fetchWait.value
+        let (saveReached, saveElapsed) = await saveWait.value
+        #expect(!fetchReached, "a fetch that is never recorded must expire, not hang")
+        #expect(!saveReached, "a save that is never recorded must expire, not hang")
+        #expect(fetchElapsed >= .seconds(30),
+                "waitForFetchCall must keep polling to its 30-second ceiling")
+        #expect(saveElapsed >= .seconds(30),
+                "waitForSaveCall must keep polling to its 30-second ceiling")
     }
 
     // MARK: Validator
