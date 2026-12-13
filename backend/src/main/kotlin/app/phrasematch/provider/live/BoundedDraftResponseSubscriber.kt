@@ -29,7 +29,10 @@ internal class DraftResponseTooLargeException : IOException("Draft response exce
  * measured before any of it is copied: a delivery that would carry the
  * response past [maxBytes] fails the body and cancels the subscription
  * without copying a single byte of it (AC2), while exactly [maxBytes] bytes
- * across any number of buffers is the exact body (AC1).
+ * across any number of buffers is the exact body (AC1). The measurement
+ * compares each buffer with the bytes still unused instead of summing the
+ * delivery, so a delivery that itself measures more than Int.MAX_VALUE bytes
+ * is caught as an overflow rather than wrapping to a negative.
  *
  * [cancel] is the adapter's disposal hook — the attempt deadline, a busy
  * rejection, or a failed send calls it. It is safe from any thread at any
@@ -120,7 +123,13 @@ internal class BoundedDraftResponseSubscriber(private val maxBytes: Int) : HttpR
             var delivered = 0
             for (buffer in items) {
                 val remaining = buffer.remaining()
-                if (delivered + remaining > maxBytes - totalBytes) {
+                // The unused budget carries the comparison, never a running
+                // sum: one delivery can measure more than Int.MAX_VALUE
+                // bytes, and `delivered + remaining` would then wrap to a
+                // negative and let the oversized delivery into the copy loop
+                // below. The budget cannot wrap: totalBytes never exceeds
+                // maxBytes, and delivered grows only while within the budget.
+                if (remaining > maxBytes - totalBytes - delivered) {
                     terminateWith(DraftResponseTooLargeException())
                     return
                 }
