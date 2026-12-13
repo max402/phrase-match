@@ -14,7 +14,6 @@ import com.networknt.schema.JsonSchemaFactory
 import com.networknt.schema.SchemaValidatorsConfig
 import com.networknt.schema.SpecVersion
 import com.networknt.schema.resource.DisallowSchemaLoader
-import java.math.BigInteger
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
@@ -106,7 +105,7 @@ internal sealed interface DraftDecodeResult {
  *    valid UTF-8 fails here ([DraftDecodeResult.InvalidOutput]) rather than
  *    arriving as a replacement character the JSON layer would accept, or report
  *    for the wrong reason.
- * 2. **Scan the envelope** token by token with the strict parser ([strictMapper]):
+ * 2. **Scan the envelope** token by token with the strict parser ([envelopeFactory]):
  *    one complete JSON *object*, duplicate properties refused at every depth,
  *    nothing allowed after it. Every token is still visited, so the parser's own
  *    checks cover the ignored runtime metadata too; only the three consumed paths
@@ -207,75 +206,55 @@ internal object DraftCardDecoder {
      */
     private fun readEnvelope(text: String): EnvelopeFacts? =
         try {
-            strictMapper.createParser(text).use { parser -> scanEnvelope(parser) }
+            envelopeFactory.createParser(text).use { parser -> scanEnvelope(parser) }
         } catch (@Suppress("SwallowedException") notOneDocument: JacksonException) {
             null
         }
 
-    /**
-     * Walks the whole document [parser] holds and returns its consumed facts. The
-     * root must be an object; every container is tracked by the path it sits at, so
-     * a consumed path is matched exactly and everything else is stepped over as a
-     * token; and the document must end with the root, so `{}{}` and a fence after
-     * it are refused here rather than left for a later layer.
-     */
     private fun scanEnvelope(parser: JsonParser): EnvelopeFacts? {
         if (parser.nextToken() != JsonToken.START_OBJECT) return null
         val facts = EnvelopeFacts()
-        val containers = ArrayList<Container>()
-        containers += Container(isObject = true, path = "")
-        var fieldName = ""
-        while (true) {
-            val token = parser.nextToken() ?: return null // the document ended inside a container
-            val container = containers[containers.lastIndex]
-            if (token == JsonToken.FIELD_NAME) {
-                fieldName = parser.currentName()
-                continue
-            }
-            val path = container.childPath(fieldName)
-            when (token) {
-                JsonToken.START_OBJECT -> containers += Container(isObject = true, path = path)
-                JsonToken.START_ARRAY -> containers += Container(isObject = false, path = path)
-                JsonToken.END_OBJECT, JsonToken.END_ARRAY -> {
-                    containers.removeAt(containers.lastIndex)
-                    // The root just closed: only EOF may follow it.
-                    if (containers.isEmpty()) return if (parser.nextToken() == null) facts else null
+        parser.scanObject { field ->
+            when (field) {
+                "choices" -> scanChoices(parser, facts)
+                "usage" -> parser.scanObject { usageField ->
+                    if (usageField == "completion_tokens" && parser.currentToken().isNumeric) {
+                        facts.tokensRaw = parser.text
+                    }
                 }
-                else -> facts.capture(path, token, parser)
             }
+        }
+        return if (parser.nextToken() == null) facts else null
+    }
+
+    private fun scanChoices(parser: JsonParser, facts: EnvelopeFacts) {
+        if (parser.currentToken() != JsonToken.START_ARRAY || parser.nextToken() == JsonToken.END_ARRAY) return
+        parser.scanObject { field ->
+            when (field) {
+                "finish_reason" -> if (parser.currentToken() == JsonToken.VALUE_STRING) {
+                    facts.finishReason = parser.text
+                }
+                "message" -> parser.scanObject { messageField ->
+                    if (messageField == "content" && parser.currentToken() == JsonToken.VALUE_STRING) {
+                        facts.contentText = parser.text
+                    }
+                }
+            }
+        }
+        parser.skipChildren()
+        while (parser.nextToken() != JsonToken.END_ARRAY) {
+            parser.skipChildren()
         }
     }
 
-    /**
-     * Records [token] onto [facts] when it sits at one of the three consumed
-     * paths, reading it as text only. A consumed path holding the wrong JSON type
-     * records nothing, which is what makes a numeric `finish_reason` or a numeric
-     * `message.content` read as a missing field.
-     */
-    private fun EnvelopeFacts.capture(path: String, token: JsonToken, parser: JsonParser) {
-        when (path) {
-            FINISH_PATH -> if (token == JsonToken.VALUE_STRING) finishReason = parser.text
-            CONTENT_PATH -> if (token == JsonToken.VALUE_STRING) contentText = parser.text
-            TOKENS_PATH ->
-                if (token == JsonToken.VALUE_NUMBER_INT || token == JsonToken.VALUE_NUMBER_FLOAT) {
-                    // `text` is the number's own JSON text: digits and exponent, never a value.
-                    tokensRaw = parser.text
-                }
-        }
-    }
-
-    /**
-     * One open container of the envelope: where it sits, and how many of its
-     * children have been read so far, which is the array index the next one gets.
-     */
-    private class Container(private val isObject: Boolean, private val path: String) {
-        private var children = -1
-
-        /** The path of the child being read now, counting an array element as it arrives. */
-        fun childPath(fieldName: String): String {
-            if (isObject) return "$path/$fieldName"
-            children += 1
-            return "$path/$children"
+    /** Visits direct properties from their value tokens and skips any unconsumed containers. */
+    private inline fun JsonParser.scanObject(readField: (String) -> Unit) {
+        if (currentToken() != JsonToken.START_OBJECT) return
+        while (nextToken() == JsonToken.FIELD_NAME) {
+            val field = currentName()
+            nextToken()
+            readField(field)
+            skipChildren()
         }
     }
 
@@ -399,16 +378,13 @@ internal object DraftCardDecoder {
      * is all the cap check ever needs.
      *
      * [significant] is the value's digits with every leading and trailing zero
-     * removed, and [pointExponent] is the power of ten that puts the decimal point
-     * after them: the value is exactly `significant × 10^pointExponent`, and an
-     * empty [significant] is zero. A count is whole exactly when the point needs no
-     * shift to the right, and it reaches [atOrAbove] by digit count first, reading
-     * the digits themselves only when the counts tie — so a count with a
-     * billion-digit exponent is settled without materializing one of those digits.
+     * removed. An empty [significant] is zero. A non-negative [pointExponent]
+     * gives the number of implied trailing zeros, clamped outside the range
+     * needed to decide wholeness and compare with an Int cap.
      */
-    private class TokenCount private constructor(val significant: String, val pointExponent: BigInteger) {
+    private class TokenCount private constructor(val significant: String, val pointExponent: Long) {
         companion object {
-            private val ZERO = TokenCount("", BigInteger.ZERO)
+            private val ZERO = TokenCount("", 0L)
 
             /**
              * [raw] — a `usage.completion_tokens` number token's own JSON text — as a
@@ -420,18 +396,22 @@ internal object DraftCardDecoder {
                 val unsigned = raw.removePrefix("-")
                 val exponentAt = unsigned.indexOfFirst { it == 'e' || it == 'E' }
                 val mantissa = if (exponentAt < 0) unsigned else unsigned.substring(0, exponentAt)
-                val exponent = BigInteger(if (exponentAt < 0) "0" else unsigned.substring(exponentAt + 1))
                 val fraction = mantissa.substringAfter('.', missingDelimiterValue = "")
                 val digits = mantissa.substringBefore('.') + fraction
                 // 0, -0, 0.0 and 0e-99999999999999 alike: zero is whole and non-negative.
                 if (digits.all { it == '0' }) return ZERO
                 if (unsigned.length != raw.length) return null // a negative count reports no count
-                // The value is `digits × 10^(exponent - fraction.length)`; the zeros the point
-                // shifts back over cancel the shift, and what is left decides wholeness.
-                val significant = digits.trim('0')
-                val shift = BigInteger.valueOf((fraction.length - (digits.length - significant.length)).toLong())
+                // Beyond this bound, a nonzero value is fractional or exceeds every Int cap.
+                val exponentBound = digits.length.toLong() + 10L
+                val exponentText = if (exponentAt < 0) "0" else unsigned.substring(exponentAt + 1)
+                val exponent = exponentText.toLongOrNull()?.coerceIn(-exponentBound, exponentBound)
+                    ?: if (exponentText.startsWith('-')) -exponentBound else exponentBound
+                val withoutTrailingZeros = digits.trimEnd('0')
+                val trailingZeroCount = digits.length - withoutTrailingZeros.length
+                val significant = withoutTrailingZeros.trimStart('0')
+                val shift = fraction.length.toLong() - trailingZeroCount
                 val pointExponent = exponent - shift
-                return if (pointExponent.signum() < 0) null else TokenCount(significant, pointExponent)
+                return if (pointExponent < 0) null else TokenCount(significant, pointExponent)
             }
         }
 
@@ -440,8 +420,8 @@ internal object DraftCardDecoder {
             if (tokenCap <= 0) return true // every reported count is non-negative
             if (significant.isEmpty()) return false // zero sits below every positive cap
             val capDigits = tokenCap.toString() // a positive cap's own digits, never its sign
-            val digitCount = significant.length.toBigInteger().add(pointExponent)
-            val capDigitCount = capDigits.length.toBigInteger()
+            val digitCount = significant.length.toLong() + pointExponent
+            val capDigitCount = capDigits.length.toLong()
             if (digitCount != capDigitCount) return digitCount > capDigitCount
             // Same length: compare at equal length, spelling out the count's implied low-order
             // zeros. significant is never longer than capDigits once the digit counts tie.
@@ -454,7 +434,7 @@ internal object DraftCardDecoder {
     /**
      * The single mapper this decoder reads and writes with, built and fully
      * configured before anything can borrow it, so a decode allocates no mapper of
-     * its own: [strictMapper] scans the envelope, [documentReader] reads the inner
+     * its own: [envelopeFactory] scans the envelope, [documentReader] reads the inner
      * object, [compactWriter] writes the accepted card.
      *
      * It adds exactly what decoding needs to [DomainJson.newMapper]'s strictness —
@@ -473,6 +453,10 @@ internal object DraftCardDecoder {
         .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
         .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
         .disable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+
+    // The caller already bounds the envelope, and its numeric tokens are never converted to values.
+    private val envelopeFactory = strictMapper.factory.copy()
+        .setStreamReadConstraints(strictMapper.factory.streamReadConstraints().rebuild().maxNumberLength(Int.MAX_VALUE).build())
 
     /** Reads one complete, duplicate-free JSON document as a tree: the inner draft. */
     private val documentReader: ObjectReader = strictMapper.readerFor(JsonNode::class.java)
@@ -500,9 +484,6 @@ internal object DraftCardDecoder {
 
     private const val FINISH_STOP = "stop"
     private const val FINISH_LENGTH = "length"
-    private const val FINISH_PATH = "/choices/0/finish_reason"
-    private const val CONTENT_PATH = "/choices/0/message/content"
-    private const val TOKENS_PATH = "/usage/completion_tokens"
 
     private const val ANALOG_DELIMITER = " / "
     private const val MAX_MEANING_WORDS = 25
