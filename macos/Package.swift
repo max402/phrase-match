@@ -71,8 +71,15 @@ func testingPluginSearchPath() -> [SwiftSetting] {
 
 let package = Package(
     name: "PhraseMatch",
+    // iOS 17 beside macOS 14: the iOS app (`ios/`) links the `PhraseMatchCore`
+    // product from this same package through a local package reference, so the
+    // wire models, SSE parser and client are built for Apple silicon
+    // simulators from this one manifest instead of being copied. The
+    // `PhraseMatchApp` executable stays macOS-only; a platform entry here only
+    // widens which platforms each product may be built for.
     platforms: [
-        .macOS(.v14)
+        .macOS(.v14),
+        .iOS(.v17)
     ],
     products: [
         .library(name: "PhraseMatchCore", targets: ["PhraseMatchCore"]),
