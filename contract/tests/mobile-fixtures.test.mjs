@@ -161,6 +161,23 @@ const STIMULI = new Set([
   "offline-empty",
 ]);
 const OFFLINE_STIMULI = new Set(["offline-cached", "offline-empty"]);
+// The eleven deliveries the ticket names, each pinned to the fixture and stimulus
+// that produce it. A name is part of the contract: `generated-without-preview`
+// replaying `stored.sse` is a stored hit, not a generated completion that never
+// sent a preview, and `offline-hit` needs no fixture at all.
+const REQUIRED_LOOKUP_CASES = [
+  ["stored-success", "stored.sse", "normal"],
+  ["generated-success", "generated.sse", "normal"],
+  ["generated-without-preview", "generated.sse", "omit-preview"],
+  ["unsupported-phrase", "error.sse", "normal"],
+  ["preview-then-error", "generated.sse", "error-after-preview"],
+  ["interrupted", "generated.sse", "eof-after-preview"],
+  ["cancelled", "generated.sse", "cancel-after-preview"],
+  ["superseded", "generated.sse", "supersede-after-preview"],
+  ["provider-timeout", "error.sse", "provider-timeout"],
+  ["offline-hit", null, "offline-cached"],
+  ["offline-miss", null, "offline-empty"],
+];
 const LOOKUP_ERROR_CODES = new Set(WIRE_SCHEMAS.lookupError.properties.code.enum);
 const EVENT_STATE = { accepted: "submitting", preview: "provisional", complete: "complete", lookup_error: "failed" };
 
@@ -185,7 +202,8 @@ function readStreamFrames(fixture) {
  * observe (after collapsing consecutive equal states), and the failure code and
  * retryability it must present. Stimulus semantics are ADR 0001:
  * - `normal` replays the fixture stream;
- * - `omit-preview` drops the preview frame;
+ * - `omit-preview` drops the preview frame from a stream that has one, leaving a
+ *   completion the client must reach without provisional content;
  * - `error-after-preview` delivers generated.sse's accepted+preview, then the
  *   lookup_error frame from error.sse in place of complete;
  * - `eof-after-preview` truncates after preview: EOF with no terminal event;
@@ -193,13 +211,15 @@ function readStreamFrames(fixture) {
  *   observation of the retired request at provisional;
  * - `provider-timeout` substitutes the {provider_timeout, retryable:true}
  *   envelope into the fixture's lookup_error frame;
- * - the offline stimuli have no fixture: offline-cached serves the device
- *   snapshot and completes; offline-empty fails as retryable.
+ * - the offline stimuli have no fixture: the request itself cannot reach the
+ *   backend, so both end `failed` and write nothing. `offline-cached` shows the
+ *   device snapshot read-only alongside that failure (it is a read, not a
+ *   delivery); `offline-empty` has no snapshot to show. Both are retryable.
  */
 function expectedDelivery(scenario) {
   const { fixture, stimulus } = scenario;
   if (stimulus === "offline-cached") {
-    return { states: ["submitting", "complete"], failureCode: null, retryable: null };
+    return { states: ["submitting", "failed"], failureCode: null, retryable: true };
   }
   if (stimulus === "offline-empty") {
     return { states: ["submitting", "failed"], failureCode: null, retryable: true };
@@ -225,6 +245,11 @@ function expectedDelivery(scenario) {
         retryable: errorData ? errorData.retryable : null,
       };
     case "omit-preview":
+      // The stimulus drops the preview frame, so it only means something for a
+      // stream that has one: replaying a preview-free stored hit under
+      // `omit-preview` would silently drop the generated-completion-without-a-
+      // preview coverage the vectors exist to pin.
+      assert.ok(hasPreview, `scenario "${scenario.id}": omit-preview needs a preview frame to drop in "${fixture}"`);
       return {
         states: baseStates.filter((state) => state !== "provisional"),
         failureCode: errorData ? errorData.code : null,
@@ -267,13 +292,17 @@ function expectedDelivery(scenario) {
  * - the stimulus is one of the nine permitted stimuli; the fixture is null
  *   exactly for the offline stimuli and otherwise names an existing file under
  *   contract/fixtures/wire/;
+ * - the eleven ids the ticket names are all present, each paired with the
+ *   fixture and stimulus that make it the delivery its name describes;
  * - the states are known names with no consecutive repeats, and equal the
  *   deterministic delivery the fixture plus stimulus produce;
  * - failureCode is null or a wire lookup_error code, and retryable is
  *   boolean-or-null, both matching that delivery;
- * - the write counts are 0 or 1 each, and a scenario ends in `complete`
- *   exactly when it has one cache write and one device-history write (AC6).
- *   For supersession only the retired request's writes are counted: zero.
+ * - the write counts are 0 or 1 each, and **each** count is 1 exactly when the
+ *   scenario ends in `complete` and 0 otherwise (AC6): one cache write on a
+ *   superseded request, or one history write on a cancellation, is a
+ *   contradiction, not a pass. For supersession only the retired request's
+ *   writes are counted: zero.
  */
 export function validateLookupScenarios(scenarios) {
   assertArray(scenarios, "lookup scenarios");
@@ -304,6 +333,21 @@ export function validateLookupScenarios(scenarios) {
     );
   }
   assertUniqueIds(scenarios, "lookup");
+
+  for (const [id, requiredFixture, requiredStimulus] of REQUIRED_LOOKUP_CASES) {
+    const scenario = scenarios.find((candidate) => candidate.id === id);
+    assert.ok(scenario, `lookup: the vectors must define the "${id}" delivery`);
+    assert.equal(
+      scenario.fixture,
+      requiredFixture,
+      `scenario "${id}": this delivery replays "${requiredFixture}"`,
+    );
+    assert.equal(
+      scenario.stimulus,
+      requiredStimulus,
+      `scenario "${id}": this delivery uses the "${requiredStimulus}" stimulus`,
+    );
+  }
 
   for (const scenario of scenarios) {
     const { id, fixture, stimulus, states, failureCode, retryable, cacheWrites, deviceHistoryWrites } = scenario;
@@ -353,11 +397,20 @@ export function validateLookupScenarios(scenarios) {
     ]) {
       assert.ok(value === 0 || value === 1, `scenario "${id}": ${field} must be 0 or 1, found ${value}`);
     }
-    const completed = states.at(-1) === "complete";
+    // Each counter independently follows the ending: a conjunction here would
+    // let a lone cache write on a superseded request, or a lone history write on
+    // a cancellation, pass as "not both".
+    const finalState = states.at(-1);
+    const expectedWrites = finalState === "complete" ? 1 : 0;
     assert.equal(
-      cacheWrites === 1 && deviceHistoryWrites === 1,
-      completed,
-      `scenario "${id}": only a successful completion has one cache write and one device-history write`,
+      cacheWrites,
+      expectedWrites,
+      `scenario "${id}": only a completion writes the card snapshot; a ${finalState} lookup writes none`,
+    );
+    assert.equal(
+      deviceHistoryWrites,
+      expectedWrites,
+      `scenario "${id}": only a completion appends a history entry; a ${finalState} lookup appends none`,
     );
   }
   return undefined;
@@ -373,21 +426,26 @@ const PUT_STATUSES = new Set([200, 400, 404, 412, 428]);
 /**
  * Checks one EditScenario = {id, baseRevision, putStatus, currentRevision,
  * structureMatches, draftRetained, canResubmit}. Field meanings are ADR 0001:
- * baseRevision is the If-Match revision the draft was built from;
- * currentRevision is the revision a single automatic re-read found after a 412
- * (null when there was no re-read or it failed); structureMatches says whether
- * the draft's structure still matches the card structure the client holds;
- * draftRetained says the draft survives the outcome; canResubmit says the
- * conflict may be retried explicitly.
+ * baseRevision is the If-Match revision the draft was built from; currentRevision
+ * is the revision the client holds for the card afterwards — the revision of the
+ * Card a 200 PUT returned, or the revision the single automatic re-read (GET)
+ * found after a 412, and null only when that re-read failed; structureMatches says
+ * whether the draft's structure still matches the card structure the client holds,
+ * which is false only when a successfully re-read card diverged; draftRetained says
+ * the draft survives the outcome; canResubmit says the conflict may be retried
+ * explicitly.
  *
  * Invariants:
- * - 200: the revision advanced by exactly one, the draft was consumed, and
- *   there is no conflict to retry;
- * - 412: a stale save keeps the draft intact; the re-read revision, when
- *   present, is newer than baseRevision; and canResubmit is exactly
- *   "holds a fresh revision AND the structure still matches" — so a failed
- *   re-read (null) or a diverged structure never offers a blind retry. A 412
- *   never triggers a second automatic PUT; the retry is explicit.
+ * - 200: the revision the returned card carries advanced by exactly one, the draft
+ *   was consumed, and there is no conflict to retry;
+ * - any status that did not save (400, 404, 412, 428) keeps the draft;
+ * - 412: the re-read revision, when present, is newer than baseRevision, and a
+ *   diverged structure presupposes the successful re-read that revealed it, so a
+ *   structure-changed vector never claims a re-read that produced nothing;
+ * - canResubmit is exactly "a 412, a fresh revision held, and a structure that
+ *   still matches" — never on a 200, never after a failed re-read, never on a
+ *   diverged structure, and never on 400, 404 or 428. A 412 never triggers a second
+ *   automatic PUT; the retry is explicit.
  */
 export function validateEditScenarios(scenarios) {
   assertArray(scenarios, "edit scenarios");
@@ -423,24 +481,31 @@ export function validateEditScenarios(scenarios) {
       assert.equal(
         currentRevision,
         baseRevision + 1,
-        `scenario "${id}": a successful save advances the revision by exactly one`,
+        `scenario "${id}": currentRevision is the revision the card a 200 PUT returned carries: ${baseRevision} + 1`,
       );
       assert.ok(structureMatches, `scenario "${id}": a successful save implies the structure still matches`);
       assert.ok(!draftRetained, `scenario "${id}": a successful save consumes the draft`);
-      assert.ok(!canResubmit, `scenario "${id}": a successful save leaves no conflict to retry`);
+    } else {
+      assert.ok(draftRetained, `scenario "${id}": a save that did not succeed (${putStatus}) keeps the draft`);
     }
     if (putStatus === 412) {
-      assert.ok(draftRetained, `scenario "${id}": a stale save keeps the user's draft intact`);
       assert.ok(
         currentRevision === null || currentRevision > baseRevision,
         `scenario "${id}": a re-read after a 412 either failed (null) or found a revision newer than ${baseRevision}`,
       );
-      assert.equal(
-        canResubmit,
-        currentRevision !== null && structureMatches,
-        `scenario "${id}": canResubmit is eligibility to retry the conflict — a fresh revision with a matching structure, nothing else`,
-      );
+      if (!structureMatches) {
+        assert.notEqual(
+          currentRevision,
+          null,
+          `scenario "${id}": a diverged structure is known only from a card the re-read actually returned`,
+        );
+      }
     }
+    assert.equal(
+      canResubmit,
+      putStatus === 412 && currentRevision !== null && structureMatches,
+      `scenario "${id}": canResubmit is a 412 whose re-read found a newer revision with a matching structure, nothing else`,
+    );
   }
   return undefined;
 }
@@ -572,6 +637,18 @@ describe("mobile fixtures: lookup scenarios (AC5, AC6)", () => {
     }
   });
 
+  it("each required id pairs with the fixture and stimulus that make it that delivery (AC5)", () => {
+    // `generated-without-preview` on stored.sse would replay a stored hit that
+    // never had a preview to omit, quietly removing the generated completion
+    // without provisional content from both clients' inputs.
+    for (const [id, fixture, stimulus] of REQUIRED_LOOKUP_CASES) {
+      assert.equal(byId[id].fixture, fixture, `${id}: replays ${fixture}`);
+      assert.equal(byId[id].stimulus, stimulus, `${id}: uses the ${stimulus} stimulus`);
+    }
+    assert.equal(byId["generated-without-preview"].states.includes("provisional"), false);
+    assert.equal(byId["generated-without-preview"].states.at(-1), "complete");
+  });
+
   it("generated-success matches the ticket's worked example", () => {
     assert.deepEqual(byId["generated-success"], {
       id: "generated-success",
@@ -596,17 +673,35 @@ describe("mobile fixtures: lookup scenarios (AC5, AC6)", () => {
 
   it("AC6: only a successful completion has one cache write and one device-history write", () => {
     for (const scenario of scenarios) {
-      const completed = scenario.states.at(-1) === "complete";
-      assert.equal(
-        scenario.cacheWrites === 1 && scenario.deviceHistoryWrites === 1,
-        completed,
-        `${scenario.id}`,
-      );
+      const expectedWrites = scenario.states.at(-1) === "complete" ? 1 : 0;
+      assert.equal(scenario.cacheWrites, expectedWrites, `${scenario.id}: card snapshot cache`);
+      assert.equal(scenario.deviceHistoryWrites, expectedWrites, `${scenario.id}: device history`);
     }
     assert.equal(byId["stored-success"].cacheWrites, 1);
     assert.equal(byId["generated-success"].deviceHistoryWrites, 1);
     assert.equal(byId["unsupported-phrase"].cacheWrites, 0);
     assert.equal(byId["unsupported-phrase"].deviceHistoryWrites, 0);
+    // Nothing that never completed persists anything, in either store.
+    for (const id of ["interrupted", "cancelled", "superseded", "provider-timeout", "offline-hit"]) {
+      assert.equal(byId[id].cacheWrites, 0, `${id}: a lookup that never completed caches nothing`);
+      assert.equal(byId[id].deviceHistoryWrites, 0, `${id}: a lookup that never completed records nothing`);
+    }
+  });
+
+  it("an offline hit is a failed lookup shown beside a read-only snapshot, not a completion", () => {
+    assert.deepEqual(byId["offline-hit"], {
+      id: "offline-hit",
+      fixture: null,
+      stimulus: "offline-cached",
+      states: ["submitting", "failed"],
+      failureCode: null,
+      retryable: true,
+      cacheWrites: 0,
+      deviceHistoryWrites: 0,
+    });
+    // The snapshot the client displays is the one the earlier completion stored;
+    // reading it offline neither re-writes the cache nor appends a history entry.
+    assert.equal(byId["offline-hit"].states.includes("complete"), false);
   });
 
   it("cancellation ends in idle and supersession stops observation of the retired request at provisional", () => {
@@ -635,13 +730,15 @@ describe("mobile fixtures: lookup scenarios (AC5, AC6)", () => {
     assert.equal(byId["preview-then-error"].retryable, false);
     assert.equal(byId["provider-timeout"].failureCode, "provider_timeout");
     assert.equal(byId["provider-timeout"].retryable, true);
-    // Client-classified failures carry no server envelope but stay retryable.
-    assert.equal(byId.interrupted.failureCode, null);
-    assert.equal(byId.interrupted.retryable, true);
-    assert.equal(byId["offline-miss"].failureCode, null);
-    assert.equal(byId["offline-miss"].retryable, true);
+    // Client-classified failures carry no server envelope but stay retryable:
+    // the broken transport, and both offline endings, whose request never reached
+    // the backend even when a snapshot is shown beside it.
+    for (const id of ["interrupted", "offline-hit", "offline-miss"]) {
+      assert.equal(byId[id].failureCode, null, `${id}`);
+      assert.equal(byId[id].retryable, true, `${id}`);
+    }
     // Non-failed endings carry neither.
-    for (const id of ["stored-success", "generated-success", "generated-without-preview", "cancelled", "superseded", "offline-hit"]) {
+    for (const id of ["stored-success", "generated-success", "generated-without-preview", "cancelled", "superseded"]) {
       assert.equal(byId[id].failureCode, null, `${id}`);
       assert.equal(byId[id].retryable, null, `${id}`);
     }
@@ -683,20 +780,31 @@ describe("mobile fixtures: edit scenarios (AC7)", () => {
   });
 
   it("the four scenarios express the expected draft and conflict behaviour (AC7)", () => {
-    // A conflict always keeps the draft; only a fresh revision with a matching
-    // structure makes an explicit resubmission eligible. A 412 never triggers a
-    // second automatic PUT, so canResubmit is always a user action.
-    assert.equal(byId["stale-save-reread-succeeded"].draftRetained, true);
-    assert.equal(byId["stale-save-reread-succeeded"].canResubmit, true);
-    assert.ok(byId["stale-save-reread-succeeded"].currentRevision > byId["stale-save-reread-succeeded"].baseRevision);
-    assert.equal(byId["stale-save-reread-failed"].draftRetained, true);
-    assert.equal(byId["stale-save-reread-failed"].currentRevision, null);
-    assert.equal(byId["stale-save-reread-failed"].canResubmit, false);
-    assert.equal(byId["stale-save-structure-changed"].draftRetained, true);
-    assert.equal(byId["stale-save-structure-changed"].structureMatches, false);
-    assert.equal(byId["stale-save-structure-changed"].canResubmit, false);
+    // currentRevision is the revision the client holds afterwards: the one the
+    // card a 200 PUT returned carries, or the one the single automatic re-read
+    // found after a 412. A conflict always keeps the draft; only a 412 whose
+    // re-read found a newer revision with a matching structure makes an explicit
+    // resubmission eligible. A 412 never triggers a second automatic PUT, so
+    // canResubmit is always a user action.
+    const stale = ["stale-save-reread-succeeded", "stale-save-reread-failed", "stale-save-structure-changed"];
+    assert.equal(byId["successful-save"].putStatus, 200);
+    assert.equal(byId["successful-save"].currentRevision, byId["successful-save"].baseRevision + 1);
     assert.equal(byId["successful-save"].draftRetained, false);
     assert.equal(byId["successful-save"].canResubmit, false);
+    for (const id of stale) {
+      assert.equal(byId[id].putStatus, 412, `${id}: a stale revision answers 412`);
+      assert.equal(byId[id].draftRetained, true, `${id}: a conflict keeps the draft`);
+    }
+    assert.equal(byId["stale-save-reread-succeeded"].canResubmit, true);
+    assert.ok(byId["stale-save-reread-succeeded"].currentRevision > byId["stale-save-reread-succeeded"].baseRevision);
+    assert.equal(byId["stale-save-reread-failed"].currentRevision, null);
+    assert.equal(byId["stale-save-reread-failed"].canResubmit, false);
+    // A diverged structure is known only from a card the re-read returned, so this
+    // scenario must hold a re-read result, not a null.
+    assert.equal(byId["stale-save-structure-changed"].structureMatches, false);
+    assert.notEqual(byId["stale-save-structure-changed"].currentRevision, null);
+    assert.ok(byId["stale-save-structure-changed"].currentRevision > byId["stale-save-structure-changed"].baseRevision);
+    assert.equal(byId["stale-save-structure-changed"].canResubmit, false);
   });
 });
 
@@ -788,6 +896,28 @@ describe("mobile fixtures: negative cases mutate in-memory copies (AC8)", () => 
     missingWrites.find((s) => s.id === "stored-success").deviceHistoryWrites = 0;
     throwsAssertion(() => validateLookupScenarios(missingWrites), "a completion writes one cache and one history entry");
 
+    const missingCache = clone(lookupScenarios);
+    missingCache.find((s) => s.id === "generated-success").cacheWrites = 0;
+    throwsAssertion(() => validateLookupScenarios(missingCache), "a completion writes the card snapshot too");
+
+    // One-sided writes: each counter is tied to the ending on its own, so a lone
+    // cache write on a retired request or a lone history write on a cancellation
+    // fails instead of satisfying a conjunction.
+    for (const [id, field] of [
+      ["interrupted", "cacheWrites"],
+      ["interrupted", "deviceHistoryWrites"],
+      ["cancelled", "cacheWrites"],
+      ["cancelled", "deviceHistoryWrites"],
+      ["superseded", "cacheWrites"],
+      ["superseded", "deviceHistoryWrites"],
+      ["offline-hit", "cacheWrites"],
+      ["offline-hit", "deviceHistoryWrites"],
+    ]) {
+      const oneSided = clone(lookupScenarios);
+      oneSided.find((s) => s.id === id)[field] = 1;
+      throwsAssertion(() => validateLookupScenarios(oneSided), `AC6: a lone ${field} on the "${id}" lookup`);
+    }
+
     const wrongStates = clone(lookupScenarios);
     wrongStates.find((s) => s.id === "interrupted").states = ["submitting", "provisional"];
     throwsAssertion(() => validateLookupScenarios(wrongStates), "EOF before a terminal event ends in failed");
@@ -809,6 +939,44 @@ describe("mobile fixtures: negative cases mutate in-memory copies (AC8)", () => 
     const wireWithNull = clone(lookupScenarios);
     wireWithNull.find((s) => s.id === "stored-success").fixture = null;
     throwsAssertion(() => validateLookupScenarios(wireWithNull), "a wire case must name a fixture");
+  });
+
+  it("lookup: an offline hit promoted to a completion fails", () => {
+    const promoted = clone(lookupScenarios);
+    const offlineHit = promoted.find((s) => s.id === "offline-hit");
+    offlineHit.states = ["submitting", "complete"];
+    offlineHit.retryable = null;
+    offlineHit.cacheWrites = 1;
+    offlineHit.deviceHistoryWrites = 1;
+    throwsAssertion(
+      () => validateLookupScenarios(promoted),
+      "an offline read serves a snapshot beside a failed lookup; it neither completes nor writes",
+    );
+  });
+
+  it("lookup: a delivery swapped onto another fixture fails", () => {
+    const swappedFixture = clone(lookupScenarios);
+    swappedFixture.find((s) => s.id === "generated-without-preview").fixture = "stored.sse";
+    throwsAssertion(() => validateLookupScenarios(swappedFixture), "generated-without-preview replays generated.sse");
+
+    const swappedStimulus = clone(lookupScenarios);
+    swappedStimulus.find((s) => s.id === "generated-without-preview").stimulus = "normal";
+    throwsAssertion(() => validateLookupScenarios(swappedStimulus), "generated-without-preview drops a preview frame");
+
+    // The same rule for a delivery the ticket does not name: `omit-preview` on a
+    // stream that has no preview omits nothing, so it cannot be that stimulus.
+    const vacuous = clone(lookupScenarios);
+    vacuous.push({
+      id: "stored-hit-as-no-preview",
+      fixture: "stored.sse",
+      stimulus: "omit-preview",
+      states: ["submitting", "complete"],
+      failureCode: null,
+      retryable: null,
+      cacheWrites: 1,
+      deviceHistoryWrites: 1,
+    });
+    throwsAssertion(() => validateLookupScenarios(vacuous), "omit-preview needs a preview frame to drop");
   });
 
   it("edit: duplicate ids and unknown PUT statuses fail", () => {
@@ -846,6 +1014,28 @@ describe("mobile fixtures: negative cases mutate in-memory copies (AC8)", () => 
     const stale = mutated.find((s) => s.id === "stale-save-reread-succeeded");
     stale.currentRevision = stale.baseRevision; // the re-read found nothing newer
     throwsAssertion(() => validateEditScenarios(mutated), "a re-read after a 412 finds a newer revision or fails");
+
+    mutated = clone(editScenarios);
+    mutated.find((s) => s.id === "stale-save-structure-changed").currentRevision = null;
+    throwsAssertion(
+      () => validateEditScenarios(mutated),
+      "a diverged structure presupposes a card the re-read actually returned",
+    );
+
+    mutated = clone(editScenarios);
+    mutated.find((s) => s.id === "stale-save-reread-succeeded").putStatus = 400; // malformed, not a conflict
+    throwsAssertion(
+      () => validateEditScenarios(mutated),
+      "canResubmit is eligibility to retry a 412 conflict, never another status",
+    );
+
+    mutated = clone(editScenarios);
+    mutated.find((s) => s.id === "successful-save").canResubmit = true;
+    throwsAssertion(() => validateEditScenarios(mutated), "a saved draft leaves no conflict to retry");
+
+    mutated = clone(editScenarios);
+    mutated.find((s) => s.id === "stale-save-reread-failed").draftRetained = false;
+    throwsAssertion(() => validateEditScenarios(mutated), "a save that did not succeed keeps the draft");
 
     mutated = clone(editScenarios);
     mutated.find((s) => s.id === "stale-save-reread-failed").baseRevision = 0;

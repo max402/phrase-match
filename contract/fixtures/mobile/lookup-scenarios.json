@@ -93,11 +93,11 @@
     "id": "offline-hit",
     "fixture": null,
     "stimulus": "offline-cached",
-    "states": ["submitting", "complete"],
+    "states": ["submitting", "failed"],
     "failureCode": null,
-    "retryable": null,
-    "cacheWrites": 1,
-    "deviceHistoryWrites": 1
+    "retryable": true,
+    "cacheWrites": 0,
+    "deviceHistoryWrites": 0
   },
   {
     "id": "offline-miss",
