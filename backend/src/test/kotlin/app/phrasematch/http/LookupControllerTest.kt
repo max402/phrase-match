@@ -751,29 +751,45 @@ class LookupControllerTest {
 
     // ── capacity, the ceiling, and the client going away (§6, §4) ───────────
 
+    /**
+     * The ceiling, pinned with test tasks instead of real streams: hold four
+     * workers on the injected production executor and fill the eight-slot
+     * queue with no-ops, so nothing here can expire mid-test — a real stream's
+     * slot dies with its exchange, a gated task's does not. The overflow POST
+     * below still rides the real loopback socket against the real controller;
+     * only the pool's occupants are synthetic. The gate's 60-second hold is a
+     * cleanup backstop, comfortably longer than the 30-second startup wait it
+     * outlives even if the loopback exchange stalls.
+     */
     @Test
-    fun `a thirteenth concurrent submission is refused before any stream opens`() {
-        // The provider fails fast here on purpose: once the storage reads are
-        // released the blocked lookups should finish rather than park, so the
-        // "capacity came back" step below waits on the pool, not on a gate.
-        provider.mode = ControlledProvider.Mode.UNSUPPORTED
-        store.holdReads()
-        val inFlight = (1..StreamingHttpConfiguration.STREAM_CAPACITY).map { index ->
-            loopback.send(Request(body = lookupBody("фраза, занявшая поток $index")))
+    fun `a saturated lookup pool refuses a submission before any stream opens`() {
+        val poolWaitMillis = 30_000L
+        awaitWithin(poolWaitMillis, "the pool to be idle before the test fills it") {
+            streamWorkers.activeCount == 0 && streamWorkers.queueSize == 0
         }
+        val workersStarted = CountDownLatch(StreamingHttpConfiguration.STREAM_WORKERS)
+        val releaseWorkers = CountDownLatch(1)
         try {
-            awaitWithin(READ_BUDGET_MILLIS.toLong(), "the pool to fill with the submissions it was given") {
-                streamWorkers.activeCount == StreamingHttpConfiguration.STREAM_WORKERS &&
-                    streamWorkers.queueSize == StreamingHttpConfiguration.STREAM_QUEUE_CAPACITY &&
-                    store.heldLookups == StreamingHttpConfiguration.STREAM_WORKERS
+            repeat(StreamingHttpConfiguration.STREAM_WORKERS) {
+                streamWorkers.execute {
+                    workersStarted.countDown()
+                    check(releaseWorkers.await(60, TimeUnit.SECONDS)) { "the test held the pool workers too long" }
+                }
             }
-            assertEquals(
-                StreamingHttpConfiguration.STREAM_WORKERS,
-                store.heldLookups,
-                "every worker is inside the storage read a lookup does first",
+            assertTrue(
+                workersStarted.await(poolWaitMillis, TimeUnit.MILLISECONDS),
+                "the executor never started all ${StreamingHttpConfiguration.STREAM_WORKERS} workers",
             )
-            assertEquals(0, provider.callCount, "a lookup blocked at the store has not reached the provider")
+            repeat(StreamingHttpConfiguration.STREAM_QUEUE_CAPACITY) {
+                streamWorkers.execute {}
+            }
+            awaitWithin(poolWaitMillis, "all four workers to be held and all eight submissions to wait in the queue") {
+                streamWorkers.activeCount == StreamingHttpConfiguration.STREAM_WORKERS &&
+                    streamWorkers.queueSize == StreamingHttpConfiguration.STREAM_QUEUE_CAPACITY
+            }
+            assertEquals(0, provider.callCount, "a queued no-op started nothing")
 
+            val servedAtStart = store.servedReads
             loopback.exchange(Request(body = lookupBody("сверх ёмкости"))).use { refusal ->
                 assertEquals(503, refusal.status, "over capacity is a refusal with a status, not a place in a queue")
                 val envelope = refusalEnvelope(refusal)
@@ -786,14 +802,15 @@ class LookupControllerTest {
                 )
                 assertFalse(envelope.toString().startsWith("event:"), "and its body is not a stream")
             }
+            assertEquals(servedAtStart, store.servedReads, "the refusal touched no storage")
+            assertEquals(0, provider.callCount, "the refusal started no lookup")
         } finally {
-            inFlight.forEach { socket -> runCatching { socket.close() } }
-            store.releaseReads()
+            releaseWorkers.countDown()
+            awaitWithin(poolWaitMillis, "the released workers to finish and hand the executor back") {
+                streamWorkers.activeCount == 0 && streamWorkers.queueSize == 0
+            }
         }
 
-        awaitWithin(READ_BUDGET_MILLIS.toLong(), "the released streams to finish and hand their workers back") {
-            streamWorkers.activeCount == 0 && streamWorkers.queueSize == 0
-        }
         loopback.exchange(Request(body = lookupBody(seedPhrase))).use { stream ->
             assertEquals(200, stream.status, "capacity came back: the pool serves again")
             assertEquals(
