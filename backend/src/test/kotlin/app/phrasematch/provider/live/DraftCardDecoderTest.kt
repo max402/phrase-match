@@ -122,6 +122,9 @@ class DraftCardDecoderTest {
         return node
     }
 
+    /** [depth] nested JSON arrays as raw JSON text, e.g. depth 2 is `[[]]`. */
+    private fun nestedArrays(depth: Int): String = "[".repeat(depth) + "]".repeat(depth)
+
     /** The canonical draft's compact text after [mutate], or as-is when [mutate] is null. */
     private fun draftText(mutate: ((ObjectNode) -> Unit)? = null): String {
         val node = draftNode()
@@ -507,6 +510,95 @@ class DraftCardDecoderTest {
         assertEquals(DraftDecodeResult.OutputLimit, decode(englishDraftInner, finish = "content_filter", tokensJson = "16000"))
         // One below the cap with a clean stop is not capped.
         assertTrue(decode(englishDraftInner, finish = "stop", tokensJson = "15999") is DraftDecodeResult.Card)
+    }
+
+    @Test
+    fun deepAndLongIgnoredMetadataWithinTheBodyCapNeverChangeTheVerdict() {
+        // T-018 — the envelope parser's nesting and name caps sit at the body bound, not at
+        // Jackson's defaults of 1,000 levels and 50,000 characters: 1,001 nested arrays under
+        // `metrics` and a 50,001-character ignored key decide nothing, exactly like the wild
+        // numbers do — both cap signals still cap, an under-cap unsupported answer still reads
+        // as unsupported, and a clean stop under cap still cards.
+        val deepMetrics = "\"latency\":0.1,\"tree\":${nestedArrays(1_001)}"
+        val longKeyMetrics = "\"latency\":0.1,\"${"k".repeat(50_001)}\":true"
+        for (metrics in listOf(deepMetrics, longKeyMetrics)) {
+            val name = if (metrics == deepMetrics) "1,001 nested arrays" else "50,001-character key"
+            assertEquals(
+                DraftDecodeResult.OutputLimit,
+                decode(englishDraftInner, finish = "length", tokensJson = "10", metricsJson = metrics),
+                "$name with finish=length",
+            )
+            assertEquals(
+                DraftDecodeResult.OutputLimit,
+                decode(englishDraftInner, tokensJson = "16000", metricsJson = metrics),
+                "$name with completion_tokens at cap",
+            )
+            assertEquals(DraftDecodeResult.UnsupportedPhrase, decode(unsupportedInner, metricsJson = metrics), "$name with an under-cap unsupported answer")
+            assertTrue(decode(englishDraftInner, metricsJson = metrics) is DraftDecodeResult.Card, "$name must not disturb a clean stop under cap")
+        }
+    }
+
+    @Test
+    fun malformedUtf8DuplicatesAndTrailingStayInvalidWhenTheIgnoredMetadataIsDeep() {
+        // AC3's controls, re-run against a body whose ignored metadata exercises the raised
+        // nesting cap: stepping past deep metadata keeps full-document syntax validation,
+        // strict duplicate detection and the one-document rule intact inside it.
+        val deep = nestedArrays(1_001)
+        val deepMetrics = "\"latency\":0.1,\"tree\":$deep"
+        val base = envelopeBytes(englishDraftInner, metricsJson = deepMetrics)
+        assertEquals(
+            DraftDecodeResult.InvalidOutput,
+            DraftCardDecoder.decodeResponse(base + 0x80.toByte(), DraftLanguage.ENGLISH, 16_000),
+            "malformed UTF-8 after a deep-metadata envelope is still refused",
+        )
+        assertEquals(
+            DraftDecodeResult.InvalidOutput,
+            decode(englishDraftInner, metricsJson = "$deepMetrics,\"latency\":0.1,\"latency\":0.2"),
+            "a duplicate next to deep metadata is still a duplicate",
+        )
+        assertEquals(
+            DraftDecodeResult.InvalidOutput,
+            decode(englishDraftInner, metricsJson = "\"latency\":0.1,\"tree\":[\"x\"[$deep"),
+            "malformed JSON inside deep metadata is still malformed",
+        )
+        val trailingAfterDeep = (
+            String(base, StandardCharsets.UTF_8) + """{"usage":{"completion_tokens":1}}"""
+            ).toByteArray(StandardCharsets.UTF_8)
+        assertEquals(
+            DraftDecodeResult.InvalidOutput,
+            DraftCardDecoder.decodeResponse(trailingAfterDeep, DraftLanguage.ENGLISH, 16_000),
+            "a second document after a deep-metadata envelope is refused",
+        )
+    }
+
+    @Test
+    fun bodiesAboveTheEnvelopeByteCapAreRefusedWhileDeepNestingInsideItStillReachesTheCapSignals() {
+        // The envelope parser's caps are sized to the 1,048,576-byte body bound the decoder
+        // enforces: a body above it is refused outright, while a within-bound body whose
+        // ignored metadata nests deep enough to use the raised cap still answers both cap
+        // signals with OutputLimit instead of exiting at the parser.
+        val huge = envelopeBytes(englishDraftInner, finish = "length", tokensJson = "10", metricsJson = "\"latency\":0.1,\"tree\":${nestedArrays(600_000)}")
+        assertTrue(huge.size > 1_048_576, "the control body must exceed the envelope byte cap, got ${huge.size}")
+        assertEquals(
+            DraftDecodeResult.InvalidOutput,
+            DraftCardDecoder.decodeResponse(huge, DraftLanguage.ENGLISH, 16_000),
+            "a body above the byte cap is refused even with finish=length",
+        )
+
+        val deepMetrics = "\"latency\":0.1,\"tree\":${nestedArrays(500_000)}"
+        val deepLength = envelopeBytes(englishDraftInner, finish = "length", tokensJson = "10", metricsJson = deepMetrics)
+        val deepTokens = envelopeBytes(englishDraftInner, tokensJson = "16000", metricsJson = deepMetrics)
+        assertTrue(deepLength.size <= 1_048_576, "the deep case must stay within the envelope byte cap, got ${deepLength.size}")
+        assertEquals(
+            DraftDecodeResult.OutputLimit,
+            DraftCardDecoder.decodeResponse(deepLength, DraftLanguage.ENGLISH, 16_000),
+            "500,000 nested arrays with finish=length",
+        )
+        assertEquals(
+            DraftDecodeResult.OutputLimit,
+            DraftCardDecoder.decodeResponse(deepTokens, DraftLanguage.ENGLISH, 16_000),
+            "500,000 nested arrays with completion_tokens at cap",
+        )
     }
 
     @Test
