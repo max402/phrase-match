@@ -1,0 +1,5 @@
+# This file exists only so Git can carry the Shared folder, which the app target
+# already claims as a synchronized group. Sources added here reach the app today
+# and the Share extension target once it exists, so they must stay extension-safe:
+# no UIApplication, no window or scene state, no app-only lifecycle code. See
+# ios/README.md.
