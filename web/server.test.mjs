@@ -789,6 +789,46 @@ if (process.argv.includes("--serve-mock")) {
       });
     });
 
+    it("refuses a Host and Origin that name different loopback origins", async () => {
+      // The Host and Origin checks are not independent sets: 127.0.0.1 and
+      // localhost are different origins, so a lookup addressed to one with
+      // an Origin from the other is refused exactly like a foreign Origin,
+      // and nothing of it reaches the upstream.
+      await withProxy(async ({ mock, proxyPort }) => {
+        for (const [host, origin] of [
+          [`127.0.0.1:${proxyPort}`, `http://localhost:${proxyPort}`],
+          [`localhost:${proxyPort}`, `http://127.0.0.1:${proxyPort}`],
+        ]) {
+          const res = await rawRequest(proxyPort, {
+            method: "POST",
+            pathname: LOOKUP_ROUTE,
+            headers: { Host: host, origin, "content-type": "application/json" },
+            body: lookupBody("hold-mismatch"),
+          });
+          assert.equal(res.status, 403, `${host} + ${origin}`);
+          assert.equal(JSON.parse(res.body).code, "forbidden_origin", `${host} + ${origin}`);
+          // Room for anything that (wrongly) forwarded the request anyway.
+          await delay(50);
+          assert.deepEqual(mock.requests, [], `${host} + ${origin} reached the upstream`);
+        }
+
+        // Matching pairs pass in both directions: Host and Origin naming
+        // the same loopback origin is this service's own origin.
+        const viaLocalhost = await rawRequest(proxyPort, {
+          method: "POST",
+          pathname: LOOKUP_ROUTE,
+          headers: {
+            Host: `localhost:${proxyPort}`,
+            origin: `http://localhost:${proxyPort}`,
+            "content-type": "application/json",
+          },
+          body: lookupBody("fail503"),
+        });
+        assert.equal(viaLocalhost.status, 503);
+        assert.equal(mock.requests.length, 1, "only the matching pair reached the upstream");
+      });
+    });
+
     it("rebuilds the upstream request: backend Host, allowlisted headers, no browser Origin", async () => {
       await withProxy(async ({ mock, mockPort, proxyPort }) => {
         const res = await rawRequest(proxyPort, {
