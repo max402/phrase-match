@@ -11,6 +11,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
@@ -86,13 +88,16 @@ class DraftAdmissionTest {
             // AC4 after holder-process death, and recovery after this JVM's own
             // failed attempts: the Busy answer above left no channel open and
             // no reservation behind.
-            val reacquired = checkNotNull(pollUntilAcquired(lockFile)) {
-                "the next invocation must get in after the holder process died holding the lock"
+            val reacquired = DraftAdmission(lockFile).tryAcquire()
+            assertTrue(
+                reacquired is DraftAdmission.Acquisition.Acquired,
+                "the first attempt after the holder dies must acquire the lock, got $reacquired",
+            )
+            (reacquired as DraftAdmission.Acquisition.Acquired).lease.use {
+                assertEquals("rwx------", permissions(container), "the lock ran through the persistent private directory")
+                assertEquals("rw-------", permissions(lockFile), "the same persistent lock file served every process")
+                assertEquals(0L, Files.size(lockFile), "the lock file is only a lock handle: it stays empty")
             }
-            assertEquals("rwx------", permissions(container), "the lock ran through the persistent private directory")
-            assertEquals("rw-------", permissions(lockFile), "the same persistent lock file served every process")
-            assertEquals(0L, Files.size(lockFile), "the lock file is only a lock handle: it stays empty")
-            reacquired.lease.close()
         } finally {
             endProcess(holder)
         }
@@ -139,6 +144,14 @@ class DraftAdmissionTest {
             aliased,
             "an aliased spelling of the locked file must be refused against the same reservation (AC2)",
         )
+        val caseAlias = lockFile.resolveSibling(lockFileName.uppercase())
+        if (Files.exists(caseAlias) && Files.isSameFile(lockFile, caseAlias)) {
+            assertEquals(
+                DraftAdmission.Acquisition.Busy,
+                DraftAdmission(caseAlias).tryAcquire(),
+                "a case alias must use the reservation for the existing file (AC2)",
+            )
+        }
 
         // The alias was refused without dropping the real lease: a process
         // from outside this JVM is still excluded while it is held.
@@ -157,6 +170,30 @@ class DraftAdmissionTest {
         val afterRelease = DraftAdmission(lockFile).tryAcquire()
         assertTrue(afterRelease is DraftAdmission.Acquisition.Acquired, "the next attempt must get in once the first lease is closed")
         (afterRelease as DraftAdmission.Acquisition.Acquired).lease.close()
+    }
+
+    @Test
+    @Timeout(30)
+    fun `concurrent first use creates the container and reports contention`() {
+        val lockFile = temp.resolve(containerName).resolve(lockFileName)
+        assertFalse(Files.exists(lockFile.parent))
+        val start = CyclicBarrier(2)
+        Executors.newFixedThreadPool(2).use { executor ->
+            val attempts = List(2) {
+                executor.submit<DraftAdmission.Acquisition> {
+                    start.await(5, TimeUnit.SECONDS)
+                    DraftAdmission(lockFile).tryAcquire()
+                }
+            }
+            val results = attempts.map { it.get(5, TimeUnit.SECONDS) }
+            val acquired = results.filterIsInstance<DraftAdmission.Acquisition.Acquired>()
+            try {
+                assertEquals(1, acquired.size, "one caller must acquire on first use, got $results")
+                assertTrue(DraftAdmission.Acquisition.Busy in results, "the other caller must report contention, got $results")
+            } finally {
+                acquired.forEach { it.lease.close() }
+            }
+        }
     }
 
     @Test
@@ -423,17 +460,6 @@ class DraftAdmissionTest {
         reader.join(TimeUnit.SECONDS.toMillis(SIGNAL_TIMEOUT_SECONDS))
         assertFalse(reader.isAlive, "the probe's output pipe must end once its process is gone")
         return answer.get()
-    }
-
-    /** Retries admission until it succeeds or 30 s run out — the OS lock should already be gone once the holder process has exited. */
-    private fun pollUntilAcquired(lockFile: Path): DraftAdmission.Acquisition.Acquired? {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
-        while (System.nanoTime() < deadline) {
-            val result = DraftAdmission(lockFile).tryAcquire()
-            if (result is DraftAdmission.Acquisition.Acquired) return result
-            Thread.sleep(50)
-        }
-        return null
     }
 
     private fun endProcess(process: Process) {
