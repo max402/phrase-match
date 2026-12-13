@@ -213,8 +213,8 @@ export function startFromDocument(doc, { lookupImpl } = {}) {
 
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    const phrase = input.value.trim();
-    if (phrase === "") {
+    const phrase = input.value;
+    if (phrase.trim() === "") {
       status.textContent = "Enter a Russian phrase first.";
       return;
     }

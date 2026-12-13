@@ -1252,6 +1252,27 @@ if (process.argv.includes("--serve-mock")) {
   });
 
   describe("companion page wiring: what the live region and the result show (AC1, AC2)", () => {
+    it("sends each submitted phrase verbatim in a single POST", async () => {
+      const page = makePage();
+      const requests = [];
+      const fetchImpl = async (_url, init) => {
+        requests.push({ method: init.method, phrase: JSON.parse(init.body).phrase });
+        return Response.json(
+          { code: "invalid_request", message: "Invalid phrase.", retryable: false },
+          { status: 400 }
+        );
+      };
+      startFromDocument(page.doc, {
+        lookupImpl: (phrase, options) => lookup(phrase, { ...options, fetchImpl }),
+      });
+
+      for (const phrase of [" " + "я".repeat(160), "\uFEFF" + FIXTURE_SOURCE_PHRASE]) {
+        submitOnPage(page, phrase);
+        await waitFor(() => page.status.textContent.startsWith("Lookup failed: "));
+        assert.deepEqual(requests.splice(0), [{ method: "POST", phrase }]);
+      }
+    });
+
     it("an explicit submission shows a provisional display, then the full card", async () => {
       await withProxy(async ({ mock, proxyPort }) => {
         const events = [];
