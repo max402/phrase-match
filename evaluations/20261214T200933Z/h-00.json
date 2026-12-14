@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "caseId": "h-00",
+  "phrase": "идиома-0",
+  "attempted": true,
+  "outcome": "completed",
+  "childExitCode": 0,
+  "childStderrCode": null,
+  "elapsedSeconds": 0.0005607500206679106,
+  "childStdin": {
+    "phrase": "идиома-0",
+    "sourceLanguage": "ru",
+    "targetLanguages": [
+      "de",
+      "en"
+    ]
+  },
+  "rawResponse": "{\"draftId\": \"00000000-0000-4000-8000-000000000000\", \"status\": \"pending\"}\n",
+  "rawStderr": "",
+  "rawDraftText": "{\"schemaVersion\": 1, \"draftId\": \"00000000-0000-4000-8000-000000000000\", \"createdAt\": \"2026-12-14T00:00:00Z\", \"request\": {\"phrase\": \"бить баклуши\", \"sourceLanguage\": \"ru\", \"targetLanguages\": [\"de\", \"en\"]}, \"card\": {\"variants\": [{\"language\": \"de\", \"text\": \"RAW-DRAFT-TEXT-FOR-0000\"}]}, \"provenance\": {\"runtime\": \"mac-studio\", \"model\": \"flash-next\", \"promptVersion\": \"v-test\"}}",
+  "reason": "child completed and the pending artifact was read"
+}

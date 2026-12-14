@@ -266,6 +266,55 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _identity_chain(path: Path) -> list[tuple[int, int]]:
+    """The `(device, inode)` identity of `path` and of every ancestor of it
+    that exists, outermost first.
+
+    Path *spelling* cannot answer a containment question here. On a
+    case-insensitive filesystem `resolve()` keeps the capitalization the caller
+    used, so `/Users/MAX/REPO` resolves to itself while naming the same
+    directory as `/Users/max/repo`; and a path below a directory that does not
+    exist yet keeps its unverified spelling all the way down, so two differently
+    spelled paths can name the same future directory. Stat-ing every prefix
+    answers both: an existing component has one identity whatever it is spelled
+    like (and a symlinked ancestor is followed), and a chain that stops early
+    marks exactly where the two paths stop being comparable on disk."""
+    chain: list[tuple[int, int]] = []
+    for index in range(len(path.parts)):
+        try:
+            stat_result = Path(*path.parts[: index + 1]).stat()
+        except OSError:
+            break
+        chain.append((stat_result.st_dev, stat_result.st_ino))
+    return chain
+
+
+def _contains(outer: Path, inner: Path) -> bool:
+    """Whether `outer` names `inner`'s directory or contains it, decided by
+    filesystem identity rather than by path spelling.
+
+    The two paths are compared for as long as the filesystem can verify them.
+    Whatever lies below that point is not on disk yet, so it can only be
+    compared by name, and that comparison is case-folded: the fold can only
+    ever reject one more overlap than exists, never admit one. A missing path
+    is not a reason to skip the check — the runner creates the evaluation queue
+    itself, and the owner's production queue may belong to a run that has not
+    happened yet."""
+    outer_chain = _identity_chain(outer)
+    inner_chain = _identity_chain(inner)
+    verified = len(outer_chain)
+    if len(inner_chain) < verified or inner_chain[:verified] != outer_chain:
+        return False
+    outer_tail = tuple(part.casefold() for part in outer.parts[verified:])
+    inner_tail = tuple(part.casefold() for part in inner.parts[verified:])
+    return inner_tail[: len(outer_tail)] == outer_tail
+
+
+def _overlaps(left: Path, right: Path) -> bool:
+    """Whether two directories overlap in either containment direction."""
+    return _contains(left, right) or _contains(right, left)
+
+
 def load_config(argv: list[str], environ: dict[str, str]) -> EvaluationConfig:
     """Enforce the whole CLI contract before anything is spawned: the opt-in,
     an existing Boot JAR, a positive ceiling, and an absolute evaluation queue
@@ -288,7 +337,10 @@ def load_config(argv: list[str], environ: dict[str, str]) -> EvaluationConfig:
         raise UsageError(f"--queue-dir must be an absolute path, got {args.queue_dir!r}")
     queue_root = REPO_ROOT.resolve()
     resolved_queue = queue_dir.resolve()
-    if resolved_queue == queue_root or resolved_queue.is_relative_to(queue_root):
+    # Both containment checks compare filesystem identity, not spelling: a
+    # differently capitalized spelling of the checkout, or of a queue below it,
+    # names the same directories on a case-insensitive filesystem.
+    if _contains(queue_root, resolved_queue):
         raise UsageError(f"--queue-dir must be outside the checkout {queue_root}, got {queue_dir}")
     production_queue = environ.get(QUEUE_DIR_ENV)
     if production_queue:
@@ -296,7 +348,7 @@ def load_config(argv: list[str], environ: dict[str, str]) -> EvaluationConfig:
         # Separate means no overlap in either direction: an evaluation queue
         # nested under the production queue, or a production queue nested under
         # the evaluation root, are not separate either.
-        if resolved_queue.is_relative_to(production_root) or production_root.is_relative_to(resolved_queue):
+        if _overlaps(resolved_queue, production_root):
             raise UsageError(
                 f"--queue-dir must be separate from the owner's production queue "
                 f"({QUEUE_DIR_ENV}={production_queue}), got {queue_dir}"
