@@ -10,11 +10,16 @@ import Foundation
 /// bytes, so `е\u{0308}ж` and `ёж` stay distinguishable rows even though Swift
 /// calls those two strings equal.
 ///
-/// `cardID` is the card the lookup resolved to. It is kept as the backend named
-/// it, and a device entry outliving its snapshot (a later equivalent card
-/// taking the same cache slot) is allowed: the entry is a record of the
-/// submission, and the snapshot is a separate collection.
-struct DeviceHistoryEntry: Sendable, Equatable {
+/// `cardID` is the card the lookup resolved to, kept as the backend named it. A
+/// snapshot is addressed by that id, so the card a row points at stays readable
+/// even when a different card — one the shared normalization folds onto the same
+/// key here — takes the phrase's slot; clearing local data is what takes
+/// snapshots away (ADR 0001, "Retention").
+///
+/// `id` is the row's own identity, so a list of submissions can be rendered and
+/// diffed from the entry alone instead of inventing one per row that changes when
+/// the list is re-read.
+struct DeviceHistoryEntry: Sendable, Equatable, Identifiable {
     let id: UUID
     let cardID: UUID
     let phrase: String

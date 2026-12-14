@@ -20,11 +20,12 @@ enum CardStoreFailure: Error, Equatable, Sendable {
     /// relative URL or a non-file URL. The text says what to pass instead.
     case location(String)
 
-    /// Whether SQLite refused because of a uniqueness rule: primary key or
-    /// unique index. SQLite numbers a constraint failure as its
-    /// `SQLITE_CONSTRAINT` class in the low byte with the specific rule above
-    /// it, and the extended codes for the individual rules are macros Swift
-    /// cannot import, so the class is what a caller can test against.
+    /// Whether SQLite refused because of a rule the schema itself enforces: a
+    /// primary key, a unique index, or a `RAISE(ABORT)` trigger. SQLite numbers a
+    /// constraint failure as its `SQLITE_CONSTRAINT` class in the low byte with
+    /// the specific rule above it, and the extended codes for the individual rules
+    /// are macros Swift cannot import, so the class is what a caller can test
+    /// against.
     var isConstraintViolation: Bool {
         guard case let .sql(_, result, _) = self else { return false }
         return result & 0xff == SQLITE_CONSTRAINT
@@ -51,6 +52,13 @@ extension CardStoreFailure: CustomStringConvertible {
 /// card is found by the phrase that keys it (`card(phrase:)`) or by the id the
 /// backend gave it (`card(id:)`), always inside the store's scope.
 ///
+/// A snapshot is stored under the id the backend gave the card, and the phrase
+/// keys are a separate mapping onto those snapshots. That is what keeps a
+/// device-history entry openable offline: when a different card takes the key for
+/// a phrase that normalizes alike here — the iOS and server rules do not agree on
+/// every pair — the card the entry points at keeps its own snapshot and is still
+/// readable by `card(id:)`.
+///
 /// What a completed lookup writes is one decision, not two:
 /// `recordCompletion(card:submittedPhrase:completedAt:)` commits the guarded
 /// cache snapshot and exactly one device-history row in one SQLite
@@ -64,15 +72,22 @@ protocol CardStore: Sendable {
 
     /// The cached snapshot a lookup of `phrase` would use in this scope: the
     /// phrase is normalized with the shared rule, so every equivalent spelling
-    /// finds the same snapshot, or nil when nothing is cached for it. Reading
-    /// writes nothing (ADR 0001 item 10, "Reading adds nothing").
+    /// finds the same snapshot, or nil when nothing is cached for it. The key
+    /// answers with the card the last completed lookup of that phrase resolved to,
+    /// or with the card that first filled the key when no completed lookup has
+    /// touched it; a second card that normalizes to the same key keeps a snapshot
+    /// of its own, readable by `card(id:)`. Reading writes nothing (ADR 0001
+    /// item 10, "Reading adds nothing").
     func card(phrase: String) async throws -> CardEnvelope?
 
     /// Persist one completed lookup: append exactly one device-history row for
-    /// `submittedPhrase` as it was submitted, and replace the cached snapshot
-    /// for the card's own normalized phrase unless a snapshot of the same or a
-    /// newer revision is already stored (ADR 0001 items 9 and 10). Both halves
-    /// commit together; a failure rolls both back.
+    /// `submittedPhrase` as it was submitted; store the card's snapshot under the
+    /// card's own id, replacing that card's own older snapshot and never another
+    /// card's (ADR 0001 item 9); and point the submitted phrase's key at the card,
+    /// because that card is what the next offline read of the phrase the writer
+    /// typed should show (ADR 0001 item 11). The row and the cache writes commit
+    /// together; a failure rolls all of them back, and the row's card always ends
+    /// up with a snapshot.
     ///
     /// Only a *completed* lookup is recorded, and only by the request that saw
     /// it complete: a failure, a cancellation, a retired request and every
@@ -83,9 +98,12 @@ protocol CardStore: Sendable {
     func recordCompletion(card: CardEnvelope, submittedPhrase: String,
                           completedAt: Date) async throws
 
-    /// Store `card` as this scope's snapshot for its normalized phrase,
-    /// guarded the same way `recordCompletion` guards it: an older arriving
-    /// revision cannot replace a newer cached snapshot (ADR 0001 item 9).
+    /// Store `card` as this scope's snapshot under the card's own id, guarded the
+    /// same way `recordCompletion` guards it: an older arriving revision cannot
+    /// replace a newer cached snapshot of the same card, and a snapshot is never
+    /// re-keyed onto another card's id (ADR 0001 item 9). The card's own normalized
+    /// phrase gets a key pointing at it only where the phrase has no key yet — a
+    /// cache write on its own never re-points a phrase another card answers.
     func upsert(_ card: CardEnvelope) async throws
 
     /// This scope's device history: what this device submitted, oldest
