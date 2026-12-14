@@ -107,10 +107,17 @@ if [ -z "$runnable" ]; then
 fi
 
 if [ -n "${SIMULATOR_UDID:-}" ]; then
-    # Exact string equality: -F stops grep from reading the value as a regular
-    # expression and -x rejects any line that is not exactly the value, so an
-    # override like '.*' only passes if a device UDID really is '.*'.
-    if ! printf '%s\n' "$runnable" | cut -f2 | grep -qxF -- "$SIMULATOR_UDID"; then
+    # Exact string equality of the whole value: -F and -x stop grep from
+    # reading the value as a regular expression, but grep still splits a
+    # multiline override into one pattern per line, so backslash-newline-UDID
+    # matched the UDID's line. python3 compares the complete override to each
+    # eligible UDID with == instead, so only the exact string can pass.
+    if ! printf '%s\n' "$runnable" | cut -f2 | python3 -c '
+import sys
+
+target = sys.argv[1]
+sys.exit(0 if any(line.rstrip("\n") == target for line in sys.stdin) else 1)
+' "$SIMULATOR_UDID"; then
         printf 'error: SIMULATOR_UDID=%s is not an available iPhone on an installed iOS %s+ runtime.\n' "$SIMULATOR_UDID" "$MIN_IOS_MAJOR" >&2
         printf 'error: destination platform=iOS Simulator,id=%s would be rejected by xcodebuild.\n' "$SIMULATOR_UDID" >&2
         printf 'error: usable iPhone UDIDs:\n' >&2

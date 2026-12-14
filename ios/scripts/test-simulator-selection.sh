@@ -205,6 +205,27 @@ check_exact_reject "override: 'UDID-3D' (unavailable iPhone)" 'UDID-3D'
 check_exact_reject "override: 'UDID-4B' (iPad)" 'UDID-4B'
 check_exact_reject "override: 'UDID-99' (unknown device)" 'UDID-99'
 
+# 3b. A multiline value is one string, not one pattern per line: grep -F would
+#     match the 'UDID-5A' line on its own and let the full malformed
+#     destination reach xcodebuild. The whole override must be rejected, so the
+#     xcodebuild call log stays empty and the diagnostics carry the entire
+#     value (checked as exact substrings, which grep -F cannot do across
+#     newlines).
+multiline_override="$(printf '\\\nUDID-5A')"
+run_mode pretty.json build "$multiline_override"
+multiline_label="override: multiline backslash-newline-UDID-5A rejected before xcodebuild"
+if [ "$RC" -ne 0 ] && args_lack xcodebuild &&
+    python3 -c 'import sys; sys.exit(0 if sys.argv[1] in open(sys.argv[2]).read() else 1)' \
+        "SIMULATOR_UDID=$multiline_override is not an available iPhone" "$WORK/err" &&
+    python3 -c 'import sys; sys.exit(0 if sys.argv[1] in open(sys.argv[2]).read() else 1)' \
+        "destination platform=iOS Simulator,id=$multiline_override would be rejected" "$WORK/err" &&
+    printf '%s\n' "$ERR" | grep -qF -- 'iPhone Air'
+then
+    pass "$multiline_label"
+else
+    fail "$multiline_label"
+fi
+
 # 4. Every mode asks xcodebuild for its own fresh result bundle: the stale
 #    bundle planted before the run is gone and the recorded arguments name
 #    ios/.build/TestResults/<mode>.xcresult.
