@@ -51,7 +51,7 @@ retry_matches_429() {
   #      https://repo.maven.apache.org/maven2/ whose failure records
   #      'Received status code 429'.
   # A 429 from any other host does not match.
-  grep -qF -- ':compileClasspath' "$1" || return 1
+  grep -Eq -- "^[[:space:]]*(>[[:space:]]+)?Could not resolve .+ for configuration ':compileClasspath'" "$1" || return 1
   awk '
     /Could not (GET|HEAD) / {
       pending = (index($0, "https://repo.maven.apache.org/maven2/") > 0)

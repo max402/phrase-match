@@ -207,12 +207,12 @@ class RunBackendTestsTest(WrapperTestBase):
         result, harness_dir = self.run_wrapper(
             {
                 1: (MAVEN_429_OUTPUT, 1),
-                2: (MAVEN_429_OUTPUT, 1),
+                2: (MAVEN_429_OUTPUT, 2),
             }
         )
         # The retry happens exactly once; the final status is the second
         # invocation's exit status.
-        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.returncode, 2, result.stderr)
         self.assert_gradle_invoked(harness_dir, 2)
         self.assertEqual(self._read_lines(harness_dir, "sleep-args"), ["30"])
 
@@ -230,6 +230,16 @@ class RunBackendTestsTest(WrapperTestBase):
         result, harness_dir = self.run_wrapper(
             {1: (OTHER_HOST_429_OUTPUT, 1)}
         )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assert_gradle_invoked(harness_dir, 1)
+        self.assertEqual(self._read_lines(harness_dir, "sleep-args"), [])
+
+    def test_maven_429_with_compile_classpath_warning_no_retry(self):
+        output = MAVEN_429_OUTPUT.replace(
+            "> Could not resolve all files for configuration ':compileClasspath'.",
+            "Warning: configuration ':compileClasspath' is deprecated.",
+        )
+        result, harness_dir = self.run_wrapper({1: (output, 1)})
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assert_gradle_invoked(harness_dir, 1)
         self.assertEqual(self._read_lines(harness_dir, "sleep-args"), [])
