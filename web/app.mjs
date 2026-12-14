@@ -373,11 +373,16 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText 
 
   // Enter in the field routes through the same handler; preventing the
   // default keeps the browser's implicit submission from running it twice.
+  // Only a genuine submission keypress runs: an Enter that confirms an IME
+  // composition belongs to the composition, and auto-repeat keydowns from a
+  // held-down Enter must not stack lookups and abort the running one — the
+  // first keydown of the hold submits, the repeats do nothing.
   input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      runSubmit();
-    }
+    if (event.key !== "Enter") return;
+    if (event.isComposing === true) return;
+    event.preventDefault();
+    if (event.repeat === true) return;
+    runSubmit();
   });
 
   // Editing the field away from the failed phrase hides its stale Retry.
