@@ -1,1 +1,0 @@
-{"schemaVersion": 1, "draftId": "00000016-0000-4000-8000-000000000016", "createdAt": "2026-12-14T00:00:00Z", "request": {"phrase": "бить баклуши", "sourceLanguage": "ru", "targetLanguages": ["de", "en"]}, "card": {"variants": [{"language": "de", "text": "RAW-DRAFT-TEXT-FOR-0000"}]}, "provenance": {"runtime": "mac-studio", "model": "flash-next", "promptVersion": "v-test"}}
