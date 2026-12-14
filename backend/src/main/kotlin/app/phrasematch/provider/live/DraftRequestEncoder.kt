@@ -127,6 +127,7 @@ internal object DraftRequestEncoder {
             .onUnmappableCharacter(CodingErrorAction.REPLACE)
 
         private var closed = false
+        private var pendingHighSurrogate: Char? = null
 
         /** The encoded bytes, or `null` when the sentinel byte was written. */
         fun toBytesOrNull(): ByteArray? =
@@ -134,34 +135,30 @@ internal object DraftRequestEncoder {
 
         override fun write(cbuf: CharArray, off: Int, len: Int) {
             check(!closed) { "the capped writer is closed" }
-            val end = off + len
+            if (len == 0) return
+
             var start = off
-            while (start < end) {
-                val input = CharBuffer.wrap(cbuf, start, end - start)
-                val result = encoder.encode(input, buffer, false)
-                if (result.isError) {
-                    // Unreachable while the actions are REPLACE, but a coding
-                    // failure here is a real error, not a limit refusal.
-                    result.throwException()
-                }
-                if (input.position() >= input.limit()) {
-                    // The whole batch is encoded; take the next one.
-                    break
-                }
-                // The encoder left characters behind: the destination buffer
-                // cannot fit the next code point — the sentinel byte is in, or
-                // the code point straddles the cap. Either way the
-                // serialization is over the limit, and nothing beyond it is
-                // encoded.
-                throw BodyLimitReached
+            pendingHighSurrogate?.let { high ->
+                val prefix = CharBuffer.wrap(charArrayOf(high, cbuf[start]))
+                encode(prefix, endOfInput = false)
+                // If the new character is also a high surrogate, only the
+                // pending one was consumed (with replacement).
+                start += prefix.position() - 1
             }
+            val input = CharBuffer.wrap(cbuf, start, off + len - start)
+            encode(input, endOfInput = false)
+            // UTF-8 underflow can leave one trailing high surrogate.
+            pendingHighSurrogate = if (input.hasRemaining()) input.get() else null
+        }
+
+        private fun encode(input: CharBuffer, endOfInput: Boolean) {
+            val result = encoder.encode(input, buffer, endOfInput)
+            if (result.isOverflow) throw BodyLimitReached
+            if (result.isError) result.throwException()
         }
 
         override fun flush() {
-            // The writer buffers nothing of its own: Jackson flushes its
-            // character buffer into this writer before flushing it, and the
-            // encoder holds at most an incomplete trailing code point, which
-            // close() completes.
+            // A pending high surrogate needs the next write or end of input.
         }
 
         override fun close() {
@@ -171,13 +168,7 @@ internal object DraftRequestEncoder {
             // flush run (its state machine only accepts flush after an
             // end-of-input encode), so any held trailing code point lands in
             // the capped buffer — or the cap refuses it.
-            val result = encoder.encode(CharBuffer.allocate(0), buffer, true)
-            if (result.isError) {
-                result.throwException()
-            }
-            if (result.isOverflow) {
-                throw BodyLimitReached
-            }
+            encode(CharBuffer.wrap(pendingHighSurrogate?.toString().orEmpty()), endOfInput = true)
             val flushed = encoder.flush(buffer)
             if (flushed.isError) {
                 flushed.throwException()
