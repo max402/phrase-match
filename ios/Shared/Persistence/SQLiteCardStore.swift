@@ -36,7 +36,10 @@ actor SQLiteCardStore: CardStore {
     // bindings or a read snapshot into the next write.
     private let selectCardByID: SQLiteStatement
     private let selectCardByPhrase: SQLiteStatement
+    private let selectOtherSourceKey: SQLiteStatement
     private let writeCardRow: SQLiteStatement
+    private let insertPhraseKey: SQLiteStatement
+    private let updatePhraseKey: SQLiteStatement
     private let appendDeviceRow: SQLiteStatement
     private let selectDeviceHistory: SQLiteStatement
 
@@ -70,18 +73,58 @@ actor SQLiteCardStore: CardStore {
             """)
         self.selectCardByPhrase = try database.prepare(
             """
-            SELECT card_json FROM cards
-                WHERE backend_key = ?1 AND normalized_phrase = ?2;
+            SELECT cards.card_json FROM cards
+                JOIN card_phrase_keys ON card_phrase_keys.backend_key = cards.backend_key
+                    AND card_phrase_keys.card_id = cards.card_id
+                WHERE cards.backend_key = ?1 AND card_phrase_keys.normalized_phrase = ?2;
             """)
+        // A snapshot row carries the source phrase it was cached for, and the
+        // contract forbids re-keying a card, so a row that already holds this id
+        // under another key is the one thing a cache write may not accept. Once the
+        // phrase moved out of `cards`' own uniqueness no SQLite rule covers it — the
+        // id is unique by itself, not unique per phrase — so this read is what finds
+        // the clash and `requireSingleSourceKey` refuses it, inside the transaction
+        // that would have done the re-keying and before any of it is written.
+        self.selectOtherSourceKey = try database.prepare(
+            """
+            SELECT normalized_phrase FROM cards
+                WHERE backend_key = ?1 AND card_id = ?2 AND normalized_phrase <> ?3;
+            """)
+        // The guard is on the row for this card's id, which is the point of the
+        // primary key: an arriving revision is compared against the revision *this
+        // card* has stored, never against another card that merely normalizes to
+        // the same phrase. The row's own key is not in the update list, so nothing
+        // this statement does can move a snapshot onto another card's phrase.
         self.writeCardRow = try database.prepare(
             """
             INSERT INTO cards (backend_key, card_id, normalized_phrase, revision, card_json)
                 VALUES (?1, ?2, ?3, ?4, ?5)
-                ON CONFLICT (backend_key, normalized_phrase) DO UPDATE SET
-                    card_id = excluded.card_id,
+                ON CONFLICT (backend_key, card_id) DO UPDATE SET
                     revision = excluded.revision,
                     card_json = excluded.card_json
                 WHERE excluded.revision >= cards.revision;
+            """)
+        // The two mapping writes differ in exactly one clause, and the clause is
+        // the difference between a cache write and a completed lookup. A key that
+        // already answers a phrase keeps the card it names: storing a card, or a
+        // late arrival of one the device already has, never re-points a phrase
+        // somebody else's lookup established.
+        self.insertPhraseKey = try database.prepare(
+            """
+            INSERT INTO card_phrase_keys (backend_key, normalized_phrase, card_id)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT (backend_key, normalized_phrase) DO NOTHING;
+            """)
+        // A completed lookup is the one thing that does move a key: the phrase the
+        // writer typed just resolved to this card, so this is the snapshot the next
+        // offline read of that phrase shows (ADR 0001 item 11). It runs after the
+        // snapshot write, so the card it names has a snapshot by then.
+        self.updatePhraseKey = try database.prepare(
+            """
+            INSERT INTO card_phrase_keys (backend_key, normalized_phrase, card_id)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT (backend_key, normalized_phrase) DO UPDATE SET
+                    card_id = excluded.card_id;
             """)
         self.appendDeviceRow = try database.prepare(
             """
@@ -112,9 +155,13 @@ actor SQLiteCardStore: CardStore {
         try readCard(using: selectCardByID, secondColumnValue: id.uuidString)
     }
 
-    /// The stored snapshot is addressed by the phrase's normalized form, so
-    /// every spelling that normalizes alike finds it and a lookup never re-reads
-    /// a card the device already has.
+    /// The snapshot this scope's key for the phrase's normalized form points at,
+    /// so every spelling that normalizes alike finds one snapshot and a lookup
+    /// never re-reads a card the device already has. The key answers with the card
+    /// the last completed lookup of that phrase resolved to, which is not the same
+    /// thing as the only card cached under it: two cards that normalize alike here
+    /// while the backend keeps them apart each keep a snapshot of their own,
+    /// readable by the id the backend gave them.
     func card(phrase: String) throws -> CardEnvelope? {
         try readCard(using: selectCardByPhrase, secondColumnValue: PhraseKey.normalize(phrase))
     }
@@ -139,24 +186,42 @@ actor SQLiteCardStore: CardStore {
 
     // MARK: - Writing
 
+    /// Stores `card` as this scope's snapshot for its own id and gives the card's
+    /// own source phrase a key pointing at it, leaving a key that another card
+    /// already answers exactly where it is.
     func upsert(_ card: CardEnvelope) throws {
-        try inTransaction { try self.writeSnapshot(card) }
+        try inTransaction {
+            try self.requireSingleSourceKey(card)
+            try self.writeSnapshot(card)
+            try self.mapSourceKey(card)
+        }
     }
 
-    /// Appends the submission and stores the snapshot in one transaction —
-    /// ADR 0001's "one local transaction per completion" — with the guarded
-    /// snapshot written last. The order matters twice over: the snapshot is the
-    /// guarded, skippable half of a completion, so an arriving revision that
-    /// loses to the stored one commits the row and nothing else (ADR 0001
-    /// item 9), and a snapshot write that fails outright — a card id that
-    /// already sits in this scope under another phrase — takes the row it just
-    /// appended back with it, so a completion never leaves one half stored.
+    /// Appends the submission and writes the card in one transaction — ADR 0001's
+    /// "one local transaction per completion" — with the submission row first and
+    /// the guarded cache writes after it. The order matters twice over: the cache
+    /// writes are the guarded, skippable half of a completion, so an arriving
+    /// revision that loses to the stored one commits the row and nothing else (ADR
+    /// 0001 item 9); and a cache write that fails outright, whatever the reason,
+    /// takes the row it just appended back with it, so a completion never leaves one
+    /// half stored.
+    ///
+    /// The submitted phrase's key is the one mapping a completion moves: it ends up
+    /// naming the card this device's lookup just resolved to, which is the snapshot
+    /// the next offline read of that phrase shows (ADR 0001 item 11). It is moved
+    /// after the snapshot is written, so it can only point at a card this
+    /// transaction really stored — and a card keeps its snapshot even after some
+    /// other card takes its key, which is why every row `deviceHistory()` answers
+    /// can still be opened.
     func recordCompletion(card: CardEnvelope, submittedPhrase: String,
                           completedAt: Date) throws {
         try inTransaction {
             try self.appendSubmission(cardID: card.id, submittedPhrase: submittedPhrase,
                                       completedAt: completedAt)
+            try self.requireSingleSourceKey(card)
             try self.writeSnapshot(card)
+            try self.mapSourceKey(card)
+            try self.mapSubmittedKey(cardID: card.id, submittedPhrase: submittedPhrase)
         }
     }
 
@@ -172,6 +237,41 @@ actor SQLiteCardStore: CardStore {
         return try Self.decodeCard(statement.text(at: 0))
     }
 
+    /// Refuses a card id that this scope already caches under another source
+    /// phrase. The contract forbids re-keying a card, and a snapshot quietly moved
+    /// to another phrase would leave the key it still answers showing the writer a
+    /// card they never looked up.
+    ///
+    /// SQLite has no rule to break here any more: the id is unique by itself, not
+    /// unique per phrase, so the clash is found by this read and refused here —
+    /// inside the transaction that would have done the re-keying, before any of it
+    /// is written. The failure still carries SQLite's own result code for a refused
+    /// rule, because the question a caller asks is "was this uniqueness?" and not
+    /// "which layer said so?".
+    private func requireSingleSourceKey(_ card: CardEnvelope) throws {
+        try selectOtherSourceKey.reset()
+        defer { try? selectOtherSourceKey.reset() }
+        try selectOtherSourceKey.bind(backendKey, at: 1)
+        try selectOtherSourceKey.bind(card.id.uuidString, at: 2)
+        try selectOtherSourceKey.bind(PhraseKey.normalize(card.content.source.phrase), at: 3)
+        guard try selectOtherSourceKey.step() else { return }
+        let stored = try selectOtherSourceKey.text(at: 0)
+        throw CardStoreFailure.sql(
+            operation: "cache card \(card.id.uuidString) as \(card.content.source.phrase)",
+            result: SQLITE_CONSTRAINT,  // No SQLite rule here; this store refuses the re-key.
+            message: "this scope already caches that card as \(stored)")
+    }
+
+    /// Stores `card` as this scope's snapshot for its own card id.
+    ///
+    /// The revision guard lives in the statement's own `WHERE`, so an older revision
+    /// is a step that changes no row rather than a decision made here in Swift from a
+    /// value read a moment earlier. It guards the row for *this* card's id for the
+    /// same reason the primary key is the id: a late arrival for one card cannot
+    /// overwrite a newer snapshot of another card that merely normalizes to the same
+    /// phrase here. The row's own key is not in the update list, so nothing this
+    /// statement does can move a snapshot onto another card's phrase —
+    /// `requireSingleSourceKey` has already refused that case.
     private func writeSnapshot(_ card: CardEnvelope) throws {
         try writeCardRow.reset()
         defer { try? writeCardRow.reset() }
@@ -180,10 +280,31 @@ actor SQLiteCardStore: CardStore {
         try writeCardRow.bind(PhraseKey.normalize(card.content.source.phrase), at: 3)
         try writeCardRow.bind(Int64(clamping: card.revision), at: 4)
         try writeCardRow.bind(Self.encodeCard(card), at: 5)
-        // The guard lives in the statement's own `WHERE`, so an older revision
-        // is a step that changes no row rather than a decision made here in
-        // Swift from a value read a moment earlier.
         try writeCardRow.execute()
+    }
+
+    /// Gives `card`'s own normalized source phrase a key pointing at its snapshot,
+    /// doing nothing when the phrase already answers with another card: a cache
+    /// write on its own never re-points a phrase somebody else's lookup established.
+    private func mapSourceKey(_ card: CardEnvelope) throws {
+        try insertPhraseKey.reset()
+        defer { try? insertPhraseKey.reset() }
+        try insertPhraseKey.bind(backendKey, at: 1)
+        try insertPhraseKey.bind(PhraseKey.normalize(card.content.source.phrase), at: 2)
+        try insertPhraseKey.bind(card.id.uuidString, at: 3)
+        try insertPhraseKey.execute()
+    }
+
+    /// Points the submitted phrase's key at `cardID`: the card the lookup that
+    /// completed resolved to is the card the next offline read of the phrase the
+    /// writer typed should show (ADR 0001 item 11).
+    private func mapSubmittedKey(cardID: UUID, submittedPhrase: String) throws {
+        try updatePhraseKey.reset()
+        defer { try? updatePhraseKey.reset() }
+        try updatePhraseKey.bind(backendKey, at: 1)
+        try updatePhraseKey.bind(PhraseKey.normalize(submittedPhrase), at: 2)
+        try updatePhraseKey.bind(cardID.uuidString, at: 3)
+        try updatePhraseKey.execute()
     }
 
     private func appendSubmission(cardID: UUID, submittedPhrase: String,
@@ -286,13 +407,22 @@ final class SQLiteConnection {
     let fileURL: URL
     private var prepared: [SQLiteStatement] = []
 
-    /// Opens `fileURL`, creating the file and any missing parent directory.
+    /// Opens `fileURL`, creating the file and any missing parent directory, and
+    /// confirms the file is really in write-ahead logging before handing the
+    /// connection back.
     ///
-    /// WAL is set before anything else, because SQLite refuses a journal-mode
-    /// change from inside a transaction and because it is what lets the history
-    /// list keep reading while a completion is committing. The busy timeout is
-    /// per-connection, so it is applied here rather than expected to be
-    /// inherited from the file.
+    /// The busy timeout goes on first. It is per-connection, so it is applied
+    /// here rather than expected to be inherited from the file, and it has to be
+    /// in place before the one setting that can be blocked by another connection:
+    /// switching a file to WAL needs an exclusive lock, so with SQLite's default
+    /// zero timeout a second opener colliding with a first one fails the open at
+    /// once instead of waiting for the first to finish.
+    ///
+    /// WAL is what lets the history list keep reading while a completion is
+    /// committing, so the mode is not taken on trust: `journal_mode` answers with
+    /// the mode the connection ended up in, and a file that will not take the
+    /// mode — SQLite reports `delete` or `memory` rather than failing — is refused
+    /// here rather than opened as a shared database that is not one.
     static func open(fileURL: URL) throws -> SQLiteConnection {
         let directory = fileURL.deletingLastPathComponent()
         if !FileManager.default.fileExists(atPath: directory.path) {
@@ -318,8 +448,22 @@ final class SQLiteConnection {
         }
 
         let connection = SQLiteConnection(handle: opened, fileURL: fileURL)
-        try connection.run("PRAGMA journal_mode=WAL;")
         try connection.run("PRAGMA busy_timeout = \(SQLiteConnection.busyTimeoutMilliseconds);")
+
+        // The mode SQLite reports is the only proof the file is the kind of file
+        // this store's readers and writers need, and reading it through the same
+        // call that applies it carries SQLite's own reason out when the step
+        // itself fails — `SQLITE_BUSY` from a competing writer, for example, once
+        // the wait above has already been given its chance.
+        let reportedJournalMode = try connection.selectText("PRAGMA journal_mode=WAL;")
+        guard reportedJournalMode == "wal" else {
+            throw CardStoreFailure.sql(
+                operation: connection.naming("PRAGMA journal_mode=WAL"),
+                result: SQLITE_ERROR,  // SQLite was satisfied; this build refused what it answered.
+                message: "the file reported journal mode "
+                    + "\(reportedJournalMode ?? "nothing") instead of wal, so it cannot hold "
+                    + "the shared cache and history for one backend scope")
+        }
         return connection
     }
 
@@ -334,8 +478,9 @@ final class SQLiteConnection {
     }
 
     /// Runs one statement to completion and releases it, for DDL, pragmas and
-    /// transaction control: nothing that runs once stays prepared. A pragma
-    /// that answers a row (`journal_mode`, `user_version`) is stepped over.
+    /// transaction control: nothing that runs once stays prepared. A pragma that
+    /// answers a row (`user_version`) is stepped over; a caller that has to know
+    /// what the row said uses `selectText`.
     func run(_ sql: String) throws {
         let statement = try prepareTemporary(sql)
         defer { sqlite3_finalize(statement) }
@@ -351,12 +496,32 @@ final class SQLiteConnection {
         return sqlite3_column_int64(statement, 0)
     }
 
+    /// Runs a statement to completion and returns the first column of its first
+    /// row, or nil when it answered no rows.
+    ///
+    /// Stepping to `SQLITE_DONE` rather than stopping at the first row is what
+    /// lets this serve a pragma that both changes something and reports what it
+    /// became — `PRAGMA journal_mode=WAL` switches the file and answers with the
+    /// mode it switched it to: stopping at the row would leave the change
+    /// half-applied, and treating a failed step as "no rows" would let a file that
+    /// refused the mode look like a file that accepted it. Whatever SQLite says on
+    /// failure is what the caller gets, because the caller is asking whether the
+    /// change took effect.
     func selectText(_ sql: String) throws -> String? {
         let statement = try prepareTemporary(sql)
         defer { sqlite3_finalize(statement) }
-        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
-        guard let text = sqlite3_column_text(statement, 0) else { return nil }
-        return String(cString: text)
+        var reported: String?
+        var result = sqlite3_step(statement)
+        while result == SQLITE_ROW {
+            if reported == nil, let text = sqlite3_column_text(statement, 0) {
+                reported = String(cString: text)
+            }
+            result = sqlite3_step(statement)
+        }
+        guard result == SQLITE_DONE else {
+            throw CardStoreFailure.sql(operation: naming(sql), result: result, message: lastMessage)
+        }
+        return reported
     }
 
     /// Prepares a statement the caller keeps for repeated execution. It is
@@ -373,11 +538,17 @@ final class SQLiteConnection {
     /// lock at the start so a completion either gets the lock now or waits for
     /// the busy timeout, instead of failing partway when another writer commits
     /// first.
-    func transaction(_ body: () throws -> Void) throws {
+    ///
+    /// `body` answers with whatever the caller needs out of the transaction — for
+    /// the migration, the version it planned from and applied, which is only a
+    /// fact about the file while this connection is the one writer. A body that
+    /// returns nothing infers `Void`, so a caller that only writes is unchanged.
+    func transaction<T>(_ body: () throws -> T) throws -> T {
         try run("BEGIN IMMEDIATE")
         do {
-            try body()
+            let result = try body()
             try run("COMMIT")
+            return result
         } catch {
             try? run("ROLLBACK")
             throw error

@@ -100,7 +100,7 @@ struct SQLiteCardStoreTests {
                 let cached = cardEnvelope(id: cardID, revision: 2, sourcePhrase: "ЁЖ")
                 try await store.upsert(cached)
 
-                // The same cache slot, addressed every way a writer can spell it.
+                // The one cached card, addressed every way a writer can spell it.
                 // A combining mark composes into the letter before any spacing
                 // is looked at, so `е\u{0308}Ж` is the same key as `ЁЖ` — while
                 // `е\u{0308}\u{00a0}Ж`, with a space between the two letters, is
@@ -116,20 +116,104 @@ struct SQLiteCardStoreTests {
                 let spacedApart = try await store.card(phrase: "е\u{0308}\u{00a0}Ж")
                 #expect(spacedApart == nil, "a space between the letters is another phrase")
 
-                // The unique index makes the phrase slot exactly one row, so a
-                // newer card for the same slot replaces the one it displaced
-                // rather than crowding beside it.
-                let replacement = cardEnvelope(id: UUID(), revision: 3, sourcePhrase: "е\u{0308}ж")
-                try await store.upsert(replacement)
-                let afterReplacement = try await store.card(phrase: "ЁЖ")
-                #expect(afterReplacement == replacement)
-                let displaced = try await store.card(id: cardID)
-                #expect(displaced == nil, "the displaced snapshot is gone, not shadowed")
+                // A newer revision of the same id updates the one snapshot row that
+                // id has, rather than adding a row per spelling: the key and the
+                // snapshot are both addressed by id, and the id does not change with
+                // the spelling that reached it.
+                let revised = cardEnvelope(id: cardID, revision: 3, sourcePhrase: "е\u{0308}ж",
+                                           meaning: "Значение после правки.")
+                try await store.upsert(revised)
+                let afterRevision = try await store.card(phrase: "ЁЖ")
+                #expect(afterRevision == revised, "every spelling still finds one snapshot")
+                let byIDAfterRevision = try await store.card(id: cardID)
+                #expect(byIDAfterRevision == revised, "and finds this revision of the same id")
 
                 let raw = try RawConnection(url: url)
+                let keyRows = try raw.int64("SELECT COUNT(*) FROM card_phrase_keys;")
+                #expect(keyRows == 1, "one normalized phrase, one key")
                 let cardRows = try raw.int64("SELECT COUNT(*) FROM cards;")
-                #expect(cardRows == 1, "one slot, one row")
+                #expect(cardRows == 1, "one snapshot row for one card id")
             }
+        }
+    }
+
+    /// The pair `PhraseKey` documents — `Α-Σ` and `α-σ`, which fold onto one iOS key
+    /// while the backend's rule keeps them apart — so a completed lookup can hand
+    /// this cache two card ids for one key. Neither may be discarded: ADR 0001 keeps
+    /// cached cards until the user clears local data, and a device-history row names
+    /// its card by the id the backend gave it, so both of its cards have to reopen.
+    /// The key answers with the card the last completed lookup resolved to, and a
+    /// cache write on its own does not move it.
+    @Test("Colliding phrase keys preserve both completed cards after a reopen")
+    func collidingPhraseKeysPreserveBothCompletedCardsAfterReopen() async throws {
+        try await withDatabaseURL { url in
+            let capitalID = UUID()
+            let lowercaseID = UUID()
+            let capital = cardEnvelope(id: capitalID, revision: 4, sourcePhrase: "Α-Σ",
+                                       meaning: "Версия 4.")
+            let lowercase = cardEnvelope(id: lowercaseID, revision: 1, sourcePhrase: "α-σ",
+                                         meaning: "Версия 1.")
+            let capitalLater = cardEnvelope(id: capitalID, revision: 5, sourcePhrase: "Α-Σ",
+                                            meaning: "Версия 5, одна и та же карта.")
+            // The premises, stated rather than assumed: two different phrases here,
+            // folded onto one iOS key by the shared rule.
+            let capitalPhrase = capital.content.source.phrase
+            let lowercasePhrase = lowercase.content.source.phrase
+            #expect(capitalPhrase != lowercasePhrase,
+                    "the pair must be two different phrases here to be worth caching apart")
+            #expect(PhraseKey.normalize(capitalPhrase) == PhraseKey.normalize(lowercasePhrase),
+                    "and this build must fold them onto one key, or the test proves nothing")
+
+            // The device clock moves backward between the two submissions, so the
+            // order the rows come back in is the sequence column's doing and not the
+            // timestamps'.
+            try await withStore(at: url) { store in
+                try await store.recordCompletion(card: capital, submittedPhrase: "Α-Σ",
+                                                 completedAt: instant(1))
+                try await store.recordCompletion(card: lowercase, submittedPhrase: "α-σ",
+                                                 completedAt: instant(0))
+            }
+
+            let reopened = try SQLiteCardStore(databaseURL: url, backendKey: pilotBackend)
+            let history = try await reopened.deviceHistory()
+            #expect(history.map(\.cardID) == [capitalID, lowercaseID],
+                    "both completions reopened, oldest submission first")
+            let capitalSnapshot = try await reopened.card(id: capitalID)
+            #expect(capitalSnapshot == capital, "the first card opens by the id it was given")
+            let lowercaseSnapshot = try await reopened.card(id: lowercaseID)
+            #expect(lowercaseSnapshot == lowercase, "and so does the second, at its own revision")
+            for entry in history {
+                let opened = try await reopened.card(id: entry.cardID)
+                #expect(opened != nil, "no submission is recorded for a card with no snapshot")
+            }
+
+            let byPhrase = try await reopened.card(phrase: "Α-Σ")
+            #expect(byPhrase == lowercase,
+                    "the shared key answers with the card the last lookup resolved to")
+            let byOtherSpelling = try await reopened.card(phrase: " α-σ ")
+            #expect(byOtherSpelling == byPhrase, "and every spelling of it finds one answer")
+
+            // A cache write on its own leaves a key another card answers exactly
+            // where it is — even for a newer revision of the card the key no longer
+            // names — and the newer revision is still cached under its own id.
+            try await reopened.upsert(capitalLater)
+            let afterUpsert = try await reopened.card(phrase: "Α-Σ")
+            #expect(afterUpsert == lowercase, "the key stayed where the completion put it")
+            let upsertByID = try await reopened.card(id: capitalID)
+            #expect(upsertByID == capitalLater, "and the newer revision is readable by id")
+
+            let raw = try RawConnection(url: url)
+            let keyRows = try raw.int64("SELECT COUNT(*) FROM card_phrase_keys;")
+            #expect(keyRows == 1, "one normalized key, one row")
+            let snapshotRows = try raw.int64("SELECT COUNT(*) FROM cards;")
+            #expect(snapshotRows == 2, "one snapshot row per card id")
+            let danglingKeys = try raw.int64("""
+                SELECT COUNT(*) FROM card_phrase_keys
+                    LEFT JOIN cards ON cards.backend_key = card_phrase_keys.backend_key
+                        AND cards.card_id = card_phrase_keys.card_id
+                    WHERE cards.card_id IS NULL;
+                """)
+            #expect(danglingKeys == 0, "a key never names a card this scope has no snapshot for")
         }
     }
 
@@ -242,12 +326,77 @@ struct SQLiteCardStoreTests {
         }
     }
 
-    /// The same rollback through a failure a caller can really cause: a card id
-    /// that already sits in this scope under a different source phrase — the
-    /// contract forbids re-keying a card, so this only arrives from a bad
-    /// caller — collides after the submission row was written.
-    @Test("A refused snapshot write takes the submission row it already appended back with it")
-    func refusedSnapshotWriteRollsBackTheAppendedRow() async throws {
+    /// The same rollback on the last write a completion runs: the one that points
+    /// the submitted phrase at the new snapshot. It lands after the submission row
+    /// and the snapshot row are both already written, so a store that let any part
+    /// of it through would leave a submission row for a card no phrase answers, or a
+    /// snapshot no phrase can find.
+    @Test("A refused phrase-key write takes the snapshot and the row back with it")
+    func refusedPhraseKeyWriteRollsBackTheCompletion() async throws {
+        try await withDatabaseURL { url in
+            try await withStore(at: url) { store in
+                let cachedID = UUID()
+                let cached = cardEnvelope(id: cachedID, revision: 5, sourcePhrase: "ёж")
+                try await store.upsert(cached)
+
+                // The key for this phrase exists by now, so arriving with a newer
+                // card means *updating* it: this trigger refuses exactly that write
+                // and nothing else the completion does.
+                let injected = try RawConnection(url: url)
+                try injected.run("""
+                    CREATE TRIGGER keys_refuse BEFORE UPDATE ON card_phrase_keys
+                        BEGIN SELECT RAISE(ABORT, 'injected phrase-key failure'); END;
+                    """)
+
+                let arriving = cardEnvelope(id: UUID(), revision: 7, sourcePhrase: "е\u{0308}ж")
+                let failure = try await expectFailure {
+                    try await store.recordCompletion(card: arriving, submittedPhrase: "ЁЖ",
+                                                     completedAt: instant(3))
+                }
+                #expect(failure.isConstraintViolation, "SQLite refused the key write")
+                if case let .sql(_, _, message) = failure {
+                    #expect(message.contains("injected phrase-key failure"),
+                            "SQLite's own reason should reach the caller: \(message)")
+                }
+                try injected.run("DROP TRIGGER keys_refuse;")
+
+                let cachedStillThere = try await store.card(id: cachedID)
+                #expect(cachedStillThere == cached, "the cached card is intact")
+                let stillAnswers = try await store.card(phrase: "е\u{0308}ж")
+                #expect(stillAnswers == cached, "and still answers the phrase it was cached for")
+                let nothingForArriving = try await store.card(id: arriving.id)
+                #expect(nothingForArriving == nil, "the half-written snapshot is gone too")
+                let history = try await store.deviceHistory()
+                #expect(history.isEmpty, "the row appended before the failure is gone too")
+
+                let raw = try RawConnection(url: url)
+                let historyRows = try raw.int64("SELECT COUNT(*) FROM device_history;")
+                #expect(historyRows == 0)
+                let snapshotRows = try raw.int64("SELECT COUNT(*) FROM cards;")
+                #expect(snapshotRows == 1, "only the snapshot written before the injection")
+                let storedRevision = try raw.int64("SELECT revision FROM cards;")
+                #expect(storedRevision == 5)
+
+                // The rolled-back completion left the store usable: the same
+                // submission works once the refusal is gone, and the card the key
+                // leaves keeps its snapshot.
+                try await store.recordCompletion(card: arriving, submittedPhrase: "ЁЖ",
+                                                 completedAt: instant(3))
+                let afterRetry = try await store.card(phrase: "ЁЖ")
+                #expect(afterRetry == arriving, "the retry moves the key")
+                let leftBehind = try await store.card(id: cachedID)
+                #expect(leftBehind == cached, "and leaves the displaced snapshot readable")
+            }
+        }
+    }
+
+    /// The re-keying the card contract forbids, caught before any of it lands: the
+    /// same card id arriving under a different source phrase. The store refuses it
+    /// instead of rewriting the card's own phrase, and because the refusal happens
+    /// inside the completion transaction, the submission row that was already
+    /// appended goes back with it — the guard runs before the writes, not after.
+    @Test("A card id arriving under another source phrase is refused, row and all")
+    func refusedRekeyRollsBackTheAppendedRow() async throws {
         try await withDatabaseURL { url in
             try await withStore(at: url) { store in
                 let cardID = UUID()
@@ -259,20 +408,41 @@ struct SQLiteCardStoreTests {
                     try await store.recordCompletion(card: rekeyed, submittedPhrase: "всё",
                                                      completedAt: instant(3))
                 }
-                #expect(failure.isConstraintViolation, "SQLite refused a uniqueness rule")
+                #expect(failure.isConstraintViolation, "the store refuses the rule the contract names")
+                if case let .sql(_, _, message) = failure {
+                    #expect(message.contains("already caches that card as"),
+                            "and says which phrase it is cached under: \(message)")
+                }
 
-                let snapshot = try await store.card(phrase: "всё")
-                #expect(snapshot == nil, "no partial snapshot")
                 let cachedStillThere = try await store.card(id: cardID)
-                #expect(cachedStillThere == cached, "the cached card is intact")
+                #expect(cachedStillThere == cached, "the cached card keeps its own phrase")
+                let nothingForKey = try await store.card(phrase: "всё")
+                #expect(nothingForKey == nil, "the refused write stored neither card nor key")
                 let history = try await store.deviceHistory()
-                #expect(history.isEmpty, "the row appended before the failure is gone too")
+                #expect(history.isEmpty, "the row appended before the refusal is gone too")
 
                 let raw = try RawConnection(url: url)
                 let historyRows = try raw.int64("SELECT COUNT(*) FROM device_history;")
                 #expect(historyRows == 0)
+                let keyRows = try raw.int64("SELECT COUNT(*) FROM card_phrase_keys;")
+                #expect(keyRows == 1, "only the key the earlier cache write made")
                 let storedRevision = try raw.int64("SELECT revision FROM cards;")
-                #expect(storedRevision == 5)
+                #expect(storedRevision == 5, "the refused revision never landed")
+
+                // The refusal is about this card's phrase, not about the
+                // connection: the same completion lands once the id comes back
+                // under the phrase it is cached for.
+                let retried = cardEnvelope(id: cardID, revision: 7, sourcePhrase: "ёж")
+                try await store.recordCompletion(card: retried, submittedPhrase: "всё",
+                                                 completedAt: instant(3))
+                let bySubmittedKey = try await store.card(phrase: "всё")
+                #expect(bySubmittedKey == retried, "the retry answers what the writer typed")
+                let byID = try await store.card(id: cardID)
+                #expect(byID == retried, "and the card has one snapshot, its newest revision")
+                let byOwnPhrase = try await store.card(phrase: "ёж")
+                #expect(byOwnPhrase == retried, "the phrase it is cached for still finds it")
+                let historyAfterRetry = try await store.deviceHistory()
+                #expect(historyAfterRetry.count == 1, "one row for the completion that landed")
             }
         }
     }
@@ -382,9 +552,10 @@ struct SQLiteCardStoreTests {
                 let cardRows = try raw.int64("SELECT COUNT(*) FROM cards;")
                 #expect(cardRows == 1, "one card, one cached snapshot")
                 let cached = try await store.card(id: cardID)
-                #expect(cached == corrected, "the newest revision is what the slot holds")
+                #expect(cached == corrected, "the newest revision is what the card holds")
                 let byNormalizedPhrase = try await store.card(phrase: "ЁЖ")
-                #expect(byNormalizedPhrase == corrected, "the slot is found by the normalized key")
+                #expect(byNormalizedPhrase == corrected,
+                        "and the phrase key finds that same snapshot")
 
                 let history = try await store.deviceHistory()
                 #expect(history.count == 3, "three submissions, three rows")
@@ -406,13 +577,41 @@ struct SQLiteCardStoreTests {
         }
     }
 
+    /// The history list is what this store exists to feed, and a list renders rows
+    /// by an identity of their own: `DeviceHistoryEntry` is `Identifiable` and its
+    /// `id` is the row's UUID, so a view never has to invent an identity per row —
+    /// and re-invent a different one on the next read — to tell two submissions of
+    /// one phrase apart.
+    @Test("A device-history entry is identifiable by its own row id")
+    func deviceHistoryEntriesCarryTheirOwnIdentity() async throws {
+        try await withDatabaseURL { url in
+            try await withStore(at: url) { store in
+                let cardID = UUID()
+                let card = cardEnvelope(id: cardID, revision: 1, sourcePhrase: "ЁЖ")
+                try await store.recordCompletion(card: card, submittedPhrase: "ЁЖ",
+                                                 completedAt: instant(0))
+                try await store.recordCompletion(card: card, submittedPhrase: "ёж",
+                                                 completedAt: instant(1))
+
+                let history = try await store.deviceHistory()
+                #expect(history.count == 2, "two submissions, two entries")
+                // Reading the identities through `Identifiable` is the assertion:
+                // this line does not compile unless the store's entry carries its
+                // own identity, which is what a `List` asks for.
+                let rowIDs = identityOf(history)
+                #expect(rowIDs == history.map(\.id), "the identity is the entry's own id")
+                #expect(Set(rowIDs).count == 2, "one row, one identity")
+            }
+        }
+    }
+
     // MARK: - Statements, WAL and the busy timeout
 
     /// Statements are prepared once and run again for every lookup, so a binding
-    /// left behind by one run is a wrong answer on the next. Both slots are
-    /// written and read on every round, and the two submissions in a round share
-    /// one instant, so the order the list comes back in is the sequence column's
-    /// doing rather than the timestamps'.
+    /// left behind by one run is a wrong answer on the next. Two cards and two
+    /// phrase keys are written and read on every round, and the two submissions
+    /// in a round share one instant, so the order the list comes back in is the
+    /// sequence column's doing rather than the timestamps'.
     @Test("Reused statements keep each run's bindings and order straight")
     func reusedStatementsKeepEachRunsBindings() async throws {
         try await withDatabaseURL { url in
@@ -440,15 +639,15 @@ struct SQLiteCardStoreTests {
                     expectedCardIDs += [firstID, secondID]
                     expectedInstants += [instant(round), instant(round)]
 
-                    // Read both slots by phrase and by id after every write: a
+                    // Read both cards by phrase and by id after every write: a
                     // stale binding shows up as the wrong card, not as a crash.
                     let firstByPhrase = try await store.card(phrase: "ёж")
-                    #expect(firstByPhrase == first, "round \(round): the ёж slot")
+                    #expect(firstByPhrase == first, "round \(round): the ёж key")
                     let firstByID = try await store.card(id: firstID)
                     #expect(firstByID == first, "round \(round): the ёж card id")
                     let secondByPhrase = try await store.card(
                         phrase: "\u{00a0}ДЕЛАТЬ из  мухи слона\u{00a0}")
-                    #expect(secondByPhrase == second, "round \(round): the long slot")
+                    #expect(secondByPhrase == second, "round \(round): the long key")
                     let secondByID = try await store.card(id: secondID)
                     #expect(secondByID == second, "round \(round): the long card id")
                 }
@@ -529,6 +728,41 @@ struct SQLiteCardStoreTests {
         }
     }
 
+    /// The mode is confirmed rather than assumed. A second store that opens a file
+    /// while another writer is mid-transaction cannot put that file into
+    /// write-ahead logging, and it is refused — with SQLite's own reason and the
+    /// setting it could not confirm — instead of carrying on as a store whose
+    /// readers are not really independent.
+    @Test("A file that will not enter WAL at open time is refused, with SQLite's reason")
+    func storeRefusesAFileThatCannotEnterWAL() async throws {
+        try await withDatabaseURL { url in
+            let writer = try RawConnection(url: url)
+            try writer.run("BEGIN IMMEDIATE;")
+            // The write is what takes the lock a journal-mode change needs, so the
+            // file is still in its original mode with a writer standing on it.
+            try writer.run("CREATE TABLE a_write_in_progress (n INTEGER);")
+
+            let failure = try await expectFailure {
+                _ = try SQLiteCardStore(databaseURL: url, backendKey: pilotBackend)
+            }
+            #expect(failure.description.contains("journal_mode=WAL"),
+                    "the refusal should name the setting it could not confirm: \(failure.description)")
+            #expect(failure.description.contains("locked"),
+                    "and carry SQLite's own reason: \(failure.description)")
+
+            // The refusal left the file alone: once the other writer is done with
+            // it, the store opens it in WAL like any other.
+            try writer.run("COMMIT;")
+            try await withStore(at: url) { store in
+                let settings = try await store.storageSettings
+                #expect(settings.journalMode == "wal")
+                try await store.upsert(cardEnvelope(id: UUID(), revision: 1, sourcePhrase: "ЁЖ"))
+                let cached = try await store.card(phrase: "е\u{0308}ж")
+                #expect(cached != nil)
+            }
+        }
+    }
+
     // MARK: - Schema initialization
 
     @Test("A fresh install reaches schema version 1 and reopening runs no further step")
@@ -545,7 +779,7 @@ struct SQLiteCardStoreTests {
             let version = try raw.int64("PRAGMA user_version;")
             #expect(version == 1, "a fresh install is at the version this build knows")
             let tables = try raw.int64("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table';")
-            #expect(tables == 2, "cards and device_history")
+            #expect(tables == 3, "cards, card_phrase_keys and device_history")
 
             // The version is already current, so the second open runs no DDL at
             // all and finds both collections exactly as they were left.
@@ -561,7 +795,7 @@ struct SQLiteCardStoreTests {
             #expect(versionAfterReopen == 1)
             let tablesAfterReopen = try raw.int64(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table';")
-            #expect(tablesAfterReopen == 2)
+            #expect(tablesAfterReopen == 3, "the current file ran no further step")
         }
     }
 
@@ -578,8 +812,10 @@ struct SQLiteCardStoreTests {
             let failure = try await expectFailure {
                 _ = try SQLiteCardStore(databaseURL: url, backendKey: pilotBackend)
             }
+            #expect(failure.description.contains("FROM cards"),
+                    "the failure should name the table whose schema is unreadable: \(failure.description)")
             #expect(failure.description.contains("normalized_phrase"),
-                    "the failure should name what is missing: \(failure.description)")
+                    "and the columns the store's statements need from it")
 
             let raw = try RawConnection(url: url)
             let version = try raw.int64("PRAGMA user_version;")
@@ -587,6 +823,9 @@ struct SQLiteCardStoreTests {
             let historyTable = try raw.int64(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name = 'device_history';")
             #expect(historyTable == 0, "the table this step did create rolled back with it")
+            let keyTable = try raw.int64(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'card_phrase_keys';")
+            #expect(keyTable == 0, "so did the phrase mapping it created on the way")
 
             // And the file is still openable by a build that knows the schema:
             // with the impostor table gone, the same step applies cleanly.
@@ -597,6 +836,45 @@ struct SQLiteCardStoreTests {
             }
             let versionAfterRepair = try raw.int64("PRAGMA user_version;")
             #expect(versionAfterRepair == 1)
+        }
+    }
+
+    /// What a file looks like when two openers planned the same migration and one
+    /// of them got there first: the schema and the rows are already there, and the
+    /// recorded version is behind. Running the step again over that has to change
+    /// nothing but the version it records — the DDL is `IF NOT EXISTS` for exactly
+    /// this, and `DatabaseMigration.apply` reads the version under the same write
+    /// lock it applies the step under so an opener that waits behind another
+    /// commit re-plans from the version the first one recorded.
+    @Test("Re-running a step over a schema that is already there keeps every row")
+    func migrationReplaysOverExistingTables() async throws {
+        try await withDatabaseURL { url in
+            try await withStore(at: url) { store in
+                try await store.upsert(cardEnvelope(id: UUID(), revision: 2, sourcePhrase: "ЁЖ"))
+                try await store.recordCompletion(card: cardEnvelope(id: UUID(), revision: 1,
+                                                                    sourcePhrase: "всё"),
+                                                 submittedPhrase: "всё", completedAt: instant(0))
+            }
+
+            let raw = try RawConnection(url: url)
+            let versionBeforeReplay = try raw.int64("PRAGMA user_version;")
+            #expect(versionBeforeReplay == 1)
+            // The version record goes missing while every table and row stays.
+            try raw.run("PRAGMA user_version = 0;")
+
+            try await withStore(at: url) { store in
+                let cached = try await store.card(phrase: "е\u{0308}ж")
+                #expect(cached != nil, "the replayed step did not disturb the snapshot")
+                let history = try await store.deviceHistory()
+                #expect(history.count == 1, "or the submission")
+            }
+
+            let versionAfterReplay = try raw.int64("PRAGMA user_version;")
+            #expect(versionAfterReplay == 1, "the version is recorded again")
+            let snapshotRows = try raw.int64("SELECT COUNT(*) FROM cards;")
+            #expect(snapshotRows == 2, "the replay added no snapshot")
+            let keyRows = try raw.int64("SELECT COUNT(*) FROM card_phrase_keys;")
+            #expect(keyRows == 2, "or no phrase key: still one per normalized phrase")
         }
     }
 
@@ -790,6 +1068,14 @@ private func expectFailure(_ body: () async throws -> Void) async throws -> Card
         Issue.record("expected a CardStoreFailure, got \(error)")
     }
     return try #require(thrown, "expected the call to fail and it returned normally")
+}
+
+/// The identities a list would render this collection by, read through
+/// `Identifiable` rather than through the concrete type: the call site fails to
+/// compile when a collection stops carrying its own identity, which is the
+/// property the history view depends on the store to provide.
+private func identityOf<Entry: Identifiable>(_ entries: [Entry]) -> [Entry.ID] {
+    entries.map(\.id)
 }
 
 /// A plain second connection to the same file, for reading what SQLite really
