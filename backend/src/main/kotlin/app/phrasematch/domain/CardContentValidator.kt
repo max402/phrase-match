@@ -20,6 +20,13 @@ import com.fasterxml.jackson.databind.JsonNode
  *
  * Violation messages carry the field path and read the same as the Node
  * contract tests use, so the two implementations fail alike.
+ *
+ * [validatePreview] runs the *same* rules over the half of a card a preview
+ * carries — the meaning and one variant, structurally through
+ * [CardContentSchema.validatePreviewFields] and semantically through
+ * [singleLineViolations] — plus the one rule only a preview has: its target must
+ * be one the request asked for. One field is therefore measured one way whether
+ * it arrives in a preview or in the finished card.
  */
 object CardContentValidator {
     /**
@@ -78,17 +85,41 @@ object CardContentValidator {
         return violations.toList()
     }
 
+    /**
+     * A provider's preview against the request that asked for it (§3, §4): the
+     * meaning and the whole variant satisfy the card contract's own `note` and
+     * `variant` definitions through [CardContentSchema.validatePreviewFields]
+     * and the single-line text rules below, and [preview]'s target is one of
+     * [requestedTargets] — a preview naming a language the client did not ask
+     * for is not an answer to this lookup. An empty list means the preview is
+     * valid for this request.
+     *
+     * Paths are JSON pointers qualified by the half of the preview they
+     * describe (`/meaning`, `/variant/example`), which is how the structural
+     * layer reports as well; the rule text after the path is the final card's,
+     * so one field is described the same way in both.
+     */
+    internal fun validatePreview(preview: LookupPreview, requestedTargets: List<TargetLanguage>): List<String> {
+        val violations = mutableListOf<String>()
+        if (preview.language !in requestedTargets) {
+            violations += "language: must be one of the target languages the request selected"
+        }
+        violations += CardContentSchema.validatePreviewFields(preview)
+        violations += singleLineViolations("/meaning", preview.meaning)
+        val variant = preview.variant
+        violations += singleLineViolations("/variant/phrase", variant.phrase)
+        violations += singleLineViolations("/variant/register", variant.register)
+        violations += singleLineViolations("/variant/closenessNote", variant.closenessNote)
+        violations += singleLineViolations("/variant/example", variant.example)
+        return violations.toList()
+    }
+
     /** The §3 invariants over a decoded, structurally valid content value. */
     internal fun invariantViolations(content: CardContent): List<String> {
         val violations = mutableListOf<String>()
 
         for ((where, value) in singleLineStrings(content)) {
-            if (PhraseNormalization.hasControlCharacter(value)) {
-                violations += "$where: contains control characters"
-            }
-            if (PhraseNormalization.normalize(value).isEmpty()) {
-                violations += "$where: empty after normalization"
-            }
+            violations += singleLineViolations(where, value)
         }
 
         content.targets.forEachIndexed { targetIndex, target ->
@@ -108,6 +139,25 @@ object CardContentValidator {
             }
         }
 
+        return violations.toList()
+    }
+
+    /**
+     * The two §3 rules a single-line text field has beyond its schema length
+     * window: no control character, and something left after normalization.
+     * Both are reported when both hold (U+0085 NEL is `White_Space` *and* a
+     * control character), and in this order, which is what the final card's
+     * diagnostics have always read like — the preview runs the same two rules
+     * through the same helper, so a field that passes one passes the other.
+     */
+    private fun singleLineViolations(path: String, value: String): List<String> {
+        val violations = mutableListOf<String>()
+        if (PhraseNormalization.hasControlCharacter(value)) {
+            violations += "$path: contains control characters"
+        }
+        if (PhraseNormalization.normalize(value).isEmpty()) {
+            violations += "$path: empty after normalization"
+        }
         return violations.toList()
     }
 

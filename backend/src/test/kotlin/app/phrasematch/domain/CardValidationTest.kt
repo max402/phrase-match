@@ -528,6 +528,232 @@ class CardValidationTest {
         )
     }
 
+    // ── the preview and the card share one set of field rules ───────────────
+
+    /**
+     * The packaged content schema document, read from the same classpath copy
+     * [CardContentSchema] compiles, so a test can ask it for the limits it pins
+     * instead of repeating them and drifting.
+     */
+    private fun schemaDocument(): JsonNode {
+        val text = checkNotNull(javaClass.classLoader.getResourceAsStream(CardContentSchema.CONTENT_CLASSPATH)) {
+            "${CardContentSchema.CONTENT_CLASSPATH} is not on the test classpath"
+        }.use { it.readBytes().toString(Charsets.UTF_8) }
+        return DomainJson.readDocument(text)
+    }
+
+    /** A valid §4 preview: the fake fixture's meaning and its first German variant. */
+    private fun validPreview(): LookupPreview {
+        val content = mapper.convertValue(fixture("fake/make-mountain.json"), CardContent::class.java)
+        return LookupPreview(content.meaning, TargetLanguage.DE, content.targets[0].variants[0])
+    }
+
+    /**
+     * One §3 text field a preview and a card carry in common, with the schema
+     * definition that bounds it and the three paths its complaints travel under:
+     * the JSON pointer in a preview (`/variant/register`), the JSON pointer in a
+     * content document (`/targets/0/variants/0/register`), and the dotted path
+     * the invariant layer uses for the rules the schema cannot express.
+     */
+    private data class SharedField(
+        val label: String,
+        val definition: String,
+        val previewPointer: String,
+        val cardPointer: String,
+        val cardInvariantPath: String,
+        val inPreview: (String) -> LookupPreview,
+        val inCard: (ObjectNode, String) -> Unit,
+    )
+
+    /** The five text fields of a `preview` frame, each mapped back to its definition and its place in the fixture card. */
+    private fun sharedFields(): List<SharedField> {
+        val base = validPreview()
+        return listOf(
+            SharedField(
+                "meaning",
+                "/\$defs/note",
+                "/meaning",
+                "/meaning",
+                "meaning",
+                { text -> base.copy(meaning = text) },
+                { tree, text -> tree.put("meaning", text) },
+            ),
+            SharedField(
+                "variant.phrase",
+                "/\$defs/phrase",
+                "/variant/phrase",
+                "/targets/0/variants/0/phrase",
+                "targets[0].variants[0].phrase",
+                { text -> base.copy(variant = base.variant.copy(phrase = text)) },
+                { tree, text -> tree.variant(0, 0).put("phrase", text) },
+            ),
+            SharedField(
+                "variant.register",
+                "/\$defs/variant/properties/register",
+                "/variant/register",
+                "/targets/0/variants/0/register",
+                "targets[0].variants[0].register",
+                { text -> base.copy(variant = base.variant.copy(register = text)) },
+                { tree, text -> tree.variant(0, 0).put("register", text) },
+            ),
+            SharedField(
+                "variant.closenessNote",
+                "/\$defs/note",
+                "/variant/closenessNote",
+                "/targets/0/variants/0/closenessNote",
+                "targets[0].variants[0].closenessNote",
+                { text -> base.copy(variant = base.variant.copy(closenessNote = text)) },
+                { tree, text -> tree.variant(0, 0).put("closenessNote", text) },
+            ),
+            SharedField(
+                "variant.example",
+                "/\$defs/note",
+                "/variant/example",
+                "/targets/0/variants/0/example",
+                "targets[0].variants[0].example",
+                { text -> base.copy(variant = base.variant.copy(example = text)) },
+                { tree, text -> tree.variant(0, 0).put("example", text) },
+            ),
+        )
+    }
+
+    /** The fixture card with [field]'s value replaced by [text], in the place a finished card carries it. */
+    private fun cardWith(field: SharedField, text: String): JsonNode {
+        val tree = fixture("fake/make-mountain.json").deepCopy<ObjectNode>()
+        field.inCard(tree, text)
+        return tree
+    }
+
+    /**
+     * The preview and the completed card are bounded by the same numbers because
+     * they are the same numbers: the `note` and `variant` definitions of the
+     * packaged content schema, read from that document here rather than repeated
+     * in the test, so the expectations move when the contract does (§3, §4; the
+     * P2 follow-up from the PR 24 review asks for exactly this).
+     *
+     * Every row puts one value into a preview *and* into the meaning or first
+     * German variant of a valid fixture card, and requires both validators to
+     * agree — on the accept side and on the reject side, where the complaint must
+     * be the same words at each validator's own location. The maximums are spelled
+     * in supplementary characters, which are two UTF-16 units apiece: a validator
+     * counting units instead of code points would refuse the accepted maximum and
+     * the test would say so. After the boundaries come the two rules JSON length
+     * keywords cannot express, and their rule text is asserted identical on both
+     * sides because both validators run the same helper on the field. The last
+     * block is the one rule a preview has and a card has no use for: the target
+     * must be one the request selected.
+     */
+    @Test
+    fun previewAndCardShareTheSchemaDerivedFieldRules() {
+        val targets = listOf(TargetLanguage.DE, TargetLanguage.EN)
+        val document = schemaDocument()
+        val supplementary = "😀" // U+1F600: outside the BMP, one code point and two UTF-16 units
+
+        fun limitsOf(definition: String): Pair<Int, Int> {
+            val node = document.at(definition)
+            return node.get("minLength").asInt() to node.get("maxLength").asInt()
+        }
+
+        val german = validPreview()
+        assertEquals(emptyList<String>(), CardContentSchema.validatePreviewFields(german), "the card's own definitions accept the contract's own preview")
+
+        for (field in sharedFields()) {
+            val (min, max) = limitsOf(field.definition)
+            assertTrue(min >= 1 && max > min, "${field.label}: the schema window at ${field.definition} is not a length window")
+
+            // label, text, and the schema's own complaint when the length is what fails
+            val lengthRows: List<Triple<String, String, String?>> = listOf(
+                Triple("one code point below minLength", "a".repeat(min - 1), "must be at least $min characters long"),
+                Triple("at minLength", "a".repeat(min), null),
+                Triple("at maxLength in ASCII", "a".repeat(max), null),
+                Triple("at maxLength in supplementary characters", supplementary.repeat(max), null),
+                Triple("one code point above maxLength in supplementary characters", supplementary.repeat(max + 1), "must be at most $max characters long"),
+                Triple("one code point above maxLength in ASCII", "a".repeat(max + 1), "must be at most $max characters long"),
+            )
+            for ((label, text, reason) in lengthRows) {
+                val previewViolations = CardContentValidator.validatePreview(field.inPreview(text), targets)
+                val cardViolations = CardContentValidator.validateContent(cardWith(field, text))
+                if (reason == null) {
+                    assertTrue(
+                        previewViolations.isEmpty(),
+                        "${field.label}: $label (${PhraseNormalization.codePointLength(text)} code points, ${text.length} UTF-16 units) must be accepted by the preview, got $previewViolations",
+                    )
+                    assertTrue(
+                        cardViolations.isEmpty(),
+                        "${field.label}: $label (${PhraseNormalization.codePointLength(text)} code points, ${text.length} UTF-16 units) must be accepted by the card, got $cardViolations",
+                    )
+                    continue
+                }
+                assertTrue(
+                    previewViolations.isNotEmpty(),
+                    "${field.label}: $label (${PhraseNormalization.codePointLength(text)} code points, ${text.length} UTF-16 units) must be refused by the preview",
+                )
+                assertTrue(
+                    cardViolations.isNotEmpty(),
+                    "${field.label}: $label must be refused by the card too, got $cardViolations",
+                )
+                assertTrue(
+                    "${field.previewPointer}: $reason" in previewViolations,
+                    "${field.label}: $label must be refused by the preview at ${field.previewPointer}, got $previewViolations",
+                )
+                assertTrue(
+                    "${field.cardPointer}: $reason" in cardViolations,
+                    "${field.label}: $label must be refused by the card at ${field.cardPointer}, got $cardViolations",
+                )
+            }
+            assertEquals(
+                max * 2,
+                supplementary.repeat(max).length,
+                "${field.label}: $max supplementary code points must be ${max * 2} UTF-16 units, or the boundary rows prove nothing about counting",
+            )
+
+            // The two rules the schema's keywords cannot express, worded alike on both
+            // sides because both validators run them through the same helper.
+            for ((label, text, reason) in listOf(
+                Triple("whitespace-only text", "   ", "empty after normalization"),
+                Triple("a control character", "a\u0001b", "contains control characters"),
+            )) {
+                assertEquals(
+                    listOf("${field.previewPointer}: $reason"),
+                    CardContentValidator.validatePreview(field.inPreview(text), targets),
+                    "${field.label}: $label must fail the preview",
+                )
+                assertEquals(
+                    listOf("${field.cardInvariantPath}: $reason"),
+                    CardContentValidator.validateContent(cardWith(field, text)),
+                    "${field.label}: $label must fail the final card through the same rule",
+                )
+            }
+        }
+
+        // The rule a preview has and a card does not: its target is one of the
+        // languages the request selected (§4). The content is untouched, so only
+        // the selection can be what fails.
+        assertEquals(emptyList<String>(), CardContentValidator.validatePreview(german, targets), "both targets selected")
+        assertEquals(emptyList<String>(), CardContentValidator.validatePreview(german, listOf(TargetLanguage.DE)), "German alone")
+        assertEquals(
+            listOf("language: must be one of the target languages the request selected"),
+            CardContentValidator.validatePreview(german, listOf(TargetLanguage.EN)),
+            "a German preview is not an answer to an English-only request",
+        )
+    }
+
+    @Test
+    fun previewAndCardReportBothMeaningViolationsInOrder() {
+        val meaning = "\u0085" // NEXT LINE is both a control character and Unicode whitespace.
+        val preview = validPreview().copy(meaning = meaning)
+        val card = fixture("fake/make-mountain.json").deepCopy<ObjectNode>().put("meaning", meaning)
+
+        assertEquals(
+            listOf("/meaning: contains control characters", "/meaning: empty after normalization"),
+            CardContentValidator.validatePreview(preview, listOf(TargetLanguage.DE)),
+        )
+        assertEquals(
+            listOf("meaning: contains control characters", "meaning: empty after normalization"),
+            CardContentValidator.validateContent(card),
+        )
+    }
+
     // ── normalization ───────────────────────────────────────────────────────
 
     @Test

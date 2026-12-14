@@ -10,9 +10,15 @@ The local macOS PoC can start now with SwiftPM, loopback services and the determ
 - **Local model runtime.** Keep inference on your machine, with quality and latency dependent on the model, hardware, and load.
 - **Hosted model.** Benchmark a provider that accepts structured requests. Confirm its terms for content retention, training, data region, and cost before enabling it.
 
-**Recommendation.** Keep the fake as the default. For live evaluation, start with one approved hosted candidate if sending an explicit test phrase is acceptable. Choose a local candidate if input must stay on the Mac. Share the endpoint, model, credential source, permitted inputs, and spending ceiling with the coordinator. Start with synthetic or public test phrases and measure usefulness, first-result latency, completion, and spend before allowing personal writing.
+**Decision (2026-12-13).** Approved: Flash Next with reasoning on Maxim's Mac Studio LAN runtime. The coordinator confirmed on 2026-12-13 that Maxim approved this model and that Maxim reviews every draft himself. A reasoning trial produced 46 cards from 49 phrases with a 42-second median time to final draft; both figures are trial results on the evaluated phrase set, not service targets. The offline PoC keeps its deterministic fixture flow, and the live model serves only the review-only draft policy below.
 
-**Blocked until decided.** T-018 and T-019, arbitrary-phrase live evaluation, and any claim about live latency, quality, or cost. The offline PoC and two first-wave tasks can proceed.
+**Approved draft policy.**
+
+- **Entry point.** Only an explicit owner draft request reaches the model: the planned local `draft` command and private review queue in #90, with the adapter in #40. Normal lookup misses keep using the fixture provider, and a draft becomes servable by lookups only after Maxim's review and a separate catalog step.
+- **Payload.** One owner-submitted `LookupRequest` and nothing else: exactly the explicitly submitted `phrase`, its `sourceLanguage`, and its `targetLanguages`, plus the separately configured external system prompt. Synthetic example: `{"phrase":"  Делать из мухи слона  ","sourceLanguage":"ru","targetLanguages":["de","en"]}` sent as one non-streaming request to `http://<mac-studio-lan-host>:<port>/v1/chat/completions`. No history, clipboard content, or other apps' text is included.
+- **Credential.** A required bearer key is read from `PHRASEMATCH_DRAFT_API_KEY` and sent as `Authorization: Bearer <PHRASEMATCH_DRAFT_API_KEY>`; a request without it fails before any network call. The endpoint, model, prompt file, and prompt version are configured separately, and the private prompt text and the LAN endpoint itself stay out of this repository.
+- **Attempts and concurrency.** One attempt per explicit request or re-request. One active owner draft at a time; a second request while one is active is refused rather than queued. A model failure is a terminal outcome for that attempt, and a later explicit re-request is a new attempt.
+- **Spend and limits.** No aggregate usage cap. Per attempt: a cap of 16,000 completion tokens total, including reasoning and answer tokens, a ten-minute deadline, and body limits of 64 KiB for the request and 1 MiB for the response.
 
 ## D2. Pilot audience, hosting, and distribution
 
@@ -41,7 +47,7 @@ The local macOS PoC can start now with SwiftPM, loopback services and the determ
 ## Maxim's answers (2026-12-11)
 
 - **D0 client direction:** confirmed — macOS PoC → web → Android app later.
-- **D1 live model:** try the local models first (Mac Studio `flash-next` / Qwen3.8 Flash Next, M4 `qwen4`). The coordinator runs the example phrases through both and Maxim decides from the results whether they are good enough.
+- **D1 live model:** try the local models first (Mac Studio `flash-next` / Qwen3.8 Flash Next, M4 `qwen4`). The coordinator runs the example phrases through both and Maxim decides from the results whether they are good enough. *(History — superseded by the 2026-12-13 D1 decision above.)*
 - **D2 pilot:** Maxim's Mac only.
 - **D3 web slice:** agreed — web lookup in the same languages first, then decide sync from usage.
 - **P1:** push `main` to GitHub.

@@ -11,7 +11,7 @@ Prove that a writer can open PhraseMatch from another macOS editor, enter a Russ
 - On the warmed local stack, the client-observed p95 time to first useful result is at most 1,000 ms for both stored hits and deterministic fake misses, measured separately. See [§6](#6-latency-and-failure-handling) for the protocol.
 - The browser client consumes the same SSE contract. The automated offline suite passes with PostgreSQL and the fake provider after toolchain dependencies and Docker images are available. Record results for the GUI and automated acceptance separately.
 
-The offline PoC proves the interaction, reuse, and persistence paths. Arbitrary-phrase language quality, live-model latency, and cost are separate outcomes gated by Maxim's provider decision.
+The offline PoC proves the interaction, reuse, and persistence paths. Arbitrary-phrase language quality, draft latency, and cost are separate outcomes of the approved review-only draft path ([§11](#11-owner-draft-path) and [D1](decisions-for-maxim.md#d1-live-model-input-privacy-and-spend)).
 
 ## 2. System and components
 
@@ -23,14 +23,16 @@ flowchart LR
     K["Lookup orchestration<br/>validation and cache-first resolution"]
     D[("PostgreSQL<br/>card documents and lookup history")]
     P["Provider adapter<br/>deterministic fake by default"]
-    L["Optional live model"]
+    Q["Owner draft entry point<br/>explicit draft command, private review queue"]
+    L["Flash Next draft model<br/>Mac Studio LAN runtime"]
     M -->|"loopback HTTP / SSE"| A
     W -->|"loopback HTTP / SSE"| A
     A --> K
     A -->|"history and revisioned edits"| D
     K -->|"read stored card first; commit card + history"| D
     K -->|"miss only"| P
-    P -.->|"after provider decision"| L
+    Q -->|"one explicit request, one attempt"| L
+    L -.->|"draft for Maxim's review"| Q
 ```
 
 | Component | Choice and rationale |
@@ -39,6 +41,7 @@ flowchart LR
 | Backend | JDK 21, Spring Boot 3.5.x and Kotlin, one Gradle project with packages for domain, storage, providers, lookup, and HTTP. Use a pinned Gradle 8.14.x wrapper and a matching pinned Kotlin version. Spring MVC with an explicit bounded async executor is sufficient for a loopback SSE service. [Spring Boot 3.5 system requirements](https://docs.spring.io/spring-boot/3.5/system-requirements.html) |
 | Storage | PostgreSQL 18 in Docker Compose, Flyway migrations, Spring JDBC and short transactions. Use indexed canonical keys, JSONB card content, and relational IDs, revisions, and history. Exercise SQL on real PostgreSQL in tests. |
 | Provider | A backend-only Kotlin port that takes normalized request context and emits a structured preview (optional), then final content or a typed failure. A deterministic, network-free fixture adapter implements it. Provider-specific formats, configuration, and credentials stay within the adapter. |
+| Draft path | Review-only owner drafting per the 2026-12-13 D1 approval, separate from the lookup provider: an explicit owner request makes one non-streaming attempt against the configured Mac Studio LAN runtime, and the result waits in a private review queue for Maxim. The adapter is #40; the planned local `draft` command and queue are #90. Lookup misses never invoke the model. See [§11](#11-owner-draft-path). |
 | Browser companion | Plain HTML/JS and a dependency-free Node 24 loopback server that forwards the single lookup route and flushes SSE chunks as they arrive. Proves real browser consumption of the public contract and gives the subsequent web client a reference path. |
 
 Use one local workspace per backend/database. Both services bind to `127.0.0.1` by default, with no cross-origin access. Require the service's own loopback Host and port. Accept requests without an Origin from native clients and the proxy. Otherwise require the service's own origin. The browser proxy checks the browser's Origin before forwarding the lookup route, builds the upstream Host from its configured backend URL, and leaves the browser Origin off the upstream request. The desktop app does not read other apps' text, capture keystrokes, alter the clipboard, or submit while typing. The user enters text and presses Return or clicks Look up. Shared hosting, identity, and tenant isolation are release gates beyond this local design.
@@ -164,15 +167,15 @@ Stream errors use `unsupported_phrase` and `invalid_provider_output` (non-retrya
 
 1. Validate the submitted request and derive the canonical key. Check PostgreSQL before acquiring a generation slot. On hit, record history and return the stored card.
 2. On miss, reserve the key within the single backend process. A simultaneous miss for the same key gets `lookup_in_progress`. Limit generation to two distinct keys. Recheck storage after acquiring the slot and release all slots on every exit path.
-3. Use the fake provider by default. It returns curated deterministic content for a known unseeded fixture, publishes a valid preview before completion, and reports unsupported input for other misses. Test-only doubles exercise typed failures, timeouts, malformed content, and gated release. An optional live adapter may emit a verified-shape preview or a single final result; schema validity does not certify linguistic accuracy.
-4. Validate final content. Persist a generated card and its history entry in one transaction. Use an insert that preserves any existing card on canonical-key conflict, then return the winning record. Use no retry for model calls within one request. A failed or invalid generation leaves no card or history. External work takes place outside database transactions.
+3. Use the fake provider by default. It returns curated deterministic content for a known unseeded fixture, publishes a valid preview before completion, and reports unsupported input for other misses. Test-only doubles exercise typed failures, timeouts, malformed content, and gated release. The live model is not on this path: it sits behind the separate owner draft entry point ([§11](#11-owner-draft-path)), where one explicit request makes one attempt and the result reaches lookups only after Maxim's review and publication.
+4. Validate final content. Persist a generated card and its history entry in one transaction. Use an insert that preserves any existing card on canonical-key conflict, then return the winning record. A failed or invalid generation leaves no card or history. External work takes place outside database transactions.
 5. Saving a correction uses a compare-and-set on revision. For this single-user workspace the correction becomes the stored result for that key. The macOS editor exposes meaning, existing variant text, notes, warnings, and origin fields. Source and target language structure stay fixed. A stale edit keeps the draft intact and lets the user reload the latest revision and retry deliberately.
 
 ## 6. Latency and failure handling
 
 - **Measure useful content.** The first useful result is a parsed preview containing meaning, a target variant and example, or a complete stored card. Measure from explicit submit. Ignore header arrival and `accepted` for this metric. The app records elapsed time to its first visible useful state without logging content. The local harness measures from HTTP submission to parsing that same event.
 - **Keep stored lookups short.** Warm the process and pool, use an indexed key lookup and a short history write, and flush the complete frame immediately. Budget ≤250 ms for the local backend path on hits, with the balance of the 1,000 ms allocated to client handling and scheduling. Stored hits bypass provider and embedding calls.
-- **Bound cold work.** Flush the first valid preview as soon as available. Limit provider work to six seconds elapsed and the stream to ten seconds on the server. Give the client twelve seconds for the request. Start with four bounded MVC streaming workers and a short queue of eight, with two generation slots. Refuse overload rather than accumulate unbounded work. Live cold p95 near one second is a measurement goal. Model choice, network RTT, and structured first output determine whether it is attainable.
+- **Bound cold work.** Flush the first valid preview as soon as available. Limit provider work to six seconds elapsed and the stream to ten seconds on the server. Give the client twelve seconds for the request. Start with four bounded MVC streaming workers and a short queue of eight, with two generation slots. Refuse overload rather than accumulate unbounded work. The draft path is outside this gate: its metric is time to final draft, measured per attempt from the explicit request to reviewable output. The 2026-12-13 reasoning trial reached a 42-second median, and every attempt is bounded by the ten-minute deadline in [§11](#11-owner-draft-path).
 - **Reproduce the number.** Run 5 warm-up submissions followed by 30 serial measured submissions per cohort on the same warmed Mac stack. Use fixture hits for the stored cohort. For fake misses, remove only the designated generated fixture card and its linked history between trials, outside the timed interval, in a disposable acceptance database. Assert expected `servedFrom` and event order on each trial. Report nearest-rank p50 and p95 for first useful content and completion, plus counts and errors. The offline gate fails on errors or first-useful p95 above 1,000 ms in either cohort. Record separate GUI spot checks with the app timer and separate live measurements if enabled.
 
 ## 7. Repository layout and commands
@@ -223,12 +226,21 @@ The July baseline comes from the read-only architecture, product, knowledge, del
 | Risk | Mitigation or evidence needed |
 |---|---|
 | Shortcut registration, conflict, or focus behaves differently on Maxim's Mac | Test early on the actual machine with two editors and keyboard layouts in use. Show a menu-bar fallback and report registration failure. Escalate only if the global shortcut gate fails. |
-| Fake timings hide latency or weak equivalents from a real model | Report fake and live cohorts independently and review blind holdouts before claiming live readiness. Use the provider decision to set data and cost limits. |
+| Fake timings hide latency or weak equivalents from a real model | Report fake and live cohorts independently and review blind holdouts before claiming live readiness. Data and cost limits are the D1 limits approved on 2026-12-13, applied per attempt through the explicit owner draft entry point ([§11](#11-owner-draft-path)). |
 | Exact normalization misses inflections and cannot disambiguate polysemy | Constrain the acceptance corpus, preserve display text, and keep source/sense/counterpart concepts available for later retrieval work. |
 | Stale edits, duplicate misses, or stream interruption | Unique key, revision compare-and-set, bounded in-process reservations, transactional history, and explicit retry behavior. |
 | Model output overstates origins or gives a literal translation | Require structured examples and warnings, keep uncertain origin language, and review cards with a fluent reader. |
-| Private writing leaks into logs or an external provider | Bind services to loopback, redact content and credentials, default to the fake, and require an explicit provider/data decision before any live submission. |
+| Private writing leaks into logs or an external provider | Bind services to loopback, redact content and credentials, default to the fake, and keep every live submission inside the explicit owner draft entry point and the approved D1 limits ([D1](decisions-for-maxim.md#d1-live-model-input-privacy-and-spend)). |
 
 > **Coordinator note (2026-12-11, from T-010/T-012 reviews):** the PoC macOS UI uses AppKit views (panel, `RootView`, `ResultCardView`) so the app builds with Command Line Tools alone. SwiftUI property-wrapper macros need full Xcode and require Maxim's approval plus a plan update. T-013/T-014 build on the same AppKit result view.
 
 > **Coordinator note (2026-12-11, from T-004 review):** canonical lookup-key normalization is NFC → collapse Unicode White_Space → trim → lowercase(ROOT) → NFC (the final NFC makes it idempotent). Timestamps are UTC with uppercase `Z` and 0–9 fractional digits. T-008/T-009 use `DomainJson` at the HTTP boundary.
+
+## 11. Owner draft path
+
+Maxim approved Flash Next with reasoning on his Mac Studio LAN runtime on 2026-12-13, and he reviews every draft personally ([D1](decisions-for-maxim.md#d1-live-model-input-privacy-and-spend)). Drafting is review-only and separate from lookups: a normal lookup miss keeps the deterministic fixture flow, and only an explicit owner draft request reaches the model.
+
+- **Attempts and concurrency.** One explicit request makes one non-streaming attempt on the configured LAN runtime. One owner draft is active at a time; a second request while one is active is refused rather than queued. A model failure is terminal for that attempt, and a later explicit re-request is a new attempt.
+- **Payload and limits.** The request carries the separately configured external system prompt plus exactly the submitted phrase, `sourceLanguage`, and `targetLanguages` of one owner-submitted `LookupRequest`. Every attempt requires the bearer key from `PHRASEMATCH_DRAFT_API_KEY` and is bounded by a cap of 16,000 completion tokens total, including reasoning and answer tokens, a ten-minute deadline, and 64 KiB request and 1 MiB response body limits. There is no aggregate usage cap.
+- **Tracking.** The adapter is #40; the planned local `draft` command and its private review queue are #90. A draft becomes servable by lookups only after Maxim approves it and a separate catalog step publishes it.
+- **Metric.** Time to final draft is measured per attempt from the explicit request to reviewable output. The 2026-12-13 reasoning trial produced 46 cards from 49 phrases with a 42-second median; these are trial results, not targets. The 1,000 ms offline latency gate in [§6](#6-latency-and-failure-handling) applies only to the two cohorts it measures there: stored hits on the seed fixtures and deterministic fake misses.
