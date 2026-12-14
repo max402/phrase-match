@@ -106,10 +106,14 @@ internal class DraftConfig(
          */
         private fun completionsUri(baseUrl: String): URI {
             val uri = parse(baseUrl)
-            // The port must be present and a real one: java.net.URI accepts
-            // any integer after the colon at parse time, so the range is
-            // checked here rather than left to the transport to discover.
-            if ((uri.scheme != "http" && uri.scheme != "https") || uri.host == null || uri.port !in 0..65_535) {
+            // URI scheme names are case-insensitive (RFC 3986), and java.net.URI
+            // keeps the case as written, so the comparison folds it. The port
+            // must be present and a real one — java.net.URI accepts any integer
+            // after the colon at parse time — so the 1..65,535 range the
+            // backend's authority parsing enforces (ApiRequestGuard) is checked
+            // here rather than left to the transport to discover.
+            val scheme = uri.scheme?.lowercase()
+            if ((scheme != "http" && scheme != "https") || uri.host == null || uri.port !in 1..65_535) {
                 throw DraftConfigurationException()
             }
             if (uri.userInfo != null || uri.rawQuery != null || uri.rawFragment != null) {
@@ -134,9 +138,11 @@ internal class DraftConfig(
          * Reads [path] — an absolute path outside the repository — as strict
          * UTF-8 and returns its exact text: bytes are preserved, nothing is
          * trimmed or normalized. Invalid UTF-8 is rejected rather than
-         * replaced; reading stops at [MAX_PROMPT_BYTES] and one byte past it,
-         * so an oversized prompt is a configuration failure without the whole
-         * file ever being decoded (AC3).
+         * replaced; reading stops at [MAX_PROMPT_BYTES] itself, and the file's
+         * own size then decides whether a full read means exactly the limit
+         * (accepted) or an overflow (rejected), so an oversized prompt is a
+         * configuration failure without byte 65,538 ever being read and the
+         * whole file ever being decoded (AC3).
          */
         private fun readPrompt(path: String): String {
             val file = File(path)
@@ -144,11 +150,14 @@ internal class DraftConfig(
                 throw DraftConfigurationException()
             }
             val bytes = try {
-                file.inputStream().use { it.readNBytes(MAX_PROMPT_BYTES + 1) }
+                file.inputStream().use { it.readNBytes(MAX_PROMPT_BYTES) }
             } catch (io: IOException) {
                 throw DraftConfigurationException()
             }
-            if (bytes.size > MAX_PROMPT_BYTES) {
+            // A read that filled the cap cannot tell a 65,537-byte prompt from
+            // a larger one; the size of the very file that was opened settles
+            // it without reading a single further byte.
+            if (bytes.size == MAX_PROMPT_BYTES && file.length() > MAX_PROMPT_BYTES) {
                 throw DraftConfigurationException()
             }
             val decoder = Charsets.UTF_8.newDecoder()
