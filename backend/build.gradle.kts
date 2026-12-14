@@ -40,6 +40,9 @@ dependencies {
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit5")
+    // Package-boundary rule for the production packages (#144). Pinned
+    // deliberately; upgrades go through their own change.
+    testImplementation("com.tngtech.archunit:archunit:1.5.1")
     // Real PostgreSQL for the storage suite (poc-plan §8: "Run migrations,
     // atomic card/history writes ... against PostgreSQL Testcontainers").
     testImplementation("org.testcontainers:testcontainers")
