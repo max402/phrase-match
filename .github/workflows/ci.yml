@@ -15,11 +15,11 @@ jobs:
     name: CI / Web
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           submodules: true
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
           cache: npm
@@ -33,11 +33,11 @@ jobs:
     name: CI / Contract
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           submodules: true
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
           cache: npm
@@ -51,7 +51,7 @@ jobs:
     name: CI / Backend
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           submodules: true
           persist-credentials: false
@@ -60,11 +60,18 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          # setup-gradle is the sole Gradle cache manager: pushes to main
+          # read and write the shared gradle-dependencies-* cache; feature
+          # branch pushes and pull_request events (including forks) only
+          # restore it.
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+          add-job-summary: always
       - name: Check Docker daemon
         run: docker info
       - name: Run backend tests
         working-directory: backend
-        run: ./gradlew test
+        run: bash ../.github/scripts/run-backend-tests.sh
       - name: List executed test classes
         run: ls backend/build/test-results/test/
 
@@ -79,7 +86,7 @@ jobs:
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           submodules: true
           persist-credentials: false
