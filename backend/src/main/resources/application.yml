@@ -26,3 +26,28 @@ spring:
     formcontent:
       filter:
         enabled: false
+
+# Database-aware readiness (#145). Actuator serves its health endpoint on the
+# same server — the `server` address and port above — beside the independent
+# liveness at GET /health; no separate management port is configured.
+management:
+  endpoints:
+    web:
+      exposure:
+        # The health endpoint is the only Actuator surface over HTTP: metrics,
+        # env, and the rest stay unexposed and 404.
+        include: health
+  endpoint:
+    health:
+      # Status only, never the component breakdown: a probe caller needs the
+      # status, not this service's internals.
+      show-details: never
+      show-components: never
+      # Kubernetes-style liveness/readiness probe state on the health endpoint.
+      probes:
+        enabled: true
+      group:
+        # "Lookup traffic may reach PostgreSQL" is readiness: the process's own
+        # probe state plus the database health indicator.
+        readiness:
+          include: readinessState,db
