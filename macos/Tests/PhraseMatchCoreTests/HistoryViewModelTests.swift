@@ -41,6 +41,8 @@ private final class GatedHistoryClient: HistoryClient, @unchecked Sendable {
             }
             self.lock.unlock()
             for waiter in arrivals {
+                // Arrival won the wait: retire that waiter's guard too.
+                waiter.guardTask.cancel()
                 waiter.continuation.resume()
             }
         }
@@ -134,9 +136,14 @@ private final class GatedHistoryClient: HistoryClient, @unchecked Sendable {
 
 /// One parked wait for a history call, held by the fake until the awaited
 /// calls arrive, the wait's own guard expires, or the waiter is cancelled.
+///
+/// The guard task travels with the reservation: whoever removes the reservation
+/// from under the lock cancels the guard with it, so a retired wait never
+/// leaves its guard running to fail a later reservation.
 private struct HistoryWaiter {
     let target: Int
     let continuation: CheckedContinuation<Void, any Error>
+    let guardTask: Task<Void, Never>
 }
 
 /// The failure guard's error: the request a test was waiting for never
@@ -165,7 +172,15 @@ extension GatedHistoryClient {
     /// - Whichever event reaches the reservation first — arrival, guard, or
     ///   cancellation — removes it under the lock and resumes it, so a
     ///   reservation publishes at most once and a retired reservation can
-    ///   never be published late.
+    ///   never be published late. Arrival and cancellation cancel the
+    ///   guard task along with the reservation, so a finished wait never
+    ///   leaves its guard running.
+    ///
+    /// The guard starts in the same locked region that inserts the
+    /// reservation, so its deadline can only be examined after the wait is
+    /// findable: a guard that expires while the runner is busy cannot miss a
+    /// waiter that registers moments later and then leave it parked with no
+    /// guard left to wake it.
     ///
     /// The waiter parks on a continuation the fake resumes from the
     /// request's own task, so observing an arrival costs no main-actor time.
@@ -177,14 +192,8 @@ extension GatedHistoryClient {
         // Reserve the place before checking the count, so a call that
         // arrives between the check and the parking still publishes to us.
         let token = reserveHistoryWaiter()
-        let guardTask = Task { [weak self] in
-            // A thrown sleep means the wait already ended; nothing to fail.
-            do { try await Task.sleep(for: timeout) } catch { return }
-            self?.timeOutHistoryWaiter(token, target: count, waited: timeout)
-        }
-        defer { guardTask.cancel() }
         return try await withTaskCancellationHandler {
-            try await awaitHistoryWaiter(token, target: count)
+            try await awaitHistoryWaiter(token, target: count, within: timeout)
         } onCancel: { [weak self] in
             self?.cancelHistoryWaiter(token)
         }
@@ -198,12 +207,17 @@ extension GatedHistoryClient {
         return token
     }
 
-    /// Park the reservation for `token`, or take it immediately when the
-    /// awaited calls are already recorded (or the waiter is already
-    /// cancelled). A cancellation that lands between this check and the
-    /// parking is caught by the cancellation handler; the one that lands
-    /// before it finds an empty reservation and is bounded by the guard.
-    private func awaitHistoryWaiter(_ token: UInt64, target: Int) async throws {
+    /// Park the reservation for `token` together with its guard, or take it
+    /// immediately when the awaited calls are already recorded (or the waiter
+    /// is already cancelled). The guard task is created while the lock is
+    /// still held, so the guard cannot reach its deadline — and therefore
+    /// cannot look for this reservation — before the registration is visible
+    /// to it. A cancellation that lands between the check and the parking is
+    /// caught by the handler; the rare one that lands after the handler has
+    /// looked and before the insertion still has its own guard to bound it.
+    private func awaitHistoryWaiter(_ token: UInt64,
+                                    target: Int,
+                                    within timeout: Duration) async throws {
         try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<Void, any Error>) in
             lock.lock()
@@ -214,8 +228,14 @@ extension GatedHistoryClient {
                 lock.unlock()
                 continuation.resume(throwing: CancellationError())
             } else {
+                let guardTask = Task { [weak self] in
+                    // A thrown sleep means the wait already ended; nothing to fail.
+                    do { try await Task.sleep(for: timeout) } catch { return }
+                    self?.timeOutHistoryWaiter(token, target: target, waited: timeout)
+                }
                 historyWaiters[token] = HistoryWaiter(target: target,
-                                                       continuation: continuation)
+                                                      continuation: continuation,
+                                                      guardTask: guardTask)
                 lock.unlock()
             }
         }
@@ -233,11 +253,13 @@ extension GatedHistoryClient {
     }
 
     /// Retire the reservation for `token` because the waiting task was
-    /// cancelled. A no-op when something already published it.
+    /// cancelled, cancelling its guard with it. A no-op when something
+    /// already published it.
     private func cancelHistoryWaiter(_ token: UInt64) {
         lock.lock()
         let waiter = historyWaiters.removeValue(forKey: token)
         lock.unlock()
+        waiter?.guardTask.cancel()
         waiter?.continuation.resume(throwing: CancellationError())
     }
 }
@@ -892,5 +914,13 @@ struct HistoryViewModelTests {
         try await waitForHistoryCall(client, count: 1)
         #expect(client.historyCallCount == 1)
         #expect(client.historyCalls.first?.before == nil)
+
+        // Hand the registered call its response and await the refresh, so the
+        // task, model and client are all finished before this test returns
+        // instead of outliving it with the response still held by the fake.
+        let refreshTask = model.runningListTask
+        client.completeHistory(makePage(items: [], nextBefore: nil))
+        await refreshTask?.value
+        #expect(!model.listState.isLoading)
     }
 }
