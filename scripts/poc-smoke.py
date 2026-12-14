@@ -98,6 +98,15 @@ TERMINAL_EVENTS = frozenset({"complete", "lookup_error"})
 # reader rather than sitting invisibly inside a string.
 NON_BREAKING_SPACE = chr(0xA0)
 
+# The exact spelling phase one submits for the first seed: the curated phrase folded to
+# lower case and padded with spaces that read as one non-breaking space. §3 keys the
+# curated card from it while §5 stores the text as typed, so it is the one phrase in the
+# run that phase two never submits itself — which is why phase two can use its history
+# row as proof of the rows written before the restart. A module constant for exactly
+# that reason: both phases have to name the same bytes without either reading them out
+# of the other's state.
+SEED_TIGHTEN_SUBMISSION = "  " + PHRASE_SEED_TIGHTEN.lower().replace(" ", NON_BREAKING_SPACE) + "  "
+
 
 class SmokeFailure(Exception):
     """A check's verdict: what the stack did disagrees with the contract."""
@@ -854,7 +863,7 @@ class Smoke:
         submitted spelling stays in history exactly as typed (checked there).
         """
         require(self.seed_tighten_card_id is not None, "the curated-spelling seed lookup did not record a card id")
-        submitted = "  " + PHRASE_SEED_TIGHTEN.lower().replace(" ", NON_BREAKING_SPACE) + "  "
+        submitted = SEED_TIGHTEN_SUBMISSION
         reading = self.client.lookup(submitted)
         require(
             reading.names() == ["accepted", "complete"],
@@ -904,6 +913,14 @@ class Smoke:
         held generation slot. So this check retries while §4's retryable codes say to
         retry, requires a complete terminal card when it is done, and reads that card
         back from storage.
+
+        The two outcomes are different streams, and §4 pairs the frame order with the
+        `servedFrom` value rather than allowing either order with either value. A
+        committed first attempt leaves a stored hit: `accepted → complete`, no preview.
+        An attempt that aborted before persistence leaves a cold miss, and §4 answers a
+        cold miss with the generated sequence: `accepted → preview → complete`. Both are
+        a healthy recovery from the hang-up — rejecting the second one would fail the
+        smoke on a backend that behaved exactly as the contract says it may.
         """
         attempts = 0
         while True:
@@ -911,7 +928,7 @@ class Smoke:
             reading = self.client.lookup(PHRASE_FAKE_GENERATED)
             require(reading.tail is None, f"the recovery lookup ended incomplete: {reading.tail} (stopped on {reading.stopped_on})")
             require(
-                reading.names() in (["accepted", "complete"], ["accepted", "lookup_error"]),
+                reading.names() in (["accepted", "complete"], ["accepted", "preview", "complete"], ["accepted", "lookup_error"]),
                 f"the recovery lookup carried {reading.names()}",
             )
             terminal = reading.events[-1]
@@ -926,7 +943,23 @@ class Smoke:
             time.sleep(RECOVERY_RETRY_SECONDS)
 
         complete = terminal.data
-        require(complete["servedFrom"] in ("stored", "generated"), f"the recovered lookup reported {complete['servedFrom']!r}")
+        served_from = complete["servedFrom"]
+        require(served_from in ("stored", "generated"), f"the recovered lookup reported {served_from!r}")
+        if served_from == "generated":
+            # The interrupted attempt never persisted anything: this retry is a cold
+            # lookup, and the preview is what a cold lookup is required to carry.
+            require(
+                reading.names() == ["accepted", "preview", "complete"],
+                f"the recovery regenerated the card but carried {reading.names()}, expected ['accepted', 'preview', 'complete']",
+            )
+            require_valid_preview(reading.payload("preview"))
+        else:
+            # The interrupted attempt did persist: the retry is a stored hit, and §4
+            # sends a stored hit without a preview.
+            require(
+                reading.names() == ["accepted", "complete"],
+                f"the recovery served the stored card but carried {reading.names()}, expected ['accepted', 'complete'] with no preview",
+            )
         card = require_valid_card(complete["card"], "the recovered card")
         require(card["revision"] == 1, f"the recovered card is at revision {card['revision']}, expected a first revision of 1")
         require(
@@ -1172,7 +1205,18 @@ class Smoke:
         self._check_seed_hit(PHRASE_SEED_DIRTY_LAUNDRY, SEED_DIRTY_LAUNDRY_FIXTURE, "seed dirty-laundry after the restart")
 
     def check_history_persisted_across_restart(self) -> None:
-        """The rows written before the restart are the rows readable after it."""
+        """The rows written before the restart are the rows readable after it.
+
+        The three curated phrases cannot carry that claim by themselves. The phase-two
+        lookups that run ahead of this check — the corrected card fetched by phrase, and
+        both seeds served again — submit all three of those phrases themselves, so a
+        history table that had lost every pre-restart row would still answer with every
+        one of them here. What phase two never writes is the padded lowercased spelling
+        of `SEED_TIGHTEN_SUBMISSION`: only phase one submits it, and §5 stores it exactly
+        as typed. Its row is therefore the one row on this page that can only have
+        survived the restart, and the check requires it by that exact spelling, derived
+        from the same constant phase one submitted.
+        """
         page = self.client.get_history(limit=100)
         items, next_before = self._history_items(page, "the history page after the restart")
         require(next_before is None, f"the page after the restart reports nextBefore {next_before!r} with {len(items)} entries")
@@ -1180,6 +1224,11 @@ class Smoke:
         for phrase in (PHRASE_SEED_TIGHTEN, PHRASE_SEED_DIRTY_LAUNDRY, PHRASE_FAKE_GENERATED):
             require(phrase in phrases, f"after the restart no history entry records {phrase!r}; the page records {phrases}")
         require(PHRASE_UNSUPPORTED not in phrases, f"after the restart the unsupported input has a history entry: {phrases}")
+        require(
+            SEED_TIGHTEN_SUBMISSION in phrases,
+            f"after the restart no history entry keeps phase one's submitted spelling {SEED_TIGHTEN_SUBMISSION!r}; "
+            f"the page records {phrases}, and phase two submits none of those bytes itself",
+        )
 
         fake_entries = [item for item in items if item["phrase"] == PHRASE_FAKE_GENERATED]
         require(fake_entries, f"no history entry records {PHRASE_FAKE_GENERATED!r}")
