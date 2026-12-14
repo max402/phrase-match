@@ -280,6 +280,43 @@ struct LookupViewModelTests {
         await model2.lookupTask?.value
     }
 
+    /// The two network conditions the typed client names for mobile (ticket
+    /// #62) are retryable and carry their own codes and advice: "no connection
+    /// on this device" is not "nothing answers at that address", and neither
+    /// is "the backend refused".
+    @Test func thrownOfflineAndUnreachableFailuresAreRetryable() async throws {
+        let client = GatedLookupClient()
+        let model = LookupViewModel(client: client, clockNanos: { 0 },
+                                    emitLog: { _ in })
+        model.submit(phrase: "делать из мухи слона")
+        #expect(await waitForStream(client))
+        client.fail(PhraseMatchClientError.offline)
+        let offline = LookupFailure(
+            code: "offline",
+            message: "You appear to be offline. Reconnect, then try again.",
+            retryable: true
+        )
+        #expect(await waitUntil { model.state == .failed(offline) })
+        await model.lookupTask?.value
+        #expect(model.state == .failed(offline))
+
+        let client2 = GatedLookupClient()
+        let model2 = LookupViewModel(client: client2, clockNanos: { 0 },
+                                     emitLog: { _ in })
+        model2.submit(phrase: "закручивание гаек")
+        #expect(await waitForStream(client2))
+        client2.fail(PhraseMatchClientError.unreachable)
+        let unreachable = LookupFailure(
+            code: "unreachable",
+            message: "Could not find the PhraseMatch backend at its address. "
+                + "Check the address, then try again.",
+            retryable: true
+        )
+        #expect(await waitUntil { model2.state == .failed(unreachable) })
+        await model2.lookupTask?.value
+        #expect(unreachable.retryable)
+    }
+
     /// A blank submit after a provisional preview retires the previous
     /// lookup before validating: the validation error is shown, and the
     /// retired lookup's later completion or failure cannot overwrite it.

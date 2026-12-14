@@ -346,6 +346,21 @@ public final class HistoryViewModel {
                 message: "The request took too long. Try again.",
                 retryable: true
             )
+        case .offline:
+            // No connection on this device at all: the advice is about the
+            // device, and retrying once the connection is back is the fix.
+            return LookupFailure(
+                code: "offline",
+                message: "You appear to be offline. Reconnect, then try again.",
+                retryable: true
+            )
+        case .unreachable:
+            return LookupFailure(
+                code: "unreachable",
+                message: "Could not find the PhraseMatch backend at its address. "
+                    + "Check the address, then try again.",
+                retryable: true
+            )
         case .transport:
             return LookupFailure(
                 code: "transport",

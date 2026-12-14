@@ -41,7 +41,17 @@ public enum PhraseMatchClientError: Error, Equatable, Sendable {
     case invalidResponse(String)
     /// A transport-level failure; carries the underlying description.
     case transport(String)
-    /// The twelve-second resource deadline elapsed.
+    /// The device has no network connection at all
+    /// (`URLError.notConnectedToInternet`): an offline device, not a backend
+    /// that is merely down or refusing connections.
+    case offline
+    /// The endpoint's host could not be found or reached
+    /// (`URLError.cannotFindHost`, `URLError.dnsLookupFailed`,
+    /// `URLError.cannotConnectToHost`): the name resolves nowhere, or nothing
+    /// answers at the address.
+    case unreachable
+    /// The operation's deadline elapsed — the lookup stream's or a single
+    /// JSON request's, whichever budget the call was configured with.
     case timeout
 }
 
@@ -147,12 +157,16 @@ public struct LookupStream: AsyncSequence, Sendable {
     }
 }
 
-/// The typed client for the PhraseMatch loopback API (plan §4).
+/// The typed client for the PhraseMatch API (plan §4).
 ///
 /// - Base URL defaults to `http://127.0.0.1:8080` and accepts a validated
-///   loopback `PHRASEMATCH_BASE_URL` override.
-/// - Every request carries the twelve-second resource deadline, whatever
-///   session the client was constructed with.
+///   loopback `PHRASEMATCH_BASE_URL` override; `init(configuration:)` takes a
+///   validated endpoint and its deadlines instead, which is how mobile points
+///   at a deployed backend.
+/// - Each operation carries its own deadline, whatever session the client was
+///   constructed with: the lookup stream gets `lookupDeadline`, a single JSON
+///   request gets `requestDeadline`. The macOS default paths keep the
+///   twelve-second resource deadline for both (plan §6).
 /// - `lookup(phrase:)` streams semantic events as they arrive using
 ///   `URLSession.bytes(for:delegate:)`; cancelling the stream cancels the
 ///   network task, and a terminal event ends delivery.
@@ -160,8 +174,10 @@ public struct PhraseMatchClient: Sendable {
     /// Default loopback base URL.
     public static let defaultBaseURLString = "http://127.0.0.1:8080"
 
-    /// Per-request deadline for every resource (plan §6: twelve seconds
-    /// for the client, against a ten-second server stream budget).
+    /// Per-request deadline for every resource on the macOS default paths
+    /// (plan §6: twelve seconds for the client, against a ten-second server
+    /// stream budget). A `ClientConfiguration` replaces it with one deadline
+    /// per operation.
     public static let resourceDeadline: TimeInterval = 12
 
     /// Environment override for the backend base URL. Must resolve to a
@@ -189,16 +205,50 @@ public struct PhraseMatchClient: Sendable {
     /// body before sending it.
     static let maxRequestBodyBytes = 32 * 1024
 
-    /// The validated backend base URL.
+    /// The validated backend base URL. Contract paths are appended to its
+    /// path, so a configured prefix survives: `https://host/pm` plus a lookup
+    /// is `POST /pm/api/v1/lookups`.
     public let baseURL: URL
 
     private let session: URLSession
     private let redirectRejector: RedirectRejectingDelegate
-    /// The deadline enforced client-side for every request, whatever session
+    /// The lookup stream's deadline, enforced client-side whatever session
     /// carries it (see `withResourceDeadline`).
-    private let resourceDeadline: TimeInterval
+    private let lookupDeadline: TimeInterval
+    /// A single JSON request's deadline, enforced client-side whatever session
+    /// carries it (see `withResourceDeadline`).
+    private let requestDeadline: TimeInterval
 
-    /// Create a client.
+    /// The resource timeout the client's own session carries: the longest of
+    /// the two operation deadlines, so the transport never cuts the lookup
+    /// stream short because the JSON budget is smaller. An injected session
+    /// reports whatever it was built with — for those the client-side race in
+    /// `withResourceDeadline` is what makes the deadlines authoritative.
+    var configuredResourceTimeout: TimeInterval {
+        session.configuration.timeoutIntervalForResource
+    }
+
+    /// Create a client from a validated endpoint and its operation deadlines
+    /// (ticket #62, GH-57): the configuration's normalised base URL, the
+    /// lookup stream on `lookupDeadline`, and a single JSON request on
+    /// `requestDeadline`. This is the path a mobile build uses to point at a
+    /// deployed backend; the macOS defaults stay on `init(baseURLString:)`.
+    ///
+    /// - Parameter session: an injected session (tests register mock
+    ///   protocols); otherwise a session whose resource timeout covers the
+    ///   longest operation, with each request's idle timeout set to its own
+    ///   operation.
+    public init(configuration: ClientConfiguration, session: URLSession? = nil) throws {
+        self.init(baseURL: configuration.baseURL,
+                  session: session,
+                  lookupDeadline: configuration.lookupDeadline,
+                  requestDeadline: configuration.requestDeadline,
+                  rejectsRedirects: true)
+    }
+
+    /// Create a macOS client: the twelve-second resource deadline for every
+    /// operation, on the validated `PHRASEMATCH_BASE_URL` override when one is
+    /// set and on the loopback default otherwise.
     ///
     /// - Parameters:
     ///   - baseURLString: explicit base URL; when nil, the validated
@@ -207,9 +257,14 @@ public struct PhraseMatchClient: Sendable {
     ///   - session: an injected session (tests register mock protocols);
     ///     a fresh session with the resource deadline is built otherwise.
     public init(baseURLString: String? = nil, session: URLSession? = nil) throws {
-        try self.init(baseURLString: baseURLString,
-                      session: session,
-                      resourceDeadline: PhraseMatchClient.resourceDeadline)
+        let raw = baseURLString
+            ?? ProcessInfo.processInfo.environment[Self.baseURLEnvironmentKey]
+            ?? Self.defaultBaseURLString
+        self.init(baseURL: try Self.validatedBaseURL(raw),
+                  session: session,
+                  lookupDeadline: Self.resourceDeadline,
+                  requestDeadline: Self.resourceDeadline,
+                  rejectsRedirects: true)
     }
 
     /// Test-facing initializer: the shortened resource deadline and the
@@ -218,10 +273,10 @@ public struct PhraseMatchClient: Sendable {
     /// would trap during conversion to the timer's nanoseconds, nor silently
     /// widen the loopback-only redirect policy.
     ///
-    /// - Parameter resourceDeadline: the per-request deadline. It is enforced
-    ///   client-side for every session — Foundation's `timeoutInterval`
-    ///   measures idle time only, so a stream that keeps trickling data
-    ///   would otherwise run past it.
+    /// - Parameter resourceDeadline: the deadline for *every* operation —
+    ///   lookup and JSON alike. Each one is enforced client-side for every
+    ///   session — Foundation's `timeoutInterval` measures idle time only, so
+    ///   a stream that keeps trickling data would otherwise run past it.
     /// - Parameter rejectsRedirects: when false (tests only), the session
     ///   follows redirects; the control that the rejection is observable.
     init(baseURLString: String? = nil,
@@ -231,15 +286,34 @@ public struct PhraseMatchClient: Sendable {
         let raw = baseURLString
             ?? ProcessInfo.processInfo.environment[Self.baseURLEnvironmentKey]
             ?? Self.defaultBaseURLString
-        self.baseURL = try Self.validatedBaseURL(raw)
-        self.resourceDeadline = resourceDeadline
+        self.init(baseURL: try Self.validatedBaseURL(raw),
+                  session: session,
+                  lookupDeadline: resourceDeadline,
+                  requestDeadline: resourceDeadline,
+                  rejectsRedirects: rejectsRedirects)
+    }
+
+    /// The one designated initializer: the two deadlines are stored as given,
+    /// and only a session the client builds itself is configured.
+    private init(baseURL: URL,
+                 session: URLSession?,
+                 lookupDeadline: TimeInterval,
+                 requestDeadline: TimeInterval,
+                 rejectsRedirects: Bool) {
+        self.baseURL = baseURL
+        self.lookupDeadline = lookupDeadline
+        self.requestDeadline = requestDeadline
         self.redirectRejector = RedirectRejectingDelegate(rejectsRedirects: rejectsRedirects)
         if let session {
             self.session = session
         } else {
             let configuration = URLSessionConfiguration.default
-            configuration.timeoutIntervalForRequest = resourceDeadline
-            configuration.timeoutIntervalForResource = resourceDeadline
+            // `timeoutIntervalForResource` is a ceiling on the whole transfer,
+            // so it takes the *longest* operation: a lookup may legitimately run
+            // for its full budget while a JSON request is cut off far earlier.
+            // Each request's *idle* timeout is the shorter, per-operation value,
+            // set on the `URLRequest` itself in `send` and `runLookup`.
+            configuration.timeoutIntervalForResource = max(lookupDeadline, requestDeadline)
             self.session = URLSession(configuration: configuration)
         }
     }
@@ -397,7 +471,8 @@ public struct PhraseMatchClient: Sendable {
     /// - A stream that ends before its terminal event — EOF, a broken
     ///   transport, or an unterminated trailing frame — throws
     ///   `.interruptedStream`.
-    /// - Deadline expiry throws `.timeout`; consumer cancellation is quiet.
+    /// - The stream runs on the configured `lookupDeadline`; expiry throws
+    ///   `.timeout` and consumer cancellation is quiet.
     /// - Cancelling the consumer (or the stream) cancels the network task;
     ///   reaching the terminal event also cancels it, so superseded or
     ///   dismissed lookups stop delivering and stop consuming a slot. Events
@@ -407,11 +482,11 @@ public struct PhraseMatchClient: Sendable {
         LookupStream { continuation in
             let task = Task {
                 do {
-                    // The resource deadline holds for the whole stream on
+                    // The lookup deadline holds for the whole stream on
                     // every session: an idle-timeout-only Foundation setup
                     // would never cut off a stream that keeps delivering
                     // data.
-                    try await withResourceDeadline {
+                    try await withResourceDeadline(lookupDeadline) {
                         try await self.runLookup(phrase: phrase, continuation: continuation)
                     }
                 } catch is CancellationError {
@@ -431,23 +506,29 @@ public struct PhraseMatchClient: Sendable {
         }
     }
 
-    /// The resource deadline as a client-side race, for every session the
+    /// Race one operation against its own deadline, for every session the
     /// client was constructed with.
     ///
     /// Foundation only enforces `URLRequest.timeoutInterval` (and
     /// `URLSessionConfiguration.timeoutIntervalForRequest`) as *idle*
-    /// timeouts — they reset whenever data arrives — and an injected session
-    /// may carry no `timeoutIntervalForResource` at all. Racing the work
-    /// against a timer enforces the contract deadline regardless: when it
-    /// expires, the work task is cancelled — which tears down the underlying
-    /// transport — and `.timeout` is thrown.
+    /// timeouts — they reset whenever data arrives — `timeoutIntervalForResource`
+    /// is a ceiling the client cannot share between a long lookup and a short
+    /// JSON request, and an injected session may carry no resource timeout at
+    /// all. Racing the work against a timer enforces the configured deadline
+    /// regardless: when it expires, the work task is cancelled — which tears
+    /// down the underlying transport — and `.timeout` is thrown.
+    ///
+    /// - Parameter deadline: the budget for *this* operation — the lookup
+    ///   stream's or a single JSON request's. The race, not the session's
+    ///   timeouts, is what the contract relies on.
     private func withResourceDeadline<T: Sendable>(
+        _ deadline: TimeInterval,
         _ work: @Sendable @escaping () async throws -> T
     ) async throws -> T {
         // Clamp before converting: a value outside the representable range
         // (negative, NaN, `.infinity`) would otherwise trap the `UInt64`
         // conversion.
-        let seconds = min(max(0, resourceDeadline), Double(UInt32.max))
+        let seconds = min(max(0, deadline), Double(UInt32.max))
         let nanoseconds = UInt64(seconds * 1_000_000_000)
         return try await withThrowingTaskGroup(of: DeadlineRace<T>.self) { group in
             group.addTask {
@@ -495,7 +576,10 @@ public struct PhraseMatchClient: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.httpBody = try WireCoding.makeEncoder().encode(LookupRequest(phrase: phrase))
-        request.timeoutInterval = resourceDeadline
+        // The lookup's own idle timeout: a stream that keeps trickling bytes
+        // never trips it, which is why the client-side race carries the real
+        // budget.
+        request.timeoutInterval = lookupDeadline
 
         let bytes: URLSession.AsyncBytes
         let response: URLResponse
@@ -572,10 +656,12 @@ public struct PhraseMatchClient: Sendable {
         }
     }
 
-    /// Map a lookup failure onto the typed contract errors. Consumer
-    /// cancellation stays a `CancellationError` (quiet); deadline expiry
-    /// becomes `.timeout`; a broken stream after the response started
-    /// becomes `.interruptedStream`; a failure before it stays transport.
+    /// Map a lookup failure onto the typed contract errors, in this order of
+    /// precedence: consumer cancellation stays a `CancellationError` (quiet),
+    /// deadline expiry becomes `.timeout`, a stream that broke *after* the
+    /// response started becomes `.interruptedStream` whatever the transport
+    /// said about why, and only a failure *before* the stream started names
+    /// the network condition — offline, unreachable, or transport.
     /// Errors that are already part of the typed contract pass through.
     private func mapLookupFailure(_ error: any Error, streamStarted: Bool) -> any Error {
         if let clientError = error as? PhraseMatchClientError {
@@ -598,9 +684,32 @@ public struct PhraseMatchClient: Sendable {
             return PhraseMatchClientError.interruptedStream
         }
         if let urlError = error as? URLError {
-            return PhraseMatchClientError.transport(urlError.localizedDescription)
+            return Self.networkError(for: urlError.code)
+                ?? PhraseMatchClientError.transport(urlError.localizedDescription)
         }
         return PhraseMatchClientError.transport(String(describing: error))
+    }
+
+    /// The typed error for a transport failure that names the *network*
+    /// rather than the request: a device with no connection at all is
+    /// `.offline`, and a host that cannot be resolved or answered is
+    /// `.unreachable`. Both are retryable, and both are distinct from
+    /// `.transport` so a client can tell "no network on this device" from
+    /// "something went wrong on the way to the backend" (ticket #62).
+    /// Cancellation and deadline expiry are handled by the callers before
+    /// this is consulted, so they keep their precedence.
+    ///
+    /// - Returns: the typed error, or nil when the code says nothing more
+    ///   than "transport".
+    private static func networkError(for code: URLError.Code) -> PhraseMatchClientError? {
+        switch code {
+        case .notConnectedToInternet:
+            return .offline
+        case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost:
+            return .unreachable
+        default:
+            return nil
+        }
     }
 
     private enum FrameDelivery {
@@ -655,17 +764,27 @@ public struct PhraseMatchClient: Sendable {
         url(path: "/api/v1/history", query: query)
     }
 
+    /// Run one JSON call on the request deadline: GET a card, GET a history
+    /// page, PUT a card, and the uncached re-read after a conflict all share
+    /// this single-request budget, never the lookup stream's longer one.
     private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        // The resource deadline holds on every construction path, including
-        // an injected session whose configuration carries no timeout.
+        // The JSON deadline holds on every construction path, including an
+        // injected session whose configuration carries no timeout.
         var prepared = request
-        prepared.timeoutInterval = resourceDeadline
+        prepared.timeoutInterval = requestDeadline
         let request = prepared
-        return try await withResourceDeadline {
+        return try await withResourceDeadline(requestDeadline) {
             try await self.performSend(request)
         }
     }
 
+    /// One `data(for:)` round trip, with the transport's failures mapped onto
+    /// the typed contract errors. Cancellation is checked first, so a call the
+    /// caller abandoned stays a `CancellationError` — never a `.timeout`, and
+    /// never an `.offline`/`.unreachable` report that would hide the cancel
+    /// (ticket #62, AC4). Then an idle timeout the session tripped itself is
+    /// `.timeout`, an offline or unreachable network is typed as such, and
+    /// anything else stays `.transport`.
     private func performSend(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         do {
             let (data, response) = try await session.data(for: request, delegate: redirectRejector)
@@ -688,7 +807,8 @@ public struct PhraseMatchClient: Sendable {
 
     private func transportError(_ error: URLError) -> PhraseMatchClientError {
         if error.code == .timedOut { return .timeout }
-        return .transport(error.localizedDescription)
+        return Self.networkError(for: error.code)
+            ?? .transport(error.localizedDescription)
     }
 
     private func httpError(status: Int, body: Data) -> PhraseMatchClientError {
