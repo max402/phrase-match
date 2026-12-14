@@ -5,8 +5,8 @@ Run:
 
     python3 scripts/tests/test_poc_smoke.py
 
-Three things get tested here, because all three decide a smoke verdict from data
-that arrives in awkward shapes:
+Four things get tested here, because all four decide a smoke verdict from data that
+arrives in awkward shapes:
 
 - **Incremental parsing.** §4 requires a client to cope with "arbitrary byte
   chunking", so the parser is driven with the shared `contract/fixtures/wire` streams
@@ -21,11 +21,20 @@ that arrives in awkward shapes:
 - **Scenario evidence.** A scenario's exit status and the evidence line it prints are
   two independent claims about the same run. The audit refuses the cases where they
   disagree, where one is missing, or where the log after the claim contradicts it.
+- **Scenario checks without a backend.** Two verdicts are decided from canned streams
+  and a canned history page, because each has more than one passing shape and the smoke
+  has to accept all of them: the frame order that counts as recovering from a lookup the
+  client hung up on — the stored hit `accepted → complete` when the interrupted attempt
+  persisted, or the cold retry `accepted → preview → complete` when it aborted before
+  persistence — and the history row that proves the pre-restart rows survived a restart
+  rather than being written by the phase-two lookups that run ahead of the check.
 """
 
 from __future__ import annotations
 
+import copy
 import importlib.util
+import json
 import pathlib
 import sys
 import unittest
@@ -67,6 +76,85 @@ def fixture(name: str) -> bytes:
     if not path.is_file():
         raise AssertionError(f"the shared wire fixture {path} is missing")
     return path.read_bytes()
+
+
+# The card id the shared generated wire fixture carries, so a canned stream and the card
+# id the smoke records from it can be compared without either being read twice.
+CARD_ID = "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45"
+
+
+def frames(*pairs) -> bytes:
+    """§4's frames for canned (event name, payload) pairs, in the form the client parses."""
+    return b"".join(
+        b"event: " + name.encode("ascii")
+        + b"\ndata: " + json.dumps(data, ensure_ascii=False).encode("utf-8")
+        + b"\n\n"
+        for name, data in pairs
+    )
+
+
+def reading(payload: bytes):
+    """One lookup stream as the client hands it over: parsed frames, read to its end."""
+    events, tail = drive([payload])
+    return poc_smoke.StreamReading(events, tail, "eof")
+
+
+def fixture_frames(name: str) -> list:
+    """The (event name, payload) pairs one shared wire fixture carries."""
+    events, tail = drive([fixture(name)])
+    assert tail is None, f"the shared fixture {name} ends incomplete"
+    return [(event.name, event.data) for event in events]
+
+
+def edited_content() -> dict:
+    """The card phase one saves: the curated fake card with its one corrected field."""
+    edited = copy.deepcopy(poc_smoke.load_fixture(poc_smoke.FAKE_GENERATED_FIXTURE))
+    edited["meaning"] = poc_smoke.EDITED_MEANING
+    return edited
+
+
+def smoke_with_client(client) -> object:
+    """The checks, pointed at canned responses instead of a backend."""
+    smoke = poc_smoke.Smoke("http://127.0.0.1:18081")
+    smoke.client = client
+    return smoke
+
+
+class RecoveryClient:
+    """The one route the recovery check uses, answering with canned streams."""
+
+    def __init__(self, readings) -> None:
+        self.readings = list(readings)
+        self.lookups: list = []
+
+    def lookup(self, phrase: str, *, stop_after=None):
+        self.lookups.append((phrase, stop_after))
+        return self.readings.pop(0)
+
+
+def history_row(ident: int, phrase: str) -> dict:
+    """§5's history item shape, newest first by id."""
+    return {
+        "id": str(ident),
+        "cardId": CARD_ID,
+        "phrase": phrase,
+        "sourceLanguage": "ru",
+        "lookedUpAt": f"2026-12-14T10:00:{ident:02d}Z",
+    }
+
+
+class HistoryClient:
+    """The two routes the post-restart history check uses, answering from canned rows."""
+
+    def __init__(self, items, card) -> None:
+        self.items = items
+        self.card = card
+
+    def get_history(self, *, limit: int = 20, before=None):
+        return poc_smoke.Response(200, {}, {"items": self.items, "nextBefore": None}, "")
+
+    def get_card(self, card_id: str):
+        return poc_smoke.Response(200, {"etag": '"2"'}, self.card, "")
 
 
 class IncrementalParsingTest(unittest.TestCase):
@@ -238,6 +326,140 @@ class IncompleteFrameTest(unittest.TestCase):
         names = [event.name for event in events]
         self.assertEqual(names, ["accepted", "preview"])
         self.assertTrue(poc_smoke.TERMINAL_EVENTS.isdisjoint(names), names)
+
+
+class InterruptedStreamRecoveryTest(unittest.TestCase):
+    """§4's two legal recoveries from the lookup the client hung up on.
+
+    The attempt whose client went away may commit or it may abort before persistence,
+    and §4 pairs the retry's frame order with where its card came from rather than
+    allowing either order under either value: a committed attempt makes the retry a
+    stored hit — `accepted → complete`, no preview — while an aborted one makes the retry
+    a cold miss, which §4 answers with `accepted → preview → complete`. A smoke that
+    accepted only the stored shape would fail a backend that behaved exactly as the PoC
+    contract says it may, so both shapes are tested here, plus the orders that disagree
+    with the `servedFrom` value they arrive under and the ends that are not a recovery.
+    """
+
+    @staticmethod
+    def served_from(pairs, value: str) -> list:
+        return [(name, dict(payload, servedFrom=value) if name == "complete" else payload) for name, payload in pairs]
+
+    def setUp(self) -> None:
+        self.generated = fixture_frames("generated.sse")
+        self.assertEqual([name for name, _ in self.generated], ["accepted", "preview", "complete"])
+
+    def test_the_cold_retry_is_a_preview_and_a_generated_complete(self) -> None:
+        """The interrupted attempt persisted nothing, so the retry regenerates."""
+        client = RecoveryClient([reading(frames(*self.generated))])
+        smoke = smoke_with_client(client)
+        smoke.check_interrupted_stream_recovery()
+        self.assertEqual(client.lookups, [(poc_smoke.PHRASE_FAKE_GENERATED, None)])
+        self.assertEqual(smoke.generated_card_id, CARD_ID)
+
+    def test_a_committed_first_attempt_makes_the_retry_a_stored_hit(self) -> None:
+        pairs = self.served_from(self.generated, "stored")
+        without_preview = [(name, payload) for name, payload in pairs if name != "preview"]
+        client = RecoveryClient([reading(frames(*without_preview))])
+        smoke = smoke_with_client(client)
+        smoke.check_interrupted_stream_recovery()
+        self.assertEqual(len(client.lookups), 1)
+        self.assertEqual(smoke.generated_card_id, CARD_ID)
+
+    def test_a_retry_after_a_retryable_error_is_allowed_and_counted(self) -> None:
+        error = {"code": "provider_unavailable", "message": "the provider is busy right now", "retryable": True}
+        client = RecoveryClient(
+            [
+                reading(frames(("accepted", {"requestId": "a"}), ("lookup_error", error))),
+                reading(frames(*self.generated)),
+            ]
+        )
+        smoke_with_client(client).check_interrupted_stream_recovery()
+        self.assertEqual(len(client.lookups), 2)
+
+    def test_a_stored_hit_may_not_carry_a_preview(self) -> None:
+        pairs = self.served_from(self.generated, "stored")
+        with self.assertRaises(poc_smoke.SmokeFailure) as caught:
+            smoke_with_client(RecoveryClient([reading(frames(*pairs))])).check_interrupted_stream_recovery()
+        self.assertIn("served the stored card", str(caught.exception))
+
+    def test_a_generated_card_may_not_arrive_without_its_preview(self) -> None:
+        without_preview = [(name, payload) for name, payload in self.generated if name != "preview"]
+        with self.assertRaises(poc_smoke.SmokeFailure) as caught:
+            smoke_with_client(RecoveryClient([reading(frames(*without_preview))])).check_interrupted_stream_recovery()
+        self.assertIn("regenerated the card", str(caught.exception))
+
+    def test_a_non_retryable_error_ends_the_recovery_instead_of_being_retried(self) -> None:
+        error = {"code": "unsupported_phrase", "message": "the provider cannot serve this phrase", "retryable": False}
+        client = RecoveryClient([reading(frames(("accepted", {"requestId": "a"}), ("lookup_error", error)))])
+        with self.assertRaises(poc_smoke.SmokeFailure):
+            smoke_with_client(client).check_interrupted_stream_recovery()
+        self.assertEqual(len(client.lookups), 1)
+
+    def test_a_recovery_stream_that_ends_incomplete_is_not_a_recovery(self) -> None:
+        """The retry hung up too: no terminal frame, and an undelivered tail."""
+        payload = frames(("accepted", {"requestId": "a"}), ("preview", self.generated[1][1]))
+        with self.assertRaises(poc_smoke.SmokeFailure) as caught:
+            smoke_with_client(RecoveryClient([reading(payload[:-1])])).check_interrupted_stream_recovery()
+        self.assertIn("ended incomplete", str(caught.exception))
+
+
+class PostRestartHistoryTest(unittest.TestCase):
+    """Which row on the post-restart history page is evidence of the restart.
+
+    The phase-two checks that run ahead of this one look up the corrected card by phrase
+    and serve both seeds again, so a page holding exactly those three phrases proves
+    nothing: a history table that had lost every pre-restart row would still answer with
+    all three, written by this phase itself. The row that cannot have come from phase two
+    is the padded lowercased spelling phase one submits and §5 stores exactly as typed.
+    """
+
+    @staticmethod
+    def phase_two_rows() -> list:
+        """The rows phase two's own lookups leave behind, newest first."""
+        return [
+            history_row(3, poc_smoke.PHRASE_FAKE_GENERATED),
+            history_row(2, poc_smoke.PHRASE_SEED_DIRTY_LAUNDRY),
+            history_row(1, poc_smoke.PHRASE_SEED_TIGHTEN),
+        ]
+
+    @staticmethod
+    def smoke_with(items) -> object:
+        smoke = smoke_with_client(HistoryClient(items, {
+            "id": CARD_ID,
+            "revision": 2,
+            "updatedAt": "2026-12-14T10:04:00Z",
+            "provenance": {"origin": "generated", "provider": "fake", "model": "fake-deterministic", "promptVersion": "poc-1"},
+            "content": edited_content(),
+        }))
+        smoke.generated_card_id = CARD_ID
+        smoke.edited_revision = 2
+        return smoke
+
+    def test_a_page_of_phase_two_rows_alone_proves_no_persistence(self) -> None:
+        smoke = self.smoke_with(self.phase_two_rows())
+        with self.assertRaises(poc_smoke.SmokeFailure) as caught:
+            smoke.check_history_persisted_across_restart()
+        self.assertIn("phase one's submitted spelling", str(caught.exception))
+
+    def test_the_row_only_phase_one_could_have_written_is_required_verbatim(self) -> None:
+        rows = self.phase_two_rows()
+        rows.insert(0, history_row(4, poc_smoke.SEED_TIGHTEN_SUBMISSION))
+        self.smoke_with(rows).check_history_persisted_across_restart()
+
+    def test_the_shared_submission_is_a_spelling_phase_two_never_looks_up(self) -> None:
+        """Otherwise the row above would be one phase two wrote itself."""
+        for phrase in (
+            poc_smoke.PHRASE_SEED_TIGHTEN,
+            poc_smoke.PHRASE_SEED_DIRTY_LAUNDRY,
+            poc_smoke.PHRASE_FAKE_GENERATED,
+            poc_smoke.PHRASE_UNSUPPORTED,
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertNotEqual(poc_smoke.SEED_TIGHTEN_SUBMISSION, phrase)
+        # And it still keys the seed's card, once §3's folding is applied to it.
+        folded = poc_smoke.SEED_TIGHTEN_SUBMISSION.strip().replace(poc_smoke.NON_BREAKING_SPACE, " ").lower()
+        self.assertEqual(folded, poc_smoke.PHRASE_SEED_TIGHTEN.lower())
 
 
 class ScenarioEvidenceTest(unittest.TestCase):

@@ -8,8 +8,10 @@
 #      anyone else fails the run immediately, and the listener is left exactly
 #      where it was found;
 #   2. build the backend and select the executable Boot JAR from backend/build/libs;
-#   3. start a uniquely named Compose project, so its `phrasematch-db` volume is a
-#      fresh one nobody has written to;
+#   3. take the lock on a compose project name and refuse it when it already owns
+#      containers, networks or volumes — free ports say nothing about the data a
+#      stopped stack kept — and only then start the project, under a name nothing
+#      has used, so its `phrasematch-db` volume is created fresh;
 #   4. start the backend against that database with the matching JDBC URL and poll
 #      /health with a bounded wait;
 #   5. either run the default two phases — phase one, a real restart of the backend
@@ -21,7 +23,10 @@
 #      run cannot report a pass the log does not record; and
 #   7. tear down: the backend process and the Compose project *this invocation
 #      started*, with its volume — never another project, never a listener it did
-#      not create.
+#      not create. `down -v` and the check that it worked are retried, and Docker's
+#      exit status is kept apart from its output, so a service that blinks during
+#      teardown is reported as unverified instead of as "no volume remains"; the
+#      project lock is released last, after the volume is accounted for.
 #
 # Usage:  ./scripts/poc-smoke.sh [repository-relative-python-scenario]
 #
@@ -29,11 +34,16 @@
 # everyday 8080/55432 of poc-plan §7 so this harness can run next to a developer's
 # own stack. PHRASEMATCH_PORT and PHRASEMATCH_DB_PORT override them;
 # PHRASEMATCH_SMOKE_COMPOSE_PROJECT names the stack, defaulting to a unique name
-# per invocation, which is what makes the volume fresh and the teardown precise.
+# per invocation, which is what makes the volume fresh and the teardown precise. A
+# name that already owns containers, networks or this project's database volume is
+# refused rather than removed, and one invocation at a time may hold a name: a
+# second run with the same name fails its lock instead of racing the first for the
+# same volume.
 #
-# A setup failure, a failed scenario, or evidence that disagrees with the status
-# that printed it exits nonzero. The run's logs, backend logs and state file are
-# kept in a directory printed at the start and end of the run.
+# A setup failure, a failed scenario, a scenario that passed while its teardown or
+# the check that the teardown worked did not, and evidence that disagrees with the
+# status that printed it all exit nonzero. The run's logs, backend logs and state
+# file are kept in a directory printed at the start and end of the run.
 
 set -euo pipefail
 
@@ -46,16 +56,31 @@ DB_URL="jdbc:postgresql://127.0.0.1:${DB_PORT}/phrasematch"
 COMPOSE_FILE="$REPO_ROOT/compose.yaml"
 SCENARIO="${1:-}"
 
+# The disposable stack's own names, and the wall-clock bounds every wait here uses.
+# A count of sleeps is not a bound: a JVM that accepts connections but never answers
+# /health gets one probe per iteration however long each probe and each sleep takes.
 HEALTH_TIMEOUT_SECONDS=90
+HEALTH_PROBE_SECONDS=2
 STOP_TIMEOUT_SECONDS=30
+TEARDOWN_ATTEMPTS=3
+TEARDOWN_RETRY_SECONDS=2
 
-# Everything the teardown may touch is initialised before the trap is armed, so a
-# failure in the earliest step still runs a cleanup that references only set vars.
+# Compose derives both names from the project name, and the volume is the one thing a
+# stopped stack keeps while its ports are already free. compose.yaml declares exactly
+# one named volume, `phrasematch-db`; the network is compose's own project default.
+DB_VOLUME_NAME="phrasematch-db"
+DB_NETWORK_NAME="default"
+
+# Everything the preflight and the teardown may touch is initialised before the trap
+# is armed, so a failure in the earliest step still runs a cleanup that references
+# only set vars.
 RUN_DIR=""
 BOOT_JAR=""
 BACKEND_PID=""
 BACKEND_LAUNCHES=0
 COMPOSE_STARTED=0
+COMPOSE_LOCK=""
+COMPOSE_LOCK_HELD=0
 STATE_FILE=""
 
 log() { printf 'poc-smoke: %s\n' "$*"; }
@@ -100,11 +125,172 @@ stop_backend() {
   wait "$pid" 2>/dev/null || true
 }
 
+check_project_name() {
+  # The generated default satisfies this on its own; an override has to as well,
+  # because the lock path, the expected volume name and the expected network name are
+  # all built from the project name, and compose itself refuses anything else.
+  case "$PROJECT" in
+    [a-z0-9]*) ;;
+    *) die "the compose project name must start with a lowercase letter or digit, got '$PROJECT'" ;;
+  esac
+  case "$PROJECT" in
+    *[!a-z0-9_-]*) die "the compose project name may contain only a-z, 0-9, '-' and '_', got '$PROJECT'" ;;
+  esac
+}
+
+docker_names() {
+  # `docker volume ls` / `docker network ls` listing names, optionally by label. `-q` is
+  # not the same thing across kinds — it prints ids for networks — and every comparison
+  # below, including the exact volume and network names, is by name.
+  local kind="$1" filter="${2:-}"
+  if [ -n "$filter" ]; then
+    docker "$kind" ls --format '{{.Name}}' --filter "$filter" 2>/dev/null
+  else
+    docker "$kind" ls --format '{{.Name}}' 2>/dev/null
+  fi
+}
+
+project_resources() {
+  # Every Docker resource still owned by $PROJECT, as one line, or nothing at all.
+  # The exit status is the answer that matters, so the three cases stay apart: 0 when
+  # Docker answered and the name is free, 1 when it answered and named what is there,
+  # 2 when Docker refused to answer at all — which is not the same as answering "none",
+  # both in the preflight and in the teardown check.
+  #
+  # The label filter is what compose writes on everything it creates. The two exact
+  # names are checked as well because data can outlive its labels: a stack whose
+  # containers were removed by hand keeps ${PROJECT}_${DB_VOLUME_NAME}, and that volume
+  # is still somebody's database even though nothing labels it now.
+  local found="" listings listings_one kind name listed
+  for kind in volume network; do
+    listings="$(docker_names "$kind" "label=com.docker.compose.project=${PROJECT}")" || return 2
+    if [ -n "$listings" ]; then
+      listings_one="$(printf '%s\n' "$listings" | paste -sd ', ' -)"
+      found="${found:+${found}; }${kind} ${listings_one}"
+    fi
+  done
+  # `docker ps` has no `ls` subcommand for the helper above to wrap, so its name template
+  # goes on the command itself: an id alone would make the refusal unreadable.
+  listings="$(docker ps -a --filter "label=com.docker.compose.project=${PROJECT}" --format '{{.Names}}' 2>/dev/null)" || return 2
+  if [ -n "$listings" ]; then
+    listings_one="$(printf '%s\n' "$listings" | paste -sd ', ' -)"
+    found="${found:+${found}; }container ${listings_one}"
+  fi
+  for listed in "volume ${PROJECT}_${DB_VOLUME_NAME}" "network ${PROJECT}_${DB_NETWORK_NAME}"; do
+    kind="${listed%% *}"
+    name="${listed#* }"
+    # The label filter above already names this resource when it still carries labels;
+    # reporting it twice would only make the refusal and the cleanup log harder to read.
+    case "$found" in
+      *"$name"*) continue ;;
+    esac
+    listings="$(docker_names "$kind")" || return 2
+    if printf '%s\n' "$listings" | grep -qxF "$name"; then
+      found="${found:+${found}; }${kind} ${name}"
+    fi
+  done
+  if [ -n "$found" ]; then
+    printf '%s' "$found"
+    return 1
+  fi
+  return 0
+}
+
+acquire_project_lock() {
+  # The preflight and the teardown are one critical section. Without a lock two
+  # invocations naming the same project could both pass the preflight — the second
+  # seeing nothing, because the first has created nothing yet — and then share one
+  # volume and race each other's teardown. mkdir is the atomic test-and-set here.
+  # A run killed by a signal it never caught leaves the directory behind, and the
+  # message says who appears to hold it.
+  COMPOSE_LOCK="${TMPDIR:-/tmp}/poc-smoke-project-${PROJECT}.lock"
+  local holder=""
+  if ! mkdir "$COMPOSE_LOCK" 2>/dev/null; then
+    [ -f "$COMPOSE_LOCK/pid" ] && holder=" held by pid $(head -n 1 "$COMPOSE_LOCK/pid" 2>/dev/null || true)"
+    die "compose project $PROJECT is already claimed by another smoke run (lock $COMPOSE_LOCK${holder}); remove that directory only when no run with this name is still going"
+  fi
+  COMPOSE_LOCK_HELD=1
+  printf '%s\n' "$$" >"$COMPOSE_LOCK/pid"
+  log "claimed compose project $PROJECT (lock $COMPOSE_LOCK)"
+}
+
+preflight_project() {
+  # Nothing here belongs to this run yet, so nothing here may be removed: a saved
+  # PHRASEMATCH_SMOKE_COMPOSE_PROJECT can name a stopped stack whose volume still
+  # holds a database, and both smoke ports being free says nothing about it. The
+  # run's fresh volume comes from this refusal, not from a `down -v` over a stack
+  # this invocation did not start.
+  local resources rc=0
+  resources="$(project_resources)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    log "compose project $PROJECT owns no container, network or volume; its volume will be created fresh"
+    return 0
+  fi
+  if [ "$rc" -eq 1 ]; then
+    die "compose project $PROJECT already owns ${resources}; this run removes only what it created — unset PHRASEMATCH_SMOKE_COMPOSE_PROJECT or pick a name nothing owns (compose would name this project's volume ${PROJECT}_${DB_VOLUME_NAME})"
+  fi
+  die "docker did not answer while checking compose project $PROJECT; refusing to start a stack whose state is unknown"
+}
+
+teardown_compose() {
+  # One attempt is not a teardown: removing the project and proving it is gone both
+  # talk to the same Docker service that can be briefly unavailable right after a
+  # scenario fails. Each attempt keeps compose's exit status apart from its output,
+  # and only a query that actually answered may report the project clean.
+  local attempt=1 status=0 out="" remaining="" rc=0
+  while :; do
+    log "cleanup: attempt $attempt of $TEARDOWN_ATTEMPTS: compose -p $PROJECT down -v --remove-orphans"
+    status=0
+    out="$(docker compose -p "$PROJECT" -f "$COMPOSE_FILE" down -v --remove-orphans 2>&1)" || status=$?
+    [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/poc-smoke: cleanup: /'
+    if [ "$status" -ne 0 ]; then
+      log "cleanup: compose down for project $PROJECT exited $status"
+    fi
+    rc=0
+    remaining="$(project_resources)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      log "cleanup: no container, network or volume remains for project $PROJECT"
+      return 0
+    fi
+    if [ "$rc" -eq 1 ]; then
+      log "cleanup: project $PROJECT still holds ${remaining}"
+    else
+      log "cleanup: docker did not answer while checking project $PROJECT, so its contents are unverified"
+    fi
+    if [ "$attempt" -ge "$TEARDOWN_ATTEMPTS" ]; then
+      break
+    fi
+    attempt=$((attempt + 1))
+    sleep "$TEARDOWN_RETRY_SECONDS"
+  done
+  log "cleanup: project $PROJECT is not verified clean after $TEARDOWN_ATTEMPTS attempts"
+  return 1
+}
+
+release_project_lock() {
+  # Last, after the volume is accounted for, so a second run naming the same project
+  # cannot pass its preflight while this one is still taking the stack down.
+  [ "$COMPOSE_LOCK_HELD" = 1 ] || return 0
+  COMPOSE_LOCK_HELD=0
+  rm -f "$COMPOSE_LOCK/pid" 2>/dev/null || true
+  if ! rmdir "$COMPOSE_LOCK" 2>/dev/null; then
+    log "cleanup: could not remove the project lock $COMPOSE_LOCK"
+    return 1
+  fi
+  return 0
+}
+
 cleanup() {
+  # $? is the scenario's verdict and must be the first thing read here: everything
+  # below overwrites it, and a cleanup failure may neither turn a failed scenario into
+  # a pass nor hide which of the two went wrong.
+  local scenario_status=$?
+  local cleanup_status=0
   if [ -n "$BACKEND_PID" ]; then
     stop_backend "$BACKEND_PID" || true
     if kill -0 "$BACKEND_PID" 2>/dev/null; then
       log "cleanup: backend pid $BACKEND_PID is still running"
+      cleanup_status=1
     else
       log "cleanup: backend pid $BACKEND_PID started by this invocation is stopped"
     fi
@@ -112,16 +298,19 @@ cleanup() {
   fi
   if [ "$COMPOSE_STARTED" = 1 ]; then
     log "cleanup: removing Compose project $PROJECT and its volumes"
-    docker compose -p "$PROJECT" -f "$COMPOSE_FILE" down -v --remove-orphans 2>&1 |
-      sed 's/^/poc-smoke: cleanup: /' || true
-    local leftover
-    leftover="$(docker volume ls -q --filter "name=${PROJECT}_" 2>/dev/null | paste -sd ', ' - || true)"
-    if [ -n "$leftover" ]; then
-      log "cleanup: volumes still present for project $PROJECT: $leftover"
-    else
-      log "cleanup: no volume remains for project $PROJECT"
-    fi
+    teardown_compose || cleanup_status=1
     COMPOSE_STARTED=0
+  fi
+  release_project_lock || cleanup_status=1
+  if [ "$scenario_status" -ne 0 ]; then
+    if [ "$cleanup_status" -ne 0 ]; then
+      log "cleanup: this run failed its scenario *and* its cleanup; reporting the scenario's exit status $scenario_status"
+    fi
+    exit "$scenario_status"
+  fi
+  if [ "$cleanup_status" -ne 0 ]; then
+    log "the scenario passed but its cleanup did not: a backend process or a project volume may still be behind $PROJECT"
+    exit 1
   fi
 }
 trap cleanup EXIT
@@ -154,10 +343,13 @@ build_backend_jar() {
 }
 
 start_compose() {
-  # A name this invocation picked means a volume namespace nothing else owns; the
-  # down -v first is what makes even a reused PHRASEMATCH_SMOKE_COMPOSE_PROJECT
-  # start from a fresh volume.
-  docker compose -p "$PROJECT" -f "$COMPOSE_FILE" down -v --remove-orphans >/dev/null 2>&1 || true
+  # The preflight proved no container, network or volume carries this project name,
+  # so the volume compose creates here is a fresh one. Nothing between the preflight
+  # and here touches the project: removing a stack this run did not start is what a
+  # startup `down -v` used to do to a reused name and its data.
+  #
+  # COMPOSE_STARTED is set before the up, so a half-created stack is still torn down
+  # by this run rather than left for someone else.
   COMPOSE_STARTED=1
   log "starting disposable PostgreSQL: project $PROJECT, host port $DB_PORT"
   PHRASEMATCH_DB_PORT="$DB_PORT" docker compose -p "$PROJECT" -f "$COMPOSE_FILE" up -d --wait db 2>&1 |
@@ -165,21 +357,36 @@ start_compose() {
 }
 
 poll_health() {
-  local waited=0
-  while [ "$waited" -lt "$((HEALTH_TIMEOUT_SECONDS * 2))" ]; do
-    if curl -fsS --max-time 2 "$BASE_URL/health" >/dev/null 2>&1; then
-      log "GET /health answered 200 after $((waited / 2))s"
+  # A wall-clock deadline, not a count of sleeps. Counting iterations made the timeout
+  # a floor rather than a bound: a JVM that accepts the connection and then never
+  # answers /health got a two-second probe and a half-second sleep per iteration, so
+  # the advertised 90s could run out to four or five minutes. Here the deadline is the
+  # clock, every probe is capped to the time genuinely left, and the number reported is
+  # the number of seconds actually waited.
+  local started now remaining budget probes=0 elapsed
+  started="$(date +%s)"
+  while :; do
+    now="$(date +%s)"
+    remaining=$((HEALTH_TIMEOUT_SECONDS - (now - started)))
+    [ "$remaining" -gt 0 ] || break
+    budget="$HEALTH_PROBE_SECONDS"
+    [ "$budget" -gt "$remaining" ] && budget="$remaining"
+    probes=$((probes + 1))
+    if curl -fsS --max-time "$budget" "$BASE_URL/health" >/dev/null 2>&1; then
+      elapsed="$(($(date +%s) - started))"
+      log "GET /health answered 200 after ${elapsed}s over ${probes} probes"
       return 0
     fi
     if [ -n "$BACKEND_PID" ] && ! kill -0 "$BACKEND_PID" 2>/dev/null; then
+      log "the backend process exited while waiting for GET $BASE_URL/health"
       break
     fi
     sleep 0.5
-    waited=$((waited + 1))
   done
+  elapsed="$(($(date +%s) - started))"
   local logf="$RUN_DIR/backend-${BACKEND_LAUNCHES}.log"
   [ -f "$logf" ] && tail -n 20 "$logf" | sed 's/^/poc-smoke: backend log: /' >&2
-  die "the backend never answered GET $BASE_URL/health within ${HEALTH_TIMEOUT_SECONDS}s (log: $logf)"
+  die "the backend never answered GET $BASE_URL/health within ${HEALTH_TIMEOUT_SECONDS}s (waited ${elapsed}s over ${probes} probes; log: $logf)"
 }
 
 start_backend() {
@@ -254,6 +461,15 @@ main() {
   [ "$#" -le 1 ] || die "usage: ./scripts/poc-smoke.sh [repository-relative-python-scenario]"
   require_tools
   check_scenario_argument
+
+  # Claimed before anything is created, and held until the stack is accounted for: the
+  # name has to be refused before the build spends its minutes on a stack this run is
+  # not allowed to remove, and a second run with the same name must not slip past the
+  # same preflight while this one is still using it.
+  check_project_name
+  acquire_project_lock
+  preflight_project
+
   check_port "$HTTP_PORT"
   check_port "$DB_PORT"
 
