@@ -224,17 +224,8 @@ public struct ClientConfiguration: Sendable {
                 throw ClientConfigurationError.invalidHost(authority)
             }
         }
-        // A single optional DNS root dot is stripped before classification
-        // and the policy checks: "MacStudio.local." is the same name as
-        // "macstudio.local", and Foundation accepts the absolute URL. The
-        // normalised URL keeps the caller's spelling, dot included. Only
-        // one dot is stripped, so a repeated final dot
-        // ("macstudio.local..") still leaves an empty trailing label — as
-        // do empty interior labels — and stays refused.
-        let policyHost = host.hasSuffix(".") ? String(host.dropLast()) : host
         if ipv6Bytes == nil {
-            guard !policyHost.isEmpty,
-                  ClientConfiguration.classifyHost(policyHost) else {
+            guard ClientConfiguration.classifyHost(host) else {
                 throw ClientConfigurationError.invalidHost(authority)
             }
         }
@@ -249,6 +240,8 @@ public struct ClientConfiguration: Sendable {
         }
 
         // --- policy -------------------------------------------------------
+        // Ignore a validated DNS root dot for policy comparisons and retain it in the URL.
+        let policyHost = host.hasSuffix(".") ? String(host.dropLast()) : host
         switch policy {
         case .loopbackOnly:
             guard ClientConfiguration.isLoopback(host: policyHost, ipv6: ipv6Bytes) else {
@@ -322,21 +315,20 @@ public struct ClientConfiguration: Sendable {
     /// An all-numeric dotted form that is *not* a valid IPv4 literal
     /// (`999.1.1.1`, `1.2.3`) is refused rather than reinterpreted as a
     /// name: dotted numbers read as addresses.
-    ///
-    /// The caller has already stripped one optional DNS root dot, so a
-    /// trailing empty label here always means a genuinely empty label.
     private static func classifyHost(_ host: String) -> Bool {
         if ipv4Octets(of: host) != nil {
             return true
         }
-        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        // A single trailing root dot belongs to DNS name syntax.
+        let dnsHost = host.hasSuffix(".") ? String(host.dropLast()) : host
+        let labels = dnsHost.split(separator: ".", omittingEmptySubsequences: false)
         let allNumericLabels = labels.allSatisfy { label in
             !label.isEmpty && label.allSatisfy({ $0.isASCII && $0.isNumber })
         }
         if allNumericLabels {
             return false // looks like an IPv4 literal that isn't one
         }
-        return isValidHostname(host)
+        return isValidHostname(dnsHost)
     }
 
     private static func isValidHostname(_ host: String) -> Bool {
