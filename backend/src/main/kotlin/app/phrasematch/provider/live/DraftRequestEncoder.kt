@@ -3,9 +3,12 @@ package app.phrasematch.provider.live
 import app.phrasematch.domain.DomainJson
 import app.phrasematch.domain.LookupRequest
 import com.fasterxml.jackson.core.JsonProcessingException
-import java.io.ByteArrayOutputStream
-import java.io.OutputStream
-import java.io.OutputStreamWriter
+import java.io.Writer
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CharsetEncoder
+import java.nio.charset.CodingErrorAction
+import java.util.Arrays
 
 /**
  * The deterministic request encoder of the draft path (T-018): one
@@ -75,49 +78,113 @@ internal object DraftRequestEncoder {
 
     /**
      * Serializes [value] to UTF-8 bytes by streaming Jackson's character
-     * output through a UTF-8 writer into a capped byte sink, so an oversized
-     * input costs at most [MAX_BODY_BYTES] of memory and encoding work — the
-     * sink refuses the write that would carry it past the limit and
-     * serialization stops there, without ever materializing the full document
-     * (AC3). Returns `null` when the limit is reached.
+     * output through a writer whose UTF-8 encoder fills a destination buffer
+     * capped at [MAX_BODY_BYTES] + 1 bytes, so an oversized input costs at
+     * most that much memory and encoding work: the cutoff is enforced inside
+     * the encoder itself, before any batch of encoded bytes can reach a
+     * downstream sink (AC3). The extra byte is the sentinel — a serialization
+     * that fills the buffer to byte 65,537, or whose next code point no
+     * longer fits, is refused. Returns `null` in either case, without ever
+     * materializing the full document.
      */
     private fun serializeCapped(value: Any): ByteArray? {
-        val sink = CappedUtf8Sink(MAX_BODY_BYTES)
+        val writer = CappedUtf8Writer(MAX_BODY_BYTES + 1)
         try {
-            val writer = OutputStreamWriter(sink, Charsets.UTF_8)
             val generator = DomainJson.mapper.createGenerator(writer)
             DomainJson.mapper.writeValue(generator, value)
             generator.flush()
-            writer.flush()
+            writer.close()
         } catch (overflow: BodyLimitReached) {
             // The refusal surfaces unwrapped when it escapes on the explicit
-            // flush; either way it means "the limit was reached".
+            // close; either way it means "the limit was reached".
             return null
         } catch (wrapped: JsonProcessingException) {
-            // Jackson wraps whatever the stream throws mid-serialization; only
-            // the sink's own refusal becomes a null — any other failure
+            // Jackson wraps whatever the writer throws mid-serialization; only
+            // the writer's own refusal becomes a null — any other failure
             // still propagates.
             val reached = generateSequence<Throwable>(wrapped) { it.cause }.any { it === BodyLimitReached }
             if (!reached) throw wrapped
             return null
         }
-        return sink.toByteArray()
+        return writer.toBytesOrNull()
     }
 
-    /** A byte sink that throws the moment a write would carry it past its limit. */
-    private class CappedUtf8Sink(private val limit: Int) : OutputStream() {
-        private val bytes = ByteArrayOutputStream()
+    /**
+     * A character sink whose UTF-8 encoder writes into a destination buffer of
+     * fixed capacity, so the encoding cutoff is enforced in the encoder's own
+     * output buffer rather than after a writer batch has been produced.
+     * [toBytesOrNull] refuses when the buffer filled to its capacity: the
+     * sentinel byte — byte 65,537, one past [MAX_BODY_BYTES] — was written,
+     * which is exactly the 65,537-byte refusal the contract requires.
+     */
+    private class CappedUtf8Writer(private val capacity: Int) : Writer() {
+        private val buffer = ByteBuffer.allocate(capacity)
 
-        fun toByteArray(): ByteArray = bytes.toByteArray()
+        // The same replacement semantics the previous OutputStreamWriter had:
+        // a coding failure inside the payload is not the limit's business.
+        private val encoder: CharsetEncoder = Charsets.UTF_8.newEncoder()
+            .onMalformedInput(CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(CodingErrorAction.REPLACE)
 
-        override fun write(single: Int) {
-            if (bytes.size() + 1 > limit) throw BodyLimitReached
-            bytes.write(single)
+        private var closed = false
+
+        /** The encoded bytes, or `null` when the sentinel byte was written. */
+        fun toBytesOrNull(): ByteArray? =
+            if (buffer.position() >= capacity) null else Arrays.copyOf(buffer.array(), buffer.position())
+
+        override fun write(cbuf: CharArray, off: Int, len: Int) {
+            check(!closed) { "the capped writer is closed" }
+            val end = off + len
+            var start = off
+            while (start < end) {
+                val input = CharBuffer.wrap(cbuf, start, end - start)
+                val result = encoder.encode(input, buffer, false)
+                if (result.isError) {
+                    // Unreachable while the actions are REPLACE, but a coding
+                    // failure here is a real error, not a limit refusal.
+                    result.throwException()
+                }
+                if (input.position() >= input.limit()) {
+                    // The whole batch is encoded; take the next one.
+                    break
+                }
+                // The encoder left characters behind: the destination buffer
+                // cannot fit the next code point — the sentinel byte is in, or
+                // the code point straddles the cap. Either way the
+                // serialization is over the limit, and nothing beyond it is
+                // encoded.
+                throw BodyLimitReached
+            }
         }
 
-        override fun write(b: ByteArray, off: Int, len: Int) {
-            if (bytes.size() + len > limit) throw BodyLimitReached
-            bytes.write(b, off, len)
+        override fun flush() {
+            // The writer buffers nothing of its own: Jackson flushes its
+            // character buffer into this writer before flushing it, and the
+            // encoder holds at most an incomplete trailing code point, which
+            // close() completes.
+        }
+
+        override fun close() {
+            if (closed) return
+            closed = true
+            // Complete the encoding: this is the call that lets the encoder's
+            // flush run (its state machine only accepts flush after an
+            // end-of-input encode), so any held trailing code point lands in
+            // the capped buffer — or the cap refuses it.
+            val result = encoder.encode(CharBuffer.allocate(0), buffer, true)
+            if (result.isError) {
+                result.throwException()
+            }
+            if (result.isOverflow) {
+                throw BodyLimitReached
+            }
+            val flushed = encoder.flush(buffer)
+            if (flushed.isError) {
+                flushed.throwException()
+            }
+            if (flushed.isOverflow) {
+                throw BodyLimitReached
+            }
         }
     }
 

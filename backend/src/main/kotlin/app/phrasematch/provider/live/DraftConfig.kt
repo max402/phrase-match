@@ -1,12 +1,17 @@
 package app.phrasematch.provider.live
 
-import java.io.File
 import java.io.IOException
 import java.net.URI
 import java.net.URISyntaxException
 import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
+import java.nio.file.Files
+import java.nio.file.InvalidPathException
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption
+import java.util.Arrays
 
 /**
  * The one configuration failure of the draft path (T-018): a missing setting,
@@ -138,26 +143,41 @@ internal class DraftConfig(
          * Reads [path] — an absolute path outside the repository — as strict
          * UTF-8 and returns its exact text: bytes are preserved, nothing is
          * trimmed or normalized. Invalid UTF-8 is rejected rather than
-         * replaced; reading stops at [MAX_PROMPT_BYTES] itself, and the file's
-         * own size then decides whether a full read means exactly the limit
-         * (accepted) or an overflow (rejected), so an oversized prompt is a
-         * configuration failure without byte 65,538 ever being read and the
-         * whole file ever being decoded (AC3).
+         * replaced; reading stops at [MAX_PROMPT_BYTES] itself, and the size
+         * of the very channel that supplied the bytes then decides whether a
+         * full read means exactly the limit (accepted) or an overflow
+         * (rejected), so an oversized prompt is a configuration failure
+         * without byte 65,538 ever being read and the whole file ever being
+         * decoded (AC3). The path must name a regular file before it is
+         * opened: a device such as /dev/zero supplies unlimited NUL bytes at
+         * a reported size of zero, so neither its content nor its size can
+         * speak for the prompt (AC1).
          */
         private fun readPrompt(path: String): String {
-            val file = File(path)
-            if (!file.isAbsolute) {
-                throw DraftConfigurationException()
-            }
             val bytes = try {
-                file.inputStream().use { it.readNBytes(MAX_PROMPT_BYTES) }
+                val filePath = Path.of(path)
+                // A nonregular file — a device, a FIFO, a directory — is
+                // refused before anything is opened.
+                if (!filePath.isAbsolute || !Files.isRegularFile(filePath)) {
+                    throw DraftConfigurationException()
+                }
+                FileChannel.open(filePath, StandardOpenOption.READ).use { channel ->
+                    // The opened channel's own size — not the path's — settles
+                    // whether the file fits the cap: a file replaced after the
+                    // open cannot make a truncated read look complete (AC3).
+                    if (channel.size() > MAX_PROMPT_BYTES) {
+                        throw DraftConfigurationException()
+                    }
+                    val buffer = ByteBuffer.allocate(MAX_PROMPT_BYTES)
+                    while (buffer.position() < MAX_PROMPT_BYTES && channel.read(buffer) >= 0) {
+                        // Read the opened file whole; its own size says it
+                        // cannot run past the cap.
+                    }
+                    Arrays.copyOf(buffer.array(), buffer.position())
+                }
             } catch (io: IOException) {
                 throw DraftConfigurationException()
-            }
-            // A read that filled the cap cannot tell a 65,537-byte prompt from
-            // a larger one; the size of the very file that was opened settles
-            // it without reading a single further byte.
-            if (bytes.size == MAX_PROMPT_BYTES && file.length() > MAX_PROMPT_BYTES) {
+            } catch (badPath: InvalidPathException) {
                 throw DraftConfigurationException()
             }
             val decoder = Charsets.UTF_8.newDecoder()

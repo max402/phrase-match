@@ -9,8 +9,10 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import java.io.File
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
@@ -223,6 +225,18 @@ class DraftRequestEncoderTest {
     }
 
     @Test
+    fun `a nonregular prompt file is rejected before it is opened`() {
+        // A directory is never a prompt.
+        assertInvalid(validEnv().apply { this["PHRASEMATCH_DRAFT_PROMPT_FILE"] = tempDir.toString() })
+        // A device such as /dev/zero supplies unlimited NUL bytes at a
+        // reported size of zero: without a regularity check it would read to
+        // the cap and pass every content check (AC1).
+        val zero = File("/dev/zero")
+        assumeTrue(zero.exists(), "/dev/zero is not present on this platform")
+        assertInvalid(validEnv().apply { this["PHRASEMATCH_DRAFT_PROMPT_FILE"] = zero.toString() })
+    }
+
+    @Test
     fun `the prompt limit is 65,537 utf-8 bytes and bytes are preserved`() {
         // 21,845 euro signs (3 bytes each) plus one Cyrillic letter (2 bytes)
         // is exactly 65,537 bytes — accepted, and every byte survives as text.
@@ -233,18 +247,24 @@ class DraftRequestEncoderTest {
         )
         assertEquals(exactLimit, config.prompt)
 
-        // One byte past the limit is a configuration failure, not a trim.
+        // One byte past the limit — exactLimit plus a single ASCII character —
+        // is a configuration failure, not a trim.
+        val oneOver = (exactLimit + "x").toByteArray(Charsets.UTF_8)
+        assertEquals(65_538, oneOver.size)
         assertInvalid(
-            validEnv().apply { this["PHRASEMATCH_DRAFT_PROMPT_FILE"] = writePrompt(("€".repeat(21_845) + "аа").toByteArray(Charsets.UTF_8)) },
+            validEnv().apply { this["PHRASEMATCH_DRAFT_PROMPT_FILE"] = writePrompt(oneOver) },
         )
 
         // A multibyte code point split across the 65,537 boundary is malformed
-        // UTF-8, so it fails on the bytes rather than on the limit.
+        // UTF-8, so it fails on the bytes rather than on the limit. The text
+        // prefix is encoded to bytes before the raw lead byte is appended —
+        // concatenating the array onto the String would append its
+        // representation instead — and the fixture is exactly 65,537 bytes:
+        // 65,536 valid bytes and one dangling 0xD0 at the boundary itself.
+        val splitFixture = ("€".repeat(21_845) + "A").toByteArray(Charsets.UTF_8) + byteArrayOf(0xD0.toByte())
+        assertEquals(65_537, splitFixture.size)
         assertInvalid(
-            validEnv().apply {
-                this["PHRASEMATCH_DRAFT_PROMPT_FILE"] =
-                    writePrompt(("€".repeat(21_845) + byteArrayOf(0xD0.toByte())).toByteArray(Charsets.UTF_8))
-            },
+            validEnv().apply { this["PHRASEMATCH_DRAFT_PROMPT_FILE"] = writePrompt(splitFixture) },
         )
 
         // 65,536 bytes of well-formed multibyte text is within the limit.
@@ -313,10 +333,37 @@ class DraftRequestEncoderTest {
     @Test
     fun `an encoded body of 65,536 bytes encodes and 65,537 returns null`() {
         val overhead = overheadBytes()
-        val atLimit = DraftRequestEncoder.encode(config("x".repeat(65_536 - overhead)), request)
+        val atLimitPrompt = "x".repeat(65_536 - overhead)
+        val atLimit = DraftRequestEncoder.encode(config(atLimitPrompt), request)
         assertTrue(atLimit != null)
-        assertEquals(65_536, checkNotNull(atLimit).size)
-        assertNull(DraftRequestEncoder.encode(config("x".repeat(65_537 - overhead)), request))
+        val bytes = checkNotNull(atLimit)
+        assertEquals(65_536, bytes.size)
+
+        // The complete evidence on the accepted candidate: the limit-sized
+        // body decodes back to the exact document — the limit-filling prompt
+        // arrives verbatim and every fixed field is intact, so the cap did
+        // not trim, shift, or corrupt the tail of the payload.
+        val body = DomainJson.readDocument(bytes.toString(Charsets.UTF_8))
+        assertEquals(listOf("model", "messages", "stream", "max_tokens", "chat_template_kwargs"), fieldNames(body))
+        val messages = body.get("messages")
+        assertEquals(2, messages.size())
+        assertEquals("system", messages.get(0).get("role").asText())
+        assertEquals("$atLimitPrompt\n\n$suffix", messages.get(0).get("content").asText())
+        assertEquals("user", messages.get(1).get("role").asText())
+        val user = DomainJson.readDocument(messages.get(1).get("content").asText())
+        assertEquals("  Делать из мухи слона  ", user.get("phrase").asText())
+        assertEquals("ru", user.get("sourceLanguage").asText())
+        assertEquals(listOf("de", "en"), user.get("targetLanguages").map { it.asText() })
+        assertEquals("flash-next", body.get("model").asText())
+        assertFalse(body.get("stream").asBoolean())
+        assertEquals(16_000L, body.get("max_tokens").longValue())
+        assertTrue(body.get("chat_template_kwargs").get("enable_thinking").asBoolean())
+
+        // Byte 65,537 is the sentinel: one byte past the limit — the same
+        // document plus one ASCII character — is refused, and the refusal is
+        // deterministic across repeated encodes.
+        assertNull(DraftRequestEncoder.encode(config(atLimitPrompt + "x"), request))
+        assertNull(DraftRequestEncoder.encode(config(atLimitPrompt + "x"), request))
     }
 
     @Test
@@ -327,8 +374,27 @@ class DraftRequestEncoderTest {
         // on 65,536 with it, and one byte further the same code point would
         // straddle 65,537 — the limit refuses it.
         val withEuro = "€" + "x".repeat(65_533 - overhead)
-        assertEquals(65_536, checkNotNull(DraftRequestEncoder.encode(config(withEuro), request)).size)
+        val atLimit = checkNotNull(DraftRequestEncoder.encode(config(withEuro), request))
+        assertEquals(65_536, atLimit.size)
+        // The accepted candidate at a multibyte boundary carries the full
+        // evidence: the three-byte code point survives verbatim at the head
+        // of the prompt, byte-exact, not replaced or truncated.
+        val body = DomainJson.readDocument(atLimit.toString(Charsets.UTF_8))
+        val systemContent = body.get("messages").get(0).get("content").asText()
+        assertEquals("€" + "x".repeat(65_533 - overhead) + "\n\n$suffix", systemContent)
         assertNull(DraftRequestEncoder.encode(config(withEuro + "x"), request))
+
+        // A code point straddling the cap itself: positioned so the first
+        // byte of a three-byte euro sign is body byte 65,537 — the sentinel
+        // byte — the sign's two remaining bytes cannot fit the encoder's
+        // destination buffer, the next code point does not fit, and the
+        // request is refused. The probe locates the prompt's first body byte
+        // from the encoder itself, so the construction holds if the fixed
+        // scaffolding around the prompt ever changes.
+        val probe = checkNotNull(DraftRequestEncoder.encode(config("PROBE"), request))!!.toString(Charsets.UTF_8)
+        val promptStart = probe.indexOf("PROBE")
+        val straddling = "x".repeat(65_536 - promptStart) + "€"
+        assertNull(DraftRequestEncoder.encode(config(straddling), request))
 
         // Measured in characters, the limit would accept far more text: these
         // 21,846 code points are already 65,537 prompt bytes, so the body is
