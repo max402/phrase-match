@@ -32,8 +32,9 @@ struct SQLiteCardStoreTests {
                                      meaning: "Значение первой версии.")
             let corrected = cardEnvelope(id: cardID, revision: 8, sourcePhrase: "ЁЖ",
                                          meaning: "Значение после правки.")
-            let draftCompletedAt = microInstant(0, 500_000)
-            let correctedCompletedAt = microInstant(1, 999_999)
+            // The device clock moves backward between submissions.
+            let draftCompletedAt = microInstant(1, 999_999)
+            let correctedCompletedAt = microInstant(0, 500_000)
 
             try await withStore(at: url) { store in
                 try await store.recordCompletion(card: draft, submittedPhrase: "ЁЖ",
