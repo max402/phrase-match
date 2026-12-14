@@ -10,10 +10,13 @@ here is the ticket's contract, clause by clause:
 
 - **CLI contract and opt-in (AC2).** Missing `--allow-live` or any other
   required flag, a non-positive `--max-calls`, a missing jar, a relative or
-  in-checkout queue directory, and a queue directory equal to the owner's
-  production queue are all usage failures with zero child attempts. The cap
-  example is pinned: three holdouts and `--max-calls 2` produce two child
-  attempts, up to two pending files and one unattempted case.
+  in-checkout queue directory, and a queue directory that overlaps the owner's
+  production queue — equal to it, nested under it, or containing it — are all
+  usage failures with zero child attempts. The path checks compare filesystem
+  identity, not spelling, so they are also proved with a differently
+  capitalized spelling of the same directories. The cap example is pinned:
+  three holdouts and `--max-calls 2` produce two child attempts, up to two
+  pending files and one unattempted case.
 - **Exact child arguments and input (AC3).** Each admitted case spawns exactly
   `java -jar <jar> draft generate --allow-model` with a stdin object of only
   the three LookupRequest fields; the expected meaning, alternatives and
@@ -65,6 +68,24 @@ def make_record(case_id: str = "h-01", phrase: str = "бить баклуши") 
         "alternatives": [f"ALT-ONE-{case_id.upper()}", "ALT-TWO"],
         "literalTraps": [f"TRAP-TEXT-{case_id.upper()}"],
     }
+
+
+def alternate_spelling(path: pathlib.Path) -> pathlib.Path:
+    """The same path with the capitalization of every component flipped. On a
+    case-insensitive filesystem this is the very same directory, while
+    `resolve()` keeps the spelling it was handed — which is how a queue below
+    an alternate spelling of the checkout or of the production queue used to
+    slip past a lexical comparison."""
+    return pathlib.Path(*[part.swapcase() for part in path.parts])
+
+
+def filesystem_is_case_insensitive() -> bool:
+    """Whether a differently capitalized name reaches an existing directory.
+    The alternate-spelling checks mean nothing where it does not."""
+    with tempfile.TemporaryDirectory(prefix="evaluate-case-") as probe:
+        probe_dir = pathlib.Path(probe)
+        (probe_dir / "case-probe").mkdir()
+        return (probe_dir / "CASE-PROBE").is_dir()
 
 
 def success_line(draft_id: str = DRAFT_ID) -> str:
@@ -186,6 +207,12 @@ class EvaluateTest(unittest.TestCase):
                 clock=clock,
             )
         return code, stdout.getvalue()
+
+    def require_case_insensitive_filesystem(self) -> None:
+        """Where capitalization is significant an alternate spelling really is
+        a second, empty directory, and the mixed-case checks prove nothing."""
+        if not filesystem_is_case_insensitive():
+            self.skipTest("this filesystem distinguishes capitalization")
 
     def assertUsageFailure(self, argv, runner, **kwargs):
         code, stdout = self.run_main(argv, runner=runner, **kwargs)
@@ -326,6 +353,33 @@ class CliContractTests(EvaluateTest):
             self.base_argv(queue_dir=evaluate.REPO_ROOT / "coordination" / "eval-queue"), runner, holdouts_path=holdouts
         )
 
+    def test_an_alternate_spelling_of_the_checkout_is_still_the_checkout(self):
+        # The checkout exclusion compares filesystem identity: a queue spelled
+        # below a differently capitalized checkout is the same directory, and
+        # `resolve()` preserves the spelling it was given, so a lexical
+        # comparison would admit it and drop the raw artifacts into the checkout.
+        self.require_case_insensitive_filesystem()
+        runner = completing_child()
+        holdouts = self.write_holdouts([make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(20)])
+        for queue_dir in (
+            alternate_spelling(evaluate.REPO_ROOT),
+            alternate_spelling(evaluate.REPO_ROOT / "coordination" / "eval-queue"),
+            alternate_spelling(evaluate.REPO_ROOT / "scripts" / "live" / "eval-queue"),
+        ):
+            with self.subTest(queue_dir=str(queue_dir)):
+                self.assertUsageFailure(self.base_argv(queue_dir=queue_dir), runner, holdouts_path=holdouts)
+        # A genuine sibling — an alternate spelling of the checkout's parent,
+        # then a name the checkout does not use — stays admissible, and the
+        # guard must not turn into "nothing near the checkout".
+        config = evaluate.load_config(
+            self.base_argv(queue_dir=alternate_spelling(evaluate.REPO_ROOT.parent) / "eval-queue"),
+            {},
+        )
+        self.assertEqual(
+            config.resolved_queue_dir,
+            (alternate_spelling(evaluate.REPO_ROOT.parent) / "eval-queue").resolve(),
+        )
+
     def test_queue_dir_must_be_separate_from_the_production_queue(self):
         runner = completing_child()
         holdouts = self.write_holdouts([make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(20)])
@@ -360,6 +414,41 @@ class CliContractTests(EvaluateTest):
             clock=SteppedClock([float(i) for i in range(200)]),
         )
         self.assertEqual(code, 0)
+
+    def test_the_production_queue_guard_ignores_capitalization(self):
+        # Separation is decided by filesystem identity in both directions, so
+        # the same overlap spelled differently is still the same overlap — and
+        # the sibling that is not an overlap stays a sibling.
+        self.require_case_insensitive_filesystem()
+        self.queue_dir.mkdir()
+        runner = completing_child()
+        holdouts = self.write_holdouts([make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(20)])
+        for queue_dir, production in (
+            # The same queue under two spellings.
+            (self.queue_dir, alternate_spelling(self.queue_dir)),
+            # A production queue nested under the evaluation root.
+            (self.queue_dir, alternate_spelling(self.queue_dir) / "production"),
+            # An evaluation queue nested under the production queue.
+            (alternate_spelling(self.queue_dir) / "evals", self.queue_dir),
+            (alternate_spelling(self.queue_dir) / "evals", alternate_spelling(self.queue_dir)),
+        ):
+            with self.subTest(queue_dir=str(queue_dir), production=str(production)):
+                self.assertUsageFailure(
+                    self.base_argv(queue_dir=queue_dir),
+                    runner,
+                    holdouts_path=holdouts,
+                    environ={evaluate.QUEUE_DIR_ENV: str(production)},
+                )
+        # A differently spelled sibling production queue is separate.
+        code, _ = self.run_main(
+            self.base_argv(),
+            runner=runner,
+            holdouts_path=holdouts,
+            environ={evaluate.QUEUE_DIR_ENV: str(alternate_spelling(self.tmp) / "production")},
+            clock=SteppedClock([float(i) for i in range(200)]),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(runner.calls), 20)
 
     def test_two_of_three_holdouts_attempted_is_the_pinned_cap_example(self):
         records = [make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(3)]

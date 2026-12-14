@@ -1,0 +1,117 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-14T20:09:33Z",
+  "jar": "/private/var/folders/g_/87psfqzd4qq3_29kkd9y3c980000gn/T/evaluate-test-758g68in/app.jar",
+  "maxCalls": 20,
+  "holdoutCount": 20,
+  "attempts": 20,
+  "unattemptedCaseIds": [],
+  "outcomes": {
+    "completed": 20
+  },
+  "elapsedSeconds": {
+    "total": 0.008897083229385316,
+    "cases": [
+      {
+        "caseId": "h-00",
+        "outcome": "completed",
+        "elapsedSeconds": 0.0005607500206679106
+      },
+      {
+        "caseId": "h-01",
+        "outcome": "completed",
+        "elapsedSeconds": 0.0005922500276938081
+      },
+      {
+        "caseId": "h-02",
+        "outcome": "completed",
+        "elapsedSeconds": 0.00045216595754027367
+      },
+      {
+        "caseId": "h-03",
+        "outcome": "completed",
+        "elapsedSeconds": 0.0003683749819174409
+      },
+      {
+        "caseId": "h-04",
+        "outcome": "completed",
+        "elapsedSeconds": 0.00042091705836355686
+      },
+      {
+        "caseId": "h-05",
+        "outcome": "completed",
+        "elapsedSeconds": 0.00036333303432911634
+      },
+      {
+        "caseId": "h-06",
+        "outcome": "completed",
+        "elapsedSeconds": 0.00038362503983080387
+      },
+      {
+        "caseId": "h-07",
+        "outcome": "completed",
+        "elapsedSeconds": 0.0003971660044044256
+      },
+      {
+        "caseId": "h-08",
+        "outcome": "completed",
+        "elapsedSeconds": 0.00036333396565169096
+      },
+      {
+        "caseId": "h-09",
+        "outcome": "completed",
+        "elapsedSeconds": 0.0003664999967440963
+      },
+      {
+        "caseId": "h-10",
+        "outcome": "completed",
+        "elapsedSeconds": 0.0003830839414149523
+      },
+      {
+        "caseId": "h-11",
+        "outcome": "completed",
+        "elapsedSeconds": 0.000449625076726079
+      },
+      {
+        "caseId": "h-12",
+        "outcome": "completed",
+        "elapsedSeconds": 0.00039195804856717587
+      },
+      {
+        "caseId": "h-13",
+        "outcome": "completed",
+        "elapsedSeconds": 0.0004692090442404151
+      },
+      {
+        "caseId": "h-14",
+        "outcome": "completed",
+        "elapsedSeconds": 0.0004189579049125314
+      },
+      {
+        "caseId": "h-15",
+        "outcome": "completed",
+        "elapsedSeconds": 0.00043166603427380323
+      },
+      {
+        "caseId": "h-16",
+        "outcome": "completed",
+        "elapsedSeconds": 0.0004836249863728881
+      },
+      {
+        "caseId": "h-17",
+        "outcome": "completed",
+        "elapsedSeconds": 0.0004728749627247453
+      },
+      {
+        "caseId": "h-18",
+        "outcome": "completed",
+        "elapsedSeconds": 0.0006268750876188278
+      },
+      {
+        "caseId": "h-19",
+        "outcome": "completed",
+        "elapsedSeconds": 0.0005007920553907752
+      }
+    ]
+  }
+}
