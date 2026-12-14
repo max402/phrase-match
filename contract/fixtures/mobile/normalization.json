@@ -1,0 +1,68 @@
+[
+  {
+    "id": "nbsp",
+    "input": "\u00a0ДЕЛАТЬ\u00a0из\u00a0\u00a0мухи слона\u00a0",
+    "normalized": "делать из мухи слона",
+    "valid": true
+  },
+  {
+    "id": "combining-diaeresis",
+    "input": "все\u0308",
+    "normalized": "всё",
+    "valid": true
+  },
+  {
+    "id": "e-and-yo-distinct",
+    "input": "всё",
+    "normalized": "всё",
+    "valid": true
+  },
+  {
+    "id": "e-not-folded-to-yo",
+    "input": "все",
+    "normalized": "все",
+    "valid": true
+  },
+  {
+    "id": "punctuation-preserved",
+    "input": "Делать из мухи слона!",
+    "normalized": "делать из мухи слона!",
+    "valid": true
+  },
+  {
+    "id": "control-newline",
+    "input": "а\nб",
+    "normalized": "а б",
+    "valid": false
+  },
+  {
+    "id": "control-nel",
+    "input": "а\u0085б",
+    "normalized": "а б",
+    "valid": false
+  },
+  {
+    "id": "whitespace-only",
+    "input": "\u00a0\u2003\u00a0",
+    "normalized": "",
+    "valid": false
+  },
+  {
+    "id": "empty-input",
+    "input": "",
+    "normalized": "",
+    "valid": false
+  },
+  {
+    "id": "length-160-valid",
+    "input": "делать из мухи слона делать из мухи слона делать из мухи слона делать из мухи слона делать из мухи слона делать из мухи слона делать из мухи слона делать из му😀",
+    "normalized": "делать из мухи слона делать из мухи слона делать из мухи слона делать из мухи слона делать из мухи слона делать из мухи слона делать из мухи слона делать из му😀",
+    "valid": true
+  },
+  {
+    "id": "length-161-invalid",
+    "input": "делать из мухи слона делать из мухи слона делать из мухи слона делать из мухи слона делать из мухи слона делать из мухи слона делать из мухи слона делать из му😀а",
+    "normalized": "делать из мухи слона делать из мухи слона делать из мухи слона делать из мухи слона делать из мухи слона делать из мухи слона делать из мухи слона делать из му😀а",
+    "valid": false
+  }
+]

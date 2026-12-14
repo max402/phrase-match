@@ -1,0 +1,214 @@
+package app.phrasematch.architecture
+
+import com.tngtech.archunit.core.domain.JavaClass
+import com.tngtech.archunit.core.domain.JavaClasses
+import com.tngtech.archunit.core.importer.ClassFileImporter
+import com.tngtech.archunit.core.importer.ImportOption.DoNotIncludeTests
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+/**
+ * Enforces the package-boundary policy for the production code (#144).
+ *
+ * The five package trees — http, domain, lookup, provider, storage — may
+ * depend on each other only along the edges in [ALLOWED_CROSS_TREE_EDGES];
+ * same-tree dependencies are always allowed. Three of the edges are further
+ * restricted to named interface types (including their nested types) in
+ * [RESTRICTED_EDGES], and the http and lookup trees may not reach into the
+ * live provider implementation at all. The root composition package
+ * (`app.phrasematch` itself) sits outside the five-tree matrix: its
+ * dependencies neither count towards nor away from the policy.
+ *
+ * Only direct dependencies between project classes are checked; framework
+ * and JDK imports are outside this rule.
+ */
+class ModuleDependenciesTest {
+
+    companion object {
+        private const val ROOT_PACKAGE = "app.phrasematch"
+
+        /** Compiled production classes of the current Gradle project, no tests. */
+        private val PRODUCTION_CLASSES: JavaClasses = ClassFileImporter()
+            .withImportOption(DoNotIncludeTests())
+            .importPackages(ROOT_PACKAGE)
+
+        private val TREES = listOf("http", "domain", "lookup", "provider", "storage")
+
+        /**
+         * The allowed cross-tree edges. Any edge not listed here — including
+         * every edge out of domain — is a violation.
+         */
+        private val ALLOWED_CROSS_TREE_EDGES: Map<String, Set<String>> = mapOf(
+            "http" to setOf("domain", "lookup", "storage"),
+            "lookup" to setOf("domain", "provider", "storage"),
+            "provider" to setOf("domain"),
+            "storage" to setOf("domain"),
+            "domain" to emptySet(),
+        )
+
+        /**
+         * Cross-tree edges that are only allowed towards the listed named
+         * types and their nested types. Keys are (source tree, target tree)
+         * pairs; an edge absent from this map is allowed in full.
+         */
+        private val RESTRICTED_EDGES: Map<Pair<String, String>, List<String>> = mapOf(
+            ("http" to "storage") to listOf(
+                "app.phrasematch.storage.CardLibrary",
+                "app.phrasematch.storage.CardEdit",
+                "app.phrasematch.storage.CardEditOutcome",
+            ),
+            ("lookup" to "storage") to listOf(
+                "app.phrasematch.storage.CardStore",
+                "app.phrasematch.storage.GeneratedCard",
+            ),
+            ("lookup" to "provider") to listOf(
+                "app.phrasematch.provider.LookupProvider",
+                "app.phrasematch.provider.ProviderRequest",
+                "app.phrasematch.provider.ProviderResult",
+                "app.phrasematch.provider.ProviderFailure",
+                "app.phrasematch.provider.PreviewSink",
+            ),
+        )
+
+        private const val LIVE_PROVIDER_PACKAGE = "$ROOT_PACKAGE.provider.live"
+
+        private const val HTTP_TREE = "http"
+        private const val LOOKUP_TREE = "lookup"
+
+        /**
+         * The package tree a class belongs to, or null for classes outside
+         * the five trees (the root composition package).
+         */
+        private fun treeOf(fullName: String): String? = TREES.firstOrNull { tree ->
+            val prefix = "$ROOT_PACKAGE.$tree"
+            fullName == prefix || fullName.startsWith("$prefix.") || fullName.startsWith("$prefix\$")
+        }
+
+        /** True when [targetName] is [namedType] itself or one of its nested types. */
+        private fun isNamedTypeOrNested(targetName: String, namedType: String): Boolean =
+            targetName == namedType ||
+                targetName.startsWith("$namedType\$") ||
+                targetName.startsWith("$namedType.")
+
+        /**
+         * The dependency policy: whether [source] may depend directly on
+         * [target]. Names use ArchUnit's fully qualified form; nested types
+         * are matched with either `$` or `.` as the separator.
+         */
+        fun dependencyAllowed(source: JavaClass, target: JavaClass): Boolean =
+            dependencyAllowed(source.fullName, target.fullName)
+
+        /** Name-based core of the policy; kept separate so the policy itself is testable. */
+        fun dependencyAllowed(sourceName: String, targetName: String): Boolean {
+            val sourceTree = treeOf(sourceName) ?: return true // root composition: outside the matrix
+            val targetTree = treeOf(targetName) ?: return true
+            if (sourceTree == targetTree) return true
+            // provider.live stays inaccessible to http and lookup, even though
+            // both have edges towards the wider provider tree.
+            if (sourceTree in setOf(HTTP_TREE, LOOKUP_TREE) &&
+                (targetName == LIVE_PROVIDER_PACKAGE || targetName.startsWith("$LIVE_PROVIDER_PACKAGE."))
+            ) {
+                return false
+            }
+            if (targetTree !in (ALLOWED_CROSS_TREE_EDGES[sourceTree] ?: emptySet())) return false
+            val restrictedTo = RESTRICTED_EDGES[sourceTree to targetTree] ?: return true
+            return restrictedTo.any { isNamedTypeOrNested(targetName, it) }
+        }
+
+    }
+
+    @Test
+    fun productionPackagesRespectDependencies() {
+        for (tree in TREES) {
+            assertTrue(
+                PRODUCTION_CLASSES.any {
+                    it.packageName == "$ROOT_PACKAGE.$tree" || it.packageName.startsWith("$ROOT_PACKAGE.$tree.")
+                },
+                "the import found no production classes for package tree '$ROOT_PACKAGE.$tree'"
+            )
+        }
+        val violations = PRODUCTION_CLASSES.flatMap { source ->
+            source.directDependenciesFromSelf
+                .map { it.targetClass }
+                .filter { it.packageName == ROOT_PACKAGE || it.packageName.startsWith("$ROOT_PACKAGE.") }
+                .filter { target -> !dependencyAllowed(source, target) }
+                .map { "${source.fullName} -> ${it.fullName}" }
+        }.sorted()
+        assertEquals(
+            emptyList<String>(),
+            violations,
+            "production classes depend across package trees outside the policy:\n" +
+                violations.joinToString("\n")
+        )
+    }
+
+    private data class Example(
+        val description: String,
+        val source: String,
+        val target: String,
+        val allowed: Boolean,
+    )
+
+    @Test
+    fun dependencyPolicyExamples() {
+        val examples = listOf(
+            Example(
+                "LookupService may depend on the CardStore interface",
+                "app.phrasematch.lookup.LookupService",
+                "app.phrasematch.storage.CardStore",
+                allowed = true,
+            ),
+            Example(
+                "LookupService may not depend on the JdbcCardStore implementation",
+                "app.phrasematch.lookup.LookupService",
+                "app.phrasematch.storage.JdbcCardStore",
+                allowed = false,
+            ),
+            Example(
+                "CardController may depend on the nested type CardEditOutcome.Stale",
+                "app.phrasematch.http.CardController",
+                "app.phrasematch.storage.CardEditOutcome\$Stale",
+                allowed = true,
+            ),
+            Example(
+                "CardController may not depend on the JdbcCardLibrary implementation",
+                "app.phrasematch.http.CardController",
+                "app.phrasematch.storage.JdbcCardLibrary",
+                allowed = false,
+            ),
+            Example(
+                "A lookup subpackage may not reach into provider.live",
+                "app.phrasematch.lookup.pipeline.LookupStep",
+                "app.phrasematch.provider.live.DraftConfig",
+                allowed = false,
+            ),
+            Example(
+                "provider.live may not depend on the CardStore interface",
+                "app.phrasematch.provider.live.DraftConfig",
+                "app.phrasematch.storage.CardStore",
+                allowed = false,
+            ),
+            Example(
+                "HealthController may not depend on CardStore: http-to-storage stays " +
+                    "restricted to CardLibrary, CardEdit and CardEditOutcome",
+                "app.phrasematch.http.HealthController",
+                "app.phrasematch.storage.CardStore",
+                allowed = false,
+            ),
+            Example(
+                "provider.live may depend on domain",
+                "app.phrasematch.provider.live.DraftConfig",
+                "app.phrasematch.domain.LookupRequest",
+                allowed = true,
+            ),
+        )
+        for (example in examples) {
+            assertEquals(
+                example.allowed,
+                dependencyAllowed(example.source, example.target),
+                example.description
+            )
+        }
+    }
+}
