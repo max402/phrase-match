@@ -67,6 +67,9 @@ public enum ClientConfigurationError: Error, Equatable, Sendable {
 /// - the scheme and host are lower-cased;
 /// - the default port of the scheme (443 for `https`, 80 for `http`) is
 ///   dropped;
+/// - a single trailing DNS root dot on the host is preserved verbatim —
+///   it is ignored by validation and the policy checks, so a fully
+///   qualified `MacStudio.local.` validates as `macstudio.local`;
 /// - trailing path slashes are removed (the client appends contract paths
 ///   through `URLComponents`);
 /// - a non-root path keeps its case and percent-escaping verbatim — it is
@@ -220,7 +223,18 @@ public struct ClientConfiguration: Sendable {
             guard !host.contains(":") else {
                 throw ClientConfigurationError.invalidHost(authority)
             }
-            guard ClientConfiguration.classifyHost(host) else {
+        }
+        // A single optional DNS root dot is stripped before classification
+        // and the policy checks: "MacStudio.local." is the same name as
+        // "macstudio.local", and Foundation accepts the absolute URL. The
+        // normalised URL keeps the caller's spelling, dot included. Only
+        // one dot is stripped, so a repeated final dot
+        // ("macstudio.local..") still leaves an empty trailing label — as
+        // do empty interior labels — and stays refused.
+        let policyHost = host.hasSuffix(".") ? String(host.dropLast()) : host
+        if ipv6Bytes == nil {
+            guard !policyHost.isEmpty,
+                  ClientConfiguration.classifyHost(policyHost) else {
                 throw ClientConfigurationError.invalidHost(authority)
             }
         }
@@ -237,7 +251,7 @@ public struct ClientConfiguration: Sendable {
         // --- policy -------------------------------------------------------
         switch policy {
         case .loopbackOnly:
-            guard ClientConfiguration.isLoopback(host: host, ipv6: ipv6Bytes) else {
+            guard ClientConfiguration.isLoopback(host: policyHost, ipv6: ipv6Bytes) else {
                 throw ClientConfigurationError.hostNotAllowedByPolicy(host)
             }
         case .mobile:
@@ -249,7 +263,7 @@ public struct ClientConfiguration: Sendable {
                 }
                 // On the simulator, HTTP is a development-only exception
                 // scoped to local-only hosts (loopback, RFC 1918, .local).
-                guard ClientConfiguration.isLocalOnly(host: host, ipv6: ipv6Bytes) else {
+                guard ClientConfiguration.isLocalOnly(host: policyHost, ipv6: ipv6Bytes) else {
                     throw ClientConfigurationError.hostNotAllowedByPolicy(host)
                 }
             }
@@ -308,6 +322,9 @@ public struct ClientConfiguration: Sendable {
     /// An all-numeric dotted form that is *not* a valid IPv4 literal
     /// (`999.1.1.1`, `1.2.3`) is refused rather than reinterpreted as a
     /// name: dotted numbers read as addresses.
+    ///
+    /// The caller has already stripped one optional DNS root dot, so a
+    /// trailing empty label here always means a genuinely empty label.
     private static func classifyHost(_ host: String) -> Bool {
         if ipv4Octets(of: host) != nil {
             return true
