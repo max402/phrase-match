@@ -170,8 +170,10 @@ internal class DraftConfig(
                     }
                     val buffer = ByteBuffer.allocate(MAX_PROMPT_BYTES)
                     while (buffer.position() < MAX_PROMPT_BYTES && channel.read(buffer) >= 0) {
-                        // Read the opened file whole; its own size says it
-                        // cannot run past the cap.
+                        // Read up to the cap.
+                    }
+                    if (buffer.position() == MAX_PROMPT_BYTES && channel.size() > MAX_PROMPT_BYTES) {
+                        throw DraftConfigurationException()
                     }
                     Arrays.copyOf(buffer.array(), buffer.position())
                 }

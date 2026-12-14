@@ -319,6 +319,15 @@ class DraftRequestEncoderTest {
         assertEquals(listOf("de", "en"), user.get("targetLanguages").map { it.asText() })
     }
 
+    @Test
+    fun `a supplementary character split across writer chunks survives in the system message`() {
+        val prompt = "x".repeat(3_999) + "😀"
+        val bytes = checkNotNull(DraftRequestEncoder.encode(config(prompt), request))
+        assertTrue(bytes.size < DraftRequestEncoder.MAX_BODY_BYTES)
+        val body = DomainJson.readDocument(bytes.toString(Charsets.UTF_8))
+        assertEquals("$prompt\n\n$suffix", body.get("messages").get(0).get("content").asText())
+    }
+
     private fun fieldNames(node: com.fasterxml.jackson.databind.JsonNode): List<String> {
         val names = mutableListOf<String>()
         node.fieldNames().forEach { names += it }
