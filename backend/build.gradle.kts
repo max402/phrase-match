@@ -23,6 +23,12 @@ repositories {
 
 dependencies {
     implementation("org.springframework.boot:spring-boot-starter-web")
+    // Actuator (#145): the health endpoint's named groups and probes give
+    // database-aware readiness on the same server as GET /health. Only the
+    // health endpoint is exposed over HTTP — application.yml's
+    // `management.endpoints.web.exposure.include` decides that, not this
+    // dependency.
+    implementation("org.springframework.boot:spring-boot-starter-actuator")
     // Storage stack (T-005): Spring JDBC for the card store, Flyway for the
     // schema. flyway-database-postgresql is what makes Flyway 11 accept a
     // PostgreSQL server; versions come from the Boot bill of materials.
