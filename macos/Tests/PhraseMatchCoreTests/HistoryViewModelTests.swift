@@ -9,6 +9,11 @@ import Testing
 /// decides which page or card — or which failure — each call receives, and
 /// when. This is the gate that makes pagination, selection supersession,
 /// and the retry paths deterministic.
+///
+/// Every `fetchHistory` arrival is also *published* to the reservations
+/// registered by `waitForHistoryCall`, inside the same lock region that
+/// records the arguments and indexes the response continuation, so an
+/// observed arrival never overstates what the test may read or release.
 private final class GatedHistoryClient: HistoryClient, @unchecked Sendable {
     private let lock = NSLock()
     private var historyContinuations: [CheckedContinuation<HistoryPage, any Error>] = []
@@ -16,12 +21,28 @@ private final class GatedHistoryClient: HistoryClient, @unchecked Sendable {
     private var recordedHistoryCalls: [(limit: Int?, before: String?)] = []
     private var recordedCardCalls: [UUID] = []
 
+    /// Parked waits for a history call, keyed by reservation token.
+    fileprivate var historyWaiters: [UInt64: HistoryWaiter] = [:]
+    fileprivate var nextHistoryWaiterToken: UInt64 = 0
+
     func fetchHistory(limit: Int?, before: String?) async throws -> HistoryPage {
         try await withCheckedThrowingContinuation { continuation in
             self.lock.lock()
             self.recordedHistoryCalls.append((limit, before))
             self.historyContinuations.append(continuation)
+            // Publish only now, with the arguments recorded and this call's
+            // response continuation indexed: a test that observes the
+            // arrival can read the arguments *and* release the response.
+            var arrivals: [HistoryWaiter] = []
+            for (token, waiter) in Array(self.historyWaiters)
+            where waiter.target <= self.recordedHistoryCalls.count {
+                self.historyWaiters[token] = nil
+                arrivals.append(waiter)
+            }
             self.lock.unlock()
+            for waiter in arrivals {
+                waiter.continuation.resume()
+            }
         }
     }
 
@@ -109,6 +130,118 @@ private final class GatedHistoryClient: HistoryClient, @unchecked Sendable {
     }
 }
 
+// MARK: - Arrival reservations
+
+/// One parked wait for a history call, held by the fake until the awaited
+/// calls arrive, the wait's own guard expires, or the waiter is cancelled.
+private struct HistoryWaiter {
+    let target: Int
+    let continuation: CheckedContinuation<Void, any Error>
+}
+
+/// The failure guard's error: the request a test was waiting for never
+/// reached the fake. Named and worded so a CI log names the request rather
+/// than reporting a bare timeout.
+private struct MissingHistoryCall: Error, CustomStringConvertible {
+    let target: Int
+    let seen: Int
+    let waited: Duration
+
+    var description: String {
+        "the fake recorded \(seen) fetchHistory call(s) within \(waited); expected \(target)"
+    }
+}
+
+extension GatedHistoryClient {
+    /// Wait until this fake has recorded `count` `fetchHistory` calls.
+    ///
+    /// The notification is explicit and the wait is bounded:
+    /// - A call that reached the fake *before* the wait started is observed
+    ///   on entry, and a wait that parked first is published by the arrival,
+    ///   so either order works.
+    /// - A call that never arrives fails with `MissingHistoryCall` after
+    ///   `timeout`, from a guard task of its own; the wait is never
+    ///   open-ended.
+    /// - Whichever event reaches the reservation first — arrival, guard, or
+    ///   cancellation — removes it under the lock and resumes it, so a
+    ///   reservation publishes at most once and a retired reservation can
+    ///   never be published late.
+    ///
+    /// The waiter parks on a continuation the fake resumes from the
+    /// request's own task, so observing an arrival costs no main-actor time.
+    /// The five-second poll this replaces spent its deadline waiting for
+    /// main-actor turns behind the run's other main-actor suites (GH-183):
+    /// its deadline measured the run's contention, not the refresh.
+    fileprivate func waitForHistoryCalls(reaching count: Int,
+                                         within timeout: Duration) async throws {
+        // Reserve the place before checking the count, so a call that
+        // arrives between the check and the parking still publishes to us.
+        let token = reserveHistoryWaiter()
+        let guardTask = Task { [weak self] in
+            // A thrown sleep means the wait already ended; nothing to fail.
+            do { try await Task.sleep(for: timeout) } catch { return }
+            self?.timeOutHistoryWaiter(token, target: count, waited: timeout)
+        }
+        defer { guardTask.cancel() }
+        return try await withTaskCancellationHandler {
+            try await awaitHistoryWaiter(token, target: count)
+        } onCancel: { [weak self] in
+            self?.cancelHistoryWaiter(token)
+        }
+    }
+
+    /// Take the next reservation token.
+    private func reserveHistoryWaiter() -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        let token = nextHistoryWaiterToken
+        nextHistoryWaiterToken += 1
+        return token
+    }
+
+    /// Park the reservation for `token`, or take it immediately when the
+    /// awaited calls are already recorded (or the waiter is already
+    /// cancelled). A cancellation that lands between this check and the
+    /// parking is caught by the cancellation handler; the one that lands
+    /// before it finds an empty reservation and is bounded by the guard.
+    private func awaitHistoryWaiter(_ token: UInt64, target: Int) async throws {
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, any Error>) in
+            lock.lock()
+            if recordedHistoryCalls.count >= target {
+                lock.unlock()
+                continuation.resume()
+            } else if Task.isCancelled {
+                lock.unlock()
+                continuation.resume(throwing: CancellationError())
+            } else {
+                historyWaiters[token] = HistoryWaiter(target: target,
+                                                       continuation: continuation)
+                lock.unlock()
+            }
+        }
+    }
+
+    /// Fail the reservation for `token` because its calls never arrived. A
+    /// no-op when the arrival or a cancellation already published it.
+    private func timeOutHistoryWaiter(_ token: UInt64, target: Int, waited: Duration) {
+        lock.lock()
+        let waiter = historyWaiters.removeValue(forKey: token)
+        let seen = recordedHistoryCalls.count
+        lock.unlock()
+        waiter?.continuation.resume(
+            throwing: MissingHistoryCall(target: target, seen: seen, waited: waited))
+    }
+
+    /// Retire the reservation for `token` because the waiting task was
+    /// cancelled. A no-op when something already published it.
+    private func cancelHistoryWaiter(_ token: UInt64) {
+        lock.lock()
+        let waiter = historyWaiters.removeValue(forKey: token)
+        lock.unlock()
+        waiter?.continuation.resume(throwing: CancellationError())
+    }
+}
+
 // MARK: - Fixture helpers
 
 private let epoch: Date = Date(timeIntervalSince1970: 1_765_446_300)
@@ -181,9 +314,26 @@ private func waitUntil(
     return true
 }
 
-@MainActor
-private func waitForHistoryCall(_ client: GatedHistoryClient, count: Int) async -> Bool {
-    await waitUntil { client.historyCallCount >= count }
+/// The bound on waiting for a request to reach the fake.
+///
+/// Not a polling interval — the wait is published by the fake itself — so it
+/// only bounds a request that never arrives. It stays generous on purpose:
+/// the scheduled request needs one main-actor turn to reach the client, and
+/// the test process shares that single thread with the AppKit panel and
+/// hotkey suites, whose synchronous waits can hold it for seconds (GH-183).
+private let historyCallTimeout: Duration = .seconds(30)
+
+/// Wait until `client` has recorded `count` `fetchHistory` calls, throwing
+/// `MissingHistoryCall` when a call never arrives.
+///
+/// Deliberately not main-actor isolated: the wait suspends off the main
+/// actor, so it neither needs main-actor time nor spends it. A caller that
+/// has passed this wait knows the call's arguments are recorded and its
+/// response continuation is indexed, and may release that response.
+private func waitForHistoryCall(_ client: GatedHistoryClient,
+                                count: Int,
+                                timeout: Duration = historyCallTimeout) async throws {
+    try await client.waitForHistoryCalls(reaching: count, within: timeout)
 }
 
 @MainActor
@@ -209,9 +359,14 @@ struct HistoryViewModelTests {
         let client = GatedHistoryClient()
         let model = HistoryViewModel(client: client)
 
+        // Reopening: `refresh()` sets the loading state synchronously, so it
+        // is observable before the fake has released any page, and the
+        // request it scheduled must be recorded — with its response
+        // continuation registered — before this test releases that response.
         model.refresh()
         #expect(model.listState.isLoading)
-        #expect(await waitForHistoryCall(client, count: 1))
+        try await waitForHistoryCall(client, count: 1)
+
         // The first page carries no cursor; the limit stays at the
         // contract default.
         let firstCall = try #require(client.historyCalls.first)
@@ -229,11 +384,32 @@ struct HistoryViewModelTests {
                      secondsAfterEpoch: 100),
         ], nextBefore: "40")
         client.completeHistory(page)
-        #expect(await waitUntil { !model.listState.isLoading })
         await model.runningListTask?.value
 
+        // Server order preserved — newest first, the repeat kept because a
+        // repeat lookup is its own entry — and `hasMore` mirrors the
+        // non-null `nextBefore`.
+        #expect(!model.listState.isLoading)
         #expect(model.listState.items == page.items)
         #expect(model.listState.hasMore)
+        #expect(model.listState.failure == nil)
+
+        // `hasMore` is only useful if the cursor behind it survives: the
+        // next request must carry `40` exactly.
+        model.loadMore()
+        try await waitForHistoryCall(client, count: 2)
+        let secondCall = try #require(client.historyCalls.last)
+        #expect(secondCall.before == "40")
+        #expect(model.listState.isLoadingMore)
+
+        // Drain that request: a null `nextBefore` ends the history, and the
+        // page appends behind the first page's rows in server order.
+        client.completeHistory(makePage(items: [
+            makeItem(id: "39", cardID: cardIDB, phrase: "ахов"),
+        ], nextBefore: nil), call: 1)
+        await model.runningListTask?.value
+        #expect(model.listState.items.map(\.id) == ["42", "41", "40", "39"])
+        #expect(!model.listState.hasMore)
         #expect(model.listState.failure == nil)
     }
 
@@ -251,7 +427,7 @@ struct HistoryViewModelTests {
         // 2^53 + 1: the first integer a double cannot represent exactly.
         let cursorAboveDoublePrecision = "9007199254740993"
         model.refresh()
-        #expect(await waitForHistoryCall(client, count: 1))
+        try await waitForHistoryCall(client, count: 1)
         client.completeHistory(makePage(items: [
             makeItem(id: "62", cardID: cardIDA, phrase: "первая"),
             makeItem(id: "61", cardID: cardIDB, phrase: "вторая"),
@@ -259,7 +435,7 @@ struct HistoryViewModelTests {
         #expect(await waitUntil { model.listState.items.count == 2 })
 
         model.loadMore()
-        #expect(await waitForHistoryCall(client, count: 2))
+        try await waitForHistoryCall(client, count: 2)
         let secondCall = try #require(client.historyCalls.last)
         // The exact decimal string, not a precision-lost re-encoding
         // (2^53 + 1 would collapse to 2^53 as a double).
@@ -295,7 +471,7 @@ struct HistoryViewModelTests {
 
         // While the first page is in flight there is no cursor yet.
         model.refresh()
-        #expect(await waitForHistoryCall(client, count: 1))
+        try await waitForHistoryCall(client, count: 1)
         model.loadMore()
         try? await Task.sleep(nanoseconds: 20_000_000)
         #expect(client.historyCallCount == 1)
@@ -307,7 +483,7 @@ struct HistoryViewModelTests {
 
         // While the next page is in flight, a second load-more is ignored.
         model.loadMore()
-        #expect(await waitForHistoryCall(client, count: 2))
+        try await waitForHistoryCall(client, count: 2)
         model.loadMore()
         try? await Task.sleep(nanoseconds: 20_000_000)
         #expect(client.historyCallCount == 2)
@@ -326,7 +502,7 @@ struct HistoryViewModelTests {
         let model = HistoryViewModel(client: client)
 
         model.refresh()
-        #expect(await waitForHistoryCall(client, count: 1))
+        try await waitForHistoryCall(client, count: 1)
         client.completeHistory(makePage(items: [
             makeItem(id: "30", cardID: cardIDA, phrase: "старая"),
         ], nextBefore: "30"))
@@ -335,7 +511,7 @@ struct HistoryViewModelTests {
         // The user completes a new lookup elsewhere, then reopens: the
         // refresh supersedes the stale list.
         model.refresh()
-        #expect(await waitForHistoryCall(client, count: 2))
+        try await waitForHistoryCall(client, count: 2)
         let secondCall = try #require(client.historyCalls.last)
         #expect(secondCall.before == nil)
         client.completeHistory(makePage(items: [
@@ -354,19 +530,19 @@ struct HistoryViewModelTests {
         let model = HistoryViewModel(client: client)
 
         model.refresh()
-        #expect(await waitForHistoryCall(client, count: 1))
+        try await waitForHistoryCall(client, count: 1)
         client.completeHistory(makePage(items: [
             makeItem(id: "20", cardID: cardIDA, phrase: "первая"),
         ], nextBefore: "20"))
         #expect(await waitUntil { model.listState.items.count == 1 })
 
         model.loadMore()
-        #expect(await waitForHistoryCall(client, count: 2))
+        try await waitForHistoryCall(client, count: 2)
         let supersededTask = model.runningListTask
 
         // The user reopens before the page lands.
         model.refresh()
-        #expect(await waitForHistoryCall(client, count: 3))
+        try await waitForHistoryCall(client, count: 3)
 
         // The superseded load-more's page arrives late…
         client.completeHistory(makePage(items: [
@@ -394,7 +570,7 @@ struct HistoryViewModelTests {
         let model = HistoryViewModel(client: client)
 
         model.refresh()
-        #expect(await waitForHistoryCall(client, count: 1))
+        try await waitForHistoryCall(client, count: 1)
         client.completeHistory(makePage(items: [], nextBefore: nil))
         #expect(await waitUntil { !model.listState.isLoading })
         await model.runningListTask?.value
@@ -416,7 +592,7 @@ struct HistoryViewModelTests {
         let model = HistoryViewModel(client: client)
 
         model.refresh()
-        #expect(await waitForHistoryCall(client, count: 1))
+        try await waitForHistoryCall(client, count: 1)
         client.failHistory(PhraseMatchClientError.http(
             status: 503,
             error: ErrorEnvelope(code: "storage_failure",
@@ -433,7 +609,7 @@ struct HistoryViewModelTests {
 
         // Retry re-requests the *first* page (no cursor yet).
         model.retry()
-        #expect(await waitForHistoryCall(client, count: 2))
+        try await waitForHistoryCall(client, count: 2)
         let retryCall = try #require(client.historyCalls.last)
         #expect(retryCall.before == nil)
         client.completeHistory(makePage(items: [
@@ -452,7 +628,7 @@ struct HistoryViewModelTests {
         let model = HistoryViewModel(client: client)
 
         model.refresh()
-        #expect(await waitForHistoryCall(client, count: 1))
+        try await waitForHistoryCall(client, count: 1)
         client.completeHistory(makePage(items: [
             makeItem(id: "52", cardID: cardIDA, phrase: "первая"),
             makeItem(id: "51", cardID: cardIDB, phrase: "вторая"),
@@ -460,7 +636,7 @@ struct HistoryViewModelTests {
         #expect(await waitUntil { model.listState.items.count == 2 })
 
         model.loadMore()
-        #expect(await waitForHistoryCall(client, count: 2))
+        try await waitForHistoryCall(client, count: 2)
         client.failHistory(PhraseMatchClientError.timeout, call: 1)
         #expect(await waitUntil { model.listState.failure != nil })
         await model.runningListTask?.value
@@ -475,7 +651,7 @@ struct HistoryViewModelTests {
 
         // Retry re-requests the same exclusive cursor.
         model.retry()
-        #expect(await waitForHistoryCall(client, count: 3))
+        try await waitForHistoryCall(client, count: 3)
         let retryCall = try #require(client.historyCalls.last)
         #expect(retryCall.before == "51")
 
@@ -497,7 +673,7 @@ struct HistoryViewModelTests {
         let model = HistoryViewModel(client: client)
 
         model.refresh()
-        #expect(await waitForHistoryCall(client, count: 1))
+        try await waitForHistoryCall(client, count: 1)
         client.failHistory(PhraseMatchClientError.transport("boom"))
         #expect(await waitUntil { model.listState.failure != nil })
         await model.runningListTask?.value
@@ -660,5 +836,61 @@ struct HistoryViewModelTests {
         }
         #expect(cardFailure.code == "not_configured")
         #expect(!cardFailure.retryable)
+    }
+
+    // MARK: Arrival notifications
+
+    /// The synchronization `waitForHistoryCall` relies on, in the order that
+    /// a poll got wrong: a request that reached the fake *before* any wait
+    /// started is still observed, and releasing its response resumes exactly
+    /// one task.
+    @Test func lateWaiterObservesAnAlreadyRecordedCallAndReleasesItOnce() async throws {
+        let client = GatedHistoryClient()
+        let model = HistoryViewModel(client: client)
+
+        model.refresh()
+        try await waitForHistoryCall(client, count: 1)
+        // The same call awaited a second time, after it was recorded: an
+        // arrival already in place satisfies a waiter on entry rather than
+        // requiring it to have been parked when the call landed.
+        try await waitForHistoryCall(client, count: 1)
+
+        let page = makePage(items: [
+            makeItem(id: "7", cardID: cardIDA, phrase: "одна"),
+        ], nextBefore: nil)
+        client.completeHistory(page)
+        // A second release of the same call index resumes nothing: the fake
+        // skips an index it has already resumed, so the continuation's
+        // resume-once rule is never violated and the refresh is unaffected.
+        client.completeHistory(makePage(items: [], nextBefore: nil))
+        await model.runningListTask?.value
+
+        #expect(model.listState.items == page.items)
+        #expect(!model.listState.isLoading)
+        #expect(model.listState.failure == nil)
+    }
+
+    /// A request that never arrives fails the wait with a named error inside
+    /// the guard's own bound instead of leaving the test parked, and the
+    /// reservation the guard retired does not publish late: the next
+    /// request's wait observes the next arrival.
+    @Test func missingCallFailsTheWaitAndRetiresItsReservation() async throws {
+        let client = GatedHistoryClient()
+
+        do {
+            try await waitForHistoryCall(client, count: 1, timeout: .milliseconds(200))
+            Issue.record("expected a missing-call failure, got none")
+        } catch let failure as MissingHistoryCall {
+            #expect(failure.target == 1)
+            #expect(failure.seen == 0)
+        }
+
+        // The expired reservation is gone: a following request publishes to
+        // its own reservation, and its wait passes.
+        let model = HistoryViewModel(client: client)
+        model.refresh()
+        try await waitForHistoryCall(client, count: 1)
+        #expect(client.historyCallCount == 1)
+        #expect(client.historyCalls.first?.before == nil)
     }
 }
