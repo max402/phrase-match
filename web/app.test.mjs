@@ -238,9 +238,9 @@ function submitOnPage(page, phrase) {
   assert.equal(event.defaultPrevented, true, "the page drives the lookup itself");
 }
 
-/** Press Enter in the phrase field. */
-function pressEnter(page) {
-  return page.input.dispatch("keydown", { key: "Enter" });
+/** Press Enter in the phrase field; `extra` carries repeat/isComposing. */
+function pressEnter(page, extra = {}) {
+  return page.input.dispatch("keydown", { key: "Enter", ...extra });
 }
 
 // --- tree helpers -------------------------------------------------------------------
@@ -393,6 +393,59 @@ describe("native form submission (AC2, AC6)", () => {
     await waitFor(() => recorder.calls.length === 2);
     await waitFor(() => page.status.textContent === "Lookup complete (stored card).");
     assert.equal(recorder.calls[1].phrase, TIGHTEN_SCREWS);
+  });
+
+  it("a held Enter auto-repeats without stacking lookups or aborting the running one", async () => {
+    const page = makePage();
+    // The lookup stays pending (no terminal frame yet), which is exactly when
+    // a held key's auto-repeat keydowns arrive.
+    const stream = sseStream();
+    stream.push(frame("accepted", ACCEPTED));
+    const recorder = fetchRecorder(() => stream.response);
+    bindLookupPage(page.doc, { fetchImpl: recorder.fetchImpl });
+
+    page.input.value = DIRTY_LAUNDRY;
+    pressEnter(page);
+    await waitFor(() => recorder.calls.length === 1, { timeoutMs: 1000 });
+    for (let i = 0; i < 3; i += 1) {
+      const repeat = pressEnter(page, { repeat: true });
+      assert.equal(repeat.defaultPrevented, true, "the page still swallows repeat Enters");
+    }
+    assert.equal(recorder.calls.length, 1, "auto-repeat adds no lookup and aborts none");
+
+    // The original lookup is untouched: its terminal frame still completes it.
+    stream.push(frame("complete", STORED_COMPLETE));
+    stream.close();
+    await waitFor(() => page.status.textContent === "Lookup complete (stored card).");
+    assert.deepEqual(
+      recorder.calls.map((call) => call.phrase),
+      [DIRTY_LAUNDRY],
+      "only the first keypress of the hold submitted"
+    );
+  });
+
+  it("Enter that confirms an IME composition does not submit", async () => {
+    const page = makePage();
+    const recorder = fetchRecorder(() => {
+      const stream = sseStream();
+      stream.push(frame("accepted", ACCEPTED));
+      stream.push(frame("complete", STORED_COMPLETE));
+      stream.close();
+      return stream.response;
+    });
+    bindLookupPage(page.doc, { fetchImpl: recorder.fetchImpl });
+
+    page.input.value = "закру";
+    const composing = pressEnter(page, { isComposing: true });
+    assert.equal(composing.defaultPrevented, false, "the composition keeps its Enter");
+    assert.equal(recorder.calls.length, 0, "a composing Enter makes no request");
+
+    // The genuine submission after the composition still works, once.
+    page.input.value = TIGHTEN_SCREWS;
+    pressEnter(page);
+    await waitFor(() => page.status.textContent === "Lookup complete (stored card).");
+    assert.equal(recorder.calls.length, 1, "the real Enter submits exactly one lookup");
+    assert.equal(recorder.calls[0].phrase, TIGHTEN_SCREWS);
   });
 
   it("a blank submission is refused without a request", () => {
