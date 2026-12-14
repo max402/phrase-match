@@ -151,6 +151,15 @@ private func run(_ caseItem: Case) {
                  expectation: .accepts("https://127.0.0.1:8443/base")),
             Case(input: "http://[::1]:8080", policy: .loopbackOnly, simulator: false,
                  expectation: .accepts("http://[::1]:8080")),
+            // Alternate spellings of ::1 parse to the same 16 bytes and
+            // are loopback like the canonical one.
+            Case(input: "http://[0:0:0:0:0:0::1]:8080", policy: .loopbackOnly, simulator: false,
+                 expectation: .accepts("http://[0:0:0:0:0:0::1]:8080")),
+            Case(input: "https://[0000:0:0:0:0:0:0:0001]", policy: .loopbackOnly, simulator: false,
+                 expectation: .accepts("https://[0000:0:0:0:0:0:0:0001]")),
+            // A non-loopback IPv6 literal is refused, whatever its spelling.
+            Case(input: "http://[2001:db8::1]:8080", policy: .loopbackOnly, simulator: false,
+                 expectation: .rejects(.hostNotAllowedByPolicy("2001:db8::1"))),
             // Case-insensitive.
             Case(input: "http://LocalHost:8080", policy: .loopbackOnly, simulator: false,
                  expectation: .accepts("http://localhost:8080")),
@@ -216,6 +225,14 @@ private func run(_ caseItem: Case) {
                  expectation: .accepts("http://localhost:8080")),
             Case(input: "http://[::1]:8080", policy: .mobile, simulator: true,
                  expectation: .accepts("http://[::1]:8080")),
+            // Alternate ::1 spellings are loopback on the simulator too.
+            Case(input: "http://[0:0:0:0:0:0::1]:8080", policy: .mobile, simulator: true,
+                 expectation: .accepts("http://[0:0:0:0:0:0::1]:8080")),
+            Case(input: "http://[0000:0:0:0:0:0:0:0001]", policy: .mobile, simulator: true,
+                 expectation: .accepts("http://[0000:0:0:0:0:0:0:0001]")),
+            // A non-loopback IPv6 literal is not local-only, however spelled.
+            Case(input: "http://[2001:db8::1]:8080", policy: .mobile, simulator: true,
+                 expectation: .rejects(.hostNotAllowedByPolicy("2001:db8::1"))),
             // RFC 1918, inside the boundaries.
             Case(input: "http://10.0.0.5:8080", policy: .mobile, simulator: true,
                  expectation: .accepts("http://10.0.0.5:8080")),
@@ -332,6 +349,29 @@ private func run(_ caseItem: Case) {
                  expectation: .rejects(.fragmentNotAllowed)),
             Case(input: "https://pilot.example.org/base#", policy: .mobile, simulator: true,
                  expectation: .rejects(.fragmentNotAllowed)),
+            // A query/fragment delimiter immediately followed by U+0301
+            // fuses with the mark into one Swift grapheme cluster, yet
+            // Foundation still reads the ASCII byte as a delimiter. The
+            // byte-level scan must catch these (and the escaped-delimiter
+            // cases above must keep passing).
+            Case(input: "https://pilot.example.org/?\u{0301}q=1",
+                 policy: .mobile, simulator: true,
+                 expectation: .rejects(.queryNotAllowed)),
+            Case(input: "https://pilot.example.org/#\u{0301}frag",
+                 policy: .mobile, simulator: true,
+                 expectation: .rejects(.fragmentNotAllowed)),
+            // The same fusion directly after the authority, before any path.
+            Case(input: "http://127.0.0.1:8080?\u{0301}q=1",
+                 policy: .loopbackOnly, simulator: false,
+                 expectation: .rejects(.queryNotAllowed)),
+            Case(input: "http://127.0.0.1:8080/base#\u{0301}frag",
+                 policy: .loopbackOnly, simulator: false,
+                 expectation: .rejects(.fragmentNotAllowed)),
+            // A fused "@" credentials delimiter is a credentials rejection
+            // too, not an invalid host.
+            Case(input: "https://user@\u{0301}pilot.example.org",
+                 policy: .mobile, simulator: true,
+                 expectation: .rejects(.credentialsNotAllowed)),
             // Port fractions, overflow, zero, negatives, empty slots.
             Case(input: "https://pilot.example.org:443.5", policy: .mobile, simulator: true,
                  expectation: .rejects(.invalidPort("443.5"))),

@@ -164,17 +164,27 @@ public struct ClientConfiguration: Sendable {
         // or "#" anywhere after it is a query or fragment — an escaped
         // `%3F`/`%23` in the path does not contain the literal character,
         // so escaping is preserved rather than confused for a delimiter.
-        let authorityEnd = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" })
-            ?? rest.endIndex
-        let authority = String(rest[..<authorityEnd])
-        let remainder = String(rest[authorityEnd...])
-        if remainder.contains("?") { throw ClientConfigurationError.queryNotAllowed }
-        if remainder.contains("#") { throw ClientConfigurationError.fragmentNotAllowed }
-        if authority.contains("@") { throw ClientConfigurationError.credentialsNotAllowed }
+        //
+        // The scan runs over UTF-8 bytes, not `Character`s: a literal "?"
+        // immediately followed by a combining mark (U+0301) is *one*
+        // Swift grapheme cluster, so a Character scan can miss it — yet
+        // Foundation still treats the ASCII byte as a delimiter and
+        // builds a URL with a query/fragment. The delimiters are ASCII,
+        // so byte scanning is exact (UTF-8 continuation bytes are all
+        // >= 0x80 and never equal 0x2F/0x23/0x3F/0x40).
+        let restBytes = Array(rest.utf8)
+        let authorityEnd = restBytes.firstIndex(where: {
+            $0 == 0x2F /* / */ || $0 == 0x3F /* ? */ || $0 == 0x23 /* # */
+        }) ?? restBytes.endIndex
+        let authority = String(decoding: restBytes[..<authorityEnd], as: UTF8.self)
+        let remainder = String(decoding: restBytes[authorityEnd...], as: UTF8.self)
+        if remainder.utf8.contains(0x3F) { throw ClientConfigurationError.queryNotAllowed }
+        if remainder.utf8.contains(0x23) { throw ClientConfigurationError.fragmentNotAllowed }
+        if authority.utf8.contains(0x40) { throw ClientConfigurationError.credentialsNotAllowed }
 
         // --- host and port ------------------------------------------------
         var host: String        // lower-cased; IPv6 without its brackets
-        var isIPv6 = false
+        var ipv6Bytes: [UInt8]? // parsed 16-byte IPv6 literal, if bracketed
         var portText: String?
         if authority.hasPrefix("[") {
             // Bracketed IPv6: "[interior]" optionally followed by ":port".
@@ -186,11 +196,11 @@ public struct ClientConfiguration: Sendable {
             guard tail.isEmpty || tail.hasPrefix(":") else {
                 throw ClientConfigurationError.invalidHost(authority)
             }
-            guard ClientConfiguration.classifyIPv6(interior) else {
+            guard let bytes = ClientConfiguration.classifyIPv6(interior) else {
                 throw ClientConfigurationError.invalidHost(authority)
             }
             host = interior.lowercased()
-            isIPv6 = true
+            ipv6Bytes = bytes
             if tail.hasPrefix(":") {
                 portText = String(tail.dropFirst())
             }
@@ -227,7 +237,7 @@ public struct ClientConfiguration: Sendable {
         // --- policy -------------------------------------------------------
         switch policy {
         case .loopbackOnly:
-            guard ClientConfiguration.isLoopback(host: host, isIPv6: isIPv6) else {
+            guard ClientConfiguration.isLoopback(host: host, ipv6: ipv6Bytes) else {
                 throw ClientConfigurationError.hostNotAllowedByPolicy(host)
             }
         case .mobile:
@@ -239,7 +249,7 @@ public struct ClientConfiguration: Sendable {
                 }
                 // On the simulator, HTTP is a development-only exception
                 // scoped to local-only hosts (loopback, RFC 1918, .local).
-                guard ClientConfiguration.isLocalOnly(host: host, isIPv6: isIPv6) else {
+                guard ClientConfiguration.isLocalOnly(host: host, ipv6: ipv6Bytes) else {
                     throw ClientConfigurationError.hostNotAllowedByPolicy(host)
                 }
             }
@@ -247,7 +257,7 @@ public struct ClientConfiguration: Sendable {
 
         // --- normalisation ------------------------------------------------
         var normalized = scheme + "://"
-        normalized += isIPv6 ? "[\(host)]" : host
+        normalized += ipv6Bytes != nil ? "[\(host)]" : host
         if let port, port != (scheme == "https" ? 443 : 80) {
             normalized += ":\(port)"
         }
@@ -325,16 +335,23 @@ public struct ClientConfiguration: Sendable {
         return true
     }
 
-    private static func classifyIPv6(_ interior: String) -> Bool {
-        guard !interior.isEmpty else { return false }
+    /// The 16 bytes of a bracketed IPv6 literal, or nil when
+    /// `inet_pton` refuses the interior. Callers classify the *bytes*,
+    /// never the source spelling: `[::1]`, `[0:0:0:0:0:0::1]`, and
+    /// `[0000:0:0:0:0:0:0:0001]` all parse to the same address.
+    private static func classifyIPv6(_ interior: String) -> [UInt8]? {
+        guard !interior.isEmpty else { return nil }
         var buffer = [UInt8](repeating: 0, count: 16)
         return interior.withCString({ inet_pton(AF_INET6, $0, &buffer) }) == 1
+            ? buffer
+            : nil
     }
 
     /// The four octets of an IPv4 literal, or nil for anything else
-    /// (including hostnames). `inet_pton` rejects leading zeros and
-    /// out-of-range octets, so `01.2.3.4` and `999.1.1.1` are not
-    /// literals.
+    /// (including hostnames): the octets exactly when `inet_pton`
+    /// accepts the input. That includes leading-zero forms such as
+    /// `01.2.3.4` on Darwin; out-of-range octets (`999.1.1.1`) are
+    /// refused by `inet_pton` and never reach a host as a literal.
     private static func ipv4Octets(of host: String) -> [UInt8]? {
         var octets = [UInt8](repeating: 0, count: 4)
         let ok = host.withCString { inet_pton(AF_INET, $0, &octets) }
@@ -345,10 +362,10 @@ public struct ClientConfiguration: Sendable {
 
     /// The loopback hosts the `.loopbackOnly` policy (and the simulator's
     /// HTTP exception) accept: `localhost`, `127.0.0.1`, `::1` — the last
-    /// in either of its two textual spellings.
-    private static func isLoopback(host: String, isIPv6: Bool) -> Bool {
-        if isIPv6 {
-            return host == "::1" || host == "0:0:0:0:0:0:0:1"
+    /// in *any* valid textual spelling, compared on its parsed bytes.
+    private static func isLoopback(host: String, ipv6: [UInt8]?) -> Bool {
+        if let bytes = ipv6 {
+            return isIPv6Loopback(bytes)
         }
         if host == "localhost" {
             return true
@@ -356,13 +373,20 @@ public struct ClientConfiguration: Sendable {
         return ipv4Octets(of: host) == [127, 0, 0, 1]
     }
 
+    /// True when the parsed 16 bytes are the `::1` loopback address:
+    /// the first fifteen bytes zero, the last one.
+    private static func isIPv6Loopback(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 16, bytes[15] == 1 else { return false }
+        return bytes[0..<15].allSatisfy { $0 == 0 }
+    }
+
     /// Simulator HTTP hosts: the loopback set, RFC 1918 IPv4 literals, and
     /// syntactically valid `.local` (mDNS) names.
-    private static func isLocalOnly(host: String, isIPv6: Bool) -> Bool {
-        if isLoopback(host: host, isIPv6: isIPv6) {
+    private static func isLocalOnly(host: String, ipv6: [UInt8]?) -> Bool {
+        if isLoopback(host: host, ipv6: ipv6) {
             return true
         }
-        if !isIPv6 {
+        if ipv6 == nil {
             if let octets = ipv4Octets(of: host), isRFC1918(octets) {
                 return true
             }
