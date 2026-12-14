@@ -168,7 +168,7 @@ class ModuleDependenciesTest {
             Example(
                 "CardController may depend on the nested type CardEditOutcome.Stale",
                 "app.phrasematch.http.CardController",
-                "app.phrasematch.storage.CardEditOutcome.Stale",
+                "app.phrasematch.storage.CardEditOutcome\$Stale",
                 allowed = true,
             ),
             Example(
