@@ -37,28 +37,42 @@ Classification. The child (#90) exits `0` printing exactly one JSON line
 fixed code on stderr with empty stdout. The runner maps:
 
 - exit 0 with a well-formed `pending` success line **and** a readable pending
-  artifact → `completed`;
+  artifact that satisfies #118's version 1 envelope and carries the same
+  `draftId` the success line named → `completed`;
 - exit 4 with `unsupported_phrase` → `unsupported`;
 - exit 4 with `output_limit` → `output-limit`;
 - exit 4 with `timeout` → `timeout`;
 - exit 4 with `invalid_output`, a malformed exit-0 success line, or a pending
-  artifact that is missing or not JSON → `invalid-output`;
+  artifact that is missing, unreadable or fails the artifact contract (a bare
+  `{}`, another `draftId`, another schema version, a non-object `card`) →
+  `invalid-output`;
 - everything else → `other` (the child's exit code and stderr code are kept in
   the case artifact so the report stays readable).
+
+Merely parsing at the reported path is not completion: a JSON document that is
+not the #118 artifact is an output failure of the draft path, and its raw text
+still lands in the private case record.
 
 Storage. For every case — attempted or not — the run writes case-level
 artifacts under `<queue-dir>/evaluations/<run-id>/`, and one aggregate summary
 beside them. Each attempted case's artifact keeps the raw child stdout, the raw
 stderr and, for a completed case, the raw pending-artifact text: the raw draft
 text stays in the evaluation queue (AC5) and never appears on stdout or in the
-aggregate summary. Terminal elapsed per case is measured with a monotonic
-timer from before the spawn to after the classification, and the summary
-aggregates those elapsed values and the outcome counts for the report.
+aggregate summary. What the run creates there stays private to the evaluator:
+the queue directories are made mode `0700` and the report files mode `0600`
+whatever the umask is, and an existing managed directory that is a symlink,
+belongs to another account or grants group or other access is a usage failure
+before the first child, so the captured draft text is never written where
+another local account could read or replace it. Terminal elapsed per case is
+measured with a monotonic timer from before the spawn to after the
+classification, and the summary aggregates those elapsed values and the outcome
+counts for the report.
 
 The subprocess seam. `run_evaluation` takes the spawn function and the clock as
 parameters, so the test suite (`test_evaluate.py`) drives the whole contract —
-startup, cap, arguments, input, typed exits, malformed success output,
-redaction — through a fake child with zero model calls (AC4).
+startup, cap, arguments, input, typed exits, malformed success output, the
+artifact contract, the private queue modes and rejections, and redaction —
+through a fake child with zero model calls (AC4).
 """
 
 from __future__ import annotations
@@ -123,6 +137,21 @@ CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # The exact record shape of a holdout (the ticket's Interfaces section).
 HOLDOUT_KEYS = {"id", "phrase", "expectedMeaning", "alternatives", "literalTraps"}
 HOLDOUT_COUNT = 20
+
+# The modes of everything the evaluator creates in the evaluation queue. The
+# captured draft text and raw child output are private, so no group or other
+# bit may be set on a queue directory or a report file; `os.mkdir` and
+# `os.open` both mask their requested mode with the process umask, so the mode
+# is set explicitly after the object exists.
+PRIVATE_DIR_MODE = 0o700
+PRIVATE_FILE_MODE = 0o600
+
+# The version 1 pending-artifact envelope #118 writes, and the canonical UTC
+# form of its `createdAt`. An exit-0 child only completes when the file its
+# success line names carries exactly this shape for exactly that draftId.
+ARTIFACT_KEYS = {"schemaVersion", "draftId", "createdAt", "request", "card", "provenance"}
+ARTIFACT_REQUEST_KEYS = {"phrase", "sourceLanguage", "targetLanguages"}
+CANONICAL_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 
 class UsageError(Exception):
@@ -359,24 +388,90 @@ def load_config(argv: list[str], environ: dict[str, str]) -> EvaluationConfig:
     )
 
 
+def managed_directories(config: EvaluationConfig) -> list[Path]:
+    """The directories the evaluator owns inside the evaluation queue."""
+    queue_root = config.queue_dir
+    return [queue_root, queue_root / "pending", queue_root / "approved", queue_root / "evaluations"]
+
+
+def _reject_privilege_leak(directory: Path) -> None:
+    """Refuse an existing managed directory another account controls or that
+    the run would leave readable to someone else.
+
+    A directory is managed only when this evaluator writes private draft text
+    into it, so it must be owned by the invoking account and carry no group or
+    other access at all: a foreign directory can be replaced or read by its
+    owner, and a mode as permissive as `0755` lets any other local account
+    read the captured draft text (AC5). Rejecting here — before the layout is
+    completed and before any child is spawned — also keeps the run from
+    spending a model call on a queue it cannot keep private."""
+    stat_result = directory.stat()
+    if hasattr(os, "getuid") and stat_result.st_uid != os.getuid():
+        raise UsageError(
+            f"queue directory {directory} belongs to uid {stat_result.st_uid}, "
+            f"not to the invoking uid {os.getuid()}"
+        )
+    if stat_result.st_mode & 0o077:
+        raise UsageError(
+            f"queue directory {directory} grants group or other access: "
+            f"mode {stat_result.st_mode & 0o7777:04o}"
+        )
+
+
+def _create_private_directory(directory: Path) -> None:
+    """Create `directory` with mode `0700`, creating any missing ancestor with
+    the same mode. `os.mkdir` applies the process umask to the mode it is
+    given, so the mode is fixed explicitly afterwards; a directory that is
+    already there — and already judged private enough by `ensure_queue_layout` —
+    is left alone, as is a pre-existing ancestor above the created chain, which
+    belongs to whoever made it and never receives a report file."""
+    missing: list[Path] = []
+    probe = directory
+    while not probe.exists():
+        missing.append(probe)
+        parent = probe.parent
+        if parent == probe:
+            break
+        probe = parent
+    for created in reversed(missing):
+        created.mkdir()
+        os.chmod(created, PRIVATE_DIR_MODE)
+
+
 def ensure_queue_layout(config: EvaluationConfig) -> None:
-    """Create the queue and its `pending`/`approved` directories (#118's
-    layout) before the first child, because the child validates the queue it
-    was pointed at. An existing path that is not a usable directory is a
-    usage failure, and so is a `pending`, `approved` or `evaluations`
-    directory that is a symlink: the raw case data must not be redirected
-    through a link to somewhere outside the evaluation queue (AC5)."""
-    for directory in (
-        config.queue_dir / "pending",
-        config.queue_dir / "approved",
-        config.queue_dir / "evaluations",
-    ):
+    """Create the queue and its `pending`/`approved`/`evaluations` directories
+    (#118's layout) before the first child, because the child validates the
+    queue it was pointed at. An existing path that is not a usable directory
+    is a usage failure, and so is a managed path that is a symlink, belongs to
+    another account or grants group or other access: the raw case data must
+    stay readable to the evaluator alone and must not be redirected through a
+    link to somewhere outside the evaluation queue (AC5)."""
+    directories = managed_directories(config)
+    # Every managed path is judged before any of them is created, so a queue
+    # this run cannot keep private is refused without leaving a half-built
+    # layout — and a half-spent run — behind.
+    for directory in directories:
         if directory.is_symlink():
             raise UsageError(f"queue path {directory} must not be a symlink")
-    for directory in (config.queue_dir, config.queue_dir / "pending", config.queue_dir / "approved"):
-        if directory.exists() and not directory.is_dir():
+        if not directory.exists():
+            continue
+        if not directory.is_dir():
             raise UsageError(f"queue path {directory} exists but is not a directory")
-        directory.mkdir(parents=True, exist_ok=True)
+        _reject_privilege_leak(directory)
+    for directory in directories:
+        _create_private_directory(directory)
+
+
+def _write_private_text(path: Path, text: str) -> None:
+    """Write one report file with mode `0600`: `Path.write_text` creates the
+    file under the process umask, which with the usual `022` would leave the
+    raw child output and raw draft text world-readable. `O_EXCL` also keeps a
+    pre-existing path — a leftover from an earlier crash in this same run
+    directory — from being silently overwritten."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, PRIVATE_FILE_MODE)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.chmod(path, PRIVATE_FILE_MODE)
 
 
 def default_spawn(argv: list[str], stdin_bytes: bytes, env: dict[str, str]) -> ChildResult:
@@ -418,6 +513,43 @@ def parse_success_line(result: ChildResult) -> tuple[str, str]:
     return draft_id, status
 
 
+def parse_pending_artifact(text: str, expected_draft_id: str) -> dict:
+    """Check the pending artifact against #118's version 1 envelope: it carries
+    `schemaVersion` 1 and the keys `draftId`, `createdAt`, `request`, `card`
+    and `provenance`; its `draftId` is the very id the child's success line
+    named; its `createdAt` is canonical UTC; and `request`, `card` and
+    `provenance` are objects. Parseable JSON at the reported path is not a
+    completed draft — an empty object, a foreign schema version or another
+    draft's artifact is the draft path producing the wrong thing — so this
+    raises `ValueError` and the caller classifies it `invalid-output`."""
+    document = json.loads(text)
+    if not isinstance(document, dict):
+        raise ValueError("pending artifact is not a JSON object")
+    missing = sorted(ARTIFACT_KEYS - set(document))
+    if missing:
+        raise ValueError(f"pending artifact lacks {missing}")
+    if document["schemaVersion"] != 1:
+        raise ValueError(f"pending artifact schemaVersion must be 1, got {document['schemaVersion']!r}")
+    draft_id = document["draftId"]
+    if not isinstance(draft_id, str) or not UUID_RE.match(draft_id):
+        raise ValueError(f"pending artifact draftId is not a canonical lowercase UUID: {draft_id!r}")
+    if draft_id != expected_draft_id:
+        raise ValueError(
+            f"pending artifact draftId {draft_id!r} differs from the success line "
+            f"{expected_draft_id!r}"
+        )
+    created_at = document["createdAt"]
+    if not isinstance(created_at, str) or not CANONICAL_UTC_RE.match(created_at):
+        raise ValueError(f"pending artifact createdAt is not canonical UTC: {created_at!r}")
+    request = document["request"]
+    if not isinstance(request, dict) or not ARTIFACT_REQUEST_KEYS <= set(request):
+        raise ValueError("pending artifact request is not a LookupRequest object")
+    for field in ("card", "provenance"):
+        if not isinstance(document[field], dict):
+            raise ValueError(f"pending artifact {field} is not an object")
+    return document
+
+
 @dataclass(frozen=True)
 class CaseClassification:
     outcome: str
@@ -430,7 +562,9 @@ class CaseClassification:
 def classify_child_result(result: ChildResult, queue_dir: Path) -> CaseClassification:
     """Map one child's exit code and fixed stderr code onto the report's
     outcome labels. A completed case reads *only* the pending artifact the
-    child identified — never a scan of `pending/` — and keeps its raw text."""
+    child identified — never a scan of `pending/` — and that artifact must
+    satisfy #118's envelope for the id the success line named; the raw text of
+    whatever file is there is kept in the private case record either way."""
     stderr_code = result.stderr.strip() or None
     if result.exit_code == 4 and stderr_code in ADAPTER_CODE_OUTCOMES:
         return CaseClassification(
@@ -451,7 +585,7 @@ def classify_child_result(result: ChildResult, queue_dir: Path) -> CaseClassific
         )
 
     # Exit 0: the success signal itself must be well formed, and the pending
-    # artifact it names must exist and parse. Both failures are output
+    # artifact it names must exist and be that draft. Both failures are output
     # failures of the owner draft path, not transport failures.
     try:
         draft_id, _ = parse_success_line(result)
@@ -467,7 +601,6 @@ def classify_child_result(result: ChildResult, queue_dir: Path) -> CaseClassific
     raw_draft_text: str | None = None
     try:
         raw_draft_text = artifact_path.read_text(encoding="utf-8")
-        json.loads(raw_draft_text)
     except FileNotFoundError:
         return CaseClassification(
             outcome=INVALID_OUTPUT,
@@ -476,13 +609,25 @@ def classify_child_result(result: ChildResult, queue_dir: Path) -> CaseClassific
             raw_draft_text=None,
             reason=f"pending artifact {artifact_path.name} is missing",
         )
-    except (OSError, ValueError) as error:
+    except OSError as error:
+        return CaseClassification(
+            outcome=INVALID_OUTPUT,
+            child_stderr_code=stderr_code,
+            raw_response=result.stdout,
+            raw_draft_text=None,
+            reason=f"pending artifact is unreadable: {error}",
+        )
+    try:
+        parse_pending_artifact(raw_draft_text, draft_id)
+    except ValueError as error:
+        # Unreadable and wrong both keep the raw text: the private case record
+        # is where a wrong artifact's bytes stay for the report.
         return CaseClassification(
             outcome=INVALID_OUTPUT,
             child_stderr_code=stderr_code,
             raw_response=result.stdout,
             raw_draft_text=raw_draft_text,
-            reason=f"pending artifact is unreadable: {error}",
+            reason=f"pending artifact fails the artifact contract: {error}",
         )
     return CaseClassification(
         outcome=COMPLETED,
@@ -519,11 +664,13 @@ def run_evaluation(
     """Attempt up to `max_calls` cases in corpus order, one child each, no
     retries, and write the run's artifacts under the evaluation queue. The
     returned summary is also what lands in `<run-id>/summary.json`; the raw
-    draft texts stay in the case artifacts, never in the summary (AC5)."""
+    draft texts stay in the case artifacts, never in the summary (AC5), and the
+    run directory and its report files are written for the evaluator's eyes
+    only."""
     ensure_queue_layout(config)
-    (config.queue_dir / "evaluations").mkdir(exist_ok=True)
     run_directory = config.queue_dir / "evaluations" / _run_id(config.queue_dir)
     run_directory.mkdir(parents=False, exist_ok=False)
+    os.chmod(run_directory, PRIVATE_DIR_MODE)
 
     child_env = dict(environ)
     child_env[QUEUE_DIR_ENV] = str(config.queue_dir)
@@ -579,8 +726,9 @@ def run_evaluation(
             "reason": classification.reason,
         }
         case_records.append(case_record)
-        (run_directory / f"{case_id}.json").write_text(
-            json.dumps(case_record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        _write_private_text(
+            run_directory / f"{case_id}.json",
+            json.dumps(case_record, ensure_ascii=False, indent=2) + "\n",
         )
 
     summary = {
@@ -604,8 +752,9 @@ def run_evaluation(
             ],
         },
     }
-    (run_directory / "summary.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    _write_private_text(
+        run_directory / "summary.json",
+        json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
     )
     summary["runDirectory"] = str(run_directory)
     return summary
