@@ -42,7 +42,7 @@ class ModuleDependenciesTest {
         private val ALLOWED_CROSS_TREE_EDGES: Map<String, Set<String>> = mapOf(
             "http" to setOf("domain", "lookup", "storage"),
             "lookup" to setOf("domain", "provider", "storage"),
-            "provider" to setOf("storage", "domain"),
+            "provider" to setOf("domain"),
             "storage" to setOf("domain"),
             "domain" to emptySet(),
         )
@@ -116,9 +116,6 @@ class ModuleDependenciesTest {
             return restrictedTo.any { isNamedTypeOrNested(targetName, it) }
         }
 
-        /** Resolves a production class by its canonical name with `.` separators throughout. */
-        private fun productionClass(canonicalName: String): JavaClass =
-            PRODUCTION_CLASSES.single { it.fullName.replace('$', '.') == canonicalName }
     }
 
     @Test
@@ -181,9 +178,15 @@ class ModuleDependenciesTest {
                 allowed = false,
             ),
             Example(
-                "A lookup class may not reach into provider.live",
-                "app.phrasematch.lookup.LookupService",
+                "A lookup subpackage may not reach into provider.live",
+                "app.phrasematch.lookup.pipeline.LookupStep",
                 "app.phrasematch.provider.live.DraftConfig",
+                allowed = false,
+            ),
+            Example(
+                "provider.live may not depend on the CardStore interface",
+                "app.phrasematch.provider.live.DraftConfig",
+                "app.phrasematch.storage.CardStore",
                 allowed = false,
             ),
             Example(
@@ -201,9 +204,11 @@ class ModuleDependenciesTest {
             ),
         )
         for (example in examples) {
-            val source = productionClass(example.source)
-            val target = productionClass(example.target)
-            assertEquals(example.allowed, dependencyAllowed(source, target), example.description)
+            assertEquals(
+                example.allowed,
+                dependencyAllowed(example.source, example.target),
+                example.description
+            )
         }
     }
 }
