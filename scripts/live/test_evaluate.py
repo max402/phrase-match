@@ -151,6 +151,16 @@ class EvaluateTest(unittest.TestCase):
         self.jar.write_bytes(b"fake boot jar")
         self.jar_real = os.path.realpath(str(self.jar))
 
+        # Every test must reach the fake child seam: if any code path forgot
+        # the seam and called the real subprocess.run, this patch fails the
+        # test instead of spawning java (AC4).
+        def explode(*args, **kwargs):
+            raise AssertionError("the test suite must never reach subprocess.run")
+
+        original_run = evaluate.subprocess.run
+        evaluate.subprocess.run = explode
+        self.addCleanup(setattr, evaluate.subprocess, "run", original_run)
+
     def write_holdouts(self, records) -> pathlib.Path:
         path = self.tmp / "holdouts.json"
         path.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
@@ -240,6 +250,20 @@ class HoldoutValidationTests(EvaluateTest):
         # serves the ticket's three-holdout cap examples.
         self.assertEqual(len(evaluate.load_holdouts(path, FAKE_SEED_PHRASES)), 19)
 
+    def test_malformed_holdout_json_is_a_usage_failure_with_zero_children(self):
+        # A routine corpus edit that breaks the JSON is a usage failure
+        # (exit 2), not a traceback with exit 1.
+        path = self.tmp / "holdouts.json"
+        path.write_text('[{"id": "h-01", oops}', encoding="utf-8")
+        runner = completing_child()
+        self.assertUsageFailure(self.base_argv(), runner, holdouts_path=path)
+
+    def test_invalid_utf8_holdout_file_is_a_usage_failure_with_zero_children(self):
+        path = self.tmp / "holdouts-utf8.json"
+        path.write_bytes(b'[{"id": "h-01", "phrase": "\xd0"}]')  # lone lead byte: not valid UTF-8
+        runner = completing_child()
+        self.assertUsageFailure(self.base_argv(), runner, holdouts_path=path)
+
     def test_expected_answers_must_not_sneak_into_the_lookup_fields(self):
         # A record that stuffs its expected meaning into extra keys fails the
         # exact-shape rule, which is what keeps the stdin redaction honest.
@@ -306,11 +330,26 @@ class CliContractTests(EvaluateTest):
         runner = completing_child()
         holdouts = self.write_holdouts([make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(20)])
         production = str(self.queue_dir)
+        # Equality is not separation.
         self.assertUsageFailure(
             self.base_argv(),
             runner,
             holdouts_path=holdouts,
             environ={evaluate.QUEUE_DIR_ENV: production},
+        )
+        # An evaluation queue nested *under* the production queue overlaps it.
+        self.assertUsageFailure(
+            self.base_argv(queue_dir=self.queue_dir / "evals"),
+            runner,
+            holdouts_path=holdouts,
+            environ={evaluate.QUEUE_DIR_ENV: str(self.queue_dir)},
+        )
+        # So does an evaluation root that *contains* the production queue.
+        self.assertUsageFailure(
+            self.base_argv(),
+            runner,
+            holdouts_path=holdouts,
+            environ={evaluate.QUEUE_DIR_ENV: str(self.queue_dir / "production")},
         )
         # A different production queue is fine.
         code, _ = self.run_main(
@@ -369,6 +408,32 @@ class StartupTests(EvaluateTest):
         )
         self.assertEqual(code, 0)
         self.assertEqual(len(runner.calls), 20)
+
+    def test_symlinked_queue_directories_are_usage_failures_with_zero_children(self):
+        # A symlinked `pending`, `approved` or `evaluations` directory could
+        # redirect the raw case data (rawDraftText, AC5) outside the queue,
+        # so any such layout is rejected before the layout is created or a
+        # child is spawned.
+        for name in ("pending", "approved", "evaluations"):
+            with self.subTest(name=name):
+                queue = self.tmp / f"queue-{name}"
+                outside = self.tmp / f"outside-{name}"
+                outside.mkdir()
+                queue.mkdir()
+                (queue / name).symlink_to(outside, target_is_directory=True)
+                runner = completing_child()
+                holdouts = self.write_holdouts(
+                    [make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(3)]
+                )
+                code, _ = self.run_main(
+                    self.base_argv(queue_dir=queue), runner=runner, holdouts_path=holdouts
+                )
+                self.assertEqual(code, evaluate.USAGE_EXIT)
+                self.assertEqual(runner.calls, [], "a symlinked layout spawns nothing")
+                self.assertEqual(
+                    sorted(path.name for path in outside.iterdir()), [],
+                    "nothing was written through the symlink",
+                )
 
     def test_child_environment_points_at_the_evaluation_queue(self):
         runner = completing_child()
@@ -702,25 +767,17 @@ class ReportTests(EvaluateTest):
 
 
 class SeamTests(EvaluateTest):
-    def test_the_real_subprocess_is_only_reached_through_the_seam(self):
-        # If any code path in this suite forgot the seam and called
-        # subprocess.run, this test fails instead of spawning java.
-        def explode(*args, **kwargs):
-            raise AssertionError("the test suite must never reach subprocess.run")
-
-        original = evaluate.subprocess.run
-        evaluate.subprocess.run = explode
-        try:
-            runner = completing_child()
-            holdouts = self.write_holdouts([make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(20)])
-            code, _ = self.run_main(
-                self.base_argv(max_calls=1), runner=runner, holdouts_path=holdouts, clock=SteppedClock([0.0, 1.0])
-            )
-            self.assertEqual(code, 0)
-            # And the default seam itself is the subprocess one.
-            self.assertEqual(evaluate.default_spawn.__name__, "default_spawn")
-        finally:
-            evaluate.subprocess.run = original
+    def test_a_full_run_reaches_the_fake_seam_and_never_the_real_subprocess(self):
+        # EvaluateTest.setUp installs an exploding patch for
+        # evaluate.subprocess.run around every test, so this complete run
+        # proves the fake seam is the only spawn path (AC4).
+        runner = completing_child()
+        holdouts = self.write_holdouts([make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(20)])
+        code, _ = self.run_main(
+            self.base_argv(max_calls=1), runner=runner, holdouts_path=holdouts, clock=SteppedClock([0.0, 1.0])
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(runner.calls), 1)
 
 
 if __name__ == "__main__":
