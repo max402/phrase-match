@@ -425,6 +425,12 @@ public struct PhraseMatchClient: Sendable {
                 // of the re-read is *not* a failed re-read: it propagates so
                 // a cancelled save is not masked as `.conflict(current: nil)`.
                 let current = try await latestCardAfterConflict(id: id)
+                // The re-read reports every transport, status, and decoding
+                // failure as `nil`, so the save has to name a cancelled
+                // caller itself: an editor closed while the re-read was
+                // settling must end as cancellation, not as a conflict —
+                // with or without the re-read card (ticket #62, AC4).
+                try Task.checkCancellation()
                 throw PhraseMatchClientError.conflict(current: current)
             }
             throw httpError(status: http.statusCode, body: data)
@@ -518,6 +524,11 @@ public struct PhraseMatchClient: Sendable {
     /// regardless: when it expires, the work task is cancelled — which tears
     /// down the underlying transport — and `.timeout` is thrown.
     ///
+    /// A cancelled caller wins over anything the race had already settled on:
+    /// the group drains first and the parent's cancellation is checked on both
+    /// exits, so an abandoned call reports cancellation rather than a queued
+    /// `.timeout` or network failure (ticket #62, AC4).
+    ///
     /// - Parameter deadline: the budget for *this* operation — the lookup
     ///   stream's or a single JSON request's. The race, not the session's
     ///   timeouts, is what the contract relies on.
@@ -548,16 +559,42 @@ public struct PhraseMatchClient: Sendable {
             }
             // Both child tasks are always pending at this point, so `next()`
             // yields a result rather than nil; a child that throws (only the
-            // cancellation path) rethrows here and propagates to the caller.
-            let first = try await group.next()!
+            // cancellation path) is recorded and reported after the group has
+            // drained, below.
+            let raced: Result<DeadlineRace<T>, any Error>
+            do {
+                raced = .success(try await group.next()!)
+            } catch {
+                raced = .failure(error)
+            }
             // The loser is cancelled: on expiry this tears down the transfer;
-            // on completion it stops the timer.
+            // on completion it stops the timer. Drain it here rather than at
+            // the group's end so the cancellation check below sees a group
+            // with nothing left in flight — and swallow its teardown failure,
+            // which belongs to that teardown, not to the caller.
             group.cancelAll()
-            switch first {
-            case .finished(let value):
+            while true {
+                do {
+                    if try await group.next() == nil { break }
+                } catch {
+                    // The cancelled loser's own teardown error: the race is
+                    // already decided, so it says nothing to the caller.
+                }
+            }
+            // A result can already have been queued when the caller cancels:
+            // `next()` hands a finished value or an already-produced failure
+            // to a cancelled parent without consulting its cancellation. A
+            // caller that went away mid-call must not inherit a `.timeout` or
+            // an `.offline` the race happened to settle with first (ticket
+            // #62, AC4), so cancellation outranks both exits.
+            try Task.checkCancellation()
+            switch raced {
+            case .success(.finished(let value)):
                 return value
-            case .deadlineExceeded:
+            case .success(.deadlineExceeded):
                 throw PhraseMatchClientError.timeout
+            case .failure(let error):
+                throw error
             }
         }
     }
@@ -739,12 +776,20 @@ public struct PhraseMatchClient: Sendable {
     /// Build an endpoint URL from the base URL through `URLComponents`, so
     /// the contract path is always a path — never inherited query or
     /// fragment content of an accepted override.
+    ///
+    /// The concatenation happens on `percentEncodedPath`, not `path`: `path`
+    /// is the *decoded* form, so reading the configured prefix through it and
+    /// assigning the result back would turn an escaped slash kept by the
+    /// endpoint validation (`/My%20Path/Deep%2FValue`, see
+    /// `ClientConfigurationTests`) into a real path separator and send the
+    /// request to another route. Only *literal* trailing slashes are trimmed —
+    /// a trailing `%2F` is path content, not a separator.
     private func url(path: String, query: [URLQueryItem] = []) -> URL {
         var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
             ?? URLComponents(string: baseURL.absoluteString)
-        var basePath = components?.path ?? ""
+        var basePath = components?.percentEncodedPath ?? ""
         while basePath.hasSuffix("/") { basePath.removeLast() }
-        components?.path = basePath + path
+        components?.percentEncodedPath = basePath + path
         if !query.isEmpty {
             components?.queryItems = query
         }
