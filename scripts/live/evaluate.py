@@ -254,6 +254,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="evaluate.py",
         description="Run the blind holdout corpus through one explicit owner draft attempt per case.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--allow-live",

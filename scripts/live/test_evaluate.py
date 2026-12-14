@@ -309,9 +309,9 @@ class CliContractTests(EvaluateTest):
     def test_missing_allow_live_is_a_usage_failure_with_zero_children(self):
         runner = completing_child()
         holdouts = self.write_holdouts([make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(20)])
-        argv = self.base_argv()
-        argv.remove("--allow-live")
+        argv = self.base_argv(allow_live=False)
         self.assertUsageFailure(argv, runner, holdouts_path=holdouts)
+        self.assertUsageFailure(["--allow-liv", *argv], runner, holdouts_path=holdouts)
 
     def test_each_required_flag_is_enforced(self):
         runner = completing_child()
@@ -346,12 +346,10 @@ class CliContractTests(EvaluateTest):
         self.assertUsageFailure(self.base_argv(queue_dir="relative/queue"), runner, holdouts_path=holdouts)
 
     def test_queue_dir_must_be_outside_the_checkout(self):
-        runner = completing_child()
-        holdouts = self.write_holdouts([make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(20)])
-        self.assertUsageFailure(self.base_argv(queue_dir=evaluate.REPO_ROOT), runner, holdouts_path=holdouts)
-        self.assertUsageFailure(
-            self.base_argv(queue_dir=evaluate.REPO_ROOT / "coordination" / "eval-queue"), runner, holdouts_path=holdouts
-        )
+        for queue_dir in (evaluate.REPO_ROOT, evaluate.REPO_ROOT / "coordination" / "eval-queue"):
+            with self.subTest(queue_dir=str(queue_dir)):
+                with self.assertRaisesRegex(evaluate.UsageError, "must be outside the checkout"):
+                    evaluate.load_config(self.base_argv(queue_dir=queue_dir), {})
 
     def test_an_alternate_spelling_of_the_checkout_is_still_the_checkout(self):
         # The checkout exclusion compares filesystem identity: a queue spelled
@@ -359,15 +357,14 @@ class CliContractTests(EvaluateTest):
         # `resolve()` preserves the spelling it was given, so a lexical
         # comparison would admit it and drop the raw artifacts into the checkout.
         self.require_case_insensitive_filesystem()
-        runner = completing_child()
-        holdouts = self.write_holdouts([make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(20)])
         for queue_dir in (
             alternate_spelling(evaluate.REPO_ROOT),
             alternate_spelling(evaluate.REPO_ROOT / "coordination" / "eval-queue"),
             alternate_spelling(evaluate.REPO_ROOT / "scripts" / "live" / "eval-queue"),
         ):
             with self.subTest(queue_dir=str(queue_dir)):
-                self.assertUsageFailure(self.base_argv(queue_dir=queue_dir), runner, holdouts_path=holdouts)
+                with self.assertRaisesRegex(evaluate.UsageError, "must be outside the checkout"):
+                    evaluate.load_config(self.base_argv(queue_dir=queue_dir), {})
         # A genuine sibling — an alternate spelling of the checkout's parent,
         # then a name the checkout does not use — stays admissible, and the
         # guard must not turn into "nothing near the checkout".
