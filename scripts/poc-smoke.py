@@ -926,14 +926,22 @@ class Smoke:
         while True:
             attempts += 1
             reading = self.client.lookup(PHRASE_FAKE_GENERATED)
+            names = reading.names()
             require(reading.tail is None, f"the recovery lookup ended incomplete: {reading.tail} (stopped on {reading.stopped_on})")
             require(
-                reading.names() in (["accepted", "complete"], ["accepted", "preview", "complete"], ["accepted", "lookup_error"]),
-                f"the recovery lookup carried {reading.names()}",
+                names in (
+                    ["accepted", "complete"],
+                    ["accepted", "preview", "complete"],
+                    ["accepted", "lookup_error"],
+                    ["accepted", "preview", "lookup_error"],
+                ),
+                f"the recovery lookup carried {names}",
             )
             terminal = reading.events[-1]
             if terminal.name == "complete":
                 break
+            if "preview" in names:
+                require_valid_preview(reading.payload("preview"))
             error = require_error_envelope(terminal.data, "the recovery lookup")
             require(
                 error["retryable"] is True,

@@ -203,7 +203,7 @@ acquire_project_lock() {
   # volume and race each other's teardown. mkdir is the atomic test-and-set here.
   # A run killed by a signal it never caught leaves the directory behind, and the
   # message says who appears to hold it.
-  COMPOSE_LOCK="${TMPDIR:-/tmp}/poc-smoke-project-${PROJECT}.lock"
+  COMPOSE_LOCK="/tmp/poc-smoke-project-${PROJECT}.lock"
   local holder=""
   if ! mkdir "$COMPOSE_LOCK" 2>/dev/null; then
     [ -f "$COMPOSE_LOCK/pid" ] && holder=" held by pid $(head -n 1 "$COMPOSE_LOCK/pid" 2>/dev/null || true)"
@@ -373,6 +373,8 @@ poll_health() {
     [ "$budget" -gt "$remaining" ] && budget="$remaining"
     probes=$((probes + 1))
     if curl -fsS --max-time "$budget" "$BASE_URL/health" >/dev/null 2>&1; then
+      lsof -nP -a -p "$BACKEND_PID" -iTCP:"$HTTP_PORT" -sTCP:LISTEN >/dev/null 2>&1 ||
+        die "GET $BASE_URL/health answered but backend pid $BACKEND_PID is not listening on port $HTTP_PORT"
       elapsed="$(($(date +%s) - started))"
       log "GET /health answered 200 after ${elapsed}s over ${probes} probes"
       return 0

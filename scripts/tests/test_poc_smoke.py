@@ -377,6 +377,19 @@ class InterruptedStreamRecoveryTest(unittest.TestCase):
         smoke_with_client(client).check_interrupted_stream_recovery()
         self.assertEqual(len(client.lookups), 2)
 
+    def test_a_retryable_storage_failure_after_preview_retries_to_generated_completion(self) -> None:
+        error = {"code": "storage_failure", "message": "the card could not be saved", "retryable": True}
+        client = RecoveryClient(
+            [
+                reading(frames(*self.generated[:2], ("lookup_error", error))),
+                reading(frames(*self.generated)),
+            ]
+        )
+        smoke = smoke_with_client(client)
+        smoke.check_interrupted_stream_recovery()
+        self.assertEqual(len(client.lookups), 2)
+        self.assertEqual(smoke.generated_card_id, CARD_ID)
+
     def test_a_stored_hit_may_not_carry_a_preview(self) -> None:
         pairs = self.served_from(self.generated, "stored")
         with self.assertRaises(poc_smoke.SmokeFailure) as caught:
