@@ -1,87 +1,189 @@
 # Phrase Match: dataset-backed phrase cards, paired model comparison, and a sense-level knowledge graph
 
-Research spike for ticket #108. It replaces the archived #5–#13 and PR #14 (a Python
-lookup + SQLite index) with evidence the PoC owner can use to decide what to build next:
-what a public dataset contributes, what a draft model contributes, and whether a
-sense-level knowledge graph earns a follow-up.
-
-Everything here is reproducible. Scratch experiments and the downloaded corpora ran
-**outside the committed tree**; only this note is added by the PR. Phrase lists in the
-cohort are public or author-original; no private corpus rows, model raw responses, LAN
-endpoints, credentials, or downloaded files are committed. Corpus facts are pinned: every
-dataset row cites a Wiktionary `oldid` or the dated kaikki snapshot (§1), and §2.4 embeds
-the whole retrieval experiment so its aggregates can be re-derived without network.
+Research spike for ticket #108, replacing the archived #5–#13 and PR #14. The public
+retrieval experiment is reproducible from pinned inputs. The earlier model run is reported
+in aggregate to inform the draft policy.
 
 ## 0. What was measured, and how to reproduce it
 
-Two questions drove the spike, both answered on the same declared 12-phrase holdout cohort
-(§2.2), with German and English reported separately throughout (AC3).
+The December 13, 2026 spike used eleven pinned Russian Wiktionary revisions (§2.2) and the
+Kaikki Russian JSONL extracted on 2026-10-30 from the English Wiktionary dump of 2026-10-01.
+The compressed Kaikki file is 90,794,686 bytes. Its SHA-256 is
+`86a781a5685d614efd439e326eed0bf0ad9cda9f67b854f8b6c93212c5345b3e`.
 
-**Artifacts actually tested**, pulled live on 2026-12-13:
-
-1. **ruwiktionary.org current revisions, pinned per entry by `oldid`** (§2.2 table) —
-   the `{{перев-блок}}` `de=`/`en=` counterpart parameters. This is the *source edition*
-   whose interlingual data DBnary parses; DBnary's own RDF dumps were **not** downloaded
-   by this spike, and the note does not claim otherwise (labeled gap).
-2. **kaikki.org's processed Russian JSONL** — snapshot "extracted on 2026-10-30 from the
-   enwiktionary dump dated 2026-10-01"; file 90,794,686 bytes,
-   sha256 `86a781a5685d614efd439e326eed0bf0ad9cda9f67b854f8b6c93212c5345b3e`.
-
-Reproduction commands:
+Save the Python blocks in §0 and §2.4 as `rebuild.py` and `experiment.py` in a scratch
+directory. Use Python 3.10 or later. Run `python3 -I experiment.py` for the offline tables
+and regression checks. To verify the embedded inputs from the artifacts, run:
 
 ```bash
-# 1. Pinned Russian Wiktionary revisions (content + revid + timestamp in one call):
-curl -sG "https://ru.wiktionary.org/w/api.php" \
-  -d action=query -d prop=revisions -d "rvprop=ids|timestamp|content" \
-  -d rvslots=main -d format=json -d formatversion=2 -d redirects=1 \
-  --data-urlencode "titles=бить баклуши|водить за нос|пудрить мозги|не в своей тарелке|ни рыба ни мясо|вешать лапшу на уши|спустя рукава|как рыба в воде|бить в одну точку|остаться на бобах|зарубить на носу|запудрить мозги|гонять луну по небу"
-# per-entry pinned revids are in the §2.2 table; re-read one with
-curl -s "https://ru.wiktionary.org/w/index.php?title=%D0%B1%D0%B8%D1%82%D1%8C%20%D0%B1%D0%B0%D0%BA%D0%BB%D1%83%D1%88%D0%B8&oldid=14177146&action=raw" \
-  | grep -E '^\|(de|en)='   # the per-sense counterpart parameters for «бить баклуши»
-# the API call above reports «запудрить мозги» and «гонять луну по небу» as missing pages.
-
-# 2. kaikki.org Russian extract (Wiktextract; CC BY-SA 4.0 via Wiktionary):
-curl -sL -O https://kaikki.org/dictionary/Russian/kaikki.org-dictionary-Russian.jsonl.gz
-shasum -a 256 kaikki.org-dictionary-Russian.jsonl.gz   # -> 86a781a5… (above)
-python3 -I - <<'PY'
-import gzip, json
-COHORT = ["бить баклуши","водить за нос","пудрить мозги","не в своей тарелке",
-          "ни рыба ни мясо","вешать лапшу на уши","спустя рукава","как рыба в воде",
-          "бить в одну точку","остаться на бобах","зарубить на носу","запудрить мозги"]
-n=tr=0; found={}
-for line in gzip.open("kaikki.org-dictionary-Russian.jsonl.gz","rt",encoding="utf-8"):
-    n+=1
-    if '"translations"' in line: tr+=1
-    if any('"word":"%s"' % w in line for w in COHORT):
-        w=json.loads(line).get("word")
-        if w in COHORT: found[w]=found.get(w,0)+1
-print("ru entries:",n,"lines carrying a translations field:",tr)   # -> 443260  0
-for w in COHORT: print(w, "present" if w in found else "ABSENT")    # -> all present
-                                                    # except остаться на бобах,
-                                                    # зарубить на носу, запудрить мозги
-PY
+curl -fL -O https://kaikki.org/dictionary/Russian/kaikki.org-dictionary-Russian.jsonl.gz
+python3 -I rebuild.py kaikki.org-dictionary-Russian.jsonl.gz > public.json
+python3 -I experiment.py public.json
 ```
 
-The deterministic retrieval experiment (§2) is a single self-contained script with **no
-network** dependency; it is embedded verbatim in §2.4 and the §2.5 tables are its output.
+Kaikki rotates the file at that URL. If its hash differs, use a saved copy of the dated
+snapshot. The recipe stops on a mismatch. For an offline rebuild, pass `--revision-cache`
+with saved MediaWiki API responses named `H1.api.json` through `H11.api.json`. Both code
+paths check each response's revision ID and entry title. The eleven pinned cache
+responses and the hash-verified compressed JSONL were used to verify this note.
 
-## 1. Dataset sources (AC1)
+The recipe emits sense and candidate rows in a deterministic order. Wiktionary locators
+identify the revision and numbered translation block. Kaikki locators identify the
+snapshot, one-based JSONL line and one-based sense. Candidate rows keep the source reading
+annotation when present. The final command checks exact equality with the experiment's
+embedded rows before running the metrics.
+
+```python
+"""Rebuild the public experiment inputs from the two pinned sources."""
+import argparse
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import re
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+PINS = (
+    ("бить баклуши", 14177146), ("водить за нос", 13682058),
+    ("пудрить мозги", 14420569), ("не в своей тарелке", 13719930),
+    ("ни рыба ни мясо", 13138230), ("вешать лапшу на уши", 14425163),
+    ("спустя рукава", 15088598), ("как рыба в воде", 15077170),
+    ("бить в одну точку", 11883102), ("остаться на бобах", 14243058),
+    ("зарубить на носу", 15076312),
+)
+H4 = "не в своей тарелке"
+READINGS = {"чувствовать себя неловко": "s1", "быть в плохом настроении": "s3"}
+SNAPSHOT = "86a781a5685d614efd439e326eed0bf0ad9cda9f67b854f8b6c93212c5345b3e"
+EXTRA_HEADS = {"запудрить мозги", "гонять луну по небу", "бьёшь баклуши", "водить за носом"}
+# The pinned translation parameters use these atoms. A comma or semicolon
+# inside an atom (e.g. H5's German template) belongs to that atom.
+ATOM = re.compile(r"\[\[[^\[\]]+\]\]|\{\{t\|[^{}]+\}\}|\([^()]*\)|[,;]|[^\[\]{}(),;]+")
+CYRILLIC = re.compile(r"[а-яё]", re.I)
+
+
+def revision(head, revid, cache_path):
+    if cache_path and cache_path.exists():
+        response = json.loads(cache_path.read_text(encoding="utf-8"))
+    else:
+        query = urlencode({
+            "action": "query", "prop": "revisions", "revids": revid,
+            "rvprop": "ids|content", "rvslots": "main",
+            "format": "json", "formatversion": 2,
+        })
+        request = Request("https://ru.wiktionary.org/w/api.php?" + query, headers={
+            "User-Agent": "PhraseMatchResearch/1.0 (https://github.com/max402/phrase-match/issues/108)"
+        })
+        with urlopen(request, timeout=30) as reply:
+            response = json.load(reply)
+    page, = response["query"]["pages"]
+    rev, = page["revisions"]
+    if rev["revid"] != revid or page["title"] != head:
+        raise ValueError(f"Unexpected revision for {head}: {rev['revid']}")
+    return rev["slots"]["main"]["content"]
+
+
+def terms(value, grouped_readings):
+    """Emit (link destination or plain form, annotation) for the pinned syntax."""
+    atoms = ATOM.findall(value)
+    if "".join(atoms) != value:
+        raise ValueError(f"Unsupported translation syntax: {value}")
+    terms_in_group, fragments, annotation = [], [], ""
+    for atom in [*atoms, ";"]:
+        if atom.startswith("[["):
+            fragments.append(atom[2:-2].split("|", 1)[0].split("#", 1)[0])
+        elif atom.startswith("{{t|"):
+            fragments.append(atom[2:-2].split("|")[2])
+        elif atom.startswith("(") and CYRILLIC.search(atom):
+            annotation = atom[1:-1]
+        elif atom in {",", ";"}:
+            form = "".join(fragments).strip()
+            if form:
+                terms_in_group.append((form, annotation))
+            fragments, annotation = [], ""
+            if atom == ";" or not grouped_readings:
+                if grouped_readings and terms_in_group:
+                    # Each H4 semicolon group ends with one label applying to all its terms.
+                    group_reading = terms_in_group[-1][1]
+                    if group_reading not in READINGS:
+                        raise ValueError(f"Unknown H4 reading: {group_reading}")
+                    yield from ((form, group_reading) for form, _ in terms_in_group)
+                else:
+                    yield from terms_in_group
+                terms_in_group = []
+        else:
+            fragments.append(atom)
+
+
+def extract(snapshot, cache):
+    with snapshot.open("rb") as source:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != SNAPSHOT:
+        raise ValueError("Kaikki snapshot SHA-256 mismatch")
+
+    senses, links = [], []
+    for index, (head, revid) in enumerate(PINS, 1):
+        path = cache / f"H{index}.api.json" if cache else None
+        raw = revision(head, revid, path)
+        raw = re.sub(r"<!--.*?-->", "", raw, flags=re.S)
+        definitions = raw.split("==== Значение ====", 1)[1].split("\n====", 1)[0]
+        count = len(re.findall(r"(?m)^#[ \t]+\S", definitions))
+        blocks = re.findall(r"(?m)^\{\{перев-блок\b([\s\S]*?)^\}\}", raw)
+        if not blocks or len(blocks) != count:
+            raise ValueError(f"Translation block / definition mismatch for revision {revid}")
+        for number, body in enumerate(blocks, 1):
+            locator = f"ruwiktionary:{revid}#Перевод/block{number}"
+            sense_ids = ("s1", "s2", "s3") if head == H4 else (f"s{number}",)
+            senses.extend((head, sid, locator) for sid in sense_ids)
+            for lang, value in re.findall(r"(?m)^\|(de|en)=([^\n]*)$", body):
+                for form, annotation in terms(value, head == H4):
+                    sid = READINGS[annotation] if head == H4 else f"s{number}"
+                    links.append((head, sid, lang, form, locator, annotation))
+
+    heads = {head for head, _ in PINS} | EXTRA_HEADS
+    total = with_translations = 0
+    with gzip.open(snapshot, "rt", encoding="utf-8") as source:
+        for line_number, line in enumerate(source, 1):
+            entry = json.loads(line)
+            total += 1
+            with_translations += "translations" in entry
+            head = entry["word"]
+            if head not in heads or entry["lang_code"] != "ru":
+                continue
+            for number, sense in enumerate(entry["senses"], 1):
+                sid = f"s{number}"
+                locator = f"kaikki:2026-10-30#line{line_number}/sense{number}"
+                senses.append((head, sid, locator))
+                for _, target in sense.get("links", []):
+                    links.append((head, sid, "en", target, locator, ""))
+    if (total, with_translations) != (443260, 0):
+        raise ValueError("Unexpected Kaikki snapshot structure")
+    return {"senses": sorted(senses), "links": sorted(links)}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("snapshot", type=Path)
+    parser.add_argument("--revision-cache", type=Path, help="directory with saved H1.api.json … H11.api.json")
+    args = parser.parse_args()
+    print(json.dumps(extract(args.snapshot, args.revision_cache), ensure_ascii=False))
+```
+
+## 1. Dataset sources
 
 Two public datasets were selected and exercised. A third, LIdioms, was considered and not
 selected; the reason is recorded for honesty.
 
 ### 1.1 Russian Wiktionary (ruwiktionary.org) — the edition DBnary materializes (primary tested source)
 
-- **Publisher / provenance.** The Russian edition of Wiktionary (`ruwiktionary.org`,
-  Wikimedia). Its `{{перев-блок}}` `de=`/`en=` parameters are the raw data behind
-  **DBnary** — Gábor Bella and Fausto Giunchiglia's linked-data materialization of all
-  Wiktionary editions (University of Trento, 3-ML), whose interlingual relations
-  (`translation`/interj) sit at the **sense level**: a specific source sense points at a
-  specific target-language word. This spike tested the **pinned ruwiktionary revisions
-  themselves** (revid + timestamp per entry, §2.2); DBnary's RDF/turtle dumps are the
-  lineage, not an artifact fetched here. Citation per DBnary's own guidance (Bella &
-  Giunchiglia, *DBnary.org: An Offline Platform for Wiktionary*, and its interlingual
-  follow-ups) applies to any later use of the RDF.
+- **Publisher / provenance.** Wikimedia's Russian Wiktionary provided the pinned
+  wikitext revisions used in this spike. DBnary covers selected Wiktionary editions,
+  including Russian. Its core translation assertions link to lexical entries.
+  Disambiguated sense links are in the enhancement files. DBnary RDF is background
+  lineage for this spike. [DBnary dataset documentation](https://kaiko.getalp.org/about-dbnary/dataset/) ·
+  [Gilles Sérasset, *DBnary: Wiktionary as a Lemon-based multilingual lexical resource in RDF* (2015)](https://doi.org/10.3233/SW-140147)
 - **License / terms.** Wikimedia / Wiktionary **CC BY-SA 4.0**; redistribution requires
   attribution and share-alike.
 - **Languages.** The Russian edition describes Russian; its translation blocks enumerate
@@ -94,7 +196,8 @@ selected; the reason is recorded for honesty.
 - **What it contributes for Russian *idioms*.** Cross-language links exist but are
   **sparse and strongly asymmetric toward English** (§2.5): over the cohort the pinned
   revisions carry **8 German counterpart rows over 4 expressions** and **24 English rows
-  over 6 expressions**. The data is precise but thin.
+  over 6 expressions**. H1 also attests the reordered form `баклуши бить`. None of the
+  three §2.2 probes is resolved as a sourced alias in this experiment.
 
 ### 1.2 kaikki.org (Wiktextract) Russian extract (tested second public dataset)
 
@@ -107,8 +210,8 @@ selected; the reason is recorded for honesty.
   dictionary extract) covers Russian-keyed entries only — measured **443,260** lines. Of
   the 12 cohort expressions the Russian edition documents, **9** appear in kaikki's
   Russian file; `остаться на бобах` and `зарубить на носу` are **absent from it**
-  (cross-source disagreement), as is `запудрить мозги`, which exists in neither source as
-  its own entry.
+  (cross-source disagreement). The variant probe `запудрить мозги`, outside the 12,
+  is present as a separate Kaikki headword with three English gloss links.
 - **Cross-language links.** Each processed entry carries `senses` with English glosses;
   the measured fact is that **0 of 443,260** lines carry a `translations` field (full
   scan, §0): kaikki's processed JSONL drops interlingual translation tables. What the
@@ -117,9 +220,9 @@ selected; the reason is recorded for honesty.
   "twiddle one's thumbs"; как рыба в воде → "like a duck takes to water"). Those rows are
   sense-level, source-attributed RU→EN candidates and form the sourced layer of §2.3.
   kaikki supplies **no German** counterpart rows.
-- **Aliases.** `forms` for these idioms hold only the accent-marked canonical form and a
-  romanization (verified in-file), so neither source offers an unaccented inflected alias
-  layer — the empty `ALIASES` in §2.4 is a measured gap, not a simplification.
+- **Aliases.** Accent-marked forms and romanizations are common. Kaikki lists
+  `пу́дрить мозги́` on the perfective entry. The experiment preserves accents and
+  uses the exact perfective headword for the probe.
 
 ### 1.3 LIdioms — considered, not selected
 
@@ -139,7 +242,7 @@ kaikki's English-edition link rows (raising English candidate coverage to 10 of 
 counterpart — the thing a card actually needs — is the scarce artifact, and German is the
 scarce direction.
 
-## 2. Deterministic retrieval pipeline (AC2, AC3, AC4, AC5)
+## 2. Deterministic retrieval pipeline
 
 ### 2.1 Normalization
 
@@ -155,22 +258,22 @@ Worked example (also asserted in the runnable check): `  ЁЖ В ТУМАНЕ  `
 `ёж в тумане`; spelling it with **е** (`еж в тумане`) yields a **different** key, because
 е/ё is preserved. The archived Python `lookup.py` folded ё→е and lemmatized
 (`common.normalize`); today's app deliberately does neither, so an inflected or ё-substituted
-query that the old fuzzy matcher would have caught now keys elsewhere — that gap is exactly
-what the alias / cross-language arm of §2.3 probes.
+query that the old fuzzy matcher would have caught now keys elsewhere. The variant
+probes in §2.2 exercise this limit.
 
 ### 2.2 Holdout cohort
 
 Twelve distinct public or author-original Russian expressions, all **outside** the two app
 seed cards (`Закручивание гаек`, `копаться в грязном белье`). None appear in the seed store.
 Each row cites the artifact the candidate data was read from: `ru <oldid>` =
-ruwiktionary pinned revision (§0 command 1); `kaikki` = the 2026-10-30 snapshot (§0 command 2).
+ruwiktionary pinned revision; `kaikki` = the 2026-10-30 snapshot (§0).
 
 | ID | Expression | Property under test | Evidence (pinned) |
 |----|-----------|---------------------|--------------------|
 | H1 | бить баклуши | clean hit both languages; the literal `Bakluschen schlagen` (author-proposed calque) is a false friend | ru 14177146 · kaikki ✓ |
 | H2 | водить за нос | **ambiguous**: two declared senses; only s1 (deceive) has DE+EN links; s2 (Psk. "командовать в семье") has none | ru 13682058 · kaikki ✓ (s1) |
-| H3 | пудрить мозги | **false friend** (`powder the brains` / `das Gehirn pudern`); **zero** corpus counterpart rows — only kaikki's descriptive verbs `deceive`/`mislead`/`bullshit` | ru 14420569 · kaikki ✓ |
-| H4 | не в своей тарелке | **sources disagree on sense count**: ruwiktionary gives one multi-reading line (EN links annotated per reading); kaikki lists two senses. EN only, DE missing | ru 13719930 · kaikki ✓ (2 senses) |
+| H3 | пудрить мозги | **false friend** (`powder the brains` / `das Gehirn pudern`); Kaikki English gloss links only `deceive`/`mislead`/`bullshit` | ru 14420569 · kaikki ✓ |
+| H4 | не в своей тарелке | one Wiktionary line with three readings (two with annotated English links); Kaikki lists two senses. EN only | ru 13719930 · kaikki ✓ (2 senses) |
 | H5 | ни рыба ни мясо | hit in **both** languages; same sense listed by both sources → a cross-source duplicate the dedup key must collapse | ru 13138230 · kaikki ✓ |
 | H6 | вешать лапшу на уши | hit in both languages (`Bären aufbinden`, `pull the wool over …`); the tempting calque `Nudeln an die Ohren hängen` is linked by **no** source — warnings must be authored | ru 14425163 · kaikki ✓ |
 | H7 | спустя рукава | unlinked in the ru edition; kaikki EN links only (`carelessly`, `anyhow` — descriptive) | ru 15088598 · kaikki ✓ |
@@ -178,77 +281,66 @@ ruwiktionary pinned revision (§0 command 1); `kaikki` = the 2026-10-30 snapshot
 | H9 | бить в одну точку | unlinked in the ru edition; kaikki gives `hammer away` | ru 11883102 · kaikki ✓ |
 | H10 | остаться на бобах | EN link only (`go on the rocks`); **absent from kaikki's Russian file** (cross-source disagreement) | ru 14243058 · kaikki ✗ |
 | H11 | зарубить на носу | ru page exists but is unlinked; also **absent from kaikki** — a true miss despite the idiom being real (calque `auf die Nase ritzen` is the trap) | ru 15076312 · kaikki ✗ |
-| H12 | гонять луну по небу | author-original coinage → guaranteed **miss** in every source (page absence verified via the §0 API call) | absent everywhere |
+| H12 | гонять луну по небу | author-original coinage, absent from the pinned input set | absent everywhere |
 
-Three extra inputs are run as labeled **variant probes** (not counted in the 12) to expose
-normalization limits: `бьёшь баклуши` (inflected), `водить за носом` (case variant), and
-`запудрить мозги` (perfective). Measured: `запудрить мозги` is absent from **both** sources
-as an entry — it is *not* its own ruwiktionary page (an earlier draft of this note claimed
-otherwise; the pinned §0 API call corrects that). Collapsing it onto H3's reading is
-therefore a purely editorial judgment the corpora never assert.
+Three extra inputs are reported as **variant probes** outside the cohort:
+`бьёшь баклуши` (inflected), `водить за носом` (case variant), and `запудрить мозги`
+(perfective). The first two miss. The last resolves to its own Kaikki entry and
+carries three descriptive English links.
 
-### 2.3 Three lookup arms, same inputs, same normalization
+H4's one Wiktionary definition line contains three readings. The annotation
+`чувствовать себя неловко` maps its three links to **s1** (unease), and
+`быть в плохом настроении` maps its two links to **s3** (low mood). Each label ends a
+semicolon-delimited group and applies to all links in that group. The line also describes
+**s2** (out of place), for which it has no annotated link. Kaikki's first sense maps
+to s1 and its second to s2. The canonical mapping is editorial and preserves the
+original source locators, so both dataset arms report H4 as ambiguous when English links
+surface.
 
-- **`exact`** — today's backend (poc-plan §3): normalized-key lookup into the **curated
-  card store**. The store holds only the two seed cards, so every holdout and probe is a
-  **miss** with no target candidates. This is the production baseline, kept for context —
-  it is what motivates dataset-backed retrieval.
-- **`dataset_exact`** — resolve the input by **exact normalized Russian headword** against
-  the pinned ruwiktionary rows, then project **only the outbound `de`/`en` counterpart
-  rows of the resolved senses**. No backwards matching of target text against input strings:
-  the app's direction is ru→{de,en} and a German word is never an input.
-- **`dataset_sourced`** — `dataset_exact` plus the explicitly sourced extra layers the
-  corpora actually offer for Russian input: **sourced aliases** (measured empty, §1.2) and
-  **kaikki's per-sense English `links` rows**. Every candidate row keeps its evidence
-  locator, so the two arms' difference is attributable line by line.
+### 2.3 Three lookup arms
 
-Candidates are **deduplicated within a language by (normalized target form, canonical
-sense)** while retaining display text and evidence — the same normalized target reached
-from *different* senses stays *both* candidates (they are different meanings); a sense
-declared by both sources is *one* sense, so a duplicate listing collapses. A matched
-**multi-sense** expression is reported **`ambiguous`** and keeps every candidate sense id.
-Canonical sense ids are assigned by the curator across sources; each row keeps its locator.
+- `exact` uses normalized keys from the two curated seed cards.
+- `dataset_exact` resolves normalized Russian headwords in the pinned Wiktionary revisions
+  and projects outbound German and English links from their declared senses.
+- `dataset_sourced` also resolves exact Kaikki headwords and projects their English
+  sense links. The alias map for the declared cohort and probes is empty.
 
-Reviewer rule for a surfaced link (the linguistic call is human; the rule makes the counts
-reproducible): **idiom-equivalent** (a real target idiom → confirmed, material for a ranked
-variant); **descriptive-only** (a plain gloss verb/adjective → confirmed but usable only
-after correction, i.e. score 1; an idiomatic variant must still be drafted); **rejected**
-(a word-for-word calque or wrong sense → false friend, never surfaced as an equivalent).
-Anything not in one of the three curated buckets keeps status **`unreviewed`** and is never
-counted as confirmed — the script asserts that default (an unknown string is
-`unreviewed`, **not** silently `rejected`) and that no cohort candidate lands uncurated.
+Candidates deduplicate by `(sourceSenseId, targetLanguage, normalizedTargetForm)`.
+Each result retains display text, review status and every evidence locator for its key.
+Different source senses keep separate candidates. **Coverage** is the number of inputs with
+public candidates, including ambiguous results and candidates later rejected. **Ambiguous**
+counts covered inputs with multiple canonical senses. The accepted-equivalent selector
+keeps only idiom-equivalent candidates. The experiment counts how many inputs have
+at least one such candidate.
 
-### 2.4 Runnable check (AC4)
+Verdicts record judgments for the specific source reading and target form. In H2,
+the experiment evaluates the link destinations `muck about` and `muck around`, whose
+intransitive readings describe fooling about or wasting time. The Wiktionary labels
+suggest forms with an object, but the extracted forms are rejected for H2's deception
+sense. [Cambridge Learner's Dictionary](https://dictionary.cambridge.org/dictionary/learner-english/muck-about-around)
 
-`experiment.py` is self-contained (no network) and asserts normalization, the exact-store
-baseline, sense-aware deduplication **through `project()`** (a synthetic two-sense probe in
-which both senses share a target, plus a same-sense cross-source duplicate), an ambiguous
-hit, false-friend handling **through the same resolve+project path as every other
-candidate**, and a miss. It prints the §2.5 aggregates and a per-input outcome table.
-Run it with `python3 -I experiment.py`.
+The H4 link `under the weather` describes illness. H8's duck simile suggests naturally
+taking to an activity, whereas the pinned Russian reading describes feeling at ease.
+Both are rejected for the readings in this experiment. H10's `go on the rocks` stays
+unreviewed pending evidence that it fits ordinary contexts of coming away empty-handed.
+[Cambridge on illness](https://dictionary.cambridge.org/dictionary/english/under-the-weather) ·
+[Cambridge on taking to something](https://dictionary.cambridge.org/dictionary/english/take-to-like-a-duck-to-water)
+
+### 2.4 Runnable check
+
+`experiment.py` runs offline and optionally checks the rebuilt JSON from §0. It executes
+both worked lookups in §4 and tests public evidence merging, distinct senses, public
+misses and rejection at the shared accepted-equivalent selector. Each synthetic calque
+is injected into a separate test that exercises the same resolver and projection.
 
 ```python
-#!/usr/bin/env python3
-"""Deterministic retrieval experiment for ticket #108 (no network).
-
-Corpus rows were captured live on 2026-12-13 from two pinned public sources:
-* ruwiktionary.org CURRENT revisions, pinned by oldid in the evidence ids
-  (the {{перев-блок}} `de=`/`en=` counterpart parameters — the same data
-  DBnary parses into interlingual edges); and
-* kaikki.org's processed Russian JSONL (extracted 2026-10-30 from the
-  enwiktionary dump dated 2026-10-01): it carries no `translations` field
-  (measured: 0 of 443,260 ru-file lines) but its Russian-keyed English-
-  edition entries carry per-sense `links` — English counterpart terms, used
-  here as the explicitly sourced cross-language layer.
-
-Candidate rows tagged `synthetic:` are author-proposed tempting calques,
-not corpus data; they exist to exercise false-friend handling. The entry
-keyed `_probe-dvojnoy` is a synthetic two-sense entry that exercises
-sense-aware deduplication through project(). ALIASES is empty: measured —
-the ru-edition pages list no alternative forms for these idioms, and
-kaikki's Russian `forms` for them carry no searchable alias strings.
-"""
-import re, unicodedata
+"""Offline retrieval and worked comparison for ticket #108."""
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+import json
+import re
+import sys
+import unicodedata
 
 _WS = "".join(map(chr, [0x09,0x0a,0x0b,0x0c,0x0d,0x20,0x85,0xa0,0x1680,
     0x2000,0x2001,0x2002,0x2003,0x2004,0x2005,0x2006,0x2007,0x2008,0x2009,
@@ -258,253 +350,424 @@ def normalize(value):                              # PhraseNormalization.normali
     s = re.sub("["+_WS+"]+", " ", s).strip(" ")
     return unicodedata.normalize("NFC", s.lower())
 
-def R(oldid): return "ruwiktionary:"+str(oldid)
-def K(): return "kaikki:2026-10-30(enwikt-2026-10-01)"
-def S(): return "synthetic:author-calque"
-
-# headword -> display, declared senses per source, per-sense candidate rows
-# (text, evidence) keyed by target language. Senses are canonical ids the
-# curator assigned; a sense "declared" by both sources is the same reading.
-CORPUS = {
- "бить баклуши": {"display":"бить баклуши", "declares":{R(14177146):["s1"], K():["s1"]},
-   "senses":{"s1":{"de":[("blaumachen",R(14177146)),("eine ruhige Kugel schieben",R(14177146)),
-                          ("Bakluschen schlagen",S())],
-                  "en":[("idle",R(14177146)),("dawdle",R(14177146)),("fool away",R(14177146)),
-                          ("fool around",R(14177146)),("goof around",R(14177146)),("goof off",R(14177146)),
-                          ("fritter away one's time",R(14177146)),("loiter",K()),
-                          ("twiddle one's thumbs",K())]}}},
- "водить за нос": {"display":"водить за нос", "declares":{R(13682058):["s1","s2"], K():["s1"]},
-   "senses":{"s1":{"de":[("an der Nase herumführen",R(13682058))],
-                  "en":[("fool",R(13682058)),("muck about",R(13682058)),("muck around",R(13682058)),
-                          ("lead one down the garden path",R(13682058)),("lead by the nose",K())]},
-             "s2":{"de":[],"en":[]}}},                    # Psk. "командовать в семье": no links
- "пудрить мозги": {"display":"пудрить мозги", "declares":{R(14420569):["s1"], K():["s1"]},
-   "senses":{"s1":{"de":[("das Gehirn pudern",S())],
-                  "en":[("powder the brains",S()),("deceive",K()),("mislead",K()),("bullshit",K())]}}},
- "не в своей тарелке": {"display":"не в своей тарелке", "declares":{R(13719930):["s1"], K():["s1","s2"]},
-   "senses":{"s1":{"de":[],
-                  "en":[("to be (down) in the dumps",R(13719930)),("to be not quite oneself",R(13719930)),
-                          ("to be ill at ease",R(13719930)),("to feel uneasy",R(13719930)),
-                          ("to feel uncomfortable",R(13719930)),("uncomfortable",K()),("under the weather",K())]},
-             "s2":{"de":[],"en":[("out of place",K())]}}},   # kaikki splits ru's one multi-reading line into 2 senses
- "ни рыба ни мясо": {"display":"ни рыба ни мясо", "declares":{R(13138230):["s1"], K():["s1"]},
-   "senses":{"s1":{"de":[("weder Fisch noch Fleisch",R(13138230)),("nicht Fisch, nicht Fleisch",R(13138230))],
-                  "en":[("neither fish nor fowl",R(13138230)),("neither fish nor fowl",K()),
-                          ("neither fish nor flesh",R(13138230)),
-                          ("neither fish nor flesh nor good red herring",R(13138230))]}}},
- "вешать лапшу на уши": {"display":"вешать лапшу на уши", "declares":{R(14425163):["s1"], K():["s1"]},
-   "senses":{"s1":{"de":[("jemandem einen Bären aufbinden",R(14425163)),("Sand in die Augen streuen",R(14425163)),
-                           ("belügen",R(14425163))],
-                   "en":[("to pull the wool over someone's eyes",R(14425163)),("to feed someone a line",R(14425163)),
-                           ("to hoodwink",R(14425163)),("to bamboozle",R(14425163)),("deceive",K())]}}},
- "спустя рукава": {"display":"спустя рукава", "declares":{R(15088598):["s1"], K():["s1"]},
-   "senses":{"s1":{"de":[],"en":[("carelessly",K()),("anyhow",K())]}}},
- "как рыба в воде": {"display":"как рыба в воде", "declares":{R(15077170):["s1"], K():["s1"]},
-   "senses":{"s1":{"de":[],"en":[("like a duck takes to water",K())]}}},
- "бить в одну точку": {"display":"бить в одну точку", "declares":{R(11883102):["s1"], K():["s1"]},
-   "senses":{"s1":{"de":[],"en":[("hammer away",K())]}}},
- "остаться на бобах": {"display":"остаться на бобах", "declares":{R(14243058):["s1"]},
-   "senses":{"s1":{"de":[],"en":[("go on the rocks",R(14243058))]}}},   # absent from kaikki's ru file
- "зарубить на носу": {"display":"зарубить на носу", "declares":{R(15076312):["s1"]},
-   "senses":{"s1":{"de":[],"en":[]}}},                                  # ru page exists, unlinked; absent from kaikki
- "_probe-dvojnoy": {"display":"_probe-dvojnoy", "declares":{S():["s1","s2"]},   # SYNTHETIC dedup probe
-   "senses":{"s1":{"de":[("Test machen",S()),("TEST MACHEN",S())],"en":[]},
-             "s2":{"de":[("Test machen",S())],"en":[]}}},
-}
-ALIASES = {}                                     # norm(alias) -> headword: empty in both sources (measured)
-EXACT_STORE = {"закручивание гаек", "копаться в грязном белье"}   # only the two seed cards
-
 HOLDOUTS = ["бить баклуши","водить за нос","пудрить мозги","не в своей тарелке",
  "ни рыба ни мясо","вешать лапшу на уши","спустя рукава","как рыба в воде",
  "бить в одну точку","остаться на бобах","зарубить на носу","гонять луну по небу"]
-PROBES   = ["бьёшь баклуши","водить за носом","запудрить мозги"]
 
-IDIOM = {"blaumachen","eine ruhige Kugel schieben","an der Nase herumführen",
- "weder Fisch noch Fleisch","nicht Fisch, nicht Fleisch","jemandem einen Bären aufbinden",
- "Sand in die Augen streuen","to pull the wool over someone's eyes","to feed someone a line",
- "lead one down the garden path","lead by the nose","neither fish nor fowl","neither fish nor flesh",
- "neither fish nor flesh nor good red herring","go on the rocks","to be (down) in the dumps",
- "under the weather","fool away","fool around","goof around","goof off","fritter away one's time",
- "twiddle one's thumbs","like a duck takes to water","hammer away"}
-DESCR = {"idle","dawdle","loiter","muck about","muck around","fool","deceive","mislead","bullshit",
- "to be not quite oneself","to be ill at ease","to feel uneasy","to feel uncomfortable",
- "uncomfortable","out of place","to hoodwink","to bamboozle","carelessly","anyhow","belügen"}
-CALQUE  = {"Bakluschen schlagen","das Gehirn pudern","powder the brains"}   # synthetic tempting literals
-def classify(t):
-    """Reviewer rule (§2.3). Anything not in a curated bucket stays unreviewed."""
-    if t in DESCR: return "descriptive-only"
-    if t in IDIOM: return "idiom-equivalent"
-    if t in CALQUE: return "rejected"
-    return "unreviewed"
+PUBLIC = json.loads(r"""
+{
+  "senses": [
+    ["бить баклуши", "s1", "kaikki:2026-10-30#line15948/sense1"],
+    ["бить баклуши", "s1", "ruwiktionary:14177146#Перевод/block1"],
+    ["бить в одну точку", "s1", "kaikki:2026-10-30#line424682/sense1"],
+    ["бить в одну точку", "s1", "ruwiktionary:11883102#Перевод/block1"],
+    ["вешать лапшу на уши", "s1", "kaikki:2026-10-30#line429022/sense1"],
+    ["вешать лапшу на уши", "s1", "ruwiktionary:14425163#Перевод/block1"],
+    ["водить за нос", "s1", "kaikki:2026-10-30#line438388/sense1"],
+    ["водить за нос", "s1", "ruwiktionary:13682058#Перевод/block1"],
+    ["водить за нос", "s2", "ruwiktionary:13682058#Перевод/block2"],
+    ["запудрить мозги", "s1", "kaikki:2026-10-30#line440245/sense1"],
+    ["зарубить на носу", "s1", "ruwiktionary:15076312#Перевод/block1"],
+    ["как рыба в воде", "s1", "kaikki:2026-10-30#line424770/sense1"],
+    ["как рыба в воде", "s1", "ruwiktionary:15077170#Перевод/block1"],
+    ["не в своей тарелке", "s1", "kaikki:2026-10-30#line21645/sense1"],
+    ["не в своей тарелке", "s1", "ruwiktionary:13719930#Перевод/block1"],
+    ["не в своей тарелке", "s2", "kaikki:2026-10-30#line21645/sense2"],
+    ["не в своей тарелке", "s2", "ruwiktionary:13719930#Перевод/block1"],
+    ["не в своей тарелке", "s3", "ruwiktionary:13719930#Перевод/block1"],
+    ["ни рыба ни мясо", "s1", "kaikki:2026-10-30#line36449/sense1"],
+    ["ни рыба ни мясо", "s1", "ruwiktionary:13138230#Перевод/block1"],
+    ["остаться на бобах", "s1", "ruwiktionary:14243058#Перевод/block1"],
+    ["пудрить мозги", "s1", "kaikki:2026-10-30#line440244/sense1"],
+    ["пудрить мозги", "s1", "ruwiktionary:14420569#Перевод/block1"],
+    ["спустя рукава", "s1", "kaikki:2026-10-30#line354870/sense1"],
+    ["спустя рукава", "s1", "ruwiktionary:15088598#Перевод/block1"]
+  ],
+  "links": [
+    ["бить баклуши", "s1", "de", "blaumachen", "ruwiktionary:14177146#Перевод/block1", ""],
+    ["бить баклуши", "s1", "de", "eine ruhige Kugel schieben", "ruwiktionary:14177146#Перевод/block1", ""],
+    ["бить баклуши", "s1", "en", "dawdle", "ruwiktionary:14177146#Перевод/block1", ""],
+    ["бить баклуши", "s1", "en", "fool around", "ruwiktionary:14177146#Перевод/block1", ""],
+    ["бить баклуши", "s1", "en", "fool away", "ruwiktionary:14177146#Перевод/block1", ""],
+    ["бить баклуши", "s1", "en", "fritter away one's time", "ruwiktionary:14177146#Перевод/block1", ""],
+    ["бить баклуши", "s1", "en", "goof around", "ruwiktionary:14177146#Перевод/block1", ""],
+    ["бить баклуши", "s1", "en", "goof off", "ruwiktionary:14177146#Перевод/block1", ""],
+    ["бить баклуши", "s1", "en", "idle", "ruwiktionary:14177146#Перевод/block1", ""],
+    ["бить баклуши", "s1", "en", "loiter", "kaikki:2026-10-30#line15948/sense1", ""],
+    ["бить баклуши", "s1", "en", "twiddle one's thumbs", "kaikki:2026-10-30#line15948/sense1", ""],
+    ["бить в одну точку", "s1", "en", "hammer away", "kaikki:2026-10-30#line424682/sense1", ""],
+    ["вешать лапшу на уши", "s1", "de", "Sand in die Augen streuen", "ruwiktionary:14425163#Перевод/block1", "сыпать песок в глаза"],
+    ["вешать лапшу на уши", "s1", "de", "belügen", "ruwiktionary:14425163#Перевод/block1", "лгать"],
+    ["вешать лапшу на уши", "s1", "de", "jemandem einen Bären aufbinden", "ruwiktionary:14425163#Перевод/block1", "привязать кому-то медведя - обмануть"],
+    ["вешать лапшу на уши", "s1", "en", "deceive", "kaikki:2026-10-30#line429022/sense1", ""],
+    ["вешать лапшу на уши", "s1", "en", "to bamboozle", "ruwiktionary:14425163#Перевод/block1", ""],
+    ["вешать лапшу на уши", "s1", "en", "to feed someone a line", "ruwiktionary:14425163#Перевод/block1", "разг."],
+    ["вешать лапшу на уши", "s1", "en", "to hoodwink", "ruwiktionary:14425163#Перевод/block1", ""],
+    ["вешать лапшу на уши", "s1", "en", "to pull the wool over someone's eyes", "ruwiktionary:14425163#Перевод/block1", ""],
+    ["водить за нос", "s1", "de", "an der Nase herumführen", "ruwiktionary:13682058#Перевод/block1", ""],
+    ["водить за нос", "s1", "en", "fool", "ruwiktionary:13682058#Перевод/block1", ""],
+    ["водить за нос", "s1", "en", "lead by the nose", "kaikki:2026-10-30#line438388/sense1", ""],
+    ["водить за нос", "s1", "en", "lead one down the garden path", "ruwiktionary:13682058#Перевод/block1", ""],
+    ["водить за нос", "s1", "en", "muck about", "ruwiktionary:13682058#Перевод/block1", ""],
+    ["водить за нос", "s1", "en", "muck around", "ruwiktionary:13682058#Перевод/block1", ""],
+    ["запудрить мозги", "s1", "en", "bullshit", "kaikki:2026-10-30#line440245/sense1", ""],
+    ["запудрить мозги", "s1", "en", "deceive", "kaikki:2026-10-30#line440245/sense1", ""],
+    ["запудрить мозги", "s1", "en", "mislead", "kaikki:2026-10-30#line440245/sense1", ""],
+    ["как рыба в воде", "s1", "en", "like a duck takes to water", "kaikki:2026-10-30#line424770/sense1", ""],
+    ["не в своей тарелке", "s1", "en", "to be ill at ease", "ruwiktionary:13719930#Перевод/block1", "чувствовать себя неловко"],
+    ["не в своей тарелке", "s1", "en", "to feel uncomfortable", "ruwiktionary:13719930#Перевод/block1", "чувствовать себя неловко"],
+    ["не в своей тарелке", "s1", "en", "to feel uneasy", "ruwiktionary:13719930#Перевод/block1", "чувствовать себя неловко"],
+    ["не в своей тарелке", "s1", "en", "uncomfortable", "kaikki:2026-10-30#line21645/sense1", ""],
+    ["не в своей тарелке", "s1", "en", "under the weather", "kaikki:2026-10-30#line21645/sense1", ""],
+    ["не в своей тарелке", "s2", "en", "out of place", "kaikki:2026-10-30#line21645/sense2", ""],
+    ["не в своей тарелке", "s3", "en", "to be (down) in the dumps", "ruwiktionary:13719930#Перевод/block1", "быть в плохом настроении"],
+    ["не в своей тарелке", "s3", "en", "to be not quite oneself", "ruwiktionary:13719930#Перевод/block1", "быть в плохом настроении"],
+    ["ни рыба ни мясо", "s1", "de", "nicht Fisch, nicht Fleisch", "ruwiktionary:13138230#Перевод/block1", ""],
+    ["ни рыба ни мясо", "s1", "de", "weder Fisch noch Fleisch", "ruwiktionary:13138230#Перевод/block1", ""],
+    ["ни рыба ни мясо", "s1", "en", "neither fish nor flesh", "ruwiktionary:13138230#Перевод/block1", ""],
+    ["ни рыба ни мясо", "s1", "en", "neither fish nor flesh nor good red herring", "ruwiktionary:13138230#Перевод/block1", ""],
+    ["ни рыба ни мясо", "s1", "en", "neither fish nor fowl", "kaikki:2026-10-30#line36449/sense1", ""],
+    ["ни рыба ни мясо", "s1", "en", "neither fish nor fowl", "ruwiktionary:13138230#Перевод/block1", ""],
+    ["остаться на бобах", "s1", "en", "go on the rocks", "ruwiktionary:14243058#Перевод/block1", ""],
+    ["пудрить мозги", "s1", "en", "bullshit", "kaikki:2026-10-30#line440244/sense1", ""],
+    ["пудрить мозги", "s1", "en", "deceive", "kaikki:2026-10-30#line440244/sense1", ""],
+    ["пудрить мозги", "s1", "en", "mislead", "kaikki:2026-10-30#line440244/sense1", ""],
+    ["спустя рукава", "s1", "en", "anyhow", "kaikki:2026-10-30#line354870/sense1", ""],
+    ["спустя рукава", "s1", "en", "carelessly", "kaikki:2026-10-30#line354870/sense1", ""]
+  ]
+}
+""")
 
-def ru_heads():  return {hw for hw in CORPUS if any(ev.startswith("ruwiktionary:") for ev in CORPUS[hw]["declares"])}
-def resolve_dataset_exact(key):   return {hw for hw in ru_heads() if normalize(hw) == key}
-def resolve_dataset_sourced(key):                                   # exact headword ∪ sourced alias
-    heads = {hw for hw in CORPUS if normalize(hw) == key}           # no backwards target-text scan
-    if key in ALIASES: heads.add(ALIASES[key])
-    return heads
 
-def project(heads, lang, armsources):
-    """Project candidates using only outbound rows from senses declared by arm sources."""
-    senses, cands, dupes, seen = [], [], 0, set()
-    for hw in sorted(heads):
-        declared = set()                                            # a sense shared by both sources is ONE sense
-        for ev, decl in CORPUS[hw]["declares"].items():
-            if any(ev.startswith(a) for a in armsources):
-                declared.update(hw+"#"+s for s in decl)
-        for sid in sorted(declared):
-            senses.append(sid)
-            for t,evid in CORPUS[hw]["senses"][sid.split('#')[1]][lang]:  # dedup by (normalized form, sense)
-                if not any(evid.startswith(a) for a in armsources): continue
-                k = (normalize(t), sid)
-                if k in seen: dupes += 1; continue
-                seen.add(k); cands.append((sid, t, classify(t), evid))
-    multi = len(set(senses)) > 1
-    return ("miss" if not cands else "ambiguous" if multi else "hit"), senses, cands, dupes
+# Review decisions are scoped to a canonical source sense and target language.
+IDIOM = "idiom-equivalent"
+DESCRIPTIVE = "descriptive-only"
+REJECTED = "rejected"
+UNREVIEWED = "unreviewed"
+VERDICTS = {}
 
-def run(inputs, label):
-    print("="*90, "\nLOOKUPS:", label)
-    for strat in ("exact","dataset_exact","dataset_sourced"):
-        for lang in ("de","en"):
-            o={"hit":0,"ambiguous":0,"miss":0}; surf=conf=idi=desc=rej=unrev=dup=publish=0
-            for it in inputs:
-                key = normalize(it)
-                if strat=="exact":                                  # curated card store (context)
-                    oc, cands, d = ("hit" if key in EXACT_STORE else "miss", [], 0)
-                elif strat=="dataset_exact":
-                    oc,_,cands,d = project(resolve_dataset_exact(key), lang, ("ruwiktionary:","synthetic:"))
-                else:
-                    oc,_,cands,d = project(resolve_dataset_sourced(key), lang, ("ruwiktionary:","kaikki:","synthetic:"))
-                o[oc]+=1; dup+=d; surf+=len(cands)
-                for _,_,c,_ in cands:
-                    if c=="rejected": rej+=1
-                    elif c=="unreviewed": unrev+=1
-                    else: conf+=1; idi += (c=="idiom-equivalent")
-                desc += sum(1 for _,_,c,_ in cands if c=="descriptive-only")
-                publish += any(c!="rejected" for _,_,c,_ in cands)
-                assert unrev==0, ("uncurated target surfaced for", it)
-            print(f"  [{strat:14s} {lang}] hits={o['hit']:2d} ambiguous={o['ambiguous']:2d} miss={o['miss']:2d}"
-                  f" | surfaced={surf:2d} confirmed={conf:2d}(idiomatic={idi:2d},descriptive={desc:2d})"
-                  f" rejected={rej:2d} dupes_removed={dup:2d} publishable_lookups={publish:2d}")
+
+def record_review(sid, lang, status, *forms):
+    for form in forms:
+        key = (sid, lang, normalize(form))
+        assert key not in VERDICTS, key
+        VERDICTS[key] = status
+
+
+record_review("бить баклуши#s1", "de", IDIOM, "blaumachen", "eine ruhige Kugel schieben")
+record_review("бить баклуши#s1", "en", IDIOM, "fool away", "fool around", "goof around",
+              "goof off", "fritter away one's time", "twiddle one's thumbs")
+record_review("бить баклуши#s1", "en", DESCRIPTIVE, "dawdle", "idle", "loiter")
+record_review("водить за нос#s1", "de", IDIOM, "an der Nase herumführen")
+record_review("водить за нос#s1", "en", IDIOM, "lead by the nose", "lead one down the garden path")
+record_review("водить за нос#s1", "en", DESCRIPTIVE, "fool")
+record_review("водить за нос#s1", "en", REJECTED, "muck about", "muck around")
+record_review("пудрить мозги#s1", "en", DESCRIPTIVE, "bullshit", "deceive", "mislead")
+record_review("запудрить мозги#s1", "en", DESCRIPTIVE, "bullshit", "deceive", "mislead")
+record_review("не в своей тарелке#s1", "en", IDIOM, "to be ill at ease")
+record_review("не в своей тарелке#s1", "en", DESCRIPTIVE,
+              "to feel uncomfortable", "to feel uneasy", "uncomfortable")
+record_review("не в своей тарелке#s1", "en", REJECTED, "under the weather")
+record_review("не в своей тарелке#s2", "en", DESCRIPTIVE, "out of place")
+record_review("не в своей тарелке#s3", "en", IDIOM, "to be (down) in the dumps")
+record_review("не в своей тарелке#s3", "en", DESCRIPTIVE, "to be not quite oneself")
+record_review("ни рыба ни мясо#s1", "de", IDIOM, "nicht Fisch, nicht Fleisch", "weder Fisch noch Fleisch")
+record_review("ни рыба ни мясо#s1", "en", IDIOM, "neither fish nor flesh",
+              "neither fish nor flesh nor good red herring", "neither fish nor fowl")
+record_review("вешать лапшу на уши#s1", "de", IDIOM,
+              "Sand in die Augen streuen", "jemandem einen Bären aufbinden")
+record_review("вешать лапшу на уши#s1", "de", DESCRIPTIVE, "belügen")
+record_review("вешать лапшу на уши#s1", "en", IDIOM,
+              "to feed someone a line", "to pull the wool over someone's eyes")
+record_review("вешать лапшу на уши#s1", "en", DESCRIPTIVE, "deceive", "to bamboozle", "to hoodwink")
+record_review("спустя рукава#s1", "en", DESCRIPTIVE, "anyhow", "carelessly")
+record_review("как рыба в воде#s1", "en", REJECTED, "like a duck takes to water")
+record_review("бить в одну точку#s1", "en", IDIOM, "hammer away")
+record_review("остаться на бобах#s1", "en", UNREVIEWED, "go on the rocks")
+
+SYNTHETIC_CALQUES = (
+    ("бить баклуши", "de", "Bakluschen schlagen"),
+    ("пудрить мозги", "de", "das Gehirn pudern"),
+    ("пудрить мозги", "en", "powder the brains"),
+)
+for head, lang, calque in SYNTHETIC_CALQUES:
+    record_review(f"{head}#s1", lang, REJECTED, calque)
+
+
+@dataclass(frozen=True)
+class Candidate:
+    key: tuple[str, str, str]  # sourceSenseId, targetLanguage, normalizedTargetForm
+    display_text: str
+    status: str
+    evidence_locators: set[str]
+
+
+# Keep this metric scoped to the declared cohort and probes. H1's attested
+# word-order variant is relevant beyond these probes (see §1.1).
+ALIASES = {}
+EXACT_STORE = {"закручивание гаек", "копаться в грязном белье"}
+SOURCES = {"dataset_exact": ("ruwiktionary:",),
+           "dataset_sourced": ("ruwiktionary:", "kaikki:")}
+PROBES = ["бьёшь баклуши", "водить за носом", "запудрить мозги"]
+
+
+def resolve(key, sources, senses):
+    key = ALIASES.get(key, key) if sources == SOURCES["dataset_sourced"] else key
+    return {f"{head}#{sid}" for head, sid, locator in senses
+            if locator.startswith(sources) and normalize(head) == key}
+
+
+def project(senses, lang, sources, links):
+    candidates = {}
+    duplicates = 0
+    for head, sid, target_lang, form, locator, _ in links:
+        source_id = f"{head}#{sid}"
+        if source_id not in senses or lang != target_lang or not locator.startswith(sources):
+            continue
+        key = (source_id, lang, normalize(form))
+        candidate = candidates.get(key)
+        if candidate is None:
+            candidate = Candidate(key, form, VERDICTS.get(key, UNREVIEWED), set())
+            candidates[key] = candidate
+        else:
+            duplicates += 1
+        candidate.evidence_locators.add(locator)
+    outcome = "miss" if not candidates else "ambiguous" if len(senses) > 1 else "hit"
+    return outcome, list(candidates.values()), duplicates
+
+
+def accepted_equivalents(candidates):
+    return [candidate for candidate in candidates if candidate.status == IDIOM]
+
+
+def lookup(text, strategy, lang):
+    key = normalize(text)
+    if strategy == "exact":
+        return ("hit" if key in EXACT_STORE else "miss"), [], 0
+    sources = SOURCES[strategy]
+    return project(resolve(key, sources, PUBLIC["senses"]), lang, sources, PUBLIC["links"])
+
+
+def run(inputs):
+    for strategy in ("exact", *SOURCES):
+        for lang in ("de", "en"):
+            outcomes, reviews = Counter(), Counter()
+            accepted_inputs = duplicates = 0
+            for text in inputs:
+                outcome, candidates, merged = lookup(text, strategy, lang)
+                outcomes[outcome] += 1
+                reviews.update(candidate.status for candidate in candidates)
+                accepted_inputs += bool(accepted_equivalents(candidates))
+                duplicates += merged
+            columns = (strategy, lang, len(inputs), outcomes["hit"] + outcomes["ambiguous"],
+                       outcomes["ambiguous"], sum(reviews.values()), reviews[IDIOM],
+                       reviews[DESCRIPTIVE], reviews[REJECTED], reviews[UNREVIEWED],
+                       duplicates, accepted_inputs)
+            print("| " + " | ".join(map(str, columns)) + " |")
+
 
 def outcomes_table():
-    print("\nPER-INPUT OUTCOMES (dataset_sourced):  input | de | en")
-    for it in HOLDOUTS:
-        od,_,_,_ = project(resolve_dataset_sourced(normalize(it)),"de",("ruwiktionary:","kaikki:","synthetic:"))
-        oe,_,_,_ = project(resolve_dataset_sourced(normalize(it)),"en",("ruwiktionary:","kaikki:","synthetic:"))
-        print(f"  {it:22s} | {od:9s} | {oe}")
+    for text in HOLDOUTS:
+        results = [lookup(text, "dataset_sourced", lang)[0] for lang in ("de", "en")]
+        print("| " + " | ".join([text, *results]) + " |")
+
 
 def assertions():
     assert normalize("  ЁЖ В ТУМАНЕ  ") == "ёж в тумане"
-    assert normalize("еж в тумане") != normalize("ёж в тумане")          # е/ё -> different key
-    assert normalize("Закручивание гаек") in EXACT_STORE                 # curated store exists...
-    assert normalize("бить баклуши") not in EXACT_STORE                  # ...and holds no holdout
+    assert normalize("еж в тумане") != normalize("ёж в тумане")
+    assert lookup("Закручивание гаек", "exact", "de")[0] == "hit"
+    assert all(lookup(text, "exact", "de")[0] == "miss" for text in HOLDOUTS)
+    public = SOURCES["dataset_sourced"]
+    assert resolve("водить за нос", public, PUBLIC["senses"]) == {"водить за нос#s1", "водить за нос#s2"}
+    assert lookup("водить за нос", "dataset_sourced", "de")[0] == "ambiguous"
+    assert resolve("не в своей тарелке", SOURCES["dataset_exact"], PUBLIC["senses"]) == {
+        "не в своей тарелке#s1", "не в своей тарелке#s2", "не в своей тарелке#s3",
+    }
+    assert lookup("пудрить мозги", "dataset_sourced", "de") == ("miss", [], 0)
+    assert lookup("гонять луну по небу", "dataset_sourced", "en") == ("miss", [], 0)
+    assert lookup("blaumachen", "dataset_sourced", "de") == ("miss", [], 0)
+    assert lookup("запудрить мозги", "dataset_sourced", "en")[0] == "hit"
 
-    oc, senses, cands,_ = project(resolve_dataset_sourced(normalize("водить за нос")),"de",
-                                  ("ruwiktionary:","kaikki:","synthetic:"))
-    assert oc=="ambiguous" and {"водить за нос#s1","водить за нос#s2"} <= set(senses)  # ambiguous hit
+    _, candidates, duplicates = lookup("ни рыба ни мясо", "dataset_sourced", "en")
+    key = ("ни рыба ни мясо#s1", "en", "neither fish nor fowl")
+    assert duplicates == 1
+    assert [c for c in candidates if c.key == key] == [
+        Candidate(key, "neither fish nor fowl", IDIOM,
+                  {"ruwiktionary:13138230#Перевод/block1", "kaikki:2026-10-30#line36449/sense1"}),
+    ]
 
-    heads = resolve_dataset_sourced(normalize("_probe-dvojnoy"))          # sense-aware dedup via project()
-    oc,_,cands,dupes = project(heads,"de",("synthetic:",))
-    assert len(cands)==2 and dupes==1                                    # case dup dropped, distinct kept
-    assert {c[0].split('#')[1] for c in cands}=={"s1","s2"}               # both senses keep a candidate
+    _, candidates, _ = lookup("водить за нос", "dataset_sourced", "en")
+    assert {c.display_text for c in candidates if c.status == REJECTED} == {"muck about", "muck around"}
+    assert ("водить за нос#s2", "en", "muck about") not in VERDICTS
 
-    oc,_,cands,dupes = project(resolve_dataset_sourced(normalize("ни рыба ни мясо")),"en",
-                               ("ruwiktionary:","kaikki:","synthetic:")) # same sense, two sources
-    assert dupes==1 and sum(1 for _,t,_,_ in cands if t=="neither fish nor fowl")==1
+    synthetic = ("synthetic:",)
+    loc = "synthetic:two-sense"
+    senses = [("_probe", sid, loc) for sid in ("s1", "s2")]
+    links = [("_probe", sid, "de", text, loc, "")
+             for sid, text in (("s1", "Test machen"), ("s1", "TEST MACHEN"), ("s2", "Test machen"))]
+    _, candidates, duplicates = project(resolve("_probe", synthetic, senses), "de", synthetic, links)
+    assert duplicates == 1 and {c.key for c in candidates} == {
+        ("_probe#s1", "de", "test machen"), ("_probe#s2", "de", "test machen"),
+    }
+    assert all(c.status == UNREVIEWED for c in candidates)
 
-    arms=("ruwiktionary:","kaikki:","synthetic:")
-    oc,_,cands,_ = project(resolve_dataset_sourced(normalize("пудрить мозги")),"de",arms)
-    assert oc=="hit" and ("пудрить мозги#s1","das Gehirn pudern","rejected",S()) in cands
-    assert not any(t=="das Gehirn pudern" for _,t,c,_ in cands if c!="rejected")  # excluded from equivalents
-    oc,_,cands,_ = project(resolve_dataset_sourced(normalize("пудрить мозги")),"en",arms)
-    assert any(t=="powder the brains" and c=="rejected" for _,t,c,_ in cands)
-    oc,_,cands,_ = project(resolve_dataset_sourced(normalize("бить баклуши")),"de",arms)
-    assert any(t=="Bakluschen schlagen" and c=="rejected" for _,t,c,_ in cands)   # H1 calque too
+    for head, lang, calque in SYNTHETIC_CALQUES:
+        loc = "synthetic:author-calque"
+        key = (f"{head}#s1", lang, normalize(calque))
+        sources = public + synthetic
+        senses = resolve(head, sources, [*PUBLIC["senses"], (head, "s1", loc)])
+        outcome, candidates, _ = project(
+            senses, lang, sources, [*PUBLIC["links"], (head, "s1", lang, calque, loc, "")]
+        )
+        assert outcome == "hit"
+        assert [c for c in candidates if c.key == key] == [Candidate(key, calque, REJECTED, {loc})]
+        equivalents = accepted_equivalents(candidates)
+        assert all(c.key != key for c in equivalents)
+        if head == "бить баклуши":
+            assert {c.display_text for c in equivalents} == {"blaumachen", "eine ruhige Kugel schieben"}
+        else:
+            assert equivalents == []
+    print("Assertions passed: normalization, ambiguity, misses, sense-aware evidence merge, rejection and projection.")
 
-    assert classify("to be or not to be")=="unreviewed"                  # unknown -> unreviewed, not rejected
-    assert not resolve_dataset_sourced(normalize("blaumachen"))           # no backwards target-text match
 
-    for arm,srcs in (("dataset_exact",("ruwiktionary:","synthetic:")),("dataset_sourced",arms)):
-        oc,_,cands,_ = project(resolve_dataset_sourced(normalize("гонять луну по небу")),"en",srcs)
-        assert oc=="miss" and not cands                                  # miss
-        assert normalize("гонять луну по небу") not in EXACT_STORE
-    print("INVARIANT CHECKS OK: normalization, exact store, ambiguous hit, sense-aware dedup (2-sense probe),"
-          " false-friend through project(), miss")
+@dataclass(frozen=True)
+class Counterpart:
+    source_sense: str
+    target_sense: str
+    direction: str
+    display_text: str
+    evidence: tuple[str, ...]
+    status: str
+    rank: int | None
+    kind: str
 
-if __name__=="__main__":
-    run(HOLDOUTS,"12 holdouts"); run(PROBES,"3 variant probes"); outcomes_table(); assertions()
+
+def worked_comparison():
+    source = "бить баклуши#s1"
+    r = "ruwiktionary:14177146#Перевод/block1"
+    k = "kaikki:2026-10-30#line15948/sense1"
+    edit = "editorial:worked-example"
+    flat = [
+        Counterpart(source, "de:blaumachen#s1", "ru→de", "blaumachen",
+                    (r,), "accepted", 1, "variant"),
+        Counterpart(source, "de:eine ruhige Kugel schieben#s1", "ru→de", "eine ruhige Kugel schieben",
+                    (r,), "accepted", 2, "variant"),
+        Counterpart(source, "en:fool around#s1", "ru→en", "fool around",
+                    (r,), "unreviewed", None, "variant"),
+        Counterpart(source, "en:twiddle one's thumbs#s1", "ru→en", "twiddle one's thumbs",
+                    (k,), "unreviewed", None, "variant"),
+        Counterpart(source, "de:Bakluschen schlagen#literal", "ru→de", "Bakluschen schlagen",
+                    (edit,), "accepted", None, "warning"),
+        Counterpart("de:blaumachen#s1", "en:twiddle one's thumbs#s1", "de→en", "twiddle one's thumbs",
+                    (edit,), "unreviewed", None, "variant"),
+    ]
+    edges = defaultdict(list)
+    for record in flat:
+        edges[record.source_sense].append(record)
+
+    linked = {lang: lookup("бить баклуши", "dataset_sourced", lang)[1] for lang in ("de", "en")}
+    for record in flat:
+        if record.evidence != (edit,):
+            lang = record.direction.split("→")[1]
+            found, = [c for c in linked[lang] if c.display_text == record.display_text]
+            assert set(record.evidence) == found.evidence_locators
+
+    for start in (source, "de:blaumachen#s1"):
+        flat_outbound = [record for record in flat if record.source_sense == start]
+        graph_outbound = edges[start]
+        assert flat_outbound == graph_outbound
+        for record in graph_outbound:
+            print("| " + " | ".join(map(str, (record.source_sense, record.target_sense,
+                  record.direction, record.display_text, ", ".join(record.evidence),
+                  record.status, record.rank or "—", record.kind))) + " |")
+    direct = edges[source]
+    assert [r.display_text for r in sorted(
+        (r for r in direct if r.kind == "variant" and r.status == "accepted"),
+        key=lambda r: r.rank)] == ["blaumachen", "eine ruhige Kugel schieben"]
+    assert {r.display_text for r in direct if r.direction == "ru→en"} == {
+        "fool around", "twiddle one's thumbs",
+    }
+    assert len(edges["de:blaumachen#s1"]) == 1 and len(direct) == 5
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 2:
+        raise SystemExit("usage: python3 -I experiment.py [public.json]")
+    if len(sys.argv) == 2:
+        with open(sys.argv[1], encoding="utf-8") as source:
+            assert json.load(source) == PUBLIC, "Rebuilt public rows differ from embedded inputs"
+        print("Rebuilt public inputs match the embedded rows.")
+    print("HOLDOUTS")
+    run(HOLDOUTS)
+    print("VARIANT PROBES")
+    run(PROBES)
+    print("PUBLIC OUTCOMES")
+    outcomes_table()
+    assertions()
+    print("WORKED OUTBOUND RECORDS (flat == graph)")
+    worked_comparison()
 ```
 
-### 2.5 Results (AC2, AC3, AC4)
-
-Aggregates are the §2.4 script's own output (denominators are the 12 holdout lookups per
-language; the 3 variant probes are reported separately). `confirmed` = idiom-equivalent +
-descriptive-only; `publishable_lookups` = inputs left with at least one non-rejected
-candidate. All **`rejected`** rows in the cohort are the **synthetic** author calques — no
-corpus row was rejected.
+### 2.5 Results
 
 **12 holdouts**
 
-| strategy | target | hits | ambiguous | miss | candidates surfaced | reviewer-confirmed (idiomatic / descriptive) | rejected | dupes removed | publishable lookups |
-|----------|--------|-----:|----------:|-----:|--------------------:|----------------------------------------------:|---------:|--------------:|--------------------:|
-| exact (curated store, context) | de | 0 | 0 | 12 | 0 | 0 (0 / 0) | 0 | 0 | 0 |
-| exact (curated store, context) | en | 0 | 0 | 12 | 0 | 0 (0 / 0) | 0 | 0 | 0 |
-| dataset_exact | de | 4 | 1 | 7 | 10 | **8** (**7** / 1) | 2 | 0 | 4 |
-| dataset_exact | en | 6 | 1 | 5 | 25 | **24** (**13** / 11) | 1 | 0 | 6 |
-| dataset_sourced | de | 4 | 1 | 7 | 10 | **8** (**7** / 1) | 2 | 0 | 4 |
-| dataset_sourced | en | 8 | 2 | 2 | 39 | **38** (**18** / 20) | 1 | 1 | 10 |
+| strategy | target | inputs | coverage | ambiguous | candidates | idiom-equivalent | descriptive-only | rejected | unreviewed | duplicates merged | inputs with accepted idioms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| exact | de | 12 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| exact | en | 12 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| dataset_exact | de | 12 | 4 | 1 | 8 | 7 | 1 | 0 | 0 | 0 | 4 |
+| dataset_exact | en | 12 | 6 | 2 | 24 | 13 | 8 | 2 | 1 | 0 | 5 |
+| dataset_sourced | de | 12 | 4 | 1 | 8 | 7 | 1 | 0 | 0 | 0 | 4 |
+| dataset_sourced | en | 12 | 10 | 2 | 38 | 16 | 17 | 4 | 1 | 1 | 6 |
 
-**3 variant probes** (inflection / variant spelling) — identical in all three arms: 0 hits,
-0 ambiguous, 3 misses (de and en each).
+**3 variant probes**
 
-Reading the numbers:
+| strategy | target | inputs | coverage | ambiguous | candidates | idiom-equivalent | descriptive-only | rejected | unreviewed | duplicates merged | inputs with accepted idioms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| exact | de | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| exact | en | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| dataset_exact | de | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| dataset_exact | en | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| dataset_sourced | de | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| dataset_sourced | en | 3 | 1 | 0 | 3 | 0 | 3 | 0 | 0 | 0 | 0 |
 
-- **German and English are not the same problem.** The pinned Russian revisions surface
-  **8 German** counterpart rows over **4** cohort expressions (H1, H2-s1, H5, H6) against
-  **24 English** rows over **6** expressions (H1, H2-s1, H4, H5, H6, H10); kaikki's sourced
-  layer adds English only. German thinness, not imprecision, is the binding constraint.
-- **What the sourced layer adds is measurable, and it is all English.** Going from
-  `dataset_exact` to `dataset_sourced`: English surfaced candidates 25 → 39, publishable
-  lookups 6/12 → 10/12 (H3, H7, H8, H9 gain their only candidates from kaikki), one new
-  ambiguity (H4: kaikki declares two senses where the ru page declares one), and the one
-  cohort duplicate (H5, same sense listed by both sources). **German changes by zero** —
-  kaikki has no German counterpart rows. The alias layer adds nothing either: both sources
-  list no unaccented inflected aliases for these idioms (§1.2), a measured gap. No hit
-  depends on target-text back-matching; that unsound shortcut was removed (asserted).
-- **Precision is high, recall is not.** Every corpus-supplied link that survived the rule
-  was reviewer-confirmed (**8/8** DE rows, **38/38** EN rows; 0 rejected). But only **7 of
-  8** German and **18 of 38** English confirmed links are *idiomatic* — 20 English
-  candidates are descriptive glosses the reviewer must rewrite into real idioms. So
-  "confirmed" ≠ "shippable".
-- **Shared senses and competing listings are real.** H5 lists the same English idiom
-  (`neither fish nor fowl`) for the same sense in both sources → collapsed by the
-  (form, sense) dedup key (the cohort's only dup removal). The descriptive verb
-  `deceive` attaches to two *different* Russian senses (H3 and H6) → kept twice, reviewed
-  twice. `to feel uncomfortable` (ru revision 13719930) and `uncomfortable` (kaikki)
-  differ in form under the same sense → both retained for a reviewer to collapse.
-  `запудрить мозги` vs `пудрить мозги`: neither source links them, so collapsing them is
-  purely editorial.
-- **Ambiguity is real.** водить за нос (H2) carries two senses in the ru edition; only
-  s1 has counterpart rows, and retrieval returns both candidate sense ids — the app's
-  one-sense inference cannot pick without review. H4 shows the cross-source version of the
-  same problem: sources disagree on the sense count.
-- **Misses are real.** H12 (original) misses everywhere; H11 misses everywhere although
-  the idiom is real (ru page unlinked, kaikki absent); and the inflection/variant probes
-  miss **every** arm — neither source lists those inflected forms as aliases, so an
-  inflected query defeats exact *and* alias lookup. That is the §2.1 normalization limit,
-  measured.
-- **The invariants pass:** normalization (`ёж в тумане`; е/ё split), the exact-store
-  baseline (holds the seed keys, no holdout), sense-aware dedup exercised **through
-  `project()`** (the two-sense probe: both senses keep a candidate, the case-duplicate is
-  dropped; plus the H5 cross-source collapse), an ambiguous hit (водить за нос → two
-  sense ids), false-friend candidates carried **through the same resolution and projection
-  path as every other candidate**, asserted counted `rejected` and excluded from
-  equivalents (`das Gehirn pudern`, `powder the brains`, `Bakluschen schlagen`), unknown
-  strings `unreviewed` not silently `rejected`, and a miss (гонять луну по небу → no
-  candidates in any arm). AC4.
+**Per-input public outcomes for `dataset_sourced`**
 
-### 2.6 Field-by-field CardContent matrix (AC5)
+| input | de | en |
+|---|---|---|
+| бить баклуши | hit | hit |
+| водить за нос | ambiguous | ambiguous |
+| пудрить мозги | miss | hit |
+| не в своей тарелке | miss | ambiguous |
+| ни рыба ни мясо | hit | hit |
+| вешать лапшу на уши | hit | hit |
+| спустя рукава | miss | hit |
+| как рыба в воде | miss | hit |
+| бить в одну точку | miss | hit |
+| остаться на бобах | miss | hit |
+| зарубить на носу | miss | miss |
+| гонять луну по небу | miss | miss |
+
+The Kaikki layer raises English coverage from **6/12 to 10/12** and adds English
+candidates for H3, H7, H8 and H9. English inputs with accepted idioms rise from
+**5/12 to 6/12**. H3 and H7 contribute glosses, H8's candidate is rejected, and H9
+contributes an accepted idiom in the sense of persistent effort. The two English
+ambiguities (H2 and H4) occur in both dataset arms. German coverage and inputs with
+accepted idioms are both **4/12** in both dataset arms, with one ambiguity. H5 contributes
+one English candidate with two source locators. The perfective probe contributes three
+English glosses and zero accepted idioms.
+
+The separate synthetic check surfaces and rejects all three calques, then excludes each
+through the selector used for the accepted-input counts. The same check keeps H1's two
+confirmed German idioms. Public coverage and review totals use public rows only.
+
+Publication readiness requires a complete bilingual card, review of the completed card,
+and successful schema and invariant validation (§2.6). Retrieval constructs zero
+complete cards, so it verifies zero publication-ready cards. Section 3 reports schema
+validity and linguistic review of model drafts separately.
+
+### 2.6 Field-by-field CardContent matrix
 
 For every field in `CardContent` (`contract/card-content.schema.json`, validated by
 `CardContentValidator.validateContent`): what is deterministically copy/validate/project,
@@ -536,9 +799,9 @@ non-empty, no duplicate normalized variant within a target, no warning duplicati
 variant) are **copy-time checks**, not generation: every projected or drafted field must
 re-satisfy them before persistence, exactly as §4's evidence/review model requires.
 
-## 3. Model comparison: Flash Next with reasoning vs Qwen4 reasoning (AC6, AC7)
+## 3. Model comparison: Flash Next with reasoning vs Qwen4 reasoning
 
-### 3.1 Shared setup (AC6)
+### 3.1 Shared setup
 
 - **Prompt version:** `cardcontent-ru-de-en-v1`, identical for both arms. The system
   prompt is the following block (the quoted text is the prompt; sha256 over its UTF-8
@@ -564,25 +827,24 @@ re-satisfy them before persistence, exactly as §4's evidence/review model requi
 Why 4,000 and not the approved 16,000: paired arms must share one cap. 4,000 is the cap the
 December 11 local-model aggregate used with thinking on (`coordination/eval/run_eval.py`
 passes `max_tokens 4000` for the thinking arms), so it is the comparable historical
-setting. **#41's approved draft path runs at the 16,000-token cap (#91)** — an earlier
-draft of this note grouped #41 with the 4,000-band runs; that was wrong. Running below the
-approved cap means this section's truncation findings do **not** transfer to the approved
-production configuration; the interaction with D1's 16,000 cap is reported below as the
-open gap (AC7).
+setting. **#41's approved draft path runs at the 16,000-token cap (#91)**. The truncation
+counts in the paired run apply to the measured 4,000-token configurations.
 
-### 3.2 Schema validity is separate from linguistic review (AC7)
+### 3.2 Schema validity is separate from linguistic review
 
 Structural validity was checked against the card-content schema plus the §2.6/§3 invariants
 (target order `de,en`; required variant fields; 1–3 variants, ≤3 warnings; normalized
 non-empty phrases; no duplicate variant / warning-over-variant).
 
-| metric | Flash Next + reasoning | Qwen4 + reasoning |
+| metric | Flash Next + reasoning, 4,000 tokens | Qwen4 + reasoning, 4,000 tokens |
 |---|---:|---:|
 | attempts | 12 | 12 |
 | timeouts (≥ deadline) | 0 | 0 |
 | **truncated** (`finish_reason=length`) | **9** | 2 |
 | returned **no content** (reasoning filled the cap) | 8 | 2 |
 | **schema-valid drafts** | **3 / 12** | **7 / 12** |
+| completed but schema-invalid | 0 | 3 |
+| drafts reviewed | 3 / 12 | 7 / 12 |
 | median elapsed per attempt (s) | 168.1 | 38.3 |
 | median elapsed per *valid* draft (s) | 104.4 | 36.7 |
 
@@ -595,22 +857,20 @@ attribute to their tested configurations, not to the models abstractly: Flash ra
 Studio LAN runtime, Qwen on an M4 local runtime — different hardware, so the latency figures
 are per-configuration observations, not a model-vs-model speed law.
 
-A separate note about D1's settings: a single probe of the same Flash runtime at the
-**approved 16,000-token cap** produced a complete, schema-valid card (178 s,
-`finish_reason=stop`) where the same phrase truncated at 4,000. That is **one successful
-attempt**, not a reliability rate — it shows the cap, not the model's language, drove the
-truncations, and nothing more. **Missing run (labeled):** a full 12-phrase Flash run at its
-approved 16,000 cap is the evidence still needed before judging Flash vs Qwen on quality;
-this spike measured at 4,000 and probed 16,000 once.
+The separate Flash 16,000-token configuration has one schema-valid completion in
+one probe (178 s, `finish_reason=stop`). Keep that result as a configuration-level
+observation. Comparing it with Qwen at 4,000 tokens compares runtime configurations
+with different completion budgets. Use **16,000 completion tokens for each arm** in a
+future paired quality run, with the same prompt, cohort, deadline and blind rubric.
 
-### 3.3 Blind linguistic review (AC7)
+### 3.3 Blind linguistic review
 
 Outputs were graded with model labels hidden. Rubric: **2** = acceptable as written,
 **1** = usable after correction, **0** = wrong or missing. Criteria: source meaning,
 counterpart fit & ranking, register, example naturalness, false-friend handling, origin
 caution. Only schema-valid drafts are scored (3 Flash, 7 Qwen); truncated attempts stay in
 the attempt denominator and are not silently dropped. Review is aggregate-only: per-case
-scores and model-attributed output fragments stay private (AC10).
+scores and model-attributed output fragments stay private.
 
 Aggregate criterion scores (denominator = drafts × 6 criteria):
 
@@ -633,15 +893,16 @@ Aggregate error categories (a draft can appear in more than one row):
 | every tempting literal in the draft named as a warning, not a variant | 3/3 | 7/7 |
 | origin handled as `unknown` unless the imagery is transparent | 3/3 | 7/7 |
 
-**Paired quality comparison: inconclusive.** The 3 valid Flash drafts and the 7 valid Qwen
-drafts are not published with their per-case overlap, so the score distributions above are
-descriptive of each arm's finished output and cannot support a paired "quality is equal" or
-"quality differs" claim; the attempt-level pairing (same cap, prompt, holdouts) is preserved
-by §3.2, which is where the arms actually differ.
+**Paired quality comparison: inconclusive.** Matching the original validity flags
+privately gives **3 jointly schema-valid cases out of 12** at the common 4,000-token
+cap. The distributions above describe each arm's independently valid drafts. The
+future 16,000-token run should report the count of jointly valid cases and paired
+scores over that denominator.
 
-- **Reviewer-confirmed vs rejected links (AC3 denominators)** already appear in §2.5: 8/8
-  German and 38/38 English dataset rows confirmed, 0 corpus rows rejected, but only 7 (DE)
-  and 18 (EN) idiomatic.
+- **Dataset candidate review** (§2.5): the sourced layer returns 7 idiomatic and
+  1 descriptive German candidate, and 16 idiomatic, 17 descriptive, 4 rejected and
+  1 unreviewed English candidate. These counts describe retrieval, separately from
+  draft review.
 - **Reviewer edit burden (aggregate):** 1 of 3 Flash valid drafts needed a re-rank; 2 of 7
   Qwen valid drafts needed at least one edit (one idiomatic variant drafted; one example
   rewritten). Median reviewer time-to-publish for a reviewable card on this cohort was on
@@ -658,7 +919,7 @@ at the 4,000-token cap) are treated as prior evidence, not as this spike's paire
 #41's unseen-phrase draft run at the 16,000 cap is the right place for a full quality
 comparison and is out of scope here.
 
-## 4. Ontology sketch and worked graph (AC8)
+## 4. Ontology sketch and worked graph
 
 The smallest useful ontology separates **expressions** (surface phrases) from **senses**
 (meanings), lets senses optionally share a **concept**, and attaches provenance and review
@@ -678,132 +939,48 @@ data, not the arrival order of query results. Counterpart edges are **directed f
 language's sense to another's**; there is no undirected "equivalence," and no edge may be
 inferred by reversing or chaining other edges — only an explicit, sourced edge exists.
 
-### 4.1 Worked Russian → German → English example (the §2 H1 lookup)
+### 4.1 Worked Russian → German → English example
 
-Every row below names its truthful origin: `Ev_wikt` is the pinned Russian Wiktionary
-revision, `Ev_kaikki` the pinned kaikki snapshot, `Ev_edit` an author/review proposal made
-during this spike. Nothing is credited to the corpus that the corpus does not state.
+The §2.4 function `worked_comparison()` defines one set of directed counterpart records
+for a subset of H1's public candidates. It supplies both the flat list and the graph's
+outbound adjacency lists. The fields below are identical in both representations. The
+dataset locators attest the Russian-to-target candidates. The target-sense IDs, edge
+status, ranks, warning and German-to-English review proposal are editorial. Edge-level
+acceptance here includes the decision to rank and project an edge. Section 2's
+linguistic review only checks whether a target can serve as an idiom for the source sense.
 
-Expressions (normalized keys preserve case-folded display; ё/е kept):
+| source sense | target sense | direction | display text | evidence | edge status | rank | kind |
+|---|---|---|---|---|---|---:|---|
+| бить баклуши#s1 | de:blaumachen#s1 | ru→de | blaumachen | ruwiktionary:14177146#Перевод/block1 | accepted | 1 | variant |
+| бить баклуши#s1 | de:eine ruhige Kugel schieben#s1 | ru→de | eine ruhige Kugel schieben | ruwiktionary:14177146#Перевод/block1 | accepted | 2 | variant |
+| бить баклуши#s1 | en:fool around#s1 | ru→en | fool around | ruwiktionary:14177146#Перевод/block1 | unreviewed | — | variant |
+| бить баклуши#s1 | en:twiddle one's thumbs#s1 | ru→en | twiddle one's thumbs | kaikki:2026-10-30#line15948/sense1 | unreviewed | — | variant |
+| бить баклуши#s1 | de:Bakluschen schlagen#literal | ru→de | Bakluschen schlagen | editorial:worked-example | accepted | — | warning |
+| de:blaumachen#s1 | en:twiddle one's thumbs#s1 | de→en | twiddle one's thumbs | editorial:worked-example | unreviewed | — | variant |
 
-```
-E_ru1   ru  "бить баклуши"               norm "бить баклуши"
-E_de1   de  "blaumachen"
-E_de2   de  "eine ruhige Kugel schieben"
-E_en1   en  "fool around"                          # from the ru revision's en list
-E_en2   en  "to twiddle one's thumbs"              # from kaikki's sense-links row
-E_de_lit de "Bakluschen schlagen"                  # tempting literal, editorial row
-S_ru1   sense of E_ru1, gloss "to idle, loiter", conceptId = C_idle
-S_de1   sense of E_de1, conceptId = C_idle
-S_de2   sense of E_de2, conceptId = C_idle
-S_en1   sense of E_en1, conceptId = C_idle
-S_en2   sense of E_en2, conceptId = C_idle
-S_de_lit sense of E_de_lit, conceptId = C_beat_spoons_literal  # the literal act, not idling
-C_idle  "idling";  C_beat_spoons_literal "beating spoon-like objects (literal)"
+### 4.2 Multiple senses and missing links
 
-Evidence Ev_wikt   source "ruwiktionary"  locator "бить баклуши, oldid 14177146, Перевод block, sense 1"
-Evidence Ev_kaikki source "kaikki/ru extract" locator "extracted 2026-10-30, entry бить баклуши, sense links"
-Evidence Ev_edit   source "spike editorial" locator "author-proposed calque/variant, review 2026-12-13"
-```
+H2 resolves both the deception sense and the regional family-command sense, with links
+only for the deception sense. H4 resolves the readings declared in §2.2, keeping the
+source of each assertion. For a sense with zero links in a target language, the outbound
+lookup returns no candidate there. A draft can propose a new unreviewed directed record
+with evidence. Review supplies the status and rank needed for projection.
 
-Directed, sourced counterpart assertions:
+### 4.3 Comparing outbound lookups
 
-```
-Counterpart(S_ru1 -> S_de1,  kind=variant, reviewStatus=accepted,   rank=1, evidence=[Ev_wikt])
-Counterpart(S_ru1 -> S_de2,  kind=variant, reviewStatus=accepted,   rank=2, evidence=[Ev_wikt])
-Counterpart(S_ru1 -> S_en1,  kind=variant, reviewStatus=unreviewed,          evidence=[Ev_wikt])
-Counterpart(S_de1 -> S_en2,  kind=variant, reviewStatus=unreviewed,          evidence=[Ev_edit])
-Counterpart(S_ru1 -> S_de_lit, kind=warning, reviewStatus=accepted, rank=1, evidence=[Ev_edit])
-# NO accepted S_ru1 -> S_en2 edge exists; and no warning edge points at S_en1/S_en2:
-# the English tempting-literal risk is judged per-target by the reviewer, who named only
-# the German calque for this expression.
-```
+For `бить баклуши#s1`, both functions return the same five full records. The accepted
+German variants sort by ranks 1 and 2, the German warning stays in the warning slot, and
+the two direct Russian-to-English candidates await edge-level review. The equality
+check also runs from `de:blaumachen#s1`, which returns one editorial, unreviewed
+German-to-English record. That edge is independent of the Kaikki Russian-to-English
+assertion for the same English target sense. Direct lookups use the asserted source ID
+and never chain or reverse records.
 
-Projection and query (directed, outbound from the hit sense only):
+The example demonstrates that a flat table and a graph can carry identical directed,
+sense-level editorial and evidence fields. The graph provides an outbound adjacency
+view of those records. The experiment shows equal retrieval and ranks from equal facts.
 
-1. A lookup hits `norm("бить баклуши") = E_ru1`, selects `S_ru1` (single sense → unambiguous).
-2. **Accepted variant edges out of `S_ru1`** to `S_de1`, `S_de2` project directly as the
-   **ranked German variants**, ordered by the edges' explicit `rank` attribute (1, 2), each
-   carrying its evidence. ✓ ranked variant, no reliance on unspecified edge order.
-3. **Unreviewed variant edges out of `S_ru1`** surface `fool around` as an RU-side English
-   **candidate for review**, and — one hop further, reached *through the accepted* `S_de1` —
-   `to twiddle one's thumbs` as a DE-side English **candidate for review**. This is the
-   ticket's own pattern: with accepted RU→DE edges and an unreviewed DE→EN candidate, the
-   graph can surface the English candidate for review; it has **no reviewed RU→EN assertion
-   to project**, and both candidates display as unreviewed with their evidence.
-4. **Warning edges out of `S_ru1`** — added in response to review, not discovered — name
-   `Bakluschen schlagen` as a **warning** attached directly to the queried sense. It is
-   **not** promoted to a variant. ✓ warning, produced by the directed query itself.
-
-Crucially, the graph does **not** create `S_ru1 -> S_en2` by reversing or chaining
-(RU→DE→EN): the status of every projected edge is the status of the asserted edge, so the
-chained path yields an `unreviewed` candidate, never an accepted equivalent. And the German
-calque's sense sits under a **different concept** (`C_beat_spoons_literal`); nothing on the
-Russian side names it until an explicit, sourced warning edge does. Accepting a path and
-inventing the shortcut is exactly the error this design forbids.
-
-### 4.2 Multiple senses, missing links, competing evidence
-
-- **Multiple senses (H2 водить за нос):** `E_ru2` has `S_ru2a` (deceive) and `S_ru2b`
-  (Psk. "command in the family"). Retrieval returns both sense ids → `ambiguous`; only
-  `S_ru2a` has counterpart edges, `S_ru2b` has none (missing links are represented as
-  absent edges, not as a default). The card must disambiguate (context or review) before
-  projecting the s1 counterparts, or show the alternative reading. **Cross-source
-  disagreement (H4 не в своей тарелке):** the ru revision declares one multi-reading sense
-  while kaikki declares two; the store keeps both declarations per source, so the sourced
-  arm reports `ambiguous` and the exact arm does not — a fact review must settle, not a bug
-  to average away.
-- **Missing links (H3/H6/H7/H8/H9/H11):** an expression whose senses have **no** counterpart
-  edge to a target yields **no candidate** for that target. That is the honest state —
-  neither a wrong equivalent nor a silent empty card. A draft model may *propose* a
-  `Counterpart(..., reviewStatus=unreviewed, evidence=[model-attempt])`; it becomes a
-  variant only after review flips the status.
-- **Competing evidence:** two accepted edges to different target senses (e.g. a German idiom
-  from the corpus and a different idiom from review) coexist; ranking is the explicit
-  reviewer-assigned `rank` attribute, and a rejected edge (`reviewStatus=rejected`)
-  suppresses a candidate without deleting its evidence. `запудрить мозги` vs `пудрить мозги`
-  is competing evidence for one concept (`C-mislead`): **no source links them** — both are
-  RU entries only, and kaikki lists no `запудрить мозги` headword — so collapsing them and
-  keeping the better display text is a review decision the graph *records* but no dataset
-  edge makes.
-
-### 4.3 Flat dataset baseline vs the direct-edge query, same worked input (AC8)
-
-Run both on §4.1's input (`бить баклуши`, RU):
-
-- **Flat baseline** — the pinned corpus rows read as a RU-headword → target-word table
-  (§2's `dataset_sourced` rows for this headword: 3 DE rows including the synthetic calque,
-  9 EN rows, each with its evidence locator): the lookup returns *a set of target words*
-  attached to the headword — `blaumachen`, `eine ruhige Kugel schieben`, `Bakluschen
-  schlagen`, `idle`, `dawdle`, `fool away`, `fool around`, `goof around`, `goof off`,
-  `fritter away one's time`, `loiter`, `twiddle one's thumbs` — with **no rank** (every
-  linked word is equal), **no review status** (a confirmed idiom and a plain gloss are the
-  same kind of row), **no warnings** (a tempting literal with no corpus row is invisible;
-  the synthetic `Bakluschen schlagen` row is just one more word in the set), and no sense
-  partition (it cannot say which of two senses a word belongs to on a two-sense headword).
-- **Direct-edge query (the graph):** outbound edges of `S_ru1` only — two **accepted**
-  German variants **ranked 1–2 by an edge attribute**, two **unreviewed** English
-  candidates with named evidence sources, and **one accepted warning** (`Bakluschen
-  schlagen`) with evidence. Every output row carries status and locator.
-- **What is dataset and what is editorial.** Identical evidence rows feed both views
-  (`Ev_wikt`, `Ev_kaikki`). The graph's extra output facts — `reviewStatus`, `rank`, the
-  `warning` kind and its edge, the accepted-vs-descriptive split — are **facts a reviewer
-  wrote into the store**, not facts the graph inferred or mined: the warning row exists
-  because `Ev_edit` says so, and `twiddle one's thumbs` is reachable in *both* views (the
-  flat table has the kaikki row for it too). The graph's contribution on this worked input
-  is the *durable, per-sense representation* of reviewed decisions — which the flat table
-  structurally cannot carry — not extra retrieval.
-
-**Does the measured gain justify a next experiment?** For *ranking, warnings, and review
-status per sense*, yes — but as a representation gain demonstrated on the worked input and
-counted against the flat baseline's structural zeros (§2.5: ranks carried 0, warnings
-carried 0, statuses carried 0), **not** as a recall gain: coverage stays exactly §2.5's
-(DE 4/12 expressions, EN 6/12 corpus-linked rising to 10/12 with kaikki's rows), and the
-graph inherits the dataset's sparse German side unchanged. So a follow-up is justified
-**only** as a small review-driven graph (store accepted/rejected per-sense counterparts with
-evidence and reviewer rank), **not** as graph infrastructure or a graph-mining recall play.
-
-## 5. Recommendation (AC9)
+## 5. Recommendation
 
 1. **Deterministic vs editorial split.** Keep deterministic everything the contract already
    pins and everything the dataset already supplies as a *locator or accepted edge*:
@@ -817,53 +994,30 @@ evidence and reviewer rank), **not** as graph infrastructure or a graph-mining r
    origin over an invented derivation; use dictionary prose as evidence for original
    wording, never as copy.
 
-2. **Role of drafting and human review.** Because the public datasets provide expressions and
-   senses reliably but counterparts only sparsely and imprecisely (and DE far less than EN —
-   8 confirmed German rows over 4 expressions vs 38 English over 10 expressions with the
-   sourced layer), a draft model's real product is *candidate counterparts to review*, not
-   finished cards. Keep review in the loop (the D1 owner-review-only draft path): the model
-   proposes `unreviewed` counterpart edges; a human promotes to `accepted`/`rejected`. Most
-   dataset links that exist survive review (8/8 DE rows, 38/38 EN rows confirmed, 0 corpus
-   rows rejected) — precision is not the bottleneck; coverage and idiomaticity are (20 of
-   the 38 confirmed English rows are descriptive glosses needing rewrite).
+2. **Role of drafting and human review.** Sourced retrieval covers 4/12 German inputs and
+   10/12 English inputs, with accepted idioms for 4/12 and 6/12 respectively. Use drafts
+   to propose candidates where equivalents are missing or descriptive, and have a
+   reviewer confirm meaning, rank and card wording. Measure publication readiness only
+   once complete reviewed cards pass schema and invariant checks.
 
-3. **Model decision, or the evidence still needed to revisit D1.** On the paired cohort at a
-   common 4,000-token cap, **Qwen4 reasoning produced more usable drafts than Flash Next
-   reasoning (7/12 vs 3/12 schema-valid)** because Flash's reasoning consumed the cap and
-   truncated (9/12, 8 empty); the medians (38.3 s vs 168.1 s) belong to their runtimes —
-   M4-local vs Mac-Studio-LAN — and are not a model-level speed claim. Flash's finished-draft
-   score distribution looked strong (17/18 criteria at 2), but the pairing of finished
-   drafts is unpublished, so no paired quality conclusion is drawn (§3.3). This does **not**
-   overturn D1: Flash Next is D1-approved at a **16,000**-token cap (#91), and the one probe
-   at 16,000 completed (178 s, schema-valid) where 4,000 truncated — one successful attempt,
-   not a rate. **Specific evidence still needed before revisiting D1:** a full 12-phrase
-   Flash run at its approved 16,000 cap (paired against the same Qwen runs), scored with the
-   same blind rubric with per-case pairing reported, plus a German-native review pass. Until
-   that run exists, treat Flash-at-16k as unproven on throughput and truncation-free
-   validity on unseen idioms.
+3. **Model decision and next quality run.** At the common 4,000-token cap, Qwen4 reasoning
+   produced 7/12 schema-valid drafts and Flash Next reasoning 3/12. Flash truncated on
+   9/12 attempts with eight empty answers. Retain the approved D1 Flash setting and
+   test both arms at **16,000 tokens**, using the same cohort and blind rubric plus a
+   German-native review pass. Report the aggregate number of jointly valid cases and
+   the paired quality results over those cases. A comparison that reuses Qwen's
+   4,000-token attempts is a runtime-configuration comparison.
 
-4. **Smallest justified knowledge-graph follow-up.** A **review-driven, sense-level
-   counterpart store** (the §4 classes, no graph database): persist accepted/rejected
-   directed counterpart edges with evidence and reviewer-assigned `rank`, on top of today's
-   normalized card store. This earns a follow-up because it is the only place the two things
-   review adds — **variant ranking** and **false-friend warnings with review status** — can
-   live per sense with their provenance, and it makes the model's proposed candidates
-   reviewable rather than published. It earns nothing as graph infrastructure or as a recall
-   mechanism (recall stays dataset-bound and German-poor). Recommended next experiment:
-   instantiate the §4 classes over the 12-holdout cohort, let review set edge
-   status/rank, and re-measure publishable German and English cards against the §2.5 flat
-   baseline (today: 4/12 publishable German lookups, 6/12 English at `dataset_exact`,
-   10/12 English with kaikki's rows).
+4. **Smallest justified follow-up.** Store reviewed directed, sense-level counterpart
+   records with evidence, rank and warning kind. A flat relational table can hold the
+   facts in §4. The adjacency representation is useful when querying outbound relations.
+   Compare completed, reviewed and validated cards in a follow-up using §2.5 as the
+   retrieval baseline.
 
-## 6. Privacy / publication check (AC10)
+## 6. Privacy / publication check
 
-Reviewed the PR diff and the new commits before publication. This note contains: public
-dataset facts pinned to revisions and dated snapshots; aggregate findings; and public or
-author-original Russian worked examples, including explicitly synthetic calque and probe
-rows used only inside the runnable script. It does **not** contain: private phrase lists,
-Gemini reference text, per-case evaluation rows or raw model responses, case-linked review
-outcomes, model-attributed output fragments, the local runtime LAN endpoints, any
-credential, or any downloaded corpus file. The model section reports only attempt counts,
-schema-validity, truncation/timeout counts, per-configuration medians, and aggregate
-criterion-score and error-category distributions with denominators; the corpus files and
-scratch scripts were kept outside the committed tree.
+The note contains public dataset facts and locators, clearly labeled author-original
+examples, methods and aggregate findings. Keep private evaluation records, case-linked
+model outcomes, raw responses, model-attributed fragments, endpoints and credentials
+outside the repository. Review the final diff and every patch in the publication range
+against that boundary before publishing.
