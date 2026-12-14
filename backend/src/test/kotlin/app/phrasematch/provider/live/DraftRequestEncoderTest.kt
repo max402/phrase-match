@@ -133,6 +133,8 @@ class DraftRequestEncoderTest {
             "127.0.0.1:18080/v1",
             "http://127.0.0.1/v1",
             "http://127.0.0.1:70000/v1",
+            "http://127.0.0.1:0/v1",
+            "https://127.0.0.1:0/v1",
             "http:///v1",
         )) {
             assertInvalid(validEnv().apply { this["PHRASEMATCH_DRAFT_BASE_URL"] = base })
@@ -145,6 +147,22 @@ class DraftRequestEncoderTest {
             URI("http://[::1]:18080/v1/chat/completions"),
             DraftConfig.fromEnvironment(validEnv().apply { this["PHRASEMATCH_DRAFT_BASE_URL"] = "http://[::1]:18080/v1" }).completionsUri,
         )
+    }
+
+    @Test
+    fun `the scheme comparison is case-insensitive and the raw URL text survives`() {
+        // URI scheme names are case-insensitive; java.net.URI keeps the case
+        // as written, and the result is built from the original text so the
+        // scheme and path reach the endpoint exactly as configured.
+        assertEquals(
+            URI("HTTPS://127.0.0.1:18443/v1/chat/completions"),
+            DraftConfig.fromEnvironment(validEnv().apply { this["PHRASEMATCH_DRAFT_BASE_URL"] = "HTTPS://127.0.0.1:18443/v1/" }).completionsUri,
+        )
+        assertEquals(
+            URI("HtTp://127.0.0.1:18080/v1/chat/completions"),
+            DraftConfig.fromEnvironment(validEnv().apply { this["PHRASEMATCH_DRAFT_BASE_URL"] = "HtTp://127.0.0.1:18080/v1" }).completionsUri,
+        )
+        assertInvalid(validEnv().apply { this["PHRASEMATCH_DRAFT_BASE_URL"] = "HTTPSx://127.0.0.1:18443/v1" })
     }
 
     @Test
@@ -236,6 +254,12 @@ class DraftRequestEncoderTest {
             validEnv().apply { this["PHRASEMATCH_DRAFT_PROMPT_FILE"] = writePrompt(withinLimit.toByteArray(Charsets.UTF_8)) },
         )
         assertEquals(withinLimit, accepted.prompt)
+
+        // A file far past the limit is refused on its size even though the
+        // read itself stopped at byte 65,537.
+        assertInvalid(
+            validEnv().apply { this["PHRASEMATCH_DRAFT_PROMPT_FILE"] = writePrompt(ByteArray(200_000) { 'x'.code.toByte() }) },
+        )
     }
 
     // ── AC2: the exact body ─────────────────────────────────────────────────
@@ -313,6 +337,30 @@ class DraftRequestEncoderTest {
         assertEquals(21_846, manyCodePoints.length)
         assertEquals(65_537, manyCodePoints.toByteArray(Charsets.UTF_8).size)
         assertNull(DraftRequestEncoder.encode(config(manyCodePoints), request))
+    }
+
+    @Test
+    fun `an oversized serialization is refused at the byte limit, not after the full document`() {
+        // The embedded request serialization carries the same cap: this phrase
+        // alone is 90,000 UTF-8 bytes, so the inner serialization reaches the
+        // limit and the request is refused without a body ever being built.
+        val hugePhrase = "€".repeat(30_000)
+        assertEquals(90_000, hugePhrase.toByteArray(Charsets.UTF_8).size)
+        assertNull(DraftRequestEncoder.encode(config(), request.copy(phrase = hugePhrase)))
+
+        // A request far past any limit must still encode to null: the
+        // serialization stops at the cap instead of materializing the whole
+        // document, so the refusal costs the limit — not the input — of work.
+        val enormous = request.copy(phrase = "€".repeat(2_000_000))
+        assertNull(DraftRequestEncoder.encode(config(), enormous))
+
+        // The cap does not distort an accepted body: the same request sized
+        // under the body limit still encodes to its exact bytes.
+        val justUnder = request.copy(phrase = "x".repeat(64_900))
+        assertEquals(65_442, checkNotNull(DraftRequestEncoder.encode(config(), justUnder)).size)
+        // And a phrase whose serialization passes the inner cap while the body
+        // around it does not is still refused.
+        assertNull(DraftRequestEncoder.encode(config(), request.copy(phrase = "x".repeat(65_000))))
     }
 
     // ── AC4: redaction in every string representation ───────────────────────
