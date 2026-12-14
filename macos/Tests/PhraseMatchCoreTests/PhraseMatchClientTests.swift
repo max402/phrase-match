@@ -1,7 +1,12 @@
 import Foundation
+#if canImport(Darwin)
+// `setenv`/`unsetenv` for the `PHRASEMATCH_BASE_URL` override tests.
+import Darwin
+#endif
 // `@testable` for the internal initializer that carries the shortened
 // resource deadline and the redirect-allowance control: both stay out of
-// the public API.
+// the public API, and for `configuredResourceTimeout`, the resource timeout
+// the client's own session carries.
 @testable import PhraseMatchCore
 import Testing
 
@@ -25,6 +30,14 @@ private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var finished = false
     private var stopped = false
+
+    /// The error reported when the transport is torn down mid-response.
+    /// Foundation names a transfer the caller cancelled `.cancelled` whatever
+    /// reason the transport happened to name, so a test can set this to a
+    /// connection-failure code to show that the cancellation outcome does not
+    /// depend on the transport's wording (ticket #62, AC4). Set it from the
+    /// handler, which runs before any teardown.
+    var teardownError: any Error = URLError(.cancelled)
 
     /// True once `stopLoading` ran: the transport observed cancellation or
     /// teardown of the network task.
@@ -58,7 +71,7 @@ private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
         stopped = true
         lock.unlock()
         if !alreadyFinished {
-            client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+            client?.urlProtocol(self, didFailWithError: teardownError)
         }
     }
 
@@ -291,6 +304,49 @@ private func makeClient(resourceDeadline: TimeInterval = PhraseMatchClient.resou
                                  rejectsRedirects: rejectsRedirects)
 }
 
+/// A client built from a validated `ClientConfiguration` — the path a mobile
+/// build takes — on the suite's mock transport, with one deadline per
+/// operation instead of the macOS single resource deadline.
+private func makeConfiguredClient(
+    baseURLString: String = "http://127.0.0.1:8080",
+    policy: EndpointPolicy = .loopbackOnly,
+    lookupDeadline: TimeInterval = PhraseMatchClient.resourceDeadline,
+    requestDeadline: TimeInterval = PhraseMatchClient.resourceDeadline
+) throws -> PhraseMatchClient {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [MockURLProtocol.self]
+    return try PhraseMatchClient(
+        configuration: ClientConfiguration(baseURLString: baseURLString,
+                                           policy: policy,
+                                           lookupDeadline: lookupDeadline,
+                                           requestDeadline: requestDeadline),
+        session: URLSession(configuration: configuration)
+    )
+}
+
+/// The body the mock answers a card GET or PUT with: the `make-mountain`
+/// fixture content at `revision`, so the shape is the contract's own.
+private func cardEnvelopeBody(revision: Int) throws -> Data {
+    let content = try JSONDecoder().decode(
+        CardContent.self, from: fixtureData("contract/fixtures/fake/make-mountain.json")
+    )
+    let contentJSON = String(data: try WireCoding.makeEncoder().encode(content), encoding: .utf8)!
+    return Data("""
+    {"id":"\(cardID.uuidString)","revision":\(revision),"updatedAt":"2026-12-11T13:00:00Z",\
+    "provenance":{"origin":"generated","provider":"fake","model":"fake-deterministic","promptVersion":"poc-1"},\
+    "content":\(contentJSON)}
+    """.utf8)
+}
+
+/// The card endpoint path as a configured client with the base path `/pm`
+/// serves it: the configured prefix plus the contract path.
+private let configuredCardPath = "/pm/api/v1/cards/\(cardID.uuidString.lowercased())"
+
+/// The 412 body a stale save is answered with.
+private let staleRevisionBody = Data("""
+{"code":"stale_revision","message":"The card changed since it was loaded.","retryable":true}
+""".utf8)
+
 /// Poll `condition` until true or the timeout expires; returns whether it held.
 private func waitUntil(_ condition: @Sendable () -> Bool, timeout: Duration = .seconds(10)) async -> Bool {
     let deadline = ContinuousClock.now + timeout
@@ -458,6 +514,174 @@ func makeFittingContent() -> CardContent {
         #expect(recorded.url?.path == "/prefix/api/v1/cards/\(cardID.uuidString.lowercased())")
         #expect(recorded.url?.query == nil)
         #expect(recorded.url?.fragment == nil)
+    }
+
+    /// `PHRASEMATCH_BASE_URL` still selects the base URL when the caller does
+    /// not name one, an explicit argument still wins over it, and a bad value
+    /// is refused at init — which is what makes the app fall back to its
+    /// `not_configured` state instead of guessing an endpoint.
+    @Test func environmentOverrideStillSelectsTheBaseURL() throws {
+        setenv(PhraseMatchClient.baseURLEnvironmentKey, "http://127.0.0.1:9999/pm", 1)
+        defer { unsetenv(PhraseMatchClient.baseURLEnvironmentKey) }
+
+        let fromEnvironment = try PhraseMatchClient()
+        #expect(fromEnvironment.baseURL.absoluteString == "http://127.0.0.1:9999/pm")
+
+        // The explicit argument outranks the override, as before.
+        let explicit = try PhraseMatchClient(baseURLString: "http://localhost:8080")
+        #expect(explicit.baseURL.absoluteString == "http://localhost:8080")
+
+        // A non-loopback override is still a configuration error.
+        setenv(PhraseMatchClient.baseURLEnvironmentKey, "https://pilot.example.org", 1)
+        #expect(throws: PhraseMatchClientError.invalidBaseURL("https://pilot.example.org")) {
+            _ = try PhraseMatchClient()
+        }
+    }
+
+    /// With the override absent the macOS defaults apply unchanged: the
+    /// loopback backend and the twelve-second resource deadline for every
+    /// operation.
+    @Test func unsetEnvironmentKeepsTheLoopbackDefaultAndTheTwelveSecondDefault() throws {
+        unsetenv(PhraseMatchClient.baseURLEnvironmentKey)
+        let client = try PhraseMatchClient()
+        #expect(client.baseURL.absoluteString == PhraseMatchClient.defaultBaseURLString)
+        #expect(PhraseMatchClient.defaultBaseURLString == "http://127.0.0.1:8080")
+        #expect(PhraseMatchClient.resourceDeadline == 12)
+        // Both operations on the default paths keep the twelve-second budget,
+        // which is what the session's resource timeout then carries.
+        #expect(client.configuredResourceTimeout == 12)
+    }
+
+    // MARK: Configured client (ticket #62 / GH-57)
+
+    /// A configured endpoint keeps its path prefix and the contract path is
+    /// appended to it — `https://pilot.example.org/pm` plus a lookup is
+    /// `POST /pm/api/v1/lookups` — while each request carries its own
+    /// operation's idle timeout: 120 s for the lookup stream, 15 s for a
+    /// single JSON request.
+    @Test func configuredClientKeepsTheBasePathAndSetsAnIdleTimeoutPerOperation() async throws {
+        let client = try makeConfiguredClient(baseURLString: "https://pilot.example.org/pm/",
+                                              policy: .mobile,
+                                              lookupDeadline: 120,
+                                              requestDeadline: 15)
+        #expect(client.baseURL.absoluteString == "https://pilot.example.org/pm")
+        let card = try cardEnvelopeBody(revision: 4)
+        let card5 = try cardEnvelopeBody(revision: 5)
+
+        // Lookup: POST, under the prefix, on the lookup idle timeout.
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 503,
+                          headers: ["Content-Type": "application/json"],
+                          body: Data("""
+                          {"code":"storage_failure","message":"Try again.","retryable":true}
+                          """.utf8))
+        }
+        do {
+            for try await _ in client.lookup(phrase: "делать из мухи слона") {}
+            Issue.record("expected the typed 503")
+        } catch let error as PhraseMatchClientError {
+            guard case .http(503, .some(let envelope)) = error else {
+                Issue.record("expected .http(503), got \(error)"); return
+            }
+            #expect(envelope.code == "storage_failure")
+        }
+        var recorded = try #require(MockURLProtocol.recordedRequests.first)
+        #expect(recorded.httpMethod == "POST")
+        #expect(recorded.url?.path == "/pm/api/v1/lookups")
+        #expect(recorded.value(forHTTPHeaderField: "Accept") == "text/event-stream")
+        #expect(recorded.timeoutInterval == 120)
+
+        // Card GET: on the JSON idle timeout, under the same prefix.
+        MockURLProtocol.reset()
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 200,
+                          headers: ["Content-Type": "application/json", "ETag": "\"4\""],
+                          body: card)
+        }
+        let fetched = try await client.fetchCard(id: cardID)
+        #expect(fetched.card.revision == 4)
+        recorded = try #require(MockURLProtocol.recordedRequests.first)
+        #expect(recorded.url?.path == configuredCardPath)
+        #expect(recorded.timeoutInterval == 15)
+
+        // History GET: same budget.
+        MockURLProtocol.reset()
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 200,
+                          headers: ["Content-Type": "application/json"],
+                          body: Data(#"{"items":[],"nextBefore":null}"#.utf8))
+        }
+        _ = try await client.fetchHistory(limit: 20)
+        recorded = try #require(MockURLProtocol.recordedRequests.first)
+        #expect(recorded.url?.path == "/pm/api/v1/history")
+        #expect(recorded.url?.query == "limit=20")
+        #expect(recorded.timeoutInterval == 15)
+
+        // Card PUT: same budget, still one request.
+        MockURLProtocol.reset()
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 200,
+                          headers: ["Content-Type": "application/json", "ETag": "\"5\""],
+                          body: card5)
+        }
+        let content = try JSONDecoder().decode(
+            CardContent.self, from: fixtureData("contract/fixtures/fake/make-mountain.json")
+        )
+        let saved = try await client.saveCard(id: cardID, revision: 4, content: content)
+        #expect(saved.card.revision == 5)
+        recorded = try #require(MockURLProtocol.recordedRequests.first)
+        #expect(recorded.httpMethod == "PUT")
+        #expect(recorded.url?.path == configuredCardPath)
+        #expect(recorded.timeoutInterval == 15)
+        #expect(MockURLProtocol.recordedRequests.count == 1)
+    }
+
+    /// Foundation measures `timeoutIntervalForResource` over the *whole*
+    /// transfer, so the session the client builds for itself takes the longest
+    /// of the two operation deadlines — a lookup may run its full budget even
+    /// though a JSON request is cut off far earlier — and the macOS default
+    /// paths keep the twelve-second ceiling.
+    @Test func productionSessionResourceTimeoutCoversTheLongestOperation() throws {
+        let mobile = try PhraseMatchClient(configuration: ClientConfiguration(
+            baseURLString: "https://pilot.example.org",
+            policy: .mobile,
+            lookupDeadline: 120,
+            requestDeadline: 15
+        ))
+        #expect(mobile.configuredResourceTimeout == 120)
+
+        // The other way round: the longest operation is the JSON budget.
+        let inverted = try PhraseMatchClient(configuration: ClientConfiguration(
+            baseURLString: "https://pilot.example.org",
+            policy: .mobile,
+            lookupDeadline: 15,
+            requestDeadline: 120
+        ))
+        #expect(inverted.configuredResourceTimeout == 120)
+
+        let mac = try PhraseMatchClient(baseURLString: "http://127.0.0.1:8080")
+        #expect(mac.configuredResourceTimeout == PhraseMatchClient.resourceDeadline)
+    }
+
+    /// A configured base path is the only prefix: the contract path is not
+    /// reset to `/api/v1/…` and the prefix is not duplicated, whether or not
+    /// the configured spelling carried a trailing slash.
+    @Test func configuredBasePathsArePrefixedOnce() async throws {
+        for base in ["https://pilot.example.org/pm", "https://pilot.example.org/pm/"] {
+            MockURLProtocol.reset()
+            let client = try makeConfiguredClient(baseURLString: base,
+                                                  policy: .mobile,
+                                                  lookupDeadline: 120,
+                                                  requestDeadline: 15)
+            MockURLProtocol.handler = { _, proto in
+                proto.respond(status: 200,
+                              headers: ["Content-Type": "application/json"],
+                              body: Data(#"{"items":[],"nextBefore":null}"#.utf8))
+            }
+            _ = try await client.fetchHistory(limit: 20)
+            let recorded = try #require(MockURLProtocol.recordedRequests.first)
+            #expect(recorded.url?.path == "/pm/api/v1/history", "for base \(base)")
+        }
     }
 
     // MARK: Card GET
@@ -995,6 +1219,129 @@ func makeFittingContent() -> CardContent {
         #expect(await waitUntil({ proto.didStop }, timeout: .seconds(5)))
     }
 
+    /// Late cancellation — the caller going away while a request is already in
+    /// flight — stays cancellation on a configured client whatever the two
+    /// budgets are, and stays cancellation when the mock names the torn-down
+    /// transfer a connection failure instead of naming the cancellation
+    /// (ticket #62, AC4). The client checks cancellation before the offline and
+    /// unreachable codes, so: a cancelled call is neither `.timeout` nor
+    /// `.offline`, a cancelled conflict re-read stays cancellation rather than
+    /// a `.conflict(current: nil)` that would hide the cancel behind a failed
+    /// re-read, and a cancelled lookup ends quietly.
+    @Test func lateCancellationStaysCancellationOnAConfiguredClient() async throws {
+        // The JSON budget is the long one, so a cancelled call that ends inside
+        // a fraction of a second cannot have been reported as a timeout.
+        let client = try makeConfiguredClient(lookupDeadline: 0.6, requestDeadline: 3)
+        let box = StreamBox()
+        MockURLProtocol.handler = { _, proto in
+            // The teardown arrives named as a lost connection, not as the
+            // cancellation that caused it.
+            proto.teardownError = URLError(.notConnectedToInternet)
+            proto.beginResponse(status: 200,
+                                headers: ["Content-Type": "application/json", "ETag": "\"4\""])
+            proto.write(Data(" ".utf8))
+            box.store(proto)
+        }
+        let outcome = CallBox()
+        let started = ContinuousClock.now
+        let fetcher = Task {
+            do {
+                _ = try await client.fetchCard(id: cardID)
+                outcome.complete(error: nil)
+            } catch {
+                outcome.complete(error: error)
+            }
+        }
+        #expect(await waitUntil { box.value != nil })
+        let proto = try #require(box.value)
+        fetcher.cancel()
+        // Poll for the teardown as the other teardown checks here do:
+        // `stopLoading` is delivered to the protocol asynchronously.
+        #expect(await waitUntil({ proto.didStop }, timeout: .seconds(5)))
+        await fetcher.value
+        let elapsed = started.duration(to: ContinuousClock.now)
+        #expect(elapsed < .seconds(2),
+                "a cancelled call must not run out its 3-second budget: \(elapsed)")
+        guard let outcomeError = outcome.error else {
+            Issue.record("expected the fetch to fail with cancellation"); return
+        }
+        guard outcomeError is CancellationError else {
+            Issue.record("expected CancellationError, got \(outcomeError)"); return
+        }
+
+        // The conflict re-read, cancelled in flight, ends the same way.
+        MockURLProtocol.reset()
+        let content = try JSONDecoder().decode(
+            CardContent.self, from: fixtureData("contract/fixtures/fake/make-mountain.json")
+        )
+        let reReadBox = StreamBox()
+        MockURLProtocol.handler = { request, proto in
+            if request.httpMethod == "PUT" {
+                proto.respond(status: 412,
+                              headers: ["Content-Type": "application/json"],
+                              body: staleRevisionBody)
+            } else {
+                // The re-read's teardown is reported as a refused connection.
+                proto.teardownError = URLError(.cannotConnectToHost)
+                proto.beginResponse(status: 200,
+                                    headers: ["Content-Type": "application/json"])
+                proto.write(Data(" ".utf8))
+                reReadBox.store(proto)
+            }
+        }
+        let saveOutcome = CallBox()
+        let saver = Task {
+            do {
+                _ = try await client.saveCard(id: cardID, revision: 1, content: content)
+                saveOutcome.complete(error: nil)
+            } catch {
+                saveOutcome.complete(error: error)
+            }
+        }
+        #expect(await waitUntil { reReadBox.value != nil })
+        let reRead = try #require(reReadBox.value)
+        saver.cancel()
+        #expect(await waitUntil({ reRead.didStop }, timeout: .seconds(5)))
+        await saver.value
+        guard let saveError = saveOutcome.error else {
+            Issue.record("expected the save to fail with cancellation"); return
+        }
+        guard saveError is CancellationError else {
+            Issue.record("expected CancellationError, got \(saveError)"); return
+        }
+
+        // A lookup whose consumer goes away before the stream starts ends
+        // quietly even when the transport's own reason for the teardown is
+        // "no connection on this device": the abandoned lookup shows no
+        // failure at all.
+        MockURLProtocol.reset()
+        let lookupBox = StreamBox()
+        MockURLProtocol.handler = { _, proto in
+            // No response at all: the stream never starts, and the teardown is
+            // reported as "no connection on this device".
+            proto.teardownError = URLError(.notConnectedToInternet)
+            lookupBox.store(proto)
+        }
+        let events = EventBox()
+        let consumer = Task {
+            do {
+                for try await event in client.lookup(phrase: "делать из мухи слона") {
+                    events.append(event)
+                }
+            } catch {
+                events.setError(error)
+            }
+        }
+        #expect(await waitUntil { lookupBox.value != nil })
+        let lookupProto = try #require(lookupBox.value)
+        consumer.cancel()
+        #expect(await waitUntil({ lookupProto.didStop }, timeout: .seconds(5)))
+        await consumer.value
+        #expect(events.all.isEmpty)
+        #expect(events.lastError == nil,
+                "a cancelled lookup must end quietly, got \(String(describing: events.lastError))")
+    }
+
     // MARK: Lookup stream
 
     /// The lookup POST carries the wire-fixture request shape, and events are
@@ -1348,6 +1695,200 @@ func makeFittingContent() -> CardContent {
         #expect(!proto.didComplete)
     }
 
+    /// The two configured deadlines are two budgets, and the client-side race
+    /// enforces each one even on an injected session whose own timeouts are
+    /// much longer. The pair is reversed on purpose (`lookupDeadline` 0.6
+    /// against `requestDeadline` 3) so the direction of the difference cannot
+    /// be faked by a client that reused one value for both: a lookup stream fed
+    /// bytes nonstop still ends at its own budget with `.timeout`, and a JSON
+    /// call fed bytes nonstop is still in flight well past the stream's budget
+    /// and finishes normally when its body arrives.
+    @Test func configuredDeadlinesAreIndependentBudgets() async throws {
+        let client = try makeConfiguredClient(lookupDeadline: 0.6, requestDeadline: 3)
+
+        // Lookup: 0.6 seconds, whatever keeps arriving and whatever the JSON
+        // budget allows.
+        let chunks = try fixtureFrameChunks("generated.sse")
+        let streamBox = StreamBox()
+        MockURLProtocol.handler = { _, proto in
+            proto.beginResponse(status: 200, headers: [
+                "Content-Type": "text/event-stream",
+            ])
+            proto.write(chunks[0]) // accepted
+            streamBox.store(proto)
+        }
+        let events = EventBox()
+        let started = ContinuousClock.now
+        let consumer = Task {
+            do {
+                for try await event in client.lookup(phrase: "делать из мухи слона") {
+                    events.append(event)
+                }
+            } catch {
+                events.setError(error)
+            }
+        }
+        #expect(await waitUntil { events.all.count == 1 })
+        let streamProto = try #require(streamBox.value)
+        let lookupFeedCeiling = ContinuousClock.now + .seconds(2.5)
+        while events.lastError == nil && ContinuousClock.now < lookupFeedCeiling {
+            streamProto.write(Data(": keep-alive\n\n".utf8))
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        await consumer.value
+        let lookupElapsed = started.duration(to: ContinuousClock.now)
+        #expect(lookupElapsed >= .seconds(0.5),
+                "the lookup ran on its own 0.6-second budget, not less: \(lookupElapsed)")
+        #expect(lookupElapsed < .seconds(1.5),
+                "the lookup must not inherit the 3-second JSON budget: \(lookupElapsed)")
+        guard case .some(.timeout) = events.lastError as? PhraseMatchClientError else {
+            Issue.record("expected .timeout, got \(String(describing: events.lastError))"); return
+        }
+        #expect(await waitUntil({ streamProto.didStop }, timeout: .seconds(5)))
+
+        // JSON: still running past the lookup budget, and completing on its own
+        // terms — the stream's shorter deadline cut nothing here.
+        MockURLProtocol.reset()
+        let jsonBox = StreamBox()
+        MockURLProtocol.handler = { _, proto in
+            proto.beginResponse(status: 200, headers: [
+                "Content-Type": "application/json", "ETag": "\"4\"",
+            ])
+            proto.write(Data(" ".utf8))
+            jsonBox.store(proto)
+        }
+        let outcome = CallBox()
+        let fetcher = Task {
+            do {
+                _ = try await client.fetchCard(id: cardID)
+                outcome.complete(error: nil)
+            } catch {
+                outcome.complete(error: error)
+            }
+        }
+        #expect(await waitUntil { jsonBox.value != nil })
+        let jsonProto = try #require(jsonBox.value)
+        let pastTheLookupBudget = ContinuousClock.now + .seconds(1.2)
+        while ContinuousClock.now < pastTheLookupBudget && !outcome.isDone {
+            jsonProto.write(Data(" ".utf8))
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(!outcome.isDone,
+                "the JSON call must not be cut off by the lookup stream's deadline")
+        jsonProto.write(try cardEnvelopeBody(revision: 4))
+        jsonProto.end()
+        await fetcher.value
+        #expect(outcome.error == nil, "got \(String(describing: outcome.error))")
+    }
+
+    // MARK: Typed network failures
+
+    /// A transport failure that names the network is typed: no connection at
+    /// all is `.offline`, a host that cannot be found, resolved, or reached is
+    /// `.unreachable`, and a code that says nothing more than "transport"
+    /// stays `.transport` (ticket #62, AC4).
+    @Test func jsonCallsTypeOfflineAndUnreachableFailures() async throws {
+        for code in [URLError.Code.notConnectedToInternet,
+                     .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost] {
+            MockURLProtocol.reset()
+            MockURLProtocol.handler = { _, proto in
+                proto.fail(URLError(code))
+            }
+            let client = try makeClient()
+            do {
+                _ = try await client.fetchCard(id: cardID)
+                Issue.record("expected a typed failure for code \(code.rawValue)")
+            } catch let error as PhraseMatchClientError {
+                switch (code, error) {
+                case (.notConnectedToInternet, .offline),
+                     (.cannotFindHost, .unreachable),
+                     (.dnsLookupFailed, .unreachable),
+                     (.cannotConnectToHost, .unreachable):
+                    break
+                default:
+                    Issue.record("code \(code.rawValue) became \(error), expected offline or unreachable")
+                }
+            }
+        }
+
+        // Control: an unrelated code is still just a transport failure.
+        MockURLProtocol.reset()
+        MockURLProtocol.handler = { _, proto in
+            proto.fail(URLError(.badServerResponse))
+        }
+        let client = try makeClient()
+        do {
+            _ = try await client.fetchCard(id: cardID)
+            Issue.record("expected a typed transport failure")
+        } catch let error as PhraseMatchClientError {
+            guard case .transport = error else {
+                Issue.record("expected .transport, got \(error)")
+                return
+            }
+        }
+    }
+
+    /// The lookup stream types the same conditions before it starts, and keeps
+    /// `.interruptedStream` for anything that breaks *after* the response
+    /// started: a stream cut off by a lost connection is an interrupted
+    /// lookup, not an offline one, whatever the transport said about why.
+    @Test func lookupTypesNetworkFailuresBeforeTheStreamStarts() async throws {
+        for code in [URLError.Code.notConnectedToInternet,
+                     .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost] {
+            MockURLProtocol.reset()
+            MockURLProtocol.handler = { _, proto in
+                proto.fail(URLError(code))
+            }
+            let client = try makeClient()
+            do {
+                for try await _ in client.lookup(phrase: "делать из мухи слона") {}
+                Issue.record("expected a typed failure for code \(code.rawValue)")
+            } catch let error as PhraseMatchClientError {
+                switch (code, error) {
+                case (.notConnectedToInternet, .offline),
+                     (.cannotFindHost, .unreachable),
+                     (.dnsLookupFailed, .unreachable),
+                     (.cannotConnectToHost, .unreachable):
+                    break
+                default:
+                    Issue.record("code \(code.rawValue) became \(error), expected offline or unreachable")
+                }
+            }
+        }
+
+        // After the header block arrived, the same code is an interrupted
+        // stream: the caller already has a response half-read.
+        MockURLProtocol.reset()
+        let chunks = try fixtureFrameChunks("generated.sse")
+        let box = StreamBox()
+        MockURLProtocol.handler = { _, proto in
+            proto.beginResponse(status: 200, headers: [
+                "Content-Type": "text/event-stream",
+            ])
+            proto.write(chunks[0]) // accepted
+            box.store(proto)
+        }
+        let events = EventBox()
+        let client = try makeClient()
+        let consumer = Task {
+            do {
+                for try await event in client.lookup(phrase: "делать из мухи слона") {
+                    events.append(event)
+                }
+            } catch {
+                events.setError(error)
+            }
+        }
+        #expect(await waitUntil { events.all.count == 1 })
+        try #require(box.value).fail(URLError(.notConnectedToInternet))
+        await consumer.value
+        #expect(events.all.count == 1)
+        guard case .some(.interruptedStream) = events.lastError as? PhraseMatchClientError else {
+            Issue.record("expected .interruptedStream, got \(String(describing: events.lastError))")
+            return
+        }
+    }
+
     /// Reaching the terminal event cancels the transfer even though the
     /// server keeps the response open: a superseded or dismissed lookup
     /// stops consuming a slot without waiting for the server to finish.
@@ -1518,6 +2059,120 @@ func makeFittingContent() -> CardContent {
         }
         let paths = MockURLProtocol.recordedRequests.compactMap(\.url?.path)
         #expect(paths == ["/api/v1/cards/\(cardID.uuidString.lowercased())", "/elsewhere"])
+    }
+
+    /// A configured client rejects a redirect on every operation and never
+    /// asks the destination: one request per call under the configured prefix,
+    /// including a PUT, where a 3xx is not a conflict and must not trigger the
+    /// re-read either (ticket #62, AC5).
+    @Test func configuredClientRejectsRedirectsWithOneRequestPerOperation() async throws {
+        let client = try makeConfiguredClient(baseURLString: "https://pilot.example.org/pm",
+                                              policy: .mobile,
+                                              lookupDeadline: 120,
+                                              requestDeadline: 15)
+        let destination = URL(string: "https://elsewhere.example.org/away")!
+        let content = try JSONDecoder().decode(
+            CardContent.self, from: fixtureData("contract/fixtures/fake/make-mountain.json")
+        )
+
+        func expectRejected(status: Int, _ call: () async throws -> Void) async throws {
+            do {
+                try await call()
+                Issue.record("expected the redirect to surface as .http(\(status))")
+            } catch let error as PhraseMatchClientError {
+                guard case .http(let got, _) = error else {
+                    Issue.record("expected .http(\(status)), got \(error)")
+                    return
+                }
+                #expect(got == status)
+            }
+        }
+
+        // Card GET -> 302.
+        MockURLProtocol.handler = { _, proto in
+            proto.redirect(to: destination, status: 302)
+        }
+        try await expectRejected(status: 302) { _ = try await client.fetchCard(id: cardID) }
+        #expect(MockURLProtocol.recordedRequests.compactMap(\.url?.path) == [configuredCardPath])
+
+        // History GET -> 302.
+        MockURLProtocol.reset()
+        MockURLProtocol.handler = { _, proto in
+            proto.redirect(to: destination, status: 302)
+        }
+        try await expectRejected(status: 302) { _ = try await client.fetchHistory(limit: 20) }
+        #expect(MockURLProtocol.recordedRequests.compactMap(\.url?.path) == ["/pm/api/v1/history"])
+
+        // Card PUT -> 307: a redirect is not a 412, so no conflict re-read.
+        MockURLProtocol.reset()
+        MockURLProtocol.handler = { _, proto in
+            proto.redirect(to: destination, status: 307)
+        }
+        try await expectRejected(status: 307) {
+            _ = try await client.saveCard(id: cardID, revision: 1, content: content)
+        }
+        #expect(MockURLProtocol.recordedRequests.map(\.httpMethod) == ["PUT"],
+                "a redirected save is one request: a 3xx must not trigger the conflict re-read")
+
+        // Lookup -> 307.
+        MockURLProtocol.reset()
+        MockURLProtocol.handler = { _, proto in
+            proto.redirect(to: destination, status: 307)
+        }
+        try await expectRejected(status: 307) {
+            for try await _ in client.lookup(phrase: "делать из мухи слона") {}
+        }
+        #expect(MockURLProtocol.recordedRequests.compactMap(\.url?.path) == ["/pm/api/v1/lookups"])
+    }
+
+    /// A stale save on a configured client performs exactly one *uncached*
+    /// conflict GET — under the configured prefix, on the JSON deadline, never
+    /// on the lookup stream's longer one — and attaches the re-read card to the
+    /// typed conflict (ticket #62, AC5).
+    @Test func configuredClientStaleSavePerformsOneUncachedConflictRead() async throws {
+        let client = try makeConfiguredClient(baseURLString: "https://pilot.example.org/pm",
+                                              policy: .mobile,
+                                              lookupDeadline: 120,
+                                              requestDeadline: 15)
+        let content = try JSONDecoder().decode(
+            CardContent.self, from: fixtureData("contract/fixtures/fake/make-mountain.json")
+        )
+        let current = try cardEnvelopeBody(revision: 4)
+        MockURLProtocol.handler = { request, proto in
+            if request.httpMethod == "PUT" {
+                proto.respond(status: 412,
+                              headers: ["Content-Type": "application/json"],
+                              body: staleRevisionBody)
+            } else {
+                proto.respond(status: 200,
+                              headers: ["Content-Type": "application/json", "ETag": "\"4\""],
+                              body: current)
+            }
+        }
+        do {
+            _ = try await client.saveCard(id: cardID, revision: 1, content: content)
+            Issue.record("expected a conflict")
+        } catch let error as PhraseMatchClientError {
+            guard case .conflict(let reRead) = error else {
+                Issue.record("expected .conflict, got \(error)")
+                return
+            }
+            let current = try #require(reRead)
+            #expect(current.revision == 4)
+        }
+        let requests = MockURLProtocol.recordedRequests
+        #expect(requests.map(\.httpMethod) == ["PUT", "GET"])
+        let gets = requests.filter { $0.httpMethod == "GET" }
+        #expect(gets.count == 1, "a stale save performs one conflict re-read, got \(requests.count) requests")
+        let reReadRequest = try #require(gets.first)
+        #expect(reReadRequest.url?.path == configuredCardPath)
+        // The re-read reflects what is stored right now, and runs on the
+        // single-request budget.
+        #expect(reReadRequest.cachePolicy == .reloadIgnoringLocalCacheData)
+        for request in requests {
+            #expect(request.timeoutInterval == 15,
+                    "the PUT and its conflict re-read run on the JSON deadline")
+        }
     }
 
     /// Cancelling the consumer cancels the network task and stops delivery:

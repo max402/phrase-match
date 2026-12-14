@@ -705,6 +705,46 @@ struct HistoryViewModelTests {
         #expect(failure.retryable)
     }
 
+    /// The two network conditions the typed client names for mobile (ticket
+    /// #62) reach the list and the card selection with their own retryable
+    /// codes: an offline device is told to reconnect, a backend whose address
+    /// does not answer is told to check the address.
+    @Test func offlineAndUnreachableFailuresAreRetryable() async throws {
+        let client = GatedHistoryClient()
+        let model = HistoryViewModel(client: client)
+
+        model.refresh()
+        #expect(await waitForHistoryCall(client, count: 1))
+        client.failHistory(PhraseMatchClientError.offline)
+        #expect(await waitUntil { model.listState.failure != nil })
+        await model.runningListTask?.value
+        let listFailure = try #require(model.listState.failure)
+        #expect(listFailure == LookupFailure(
+            code: "offline",
+            message: "You appear to be offline. Reconnect, then try again.",
+            retryable: true
+        ))
+
+        // The other condition reaches the selection half.
+        model.select(cardID: cardIDA)
+        #expect(await waitForCardCall(client, count: 1))
+        client.failCard(PhraseMatchClientError.unreachable)
+        let cardFailure = LookupFailure(
+            code: "unreachable",
+            message: "Could not find the PhraseMatch backend at its address. "
+                + "Check the address, then try again.",
+            retryable: true
+        )
+        #expect(await waitUntil {
+            if case .failed(let id, let failure) = model.cardState {
+                return id == cardIDA && failure == cardFailure
+            }
+            return false
+        })
+        await model.runningCardTask?.value
+        #expect(cardFailure.retryable)
+    }
+
     // MARK: Selection
 
     /// Selecting an item fetches its card *by ID* and shows the current

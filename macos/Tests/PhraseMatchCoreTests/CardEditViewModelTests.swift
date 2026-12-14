@@ -713,6 +713,67 @@ struct CardEditViewModelTests {
         #expect(model.state.submitRevision == 7)
     }
 
+    /// The two network conditions the typed client names for mobile (ticket
+    /// #62) keep the editor's promise unchanged — the draft and the submit
+    /// revision survive, the failure is retryable, a retry resubmits both —
+    /// under their own codes, and an address that does not answer during the
+    /// open fails the open path with the same advice.
+    @Test func offlineAndUnreachableFailuresKeepDraftAndRetry() async throws {
+        let client = GatedCardEditClient()
+        let model = CardEditViewModel(client: client)
+        let original = try await openAndAwait(model, client: client,
+                                               cardID: cardID, revision: 6)
+
+        let draft = edited(original, meaning: "Offline-safe meaning.")
+        model.save(draft: draft)
+        #expect(await waitForSaveCall(client, count: 1))
+        client.failSave(PhraseMatchClientError.offline)
+        #expect(await waitUntil { model.state.phase == .failed })
+        await model.runningTask?.value
+
+        #expect(model.state.draft == draft)
+        let failure = try #require(model.state.failure)
+        #expect(failure == LookupFailure(
+            code: "offline",
+            message: "You appear to be offline. Reconnect, then try again.",
+            retryable: true
+        ))
+        #expect(model.state.submitRevision == 6)
+        #expect(model.canSubmit)
+
+        // The retry is an ordinary retry: same draft, same revision.
+        model.save(draft: draft)
+        #expect(await waitForSaveCall(client, count: 2))
+        let retry = try #require(client.saveCalls.last)
+        #expect(retry.revision == 6)
+        #expect(retry.content == draft)
+        client.completeSave(makeFetchedCard(id: cardID, revision: 7, content: draft),
+                            call: 1)
+        #expect(await waitUntil { model.state.phase == .saved })
+        await model.runningTask?.value
+
+        // An address that does not answer during the *open* names the address
+        // too, on the open path's own failed phase.
+        let client2 = GatedCardEditClient()
+        let model2 = CardEditViewModel(client: client2)
+        model2.open(cardID: cardID)
+        #expect(await waitForFetchCall(client2, count: 1))
+        client2.failFetch(PhraseMatchClientError.unreachable)
+        #expect(await waitUntil { model2.state.phase == .loadingFailed })
+        await model2.runningTask?.value
+        #expect(model2.state.failure == LookupFailure(
+            code: "unreachable",
+            message: "Could not find the PhraseMatch backend at its address. "
+                + "Check the address, then try again.",
+            retryable: true
+        ))
+        // The failed open is retryable in the UI sense too: the open path's
+        // retry re-runs the fetch.
+        model2.retryOpen()
+        #expect(model2.state.phase == .loading)
+        #expect(await waitForFetchCall(client2, count: 2))
+    }
+
     /// Regression (PR 23 review finding 3, the editor's half of it): the
     /// typed client refuses a PUT body over the 32 KiB request cap before any
     /// request — asserted at the transport in
