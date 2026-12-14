@@ -361,12 +361,12 @@ export function validateLookupScenarios(scenarios) {
     } else {
       assert.equal(typeof fixture, "string", `scenario "${id}": a wire case must name a fixture`);
       assert.ok(!path.isAbsolute(fixture), `scenario "${id}": fixture must be relative to contract/fixtures/wire/`);
-      const resolved = path.resolve(wireDir, fixture);
+      const full = path.join(wireDir, fixture);
       assert.ok(
-        resolved.startsWith(wireDir + path.sep),
+        full.startsWith(wireDir + path.sep),
         `scenario "${id}": fixture "${fixture}" must sit under contract/fixtures/wire/`,
       );
-      assert.ok(existsSync(resolved) && statSync(resolved).isFile(), `scenario "${id}": fixture "${fixture}" does not exist`);
+      assert.ok(existsSync(full) && statSync(full).isFile(), `scenario "${id}": fixture "${fixture}" does not exist`);
     }
 
     for (const state of states) {
@@ -948,6 +948,18 @@ describe("mobile fixtures: negative cases mutate in-memory copies (AC8)", () => 
       () => validateLookupScenarios(absolute),
       "fixture must be relative to contract/fixtures/wire/",
       "an absolute path to an existing wire fixture is rejected",
+    );
+
+    const trailingSlash = clone(lookupScenarios);
+    trailingSlash.push({
+      ...clone(trailingSlash.find((s) => s.id === "stored-success")),
+      id: "trailing-slash-fixture-ref",
+      fixture: "stored.sse/",
+    });
+    throwsAssertionMessage(
+      () => validateLookupScenarios(trailingSlash),
+      "does not exist",
+      "a trailing slash on a wire fixture file fails the filesystem check",
     );
   });
 

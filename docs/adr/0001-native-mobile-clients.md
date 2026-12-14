@@ -56,10 +56,6 @@ The Android app is an **independent Kotlin implementation**. It shares no code w
 
 Documenting the behaviour in prose alone (this ADR without the JSON vectors) would leave each client free to interpret "provisional", "superseded" or "stale save" differently. The vectors make the interpretation executable: a client that renders a superseded request's late `complete` as a card, or that fires a second automatic `PUT` after a 412, fails its own test run against the same fixtures.
 
-### Continue with the macOS client on iOS (Mac Catalyst) — rejected
-
-Catalyst would reuse `PhraseMatchApp` wholesale but imports the desktop interaction model (panel, hotkey, menu bar) into a phone, and its AppKit-derived UI is the least "native-feeling" option for the GH-57 goal. The reusable part is the core, which the decision above already reuses.
-
 ## Common behaviour (normative for both clients)
 
 Both clients implement the behaviour in `docs/plan/poc-plan.md` §§3–5 with the following mobile-specific readings. The shared vectors in `contract/fixtures/mobile/` are executable for the items marked ✔.
