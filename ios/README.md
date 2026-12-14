@@ -82,11 +82,12 @@ exactly. The parser and the ordering are pinned by
 
 `SIMULATOR_UDID=<UDID>` overrides the choice, and is compared to the eligible
 UDIDs by **exact string equality** — never as a pattern, so `.*` matches only a
-device whose UDID is literally `.*` — against the same device list before
-`xcodebuild` is invoked: an unavailable device, a deleted device, a non-iPhone
-device or an iPhone on an older runtime all fail fast with the destination they
-would have produced plus the UDIDs that would work. Unset the variable to go
-back to automatic selection.
+device whose UDID is literally `.*`, and never line by line, so a multiline
+value must itself be exactly one eligible UDID — against the same device list
+before `xcodebuild` is invoked: an unavailable device, a deleted device, a
+non-iPhone device or an iPhone on an older runtime all fail fast with the
+destination they would have produced plus the UDIDs that would work. Unset the
+variable to go back to automatic selection.
 
 `DEVELOPER_DIR` is respected, never overwritten: export it to pick a specific
 Xcode (the CI job in GH-57.15 pins one the same way).
