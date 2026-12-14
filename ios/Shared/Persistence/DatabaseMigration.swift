@@ -46,7 +46,12 @@ enum DatabaseMigration {
     ///   `sequence` is what keeps submissions in the order they happened: two
     ///   submissions of the same instant, or two rows sharing a card id, stay
     ///   in submission order because the sequence, not the timestamp, orders
-    ///   them.
+    ///   them. `completed_at_reference_seconds` is a `REAL` count of seconds
+    ///   since Foundation's reference date (2001-01-01T00:00:00Z), which is the
+    ///   number a `Date` already holds: SQLite stores an 8-byte float unchanged,
+    ///   so a completion stamped partway through a second comes back from the
+    ///   file as the instant that was written, and the name says which epoch the
+    ///   value is measured from.
     static let steps: [Step] = [
         Step(
             version: 1,
@@ -68,7 +73,7 @@ enum DatabaseMigration {
                     backend_key TEXT NOT NULL,
                     card_id TEXT NOT NULL,
                     phrase TEXT NOT NULL,
-                    completed_at_millis INTEGER NOT NULL,
+                    completed_at_reference_seconds REAL NOT NULL,
                     sequence INTEGER NOT NULL,
                     PRIMARY KEY (backend_key, id)
                 );
@@ -84,7 +89,7 @@ enum DatabaseMigration {
                                         "revision", "card_json"]),
                 TableContract(table: "device_history",
                               columns: ["id", "backend_key", "card_id", "phrase",
-                                        "completed_at_millis", "sequence"]),
+                                        "completed_at_reference_seconds", "sequence"]),
             ]
         ),
     ]
