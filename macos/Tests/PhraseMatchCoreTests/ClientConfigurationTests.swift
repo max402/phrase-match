@@ -163,6 +163,9 @@ private func run(_ caseItem: Case) {
             // Case-insensitive.
             Case(input: "http://LocalHost:8080", policy: .loopbackOnly, simulator: false,
                  expectation: .accepts("http://localhost:8080")),
+            // The DNS root dot spelling is the same loopback host.
+            Case(input: "http://localhost.:8080", policy: .loopbackOnly, simulator: false,
+                 expectation: .accepts("http://localhost.:8080")),
             // Near-miss hosts are refused: another 127/8 address, a
             // subdomain of localhost, the LAN, and a public name.
             Case(input: "http://127.0.0.2:8080", policy: .loopbackOnly, simulator: false,
@@ -205,6 +208,12 @@ private func run(_ caseItem: Case) {
                  expectation: .accepts("https://192.168.1.10:8443")),
             Case(input: "https://macstudio.local", policy: .mobile, simulator: false,
                  expectation: .accepts("https://macstudio.local")),
+            // A fully qualified HTTPS name (one DNS root dot) is valid on
+            // the device too; the dot survives in the normalised URL.
+            Case(input: "https://MacStudio.local.", policy: .mobile, simulator: false,
+                 expectation: .accepts("https://macstudio.local.")),
+            Case(input: "https://macstudio.local..", policy: .mobile, simulator: false,
+                 expectation: .rejects(.invalidHost("macstudio.local.."))),
         ]
         for caseItem in cases { run(caseItem) }
     }
@@ -258,6 +267,13 @@ private func run(_ caseItem: Case) {
                  expectation: .accepts("http://macstudio.local:8080")),
             Case(input: "http://a.b-c.local", policy: .mobile, simulator: true,
                  expectation: .accepts("http://a.b-c.local")),
+            // A fully qualified mDNS name — one DNS root dot — is the same
+            // local-only name; the dot survives in the normalised URL.
+            Case(input: "http://MacStudio.local.:8080", policy: .mobile, simulator: true,
+                 expectation: .accepts("http://macstudio.local.:8080")),
+            // A repeated final dot leaves an empty label and stays refused.
+            Case(input: "http://macstudio.local..", policy: .mobile, simulator: true,
+                 expectation: .rejects(.invalidHost("macstudio.local.."))),
             // Public http hosts stay refused on the simulator.
             Case(input: "http://pilot.example.org", policy: .mobile, simulator: true,
                  expectation: .rejects(.hostNotAllowedByPolicy("pilot.example.org"))),
@@ -321,6 +337,10 @@ private func run(_ caseItem: Case) {
                  expectation: .rejects(.invalidHost("bad-.local"))),
             Case(input: "https://a..local", policy: .mobile, simulator: true,
                  expectation: .rejects(.invalidHost("a..local"))),
+            // Only one root dot is stripped: a repeated final dot leaves an
+            // empty label and stays refused.
+            Case(input: "https://pilot.example.org..", policy: .mobile, simulator: true,
+                 expectation: .rejects(.invalidHost("pilot.example.org.."))),
             // The 64-character label boundary.
             Case(input: "https://\(label64).example.org", policy: .mobile, simulator: true,
                  expectation: .rejects(.invalidHost("\(label64).example.org"))),
