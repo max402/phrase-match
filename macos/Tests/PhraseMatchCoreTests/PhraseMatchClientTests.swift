@@ -1896,6 +1896,7 @@ func makeFittingContent() -> CardContent {
             streamProto.write(Data(": keep-alive\n\n".utf8))
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
+        if events.lastError == nil { consumer.cancel() }
         await consumer.value
         let lookupElapsed = started.duration(to: ContinuousClock.now)
         #expect(lookupElapsed >= .seconds(0.5),
