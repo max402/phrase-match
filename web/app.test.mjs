@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
+import { InterruptedLookupError } from "./lookup-client.mjs";
 import { bindLookupPage } from "./app.mjs";
 import { renderCard } from "./card.mjs";
 
@@ -91,9 +92,15 @@ const SEED_CARD = {
 };
 const STORED_COMPLETE = { card: SEED_CARD, servedFrom: "stored" };
 
-/** Split the fixture so its terminal frame can be held back (AC7). */
+/**
+ * Split the fixture so its terminal frame can be held back (AC7). The match
+ * is the `event: complete` line of the terminal frame itself — the fixture's
+ * introductory comments also say "Terminal event: complete", and matching
+ * that prose would hold back the accepted and preview frames too. The slices
+ * are the original bytes, so the transport parses them unchanged.
+ */
 function gateAtComplete(text) {
-  const at = text.indexOf("event: complete");
+  const at = text.search(/^event: complete\r?$/m);
   assert.ok(at > 0, "the fixture carries a complete frame");
   return [text.slice(0, at), text.slice(at)];
 }
@@ -625,6 +632,63 @@ describe("interruption after preview and manual retry (AC9)", () => {
     page.input.dispatch("input");
     assert.equal(page.retry.hidden, true, "editing away from the phrase hides Retry");
   });
+
+  it("hides a stale Retry when an example fills the field after the failure", async () => {
+    const page = makePage();
+    const recorder = fetchRecorder(() => {
+      const stream = sseStream();
+      stream.push(frame("accepted", ACCEPTED));
+      stream.push(frame("preview", GENERATED_PREVIEW));
+      stream.close();
+      return stream.response;
+    });
+    bindLookupPage(page.doc, { fetchImpl: recorder.fetchImpl });
+
+    submitOnPage(page, DIRTY_LAUNDRY);
+    await waitFor(() => page.retry.hidden === false);
+    // Assigning the field's value fires no input event, so the example path
+    // must invalidate Retry itself.
+    page.exampleTighten.dispatch("click");
+    assert.equal(page.input.value, TIGHTEN_SCREWS, "the example fills the field");
+    assert.equal(page.retry.hidden, true, "the example hides Retry for the old phrase");
+
+    page.retry.dispatch("click");
+    await delay(25);
+    assert.equal(recorder.calls.length, 1, "the stale Retry starts no request");
+  });
+
+  it("offers no Retry when an example replaces the phrase while the lookup is pending", async () => {
+    const page = makePage();
+    const calls = [];
+    const lookupImpl = (phrase, options) => {
+      const call = { phrase, options };
+      call.promise = new Promise((resolve, reject) => {
+        call.reject = reject;
+      });
+      calls.push(call);
+      return call.promise;
+    };
+    bindLookupPage(page.doc, { lookupImpl });
+
+    submitOnPage(page, DIRTY_LAUNDRY);
+    calls[0].options.onEvent("preview", GENERATED_PREVIEW);
+    await waitFor(() => page.result.dataset.state === "provisional");
+
+    // The writer picks another example while the request is pending, and the
+    // lookup then fails retryably: the field no longer shows the failed
+    // phrase, so no Retry may be offered for it.
+    page.exampleTighten.dispatch("click");
+    calls[0].reject(new InterruptedLookupError());
+    await delay(25);
+
+    assert.ok(page.status.textContent.startsWith("Lookup failed: "), "the failure explains");
+    assert.equal(page.input.value, TIGHTEN_SCREWS);
+    assert.equal(page.retry.hidden, true, "the failure for another phrase offers no Retry");
+
+    page.retry.dispatch("click");
+    await delay(25);
+    assert.equal(calls.length, 1, "and its activation starts no request");
+  });
 });
 
 describe("supersession (AC10)", () => {
@@ -833,6 +897,26 @@ describe("Copy controls (AC4, AC5, AC6)", () => {
     resolveCopy();
     await delay(25);
     assert.equal(page.copyStatus.textContent, "", "the late feedback is ignored");
+  });
+
+  it("drops copy feedback that settled while its card was still displayed", async () => {
+    const clipboard = clipboardDouble();
+    const { page } = pageWithStoredCard(clipboard.writeText);
+
+    submitOnPage(page, TIGHTEN_SCREWS);
+    await waitFor(() => page.status.textContent === "Lookup complete (stored card).");
+    copyButtons(page)[0].dispatch("click");
+    await waitFor(() => page.copyStatus.textContent === "Copied to clipboard.");
+
+    // The card is replaced by the next lookup: the announcement it carried
+    // must not appear to belong to the new display.
+    submitOnPage(page, DIRTY_LAUNDRY);
+    await waitFor(() => page.status.textContent === "Lookup complete (stored card).");
+    assert.equal(
+      page.copyStatus.textContent,
+      "",
+      "copy feedback does not survive the card it came from"
+    );
   });
 });
 

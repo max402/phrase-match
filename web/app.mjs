@@ -276,12 +276,22 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText 
 
   // --- Retry state -----------------------------------------------------------
   // Retry is offered for the failed phrase and shown only while the field
-  // still holds exactly that phrase. Every submission clears it, and editing
-  // the field away from it clears it too.
+  // still holds exactly that phrase. Every submission clears it, and anything
+  // that moves the field off the failed phrase clears it too — typing *and*
+  // example selection, because assigning input.value fires no input event.
+  // A failure whose phrase the writer has already left behind is never stored
+  // at all, so Retry can never submit a phrase the field does not display.
   let retryPhrase = null;
+
+  /** Drop a Retry whose phrase is no longer the field's value. */
+  function syncRetry() {
+    if (retryPhrase !== null && input.value !== retryPhrase) retryPhrase = null;
+    if (retryButton !== null) retryButton.hidden = retryPhrase === null;
+  }
+
   const setRetry = (phrase) => {
     retryPhrase = phrase;
-    if (retryButton !== null) retryButton.hidden = phrase === null;
+    syncRetry();
   };
 
   // --- Copy feedback ---------------------------------------------------------
@@ -334,6 +344,11 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText 
       displayGeneration += 1;
       delete result.dataset.state;
       while (result.firstChild !== null) result.removeChild(result.firstChild);
+      // Copy feedback belongs to the card it was copied from: once that card
+      // is gone the announcement goes with it, so it cannot appear to belong
+      // to the next display. The generation guard above still drops the
+      // clipboard writes that are still pending.
+      if (copyStatus !== null) copyStatus.textContent = "";
     },
   });
 
@@ -366,20 +381,20 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText 
   });
 
   // Editing the field away from the failed phrase hides its stale Retry.
-  input.addEventListener("input", () => {
-    if (retryPhrase !== null && input.value !== retryPhrase) setRetry(null);
-  });
+  input.addEventListener("input", syncRetry);
 
   // --- Retry recovery ----------------------------------------------------------
   if (retryButton !== null) {
     retryButton.addEventListener("click", () => {
-      const phrase = retryPhrase;
-      if (phrase === null) return;
-      // The failed phrase is submitted once through the same path, and the
-      // focus moves to the field the phrase will be looked up from.
+      // Recheck the match before submitting: only a Retry whose phrase still
+      // matches the field retries, and it goes through the one submission
+      // path, so the focus moves to the field the phrase is looked up from.
+      if (retryPhrase === null || input.value !== retryPhrase) {
+        syncRetry();
+        return;
+      }
       input.focus();
-      setRetry(null);
-      session.submit(phrase);
+      runSubmit();
     });
   }
 
@@ -391,6 +406,9 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText 
     if (button === null) continue;
     button.addEventListener("click", () => {
       input.value = button.textContent;
+      // Assigning value fires no input event, so the stale Retry is cleared
+      // here: the example phrase is not the phrase Retry would submit.
+      syncRetry();
       input.focus();
     });
   }
