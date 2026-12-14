@@ -147,6 +147,8 @@ private func run(_ caseItem: Case) {
                  expectation: .accepts("https://localhost")),
             Case(input: "http://127.0.0.1:8080", policy: .loopbackOnly, simulator: false,
                  expectation: .accepts("http://127.0.0.1:8080")),
+            Case(input: "http://127.0.0.1.:8080", policy: .loopbackOnly, simulator: false,
+                 expectation: .rejects(.invalidHost("127.0.0.1.:8080"))),
             Case(input: "https://127.0.0.1:8443/base", policy: .loopbackOnly, simulator: false,
                  expectation: .accepts("https://127.0.0.1:8443/base")),
             Case(input: "http://[::1]:8080", policy: .loopbackOnly, simulator: false,
@@ -253,6 +255,8 @@ private func run(_ caseItem: Case) {
                  expectation: .accepts("http://172.31.255.1")),
             Case(input: "http://192.168.1.10:8080", policy: .mobile, simulator: true,
                  expectation: .accepts("http://192.168.1.10:8080")),
+            Case(input: "http://10.1.2.3.:8080", policy: .mobile, simulator: true,
+                 expectation: .rejects(.invalidHost("10.1.2.3.:8080"))),
             // RFC 1918, one off each boundary.
             Case(input: "http://11.0.0.1", policy: .mobile, simulator: true,
                  expectation: .rejects(.hostNotAllowedByPolicy("11.0.0.1"))),
