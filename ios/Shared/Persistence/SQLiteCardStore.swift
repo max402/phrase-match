@@ -86,14 +86,15 @@ actor SQLiteCardStore: CardStore {
         self.appendDeviceRow = try database.prepare(
             """
             INSERT INTO device_history
-                (backend_key, id, card_id, phrase, completed_at_millis, sequence)
+                (backend_key, id, card_id, phrase, completed_at_reference_seconds,
+                 sequence)
                 SELECT ?1, ?2, ?3, ?4, ?5, COALESCE(MAX(sequence), 0) + 1
                     FROM device_history WHERE backend_key = ?1;
             """)
         self.selectDeviceHistory = try database.prepare(
             """
-            SELECT id, card_id, phrase, completed_at_millis FROM device_history
-                WHERE backend_key = ?1 ORDER BY sequence ASC;
+            SELECT id, card_id, phrase, completed_at_reference_seconds
+                FROM device_history WHERE backend_key = ?1 ORDER BY sequence ASC;
             """)
     }
 
@@ -128,7 +129,8 @@ actor SQLiteCardStore: CardStore {
             let entryID = try Self.decodedUUID(selectDeviceHistory.text(at: 0), column: "id")
             let cardID = try Self.decodedUUID(selectDeviceHistory.text(at: 1), column: "card_id")
             let phrase = try selectDeviceHistory.text(at: 2)
-            let completedAt = Self.date(fromMilliseconds: try selectDeviceHistory.int64(at: 3))
+            let completedAt =
+                Date(timeIntervalSinceReferenceDate: try selectDeviceHistory.double(at: 3))
             entries.append(DeviceHistoryEntry(id: entryID, cardID: cardID,
                                               phrase: phrase, completedAt: completedAt))
         }
@@ -195,7 +197,11 @@ actor SQLiteCardStore: CardStore {
         try appendDeviceRow.bind(UUID().uuidString, at: 2)
         try appendDeviceRow.bind(cardID.uuidString, at: 3)
         try appendDeviceRow.bind(submittedPhrase, at: 4)
-        try appendDeviceRow.bind(Self.milliseconds(for: completedAt), at: 5)
+        // The column is a `REAL` count of seconds since Foundation's reference
+        // date, which is the number a `Date` already is, so the instant the
+        // lookup finished is stored and read back unchanged — device-history
+        // entries are stamped mid-second, not on a millisecond boundary.
+        try appendDeviceRow.bind(completedAt.timeIntervalSinceReferenceDate, at: 5)
         try appendDeviceRow.execute()
     }
 
@@ -215,17 +221,32 @@ actor SQLiteCardStore: CardStore {
 
     // MARK: - Values in columns
 
-    /// A card is cached as the exact envelope the backend sent, in the contract
-    /// encoding, so a snapshot reopened after a relaunch compares equal to the
-    /// card the lookup displayed.
+    /// A card is cached as the exact envelope the backend sent, so a snapshot
+    /// reopened after a relaunch compares equal to the card the lookup displayed.
+    ///
+    /// `card_json` is this store's own column rather than a message on the wire,
+    /// so it is written and read by a matched plain `JSONEncoder` and
+    /// `JSONDecoder`, which keep a `Date` as the number of seconds since
+    /// Foundation's reference date that a `Date` already holds. The contract's
+    /// `WireCoding` is the right tool for HTTP bodies and the wrong one here: its
+    /// canonical timestamp form stops at milliseconds, so re-encoding a card
+    /// through it would quietly cut anything finer away before caching. A lookup
+    /// backend stamps a generated card with its system clock and persists
+    /// microseconds, so an arriving `updatedAt` is routinely finer than the wire
+    /// encoder would keep.
     private static func encodeCard(_ card: CardEnvelope) throws -> String {
-        let data = try WireCoding.makeEncoder().encode(card)
+        // Per call rather than shared: `JSONEncoder` is a mutable class, and this
+        // store encodes once per cached card, so a process-long instance would be
+        // state to police for no gain.
+        let data = try JSONEncoder().encode(card)
         return String(decoding: data, as: UTF8.self)
     }
 
     private static func decodeCard(_ cardJSON: String) throws -> CardEnvelope {
         do {
-            return try WireCoding.makeDecoder().decode(CardEnvelope.self, from: Data(cardJSON.utf8))
+            // The encoder's matched partner: the same default `Date` coding, so
+            // whatever precision went into the column comes back out of it.
+            return try JSONDecoder().decode(CardEnvelope.self, from: Data(cardJSON.utf8))
         } catch {
             throw CardStoreFailure.sql(
                 operation: "decode a cached card",
@@ -242,26 +263,6 @@ actor SQLiteCardStore: CardStore {
                 message: "\(text) is not a UUID")
         }
         return uuid
-    }
-
-    /// Timestamps are kept as whole milliseconds since the Unix epoch: a SQLite
-    /// integer compares and sorts exactly, and milliseconds is the precision the
-    /// contract's canonical timestamps carry, so nothing is stored at a
-    /// precision the wire could not express. Device history is ordered by its
-    /// `sequence` column, not by these values.
-    private static func milliseconds(for date: Date) -> Int64 {
-        let scaled = date.timeIntervalSince1970 * 1_000_000
-        guard scaled < Double(Int64.max), scaled > Double(Int64.min) else {
-            // Outside the range a millisecond count can hold, the nearest
-            // representable instant is the honest answer; a trap would take the
-            // app down over a date nobody can display.
-            return scaled >= 0 ? Int64.max : Int64.min
-        }
-        return Int64(scaled.rounded())
-    }
-
-    private static func date(fromMilliseconds milliseconds: Int64) -> Date {
-        Date(timeIntervalSince1970: Double(milliseconds) / 1_000_000)
     }
 }
 
@@ -523,6 +524,12 @@ final class SQLiteStatement {
         try checkBind(sqlite3_bind_int64(requiredHandle(), index, value), index: index)
     }
 
+    /// Binds the 8-byte float a `REAL` column holds, exactly as this process
+    /// carries it.
+    func bind(_ value: Double, at index: Int32) throws {
+        try checkBind(sqlite3_bind_double(requiredHandle(), index, value), index: index)
+    }
+
     /// The text in a column of the current row.
     func text(at column: Int32) throws -> String {
         guard let text = sqlite3_column_text(try requiredHandle(), column) else {
@@ -536,6 +543,12 @@ final class SQLiteStatement {
     /// The integer in a column of the current row.
     func int64(at column: Int32) throws -> Int64 {
         sqlite3_column_int64(try requiredHandle(), column)
+    }
+
+    /// The 8-byte float in a column of the current row, exactly as SQLite holds
+    /// it — the representation a `REAL` timestamp column is written with.
+    func double(at column: Int32) throws -> Double {
+        sqlite3_column_double(try requiredHandle(), column)
     }
 
     /// Finalizes this statement, releasing it from the connection that prepared

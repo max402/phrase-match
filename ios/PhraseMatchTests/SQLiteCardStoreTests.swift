@@ -23,16 +23,23 @@ struct SQLiteCardStoreTests {
     func reopeningPreservesCachedCardAndSubmissionOrder() async throws {
         try await withDatabaseURL { url in
             let cardID = UUID()
+            // Both snapshots carry a microsecond `updatedAt`, the precision at
+            // which a lookup backend stamps and stores a generated card, and both
+            // submissions are stamped partway through a second, as the device's
+            // own clock does. Fixtures that stopped at the millisecond would let a
+            // store that cut each timestamp to the millisecond pass this test.
             let draft = cardEnvelope(id: cardID, revision: 7, sourcePhrase: "ЁЖ",
                                      meaning: "Значение первой версии.")
             let corrected = cardEnvelope(id: cardID, revision: 8, sourcePhrase: "ЁЖ",
                                          meaning: "Значение после правки.")
+            let draftCompletedAt = microInstant(0, 500_000)
+            let correctedCompletedAt = microInstant(1, 999_999)
 
             try await withStore(at: url) { store in
                 try await store.recordCompletion(card: draft, submittedPhrase: "ЁЖ",
-                                                 completedAt: instant(0))
+                                                 completedAt: draftCompletedAt)
                 try await store.recordCompletion(card: corrected, submittedPhrase: "е\u{0308}ж",
-                                                 completedAt: instant(1))
+                                                 completedAt: correctedCompletedAt)
             }
 
             // The session's store is gone, so the file stands on its own: a
@@ -60,13 +67,20 @@ struct SQLiteCardStoreTests {
             let reopened = try SQLiteCardStore(databaseURL: url, backendKey: pilotBackend)
             let byID = try await reopened.card(id: cardID)
             #expect(byID == corrected, "the newest cached snapshot must be the one reopened")
+            // The envelope comparison above already covers the timestamp; this
+            // one names where the precision would be lost, because the cache
+            // re-encodes the envelope into its own column rather than storing
+            // the bytes it received.
+            #expect(byID?.updatedAt == corrected.updatedAt,
+                    "the cached updatedAt must survive to the microsecond it arrived at")
             let byPhrase = try await reopened.card(phrase: " ёж ")
             #expect(byPhrase == corrected, "a normalized lookup must find the reopened snapshot")
 
             let history = try await reopened.deviceHistory()
             #expect(history.count == 2, "two submissions, two rows")
             #expect(history.map(\.cardID) == [cardID, cardID])
-            #expect(history.map(\.completedAt) == [instant(0), instant(1)])
+            #expect(history.map(\.completedAt) == [draftCompletedAt, correctedCompletedAt],
+                    "a reopened row keeps the completion instant exactly, part-second included")
             #expect(history[0].phrase.utf8.elementsEqual("ЁЖ".utf8),
                     "the first row keeps the first submitted spelling")
             #expect(history[1].phrase.utf8.elementsEqual("е\u{0308}ж".utf8),
@@ -685,15 +699,17 @@ private let betaBackend = "https://pilot.example.org/pilot-b"
 
 /// A card in the contract shape, with a timestamp derived from its revision.
 ///
-/// Timestamps land on whole seconds: the contract's canonical form carries
-/// milliseconds, so a card written here and read back compares equal to the one
-/// that was written.
+/// The timestamp is microsecond-precise rather than a whole second on purpose:
+/// a lookup backend stamps a generated card with its system clock and stores it
+/// at microsecond precision, so this is the shape of `updatedAt` a real lookup
+/// hands the cache — and a cache that quietly kept only milliseconds fails the
+/// envelope comparisons here instead of passing them.
 private func cardEnvelope(id: UUID, revision: Int, sourcePhrase: String,
                           meaning: String = "Значение по умолчанию.") -> CardEnvelope {
     CardEnvelope(
         id: id,
         revision: revision,
-        updatedAt: instant(revision),
+        updatedAt: microInstant(revision, 123_456),
         provenance: CardProvenance(origin: .generated, provider: "flash",
                                    model: "Flash Next", promptVersion: "v1"),
         content: CardContent(
@@ -718,11 +734,26 @@ private func cardEnvelope(id: UUID, revision: Int, sourcePhrase: String,
             origin: CardOrigin(status: "imagery", note: "From the image of a flea made large.")))
 }
 
-/// An instant a whole number of seconds after the epoch, so a timestamp written
-/// to the database and the one read back are the same `Date`: the contract's
-/// canonical form carries milliseconds and these land on second boundaries.
+/// An instant a whole number of seconds after the epoch.
+///
+/// For the places a test wants an exact second — usually so that two submissions
+/// share one instant and the `sequence` column is what separates them. Anywhere
+/// a timestamp is one a clock really produced, use `microInstant(_:_:)`.
 private func instant(_ offset: Int) -> Date {
     Date(timeIntervalSince1970: 1_770_000_000 + Double(offset))
+}
+
+/// The instant `offset` whole seconds and `microseconds` microseconds after the
+/// epoch — the precision a clock actually produces.
+///
+/// A lookup backend stamps a generated card with its system clock and truncates
+/// to microseconds before storing it, and the device stamps a completion
+/// partway through a second, so neither a card's `updatedAt` nor a row's
+/// `completedAt` lands on a millisecond boundary in real use. Keeping that in
+/// the fixtures is what makes a store that lost the fraction fail here.
+private func microInstant(_ offset: Int, _ microseconds: Int) -> Date {
+    Date(timeIntervalSince1970:
+            1_770_000_000 + Double(offset) + Double(microseconds) / 1_000_000)
 }
 
 /// A fresh container for one test's database.
