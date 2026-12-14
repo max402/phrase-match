@@ -120,6 +120,12 @@ for name, data in (
 ):
     open("%s/%s" % (out_dir, name), "w").write(json.dumps(data, separators=(",", ":")))
 
+tabbed = device("iPhone QA\tRegression", "UDID-5A")
+tabbed["deviceTypeIdentifier"] = "com.apple.CoreSimulator.SimDeviceType.iPhone-Air"
+open("%s/tabbed.json" % out_dir, "w").write(json.dumps(bundle({
+    RUNTIME % "iOS-26-10-1": [tabbed],
+})))
+
 # No eligible device: one iPhone too old for the deployment target, the newest
 # runtime's iPhones marked unavailable, and only non-iOS devices left.
 nothing = {
@@ -180,6 +186,16 @@ done
 run_mode pretty.json build UDID-2A
 check "override: an eligible UDID selects it" \
     "[ \"\$RC\" -eq 0 ] && args_have 'platform=iOS Simulator,id=UDID-2A'"
+
+run_mode tabbed.json build
+check "tabbed name: automatic selection uses the real UDID" \
+    "[ \"\$RC\" -eq 0 ] && args_have 'platform=iOS Simulator,id=UDID-5A'"
+run_mode tabbed.json build UDID-5A
+check "tabbed name: the real UDID is accepted as an override" \
+    "[ \"\$RC\" -eq 0 ] && args_have 'platform=iOS Simulator,id=UDID-5A'"
+run_mode tabbed.json build Regression
+check "tabbed name: the display name suffix is rejected before xcodebuild" \
+    "[ \"\$RC\" -ne 0 ] && args_lack xcodebuild && printf '%s\n' \"\$ERR\" | grep -qF -- 'UDID-5A'"
 
 # 3. Overrides that are not an exact eligible UDID fail before xcodebuild, with
 #    the rejected destination and the usable UDIDs named.

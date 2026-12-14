@@ -53,14 +53,22 @@ fi
 # available iPhones on installed iOS runtimes that meet the deployment target,
 # sorted by runtime version descending - major, then minor, then patch compared
 # numerically - ties broken by device name ascending and finally UDID ascending,
-# so the choice is deterministic. Prints "<name>\t<udid>" lines, best first.
+# so the choice is deterministic. Prints the selected UDID followed by the
+# display message, keeping the device name out of the destination argument.
 CANDIDATES_PY="$(cat <<'PY'
 import json
+import os
 import sys
 
 min_major = int(sys.argv[1])
+override = sys.argv[2]
 RUNTIME_PREFIX = "com.apple.CoreSimulator.SimRuntime.iOS-"
-devices = json.load(sys.stdin).get("devices") or {}
+try:
+    devices = json.load(sys.stdin).get("devices") or {}
+except (ValueError, AttributeError):
+    developer_dir = os.environ.get("DEVELOPER_DIR") or "<system selection>"
+    sys.exit("error: could not decode the xcrun simctl list devices available --json output; "
+             f"check the Xcode installation selected by DEVELOPER_DIR={developer_dir}")
 
 eligible = []
 version_len = 1
@@ -89,8 +97,26 @@ def sort_key(row):
     padded = row[0] + [0] * (version_len - len(row[0]))
     return tuple(-part for part in padded) + (row[1], row[2])
 
-for version, name, udid in sorted(eligible, key=sort_key):
-    print("%s\t%s" % (name, udid))
+eligible.sort(key=sort_key)
+if not eligible:
+    sys.exit(f"error: no available iPhone simulator with an installed iOS {min_major}+ runtime; "
+             "download one in Xcode (Settings - Platforms - iOS) or remove unavailable ones "
+             "(xcrun simctl delete unavailable), or set SIMULATOR_UDID to an available iPhone UDID")
+
+selected = eligible[0]
+if override:
+    selected = next((row for row in eligible if row[2] == override), None)
+    if selected is None:
+        print(f"error: SIMULATOR_UDID={override} is not an available iPhone on an installed iOS {min_major}+ runtime.", file=sys.stderr)
+        print(f"error: destination platform=iOS Simulator,id={override} would be rejected by xcodebuild.", file=sys.stderr)
+        print("error: usable iPhone UDIDs:", file=sys.stderr)
+        for _, name, udid in eligible[:5]:
+            print(f"  {name}  {udid}", file=sys.stderr)
+        sys.exit("error: unset SIMULATOR_UDID to select one automatically.")
+
+_, name, udid = selected
+print(udid)
+print(f"Using simulator: {name} ({udid})")
 PY
 )"
 
@@ -98,40 +124,11 @@ if ! device_list="$(xcrun simctl list devices available --json)"; then
     die "xcrun simctl list devices available --json failed; check the Xcode installation selected by DEVELOPER_DIR=${DEVELOPER_DIR:-<system selection>}"
 fi
 
-if ! runnable="$(printf '%s\n' "$device_list" | python3 -c "$CANDIDATES_PY" "$MIN_IOS_MAJOR")"; then
-    die "could not decode the xcrun simctl list devices available --json output; check the Xcode installation selected by DEVELOPER_DIR=${DEVELOPER_DIR:-<system selection>}"
+if ! selection="$(printf '%s\n' "$device_list" | python3 -c "$CANDIDATES_PY" "$MIN_IOS_MAJOR" "${SIMULATOR_UDID:-}")"; then
+    exit 1
 fi
-
-if [ -z "$runnable" ]; then
-    die "no available iPhone simulator with an installed iOS $MIN_IOS_MAJOR+ runtime; download one in Xcode (Settings - Platforms - iOS) or remove unavailable ones (xcrun simctl delete unavailable), or set SIMULATOR_UDID to an available iPhone UDID"
-fi
-
-if [ -n "${SIMULATOR_UDID:-}" ]; then
-    # Exact string equality of the whole value: -F and -x stop grep from
-    # reading the value as a regular expression, but grep still splits a
-    # multiline override into one pattern per line, so backslash-newline-UDID
-    # matched the UDID's line. python3 compares the complete override to each
-    # eligible UDID with == instead, so only the exact string can pass.
-    if ! printf '%s\n' "$runnable" | cut -f2 | python3 -c '
-import sys
-
-target = sys.argv[1]
-sys.exit(0 if any(line.rstrip("\n") == target for line in sys.stdin) else 1)
-' "$SIMULATOR_UDID"; then
-        printf 'error: SIMULATOR_UDID=%s is not an available iPhone on an installed iOS %s+ runtime.\n' "$SIMULATOR_UDID" "$MIN_IOS_MAJOR" >&2
-        printf 'error: destination platform=iOS Simulator,id=%s would be rejected by xcodebuild.\n' "$SIMULATOR_UDID" >&2
-        printf 'error: usable iPhone UDIDs:\n' >&2
-        printf '%s\n' "$runnable" | head -n 5 | awk -F'\t' '{ printf "  %s  %s\n", $1, $2 }' >&2
-        printf 'error: unset SIMULATOR_UDID to select one automatically.\n' >&2
-        exit 1
-    fi
-    SIMULATOR_UDID_CHOSEN="$SIMULATOR_UDID"
-else
-    SIMULATOR_UDID_CHOSEN="$(printf '%s\n' "$runnable" | head -n 1 | cut -f2)"
-fi
-
-SIMULATOR_NAME="$(printf '%s\n' "$runnable" | awk -F'\t' -v udid="$SIMULATOR_UDID_CHOSEN" '$2 == udid { print $1; exit }')"
-printf 'Using simulator: %s (%s)\n' "$SIMULATOR_NAME" "$SIMULATOR_UDID_CHOSEN"
+SIMULATOR_UDID_CHOSEN="${selection%%$'\n'*}"
+printf '%s\n' "${selection#*$'\n'}"
 
 # Distinct bundle per mode, replaced on every run: xcodebuild refuses an existing
 # -resultBundlePath, and a stale bundle would hide this run's results.
