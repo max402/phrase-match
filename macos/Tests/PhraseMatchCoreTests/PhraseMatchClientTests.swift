@@ -342,6 +342,19 @@ private func cardEnvelopeBody(revision: Int) throws -> Data {
 /// serves it: the configured prefix plus the contract path.
 private let configuredCardPath = "/pm/api/v1/cards/\(cardID.uuidString.lowercased())"
 
+/// The percent-encoded path Foundation reports for a URL.
+///
+/// `URL.path` is the *decoded* spelling, so it cannot tell an escaped
+/// separator kept as path content (`/Deep%2FValue`) apart from a real path
+/// separator (`/Deep/Value`) — both decode to `/Deep/Value`. Darwin's `URL`
+/// publishes no `percentEncodedPath` of its own, so the spelling that left the
+/// client is read back through `URLComponents`.
+private func encodedPath(of url: URL?) -> String? {
+    guard let url, let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+    else { return nil }
+    return components.percentEncodedPath
+}
+
 /// The 412 body a stale save is answered with.
 private let staleRevisionBody = Data("""
 {"code":"stale_revision","message":"The card changed since it was loaded.","retryable":true}
@@ -585,9 +598,12 @@ func makeFittingContent() -> CardContent {
             }
             #expect(envelope.code == "storage_failure")
         }
+        // `percentEncodedPath` is the spelling that must survive: `URL.path`
+        // is decoded, so it cannot tell an escaped separator kept as path
+        // content apart from a real one (see the escaped-prefix test below).
         var recorded = try #require(MockURLProtocol.recordedRequests.first)
         #expect(recorded.httpMethod == "POST")
-        #expect(recorded.url?.path == "/pm/api/v1/lookups")
+        #expect(encodedPath(of: recorded.url) == "/pm/api/v1/lookups")
         #expect(recorded.value(forHTTPHeaderField: "Accept") == "text/event-stream")
         #expect(recorded.timeoutInterval == 120)
 
@@ -601,7 +617,7 @@ func makeFittingContent() -> CardContent {
         let fetched = try await client.fetchCard(id: cardID)
         #expect(fetched.card.revision == 4)
         recorded = try #require(MockURLProtocol.recordedRequests.first)
-        #expect(recorded.url?.path == configuredCardPath)
+        #expect(encodedPath(of: recorded.url) == configuredCardPath)
         #expect(recorded.timeoutInterval == 15)
 
         // History GET: same budget.
@@ -613,7 +629,7 @@ func makeFittingContent() -> CardContent {
         }
         _ = try await client.fetchHistory(limit: 20)
         recorded = try #require(MockURLProtocol.recordedRequests.first)
-        #expect(recorded.url?.path == "/pm/api/v1/history")
+        #expect(encodedPath(of: recorded.url) == "/pm/api/v1/history")
         #expect(recorded.url?.query == "limit=20")
         #expect(recorded.timeoutInterval == 15)
 
@@ -631,7 +647,7 @@ func makeFittingContent() -> CardContent {
         #expect(saved.card.revision == 5)
         recorded = try #require(MockURLProtocol.recordedRequests.first)
         #expect(recorded.httpMethod == "PUT")
-        #expect(recorded.url?.path == configuredCardPath)
+        #expect(encodedPath(of: recorded.url) == configuredCardPath)
         #expect(recorded.timeoutInterval == 15)
         #expect(MockURLProtocol.recordedRequests.count == 1)
     }
@@ -682,6 +698,89 @@ func makeFittingContent() -> CardContent {
             let recorded = try #require(MockURLProtocol.recordedRequests.first)
             #expect(recorded.url?.path == "/pm/api/v1/history", "for base \(base)")
         }
+    }
+
+    /// The configured prefix reaches the wire exactly as configured, escapes
+    /// included. `URLComponents.path` is the *decoded* spelling, so concatenating
+    /// the contract route through it turns the escaped slash that endpoint
+    /// validation deliberately keeps (`ClientConfigurationTests` accepts
+    /// `/My%20Path/Deep%2FValue`) into a path separator: the request would land
+    /// on `/My%20Path/Deep/Value/api/v1/…`, a different route on a backend
+    /// mounted behind such a proxy prefix. The assertions read the recorded
+    /// request's percent-encoded path because the decoded `path` of the two
+    /// spellings is the same string.
+    @Test func configuredPrefixKeepsItsPercentEncodingOnTheWire() async throws {
+        let prefix = "/My%20Path/Deep%2FValue"
+        let client = try makeConfiguredClient(baseURLString: "https://pilot.example.org\(prefix)/",
+                                              policy: .mobile,
+                                              lookupDeadline: 120,
+                                              requestDeadline: 15)
+        // One trailing slash goes, and the escaped spellings survive the
+        // endpoint normalisation intact.
+        #expect(encodedPath(of: client.baseURL) == prefix)
+
+        let card = try cardEnvelopeBody(revision: 4)
+        let card5 = try cardEnvelopeBody(revision: 5)
+        let content = try JSONDecoder().decode(
+            CardContent.self, from: fixtureData("contract/fixtures/fake/make-mountain.json")
+        )
+        let cardPath = "\(prefix)/api/v1/cards/\(cardID.uuidString.lowercased())"
+
+        // History GET: the escaped slash stays one segment, and the query items
+        // still land in the query.
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 200,
+                          headers: ["Content-Type": "application/json"],
+                          body: Data(#"{"items":[],"nextBefore":null}"#.utf8))
+        }
+        _ = try await client.fetchHistory(limit: 20)
+        var recorded = try #require(MockURLProtocol.recordedRequests.first)
+        #expect(encodedPath(of: recorded.url) == "\(prefix)/api/v1/history")
+        #expect(recorded.url?.query == "limit=20")
+
+        // Card GET and PUT: same prefix, no double-encoding of `%20`/`%2F`.
+        MockURLProtocol.reset()
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 200,
+                          headers: ["Content-Type": "application/json", "ETag": "\"4\""],
+                          body: card)
+        }
+        _ = try await client.fetchCard(id: cardID)
+        recorded = try #require(MockURLProtocol.recordedRequests.first)
+        #expect(encodedPath(of: recorded.url) == cardPath)
+        // What the decoded spelling cannot tell apart: the escaped prefix and
+        // the mangled one both read back as `/My Path/Deep/Value/…`.
+        #expect(recorded.url?.path == "/My Path/Deep/Value/api/v1/cards/\(cardID.uuidString.lowercased())")
+
+        MockURLProtocol.reset()
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 200,
+                          headers: ["Content-Type": "application/json", "ETag": "\"5\""],
+                          body: card5)
+        }
+        _ = try await client.saveCard(id: cardID, revision: 4, content: content)
+        recorded = try #require(MockURLProtocol.recordedRequests.first)
+        #expect(encodedPath(of: recorded.url) == cardPath)
+
+        // Lookup POST.
+        MockURLProtocol.reset()
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 503,
+                          headers: ["Content-Type": "application/json"],
+                          body: Data("""
+                          {"code":"storage_failure","message":"Try again.","retryable":true}
+                          """.utf8))
+        }
+        do {
+            for try await _ in client.lookup(phrase: "делать из мухи слона") {}
+            Issue.record("expected the typed 503")
+        } catch let error as PhraseMatchClientError {
+            guard case .http(503, _) = error else {
+                Issue.record("expected .http(503), got \(error)"); return
+            }
+        }
+        recorded = try #require(MockURLProtocol.recordedRequests.first)
+        #expect(encodedPath(of: recorded.url) == "\(prefix)/api/v1/lookups")
     }
 
     // MARK: Card GET
@@ -1685,12 +1784,74 @@ func makeFittingContent() -> CardContent {
             proto.write(Data(" ".utf8))
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
+        // Cancel rather than await a call that outlived the ceiling, so a
+        // missed deadline fails an assertion instead of hanging the suite.
+        if !outcome.isDone { fetcher.cancel() }
         await fetcher.value
 
         guard case .some(.timeout) = outcome.error as? PhraseMatchClientError else {
             Issue.record("expected .timeout, got \(String(describing: outcome.error))")
             return
         }
+        #expect(await waitUntil({ proto.didStop }, timeout: .seconds(5)))
+        #expect(!proto.didComplete)
+    }
+
+    /// A continuous JSON body on the configuration-initializer path, where the
+    /// two budgets deliberately differ: the call must be cut off by the
+    /// *configured* JSON deadline, not by the twelve-second value the macOS
+    /// initializers use for every operation. The lookup budget is 30 seconds
+    /// and the request's idle timeout resets on every byte, so a `.timeout`
+    /// that lands inside the short JSON budget can only have come from that
+    /// budget's own race (`configuredDeadlinesAreIndependentBudgets` proves the
+    /// other direction — that the JSON call is not cut off by the lookup's
+    /// shorter budget — and the test above uses one deadline for both, so
+    /// neither one notices a JSON race silently pinned to the default).
+    @Test func configuredJsonDeadlineCoversContinuousData() async throws {
+        let client = try makeConfiguredClient(lookupDeadline: 30, requestDeadline: 0.5)
+        let box = StreamBox()
+        MockURLProtocol.handler = { _, proto in
+            proto.beginResponse(status: 200, headers: [
+                "Content-Type": "application/json", "ETag": "\"1\"",
+            ])
+            proto.write(Data("{\"id\":".utf8))
+            box.store(proto)
+        }
+        let outcome = CallBox()
+        let started = ContinuousClock.now
+        let fetcher = Task {
+            do {
+                _ = try await client.fetchCard(id: cardID)
+                outcome.complete(error: nil)
+            } catch {
+                outcome.complete(error: error)
+            }
+        }
+        #expect(await waitUntil { box.value != nil })
+
+        // Whitespace keeps the body arriving without ever completing the JSON
+        // document, well inside the idle-timeout window.
+        let proto = try #require(box.value)
+        let pollingCeiling = ContinuousClock.now + .seconds(2.5)
+        while !outcome.isDone && ContinuousClock.now < pollingCeiling {
+            proto.write(Data(" ".utf8))
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        // A call still in flight at the ceiling is running on a budget this
+        // test does not test: cancel it so the await below cannot hang, and let
+        // the error and elapsed-time assertions report the miss.
+        if !outcome.isDone { fetcher.cancel() }
+        await fetcher.value
+        let elapsed = started.duration(to: ContinuousClock.now)
+
+        guard case .some(.timeout) = outcome.error as? PhraseMatchClientError else {
+            Issue.record("expected .timeout, got \(String(describing: outcome.error))")
+            return
+        }
+        #expect(elapsed >= .seconds(0.4),
+                "the call must have had its own 0.5-second budget: \(elapsed)")
+        #expect(elapsed < .seconds(2),
+                "expected the 0.5-second JSON budget, not the lookup's 30 s or the 12 s default: \(elapsed)")
         #expect(await waitUntil({ proto.didStop }, timeout: .seconds(5)))
         #expect(!proto.didComplete)
     }

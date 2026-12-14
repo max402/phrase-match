@@ -772,6 +772,13 @@ struct CardEditViewModelTests {
         model2.retryOpen()
         #expect(model2.state.phase == .loading)
         #expect(await waitForFetchCall(client2, count: 2))
+        // The retried fetch is answered rather than left gated (index 1: the
+        // failed open took index 0), so no fake request and no task holding
+        // the model outlive the test.
+        client2.completeFetch(makeFetchedCard(id: cardID, revision: 6, content: original),
+                              call: 1)
+        #expect(await waitUntil { model2.state.phase == .editing })
+        await model2.runningTask?.value
     }
 
     /// Regression (PR 23 review finding 3, the editor's half of it): the
