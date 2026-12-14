@@ -133,6 +133,7 @@ class UsageError(Exception):
 class EvaluationConfig:
     jar: str
     queue_dir: Path
+    resolved_queue_dir: Path
     max_calls: int
 
 
@@ -185,7 +186,9 @@ def load_holdouts(path: Path, seed_phrases: set[str], required_count: int | None
     Everything here decides before any child is spawned."""
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
-    except OSError as error:
+    except (OSError, ValueError) as error:
+        # ValueError covers malformed JSON and invalid UTF-8: a routine corpus
+        # edit is a usage failure (exit 2), not a traceback.
         raise UsageError(f"holdout file {path} is unreadable: {error}") from error
     if not isinstance(document, list) or not document or (
         required_count is not None and len(document) != required_count
@@ -290,19 +293,33 @@ def load_config(argv: list[str], environ: dict[str, str]) -> EvaluationConfig:
     production_queue = environ.get(QUEUE_DIR_ENV)
     if production_queue:
         production_root = Path(production_queue).resolve()
-        if production_root == resolved_queue:
+        # Separate means no overlap in either direction: an evaluation queue
+        # nested under the production queue, or a production queue nested under
+        # the evaluation root, are not separate either.
+        if resolved_queue.is_relative_to(production_root) or production_root.is_relative_to(resolved_queue):
             raise UsageError(
                 f"--queue-dir must be separate from the owner's production queue "
                 f"({QUEUE_DIR_ENV}={production_queue}), got {queue_dir}"
             )
-    return EvaluationConfig(jar=jar, queue_dir=queue_dir, max_calls=args.max_calls)
+    return EvaluationConfig(
+        jar=jar, queue_dir=queue_dir, resolved_queue_dir=resolved_queue, max_calls=args.max_calls
+    )
 
 
 def ensure_queue_layout(config: EvaluationConfig) -> None:
     """Create the queue and its `pending`/`approved` directories (#118's
     layout) before the first child, because the child validates the queue it
     was pointed at. An existing path that is not a usable directory is a
-    usage failure."""
+    usage failure, and so is a `pending`, `approved` or `evaluations`
+    directory that is a symlink: the raw case data must not be redirected
+    through a link to somewhere outside the evaluation queue (AC5)."""
+    for directory in (
+        config.queue_dir / "pending",
+        config.queue_dir / "approved",
+        config.queue_dir / "evaluations",
+    ):
+        if directory.is_symlink():
+            raise UsageError(f"queue path {directory} must not be a symlink")
     for directory in (config.queue_dir, config.queue_dir / "pending", config.queue_dir / "approved"):
         if directory.exists() and not directory.is_dir():
             raise UsageError(f"queue path {directory} exists but is not a directory")
