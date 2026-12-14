@@ -331,11 +331,14 @@ class BoundedDraftResponseSubscriberTest {
         var failedAtCancel = false
         var releasedAtCancel = false
         val subscription = object : Flow.Subscription {
+            var cancelCount = 0
+
             override fun request(n: Long) {
                 // Demand is irrelevant here: the overflow test never re-requests.
             }
 
             override fun cancel() {
+                cancelCount++
                 failedAtCancel = subscriber.getBody().isCompletedExceptionally
                 releasedAtCancel = buffered.get(subscriber) == null
             }
