@@ -21,7 +21,10 @@ here is the ticket's contract, clause by clause:
   `java -jar <jar> draft generate --allow-model` with a stdin object of only
   the three LookupRequest fields; the expected meaning, alternatives and
   literal traps never appear in the child input.
-- **Typed exits.** Exit 0 completes, exit 4's `unsupported_phrase`,
+- **Typed exits.** Exit 0 completes only when the pending artifact the child
+  named satisfies #118's version 1 envelope for that same draftId; an empty
+  object, a foreign schema version or another draft's artifact is
+  `invalid-output` that keeps its raw text. Exit 4's `unsupported_phrase`,
   `output_limit`, `timeout` and `invalid_output` codes map to their outcome
   labels, everything else — including malformed exit-0 success output — is
   classified without raising, and failures count against the cap with no
@@ -30,6 +33,10 @@ here is the ticket's contract, clause by clause:
   response stay in the case artifacts inside the evaluation queue; the
   aggregate summary and the runner's stdout carry outcome and elapsed data
   only. Terminal elapsed comes from the injected monotonic clock.
+- **A private queue.** Under the permissive umask `022` the evaluator still
+  creates every queue directory mode `0700` and every report file mode `0600`,
+  and it refuses an existing managed directory that another account owns or
+  that grants group or other access — with zero children and nothing written.
 """
 
 from __future__ import annotations
@@ -40,6 +47,7 @@ import json
 import contextlib
 import os
 import pathlib
+import stat
 import sys
 import tempfile
 import unittest
@@ -92,18 +100,33 @@ def success_line(draft_id: str = DRAFT_ID) -> str:
     return json.dumps({"draftId": draft_id, "status": "pending"}) + "\n"
 
 
+def artifact_document(draft_id: str = DRAFT_ID) -> dict:
+    """The #118 version 1 pending artifact the completing fake child writes."""
+    return {
+        "schemaVersion": 1,
+        "draftId": draft_id,
+        "createdAt": "2026-12-14T00:00:00Z",
+        "request": {"phrase": "бить баклуши", "sourceLanguage": "ru", "targetLanguages": ["de", "en"]},
+        "card": {"variants": [{"language": "de", "text": f"RAW-DRAFT-TEXT-FOR-{draft_id[:4]}"}]},
+        "provenance": {"runtime": "mac-studio", "model": "flash-next", "promptVersion": "v-test"},
+    }
+
+
+def contract_artifact(**overrides) -> str:
+    """The contract artifact with the named fields replaced, so a wrong-envelope
+    test changes exactly one clause of #118's shape at a time. A key mapped to
+    `None` is dropped from the artifact."""
+    document = artifact_document()
+    for key, value in overrides.items():
+        if value is None:
+            document.pop(key, None)
+        else:
+            document[key] = value
+    return json.dumps(document, ensure_ascii=False)
+
+
 def artifact_text(draft_id: str = DRAFT_ID) -> str:
-    return json.dumps(
-        {
-            "schemaVersion": 1,
-            "draftId": draft_id,
-            "createdAt": "2026-12-14T00:00:00Z",
-            "request": {"phrase": "бить баклуши", "sourceLanguage": "ru", "targetLanguages": ["de", "en"]},
-            "card": {"variants": [{"language": "de", "text": f"RAW-DRAFT-TEXT-FOR-{draft_id[:4]}"}]},
-            "provenance": {"runtime": "mac-studio", "model": "flash-next", "promptVersion": "v-test"},
-        },
-        ensure_ascii=False,
-    )
+    return json.dumps(artifact_document(draft_id), ensure_ascii=False)
 
 
 class ChildCall:
@@ -181,6 +204,24 @@ class EvaluateTest(unittest.TestCase):
         original_run = evaluate.subprocess.run
         evaluate.subprocess.run = explode
         self.addCleanup(setattr, evaluate.subprocess, "run", original_run)
+
+    def mkdir_private(self, path: pathlib.Path) -> None:
+        """Create a directory with mode `0700`, the mode the evaluator demands
+        of every managed queue directory: a pre-existing `0755` directory is a
+        usage failure on purpose, so a test that wants the run to be admitted
+        has to create the directory as privately as the runner would."""
+        path.mkdir()
+        os.chmod(path, 0o700)
+
+    def set_umask(self, mask: int) -> None:
+        """Pin the mode bits a fresh file or directory would otherwise get, so
+        a privacy test proves the evaluator's explicit mode and not whatever
+        umask the shell happened to start the suite with."""
+        previous = os.umask(mask)
+        self.addCleanup(os.umask, previous)
+
+    def mode_of(self, path: pathlib.Path) -> int:
+        return stat.S_IMODE(path.stat().st_mode)
 
     def write_holdouts(self, records) -> pathlib.Path:
         path = self.tmp / "holdouts.json"
@@ -417,7 +458,9 @@ class CliContractTests(EvaluateTest):
         # the same overlap spelled differently is still the same overlap — and
         # the sibling that is not an overlap stays a sibling.
         self.require_case_insensitive_filesystem()
-        self.queue_dir.mkdir()
+        # Created privately: the evaluator refuses a group-readable queue
+        # directory, and this test is about the production-queue overlap.
+        self.mkdir_private(self.queue_dir)
         runner = completing_child()
         holdouts = self.write_holdouts([make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(20)])
         for queue_dir, production in (
@@ -496,17 +539,21 @@ class StartupTests(EvaluateTest):
         self.assertEqual(len(runner.calls), 20)
 
     def test_symlinked_queue_directories_are_usage_failures_with_zero_children(self):
-        # A symlinked `pending`, `approved` or `evaluations` directory could
-        # redirect the raw case data (rawDraftText, AC5) outside the queue,
-        # so any such layout is rejected before the layout is created or a
-        # child is spawned.
-        for name in ("pending", "approved", "evaluations"):
-            with self.subTest(name=name):
-                queue = self.tmp / f"queue-{name}"
-                outside = self.tmp / f"outside-{name}"
-                outside.mkdir()
-                queue.mkdir()
-                (queue / name).symlink_to(outside, target_is_directory=True)
+        # A symlinked queue root, `pending`, `approved` or `evaluations`
+        # directory could redirect the raw case data (rawDraftText, AC5)
+        # outside the queue, so any such layout is rejected before the layout
+        # is created or a child is spawned.
+        for name in ("", "pending", "approved", "evaluations"):
+            label = name or "root"
+            with self.subTest(name=label):
+                queue = self.tmp / f"queue-{label}"
+                outside = self.tmp / f"outside-{label}"
+                self.mkdir_private(outside)
+                if name:
+                    self.mkdir_private(queue)
+                    (queue / name).symlink_to(outside, target_is_directory=True)
+                else:
+                    queue.symlink_to(outside, target_is_directory=True)
                 runner = completing_child()
                 holdouts = self.write_holdouts(
                     [make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(3)]
@@ -520,6 +567,7 @@ class StartupTests(EvaluateTest):
                     sorted(path.name for path in outside.iterdir()), [],
                     "nothing was written through the symlink",
                 )
+                self.assertEqual(self.mode_of(outside), 0o700, "the symlink target kept its own mode")
 
     def test_child_environment_points_at_the_evaluation_queue(self):
         runner = completing_child()
@@ -573,6 +621,116 @@ class StartupTests(EvaluateTest):
             self.assertNotIn(f"ALT-ONE-{case_id.upper()}", stdin)
             for answer_field in ("expectedMeaning", "alternatives", "literalTraps", "id"):
                 self.assertNotIn(f'"{answer_field}"', stdin)
+
+
+# ---------------------------------------------------------------------------
+# A private evaluation queue (AC5): the captured draft text never becomes
+# readable by another local account, and never lands in a directory one owns.
+
+
+class QueuePrivacyTests(EvaluateTest):
+    def test_queue_directories_and_report_files_stay_private_under_a_permissive_umask(self):
+        # umask 022 is what would leave the queue 0755 and the case files 0644:
+        # the evaluator sets its own modes instead, whatever the ambient umask.
+        self.set_umask(0o022)
+        runner = completing_child()
+        holdouts = self.write_holdouts([make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(3)])
+        code, _ = self.run_main(
+            self.base_argv(max_calls=1), runner=runner, holdouts_path=holdouts, clock=SteppedClock([0.0, 1.0])
+        )
+        self.assertEqual(code, 0)
+        run_directory = sorted((self.queue_dir / "evaluations").iterdir())[0]
+        for directory in (
+            self.queue_dir,
+            self.queue_dir / "pending",
+            self.queue_dir / "approved",
+            self.queue_dir / "evaluations",
+            run_directory,
+        ):
+            with self.subTest(directory=str(directory.relative_to(self.tmp))):
+                self.assertEqual(self.mode_of(directory), 0o700)
+        for name in ("h-00.json", "summary.json"):
+            with self.subTest(name=name):
+                self.assertEqual(self.mode_of(run_directory / name), 0o600)
+
+    def test_the_ancestors_of_a_deep_queue_that_the_run_creates_are_private_too(self):
+        self.set_umask(0o022)
+        queue_dir = self.tmp / "parents" / "below" / "eval-queue"
+        runner = completing_child()
+        holdouts = self.write_holdouts([make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(3)])
+        code, _ = self.run_main(
+            self.base_argv(queue_dir=queue_dir, max_calls=1),
+            runner=runner,
+            holdouts_path=holdouts,
+            clock=SteppedClock([0.0, 1.0]),
+        )
+        self.assertEqual(code, 0)
+        for directory in (self.tmp / "parents", self.tmp / "parents" / "below", queue_dir):
+            with self.subTest(directory=str(directory.relative_to(self.tmp))):
+                self.assertEqual(self.mode_of(directory), 0o700)
+
+    def test_a_managed_directory_that_grants_group_or_other_access_is_a_usage_failure(self):
+        self.set_umask(0o022)
+        for name in ("", "pending", "approved", "evaluations"):
+            label = name or "root"
+            for mode in (0o755, 0o750):
+                with self.subTest(name=label, mode=f"{mode:04o}"):
+                    queue = self.tmp / f"leaky-{label}-{mode:04o}"
+                    self.mkdir_private(queue)
+                    if name:
+                        (queue / name).mkdir()
+                        os.chmod(queue / name, mode)
+                    else:
+                        os.chmod(queue, mode)
+                    runner = completing_child()
+                    holdouts = self.write_holdouts(
+                        [make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(3)]
+                    )
+                    code, _ = self.run_main(
+                        self.base_argv(queue_dir=queue), runner=runner, holdouts_path=holdouts
+                    )
+                    self.assertEqual(code, evaluate.USAGE_EXIT)
+                    self.assertEqual(runner.calls, [], "a leaky queue spawns nothing")
+                    self.assertEqual(
+                        sorted(path.name for path in queue.rglob("*")),
+                        [name] if name else [],
+                        "the run created no queue layout inside a leaky queue",
+                    )
+
+    def test_a_managed_directory_of_another_account_is_a_usage_failure_with_zero_children(self):
+        if not hasattr(os, "getuid"):
+            self.skipTest("this platform has no per-account uids")
+        self.set_umask(0o022)
+        queue = self.tmp / "foreign-queue"
+        # Private, so the owning account is the only reason for the rejection.
+        self.mkdir_private(queue)
+        original_getuid = evaluate.os.getuid
+        evaluate.os.getuid = lambda: original_getuid() + 1
+        self.addCleanup(setattr, evaluate.os, "getuid", original_getuid)
+        runner = completing_child()
+        holdouts = self.write_holdouts([make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(3)])
+        code, _ = self.run_main(self.base_argv(queue_dir=queue), runner=runner, holdouts_path=holdouts)
+        self.assertEqual(code, evaluate.USAGE_EXIT)
+        self.assertEqual(runner.calls, [], "a queue another account owns spawns nothing")
+        self.assertEqual(list(queue.rglob("*")), [], "the run created nothing in a foreign queue")
+
+    def test_a_pre_existing_private_queue_is_still_admissible_for_a_rerun(self):
+        # The guard is about leaking the draft text, not about refusing a queue
+        # the evaluator itself made during an earlier run.
+        self.set_umask(0o022)
+        argv = self.base_argv(max_calls=1)
+        for directory in evaluate.managed_directories(evaluate.load_config(argv, {})):
+            self.mkdir_private(directory)
+        runner = completing_child()
+        holdouts = self.write_holdouts([make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(3)])
+        code, _ = self.run_main(
+            argv,
+            runner=runner,
+            holdouts_path=holdouts,
+            clock=SteppedClock([0.0, 1.0]),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(runner.calls), 1)
 
 
 # ---------------------------------------------------------------------------
@@ -760,6 +918,52 @@ class MalformedSuccessTests(EvaluateTest):
         )
         self.assertEqual(case_artifact["outcome"], "invalid-output")
         self.assertEqual(case_artifact["rawDraftText"], "{broken json")
+
+    def test_an_envelope_that_fails_the_artifact_contract_is_invalid_output(self):
+        # Every variant is parseable JSON at the path the success line names, so
+        # only the #118 envelope check tells a completed draft from a wrong
+        # artifact — and the run must not count the wrong one as completed.
+        variants = [
+            ("empty object", "{}"),
+            ("not an object", "[1,2,3]"),
+            ("schemaVersion 2", contract_artifact(schemaVersion=2)),
+            ("draftId differs from the success line", contract_artifact(draftId=DECOY_DRAFT_ID)),
+            ("draftId is not a UUID", contract_artifact(draftId="draft-1")),
+            ("createdAt is not canonical UTC", contract_artifact(createdAt="2026-12-14 00:00:00")),
+            ("request is not a LookupRequest", contract_artifact(request={"phrase": "бить баклуши"})),
+            ("card is not an object", contract_artifact(card="RAW-DRAFT-TEXT")),
+            ("provenance is missing", contract_artifact(provenance=None)),
+        ]
+        for index, (label, artifact) in enumerate(variants):
+            with self.subTest(label=label):
+                self.queue_dir = self.tmp / f"envelope-{index}"
+                summary = self.run_success_variant(success_line(), artifact=artifact)
+                self.assertEqual(
+                    {k: v for k, v in summary["outcomes"].items() if k != "unattempted"},
+                    {"invalid-output": 1},
+                )
+                case_artifact = json.loads(
+                    (sorted((self.queue_dir / "evaluations").iterdir())[0] / "h-00.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(case_artifact["outcome"], "invalid-output")
+                self.assertEqual(
+                    case_artifact["rawDraftText"], artifact,
+                    "the wrong artifact keeps its raw text in the private case record",
+                )
+
+    def test_the_matching_contract_artifact_is_the_only_way_to_complete(self):
+        # The positive half of the same rule: the artifact #118 writes for the
+        # id the child named still completes, and its raw text is what lands in
+        # the case record.
+        self.queue_dir = self.tmp / "envelope-matching"
+        summary = self.run_success_variant(success_line(), artifact=artifact_text(DRAFT_ID))
+        self.assertEqual(
+            {k: v for k, v in summary["outcomes"].items() if k != "unattempted"}, {"completed": 1}
+        )
+        case_artifact = json.loads(
+            (sorted((self.queue_dir / "evaluations").iterdir())[0] / "h-00.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(case_artifact["rawDraftText"], artifact_text(DRAFT_ID))
 
 
 # ---------------------------------------------------------------------------
