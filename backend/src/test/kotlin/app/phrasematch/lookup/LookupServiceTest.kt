@@ -181,7 +181,10 @@ class LookupServiceTest {
      * while decoding a stored card's content. Neither writes anything, which is
      * what an aborted transaction leaves.
      */
-    private class RecordingStore(private val log: MutableList<String>) : CardStore {
+    private class RecordingStore(
+        private val log: MutableList<String>,
+        private val logFindCalls: Boolean = false,
+    ) : CardStore {
         private val cardsByKey = HashMap<LookupKey, Card>()
         val history = mutableListOf<HistoryRow>()
 
@@ -215,6 +218,7 @@ class LookupServiceTest {
 
         override fun findCard(key: LookupKey): Card? = synchronized(this) {
             findCalls += 1
+            if (logFindCalls) log += "findCard"
             if (failWithJsonOn == StoreExchange.FIND) throw checkedStoredDecodeFailure()
             if (failFind) throw IllegalStateException("db down")
             val card = cardsByKey[key]
@@ -1538,7 +1542,7 @@ class LookupServiceTest {
     @Test
     fun `reviewed-only serves a revision 1 seed as the stored completion with one probe, no history, and no provider call`() {
         val log = newLog()
-        val store = RecordingStore(log)
+        val store = RecordingStore(log, logFindCalls = true)
         val key = keyOf("закручивание гаек")
         val seeded = seededCard(key, "Закручивание гаек").copy(revision = 1)
         store.seed(key, seeded)
@@ -1552,8 +1556,8 @@ class LookupServiceTest {
             result,
             "the authored card the probe found is the completed card",
         )
-        assertEquals(listOf("accepted", "complete"), log, "the stored completion follows accepted directly")
-        assertEquals(1, store.findCalls, "reviewed-only calls findCard exactly once, after accepted")
+        assertEquals(listOf("accepted", "findCard", "complete"), log)
+        assertEquals(1, store.findCalls, "reviewed-only calls findCard exactly once")
         assertEquals(emptyList<ProviderRequest>(), provider.requests, "reviewed-only never reaches the provider")
         assertEquals(emptyList<HistoryRow>(), store.history, "a reviewed-only read records no history")
     }
@@ -1571,7 +1575,7 @@ class LookupServiceTest {
         )
         for (case in cases) {
             val log = newLog()
-            val store = RecordingStore(log)
+            val store = RecordingStore(log, logFindCalls = true)
             val key = fixtureKey
             case.arrange(store, key)
             val before = store.cardFor(key)
@@ -1587,9 +1591,9 @@ class LookupServiceTest {
                 "${case.what}: the coverage error ends the lookup as a rejection",
             )
             assertEquals(
-                listOf("accepted", "error:unsupported_phrase"),
+                listOf("accepted", "findCard", "error:unsupported_phrase"),
                 log,
-                "${case.what}: accepted, then exactly the coverage terminal",
+                "${case.what}: accepted, then one probe, then the coverage error",
             )
             val error = sink.errorFor(LookupStreamErrorCode.UNSUPPORTED_PHRASE)
             assertEquals("No reviewed card is available for this phrase.", error.message, case.what)
@@ -1604,7 +1608,7 @@ class LookupServiceTest {
     @Test
     fun `reviewed-only answers a failed store read with the retryable storage_failure`() {
         val log = newLog()
-        val store = RecordingStore(log).apply { failFind = true }
+        val store = RecordingStore(log, logFindCalls = true).apply { failFind = true }
         val provider = ScriptedProvider()
         val subject = service(store, provider, mode = LookupMode.REVIEWED_ONLY)
 
@@ -1615,7 +1619,7 @@ class LookupServiceTest {
             result,
             "the probe's failure is answered by the existing storage-failure handling",
         )
-        assertEquals(listOf("accepted", "error:storage_failure"), log)
+        assertEquals(listOf("accepted", "findCard", "error:storage_failure"), log)
         assertEquals(emptyList<ProviderRequest>(), provider.requests, "a dead database is not papered over with a model call")
     }
 
