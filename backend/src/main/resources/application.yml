@@ -2,6 +2,15 @@ server:
   address: 127.0.0.1
   port: ${PHRASEMATCH_PORT:8080}
 
+# The lookup mode (#34): `poc` runs the full cache-first flow with provider
+# generation; `reviewed-only` limits the web slice's results to authored
+# reference cards and answers a coverage error otherwise. Bound through
+# `phrasematch.lookup.mode`; the environment setting is `PHRASEMATCH_LOOKUP_MODE`
+# and unset means `poc`.
+phrasematch:
+  lookup:
+    mode: ${PHRASEMATCH_LOOKUP_MODE:poc}
+
 spring:
   # The compose database (compose.yaml, loopback 127.0.0.1:55432). Only the URL
   # is an override per poc-plan §7; the credentials are this local workspace's

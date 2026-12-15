@@ -56,6 +56,7 @@ import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
@@ -1256,6 +1257,83 @@ class LookupControllerTest {
             "§6: MVC's async ceiling is the server's ten-second stream bound, so a stalled stream is ended rather than held",
         )
         assertTrue(asyncTimeout > 0, "the ceiling is a real timeout, not the container's default")
+    }
+
+    // ── reviewed-only mode (#34) ────────────────────────────────────────────
+
+    /**
+     * The same production stack started with
+     * `phrasematch.lookup.mode=reviewed-only` (#34), so the SSE frames a
+     * reviewed-only lookup writes are asserted over the loopback socket. The
+     * property gives this nested suite its own cached context beside the
+     * outer suite's default-`poc` one; the outer class's `@BeforeEach` still
+     * runs for these tests, so each starts from the freshly seeded database.
+     * The port, provider, and store doubles below belong to *this* context,
+     * which is why the suite re-injects them instead of borrowing the outer
+     * fields — the outer instance's own injections serve the outer context.
+     */
+    @Nested
+    @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = ["phrasematch.lookup.mode=reviewed-only"])
+    @Import(LookupControllerTest.ControlledDoubles::class)
+    inner class ReviewedOnlyMode {
+
+        // The datasource for this context comes from the outer companion's
+        // @DynamicPropertySource: Spring's dynamic-property discovery walks
+        // enclosing classes, so the nested context binds the same Testcontainers
+        // PostgreSQL as the outer one.
+
+        @LocalServerPort private var reviewedOnlyPort: Int = 0
+
+        @Autowired private lateinit var reviewedOnlyProvider: ControlledProvider
+
+        private val reviewedOnlyLoopback: Loopback get() = Loopback(reviewedOnlyPort)
+
+        @Test
+        fun `a reviewed-only lookup of a seeded phrase streams accepted then complete from storage, writing nothing`() {
+            reviewedOnlyLoopback.exchange(Request(body = lookupBody(seedPhrase))).use { stream ->
+                assertEquals(200, stream.status, "an admitted reviewed-only lookup is answered with a stream")
+                assertStreamHeaders(stream)
+
+                val accepted = stream.awaitFrame("accepted")
+                assertFrameShape(accepted, "accepted")
+                val complete = stream.awaitFrame("complete")
+                assertFrameShape(complete, "complete")
+                assertEquals(setOf("card", "servedFrom"), complete.json.fieldNames().asSequence().toSet(), "§4's complete event")
+                assertEquals("stored", complete.json.get("servedFrom").asText(), "the authored card is served from storage")
+                val card = complete.json.get("card")
+                assertEquals(1, card.get("revision").asInt(), "the seed is served at its authored revision")
+                assertEquals("seed", card.get("provenance").get("origin").asText(), "only an authored card is served")
+                stream.awaitEnd("complete")
+            }
+
+            assertEquals(0, reviewedOnlyProvider.callCount, "reviewed-only never reaches the provider")
+            assertEquals(0, rowCount("lookup_history"), "a reviewed-only read records no history")
+            assertEquals(2, rowCount("card_documents"), "and writes no card")
+        }
+
+        @Test
+        fun `a reviewed-only lookup without an authored card streams the coverage error and persists nothing`() {
+            reviewedOnlyLoopback.exchange(Request(body = lookupBody(coldPhrase))).use { stream ->
+                assertEquals(200, stream.status, "the stream opens before the coverage verdict, so it is an event")
+                assertStreamHeaders(stream)
+
+                val frames = stream.awaitFramesToTheEnd()
+                assertEquals(listOf("accepted", "lookup_error"), frames.map { it.name }, "§4's event order for a coverage miss")
+                assertFrameShape(frames.first(), "accepted")
+                assertFrameShape(frames.last(), "lookup_error")
+
+                val error = frames.last().json
+                assertEquals(setOf("code", "message", "retryable"), error.fieldNames().asSequence().toSet(), "§4's lookup_error envelope")
+                assertEquals("unsupported_phrase", error.get("code").asText(), "the coverage error's §4 code")
+                assertEquals("No reviewed card is available for this phrase.", error.get("message").asText(), "the pinned coverage message")
+                assertFalse(error.get("retryable").asBoolean(), "the coverage error is not retryable")
+            }
+
+            assertEquals(0, reviewedOnlyProvider.callCount, "a coverage miss never reaches the provider")
+            assertNull(store.findCard(keyOf(coldPhrase)), "the coverage error persists no card")
+            assertEquals(0, rowCount("lookup_history"), "and no history row")
+            assertEquals(2, rowCount("card_documents"), "the seeded cards are untouched")
+        }
     }
 
     // ── doubles ──────────────────────────────────────────────────────────────
