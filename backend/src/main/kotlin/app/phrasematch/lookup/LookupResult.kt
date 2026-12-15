@@ -23,7 +23,12 @@ import app.phrasematch.domain.LookupStreamErrorCode
 sealed interface LookupResult {
     val terminalEventEmitted: Boolean
 
-    /** The stored card answered, history recorded; the provider was not called. */
+    /**
+     * The stored card answered and the provider was not called. In the
+     * default mode the hit's history row is recorded in the same step that
+     * read the card; a [LookupMode.REVIEWED_ONLY] read (#34) serves the
+     * stored completion from its probe alone and records no history.
+     */
     data class StoredHit(val card: Card, override val terminalEventEmitted: Boolean) : LookupResult
 
     /** A generation validated, committed with its history row, and its card completed. */

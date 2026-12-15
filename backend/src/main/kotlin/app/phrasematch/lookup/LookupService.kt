@@ -8,6 +8,7 @@ import app.phrasematch.domain.LookupRequest
 import app.phrasematch.domain.LookupStreamError
 import app.phrasematch.domain.LookupStreamErrorCode
 import app.phrasematch.domain.RequestValidator
+import app.phrasematch.domain.SeedProvenance
 import app.phrasematch.domain.ServedFrom
 import app.phrasematch.provider.LookupProvider
 import app.phrasematch.provider.ProviderRequest
@@ -85,6 +86,14 @@ import org.springframework.stereotype.Component
  * never another key's reservation, never a generation slot (PR 24 review
  * follow-up). No path holds a slot once its data decision is final.
  *
+ * In [LookupMode.REVIEWED_ONLY] (#34) the flow stops after that first probe:
+ * an authored reference card — a [SeedProvenance] card at revision 1 — is
+ * served as the stored completion with no history write, and a miss, a
+ * generated card, or a corrected seed ends in the coverage error. The
+ * provider, the generation slots, and every storage write stay untouched;
+ * everything else — the accepted frame, the terminal sends, and the sanitized
+ * storage-failure answer — is the same machinery the default mode runs.
+ *
  * Failures answer with the §4 stream codes and never persist a trace:
  * nothing invalid or failed reaches the store, so there is no partial card
  * or history to clean up. Messages are fixed, user-safe strings — no SQL,
@@ -102,16 +111,20 @@ class LookupService internal constructor(
     private val providerTimeout: Duration,
     private val clock: Clock,
     private val nanoTime: () -> Long,
+    private val mode: LookupMode = LookupMode.POC,
 ) {
 
     init {
         require(!providerTimeout.isNegative) { "provider timeout must not be negative, got $providerTimeout" }
     }
 
-    /** The Spring-wired form: real clock, §6's six-second provider budget. */
+    /** The Spring-wired form: real clock, §6's six-second provider budget, the configured [LookupMode]. */
     @Autowired
-    constructor(store: CardStore, provider: LookupProvider) :
-        this(store, provider, DEFAULT_PROVIDER_TIMEOUT, Clock.systemUTC(), { System.nanoTime() })
+    constructor(
+        store: CardStore,
+        provider: LookupProvider,
+        properties: LookupProperties,
+    ) : this(store, provider, DEFAULT_PROVIDER_TIMEOUT, Clock.systemUTC(), { System.nanoTime() }, properties.lookupMode)
 
     /** Guards [reservedKeys]; held only for the O(1) admission check, never across the provider call. */
     private val generationGuard = Any()
@@ -147,6 +160,15 @@ class LookupService internal constructor(
         } catch (e: IOException) {
             return storageFailure(sink)
         }
+
+        // #34: reviewed-only decides on this one probe alone — an authored
+        // reference card is the stored completion, everything else is the
+        // coverage error, and neither the generation path nor a history write
+        // runs at all.
+        if (mode == LookupMode.REVIEWED_ONLY) {
+            return reviewedOnlyOutcome(sink, probe)
+        }
+
         if (probe != null) {
             val recorded = try {
                 store.recordStoredLookup(key, request.phrase, writeStamp())
@@ -178,6 +200,28 @@ class LookupService internal constructor(
                 }
                 deliverGenerationOutcome(outcome, sink)
             }
+        }
+    }
+
+    /**
+     * #34's reviewed-only decision on the pre-slot probe, the one storage read
+     * a reviewed-only lookup makes. Only an authored reference card — a
+     * [SeedProvenance] card at revision 1 — is served, and it is served the
+     * way a stored hit is served ([completeThrough] with
+     * [ServedFrom.STORED]) minus the history write: a reviewed-only read
+     * records nothing. A miss, a generated card, or a corrected seed (a seed
+     * whose revision has moved past 1) all end in the same non-retryable
+     * coverage error, so the web slice sees one clear limit instead of a
+     * per-case vocabulary. The terminal send and its failure handling are the
+     * existing ones: a sink that refuses the terminal write reports
+     * `terminalEventEmitted = false` over the same result.
+     */
+    private fun reviewedOnlyOutcome(sink: LookupEventSink, probe: Card?): LookupResult {
+        val eligible = probe != null && probe.provenance == SeedProvenance && probe.revision == 1L
+        return if (eligible) {
+            completeThrough(sink, checkNotNull(probe), ServedFrom.STORED)
+        } else {
+            rejected(sink, LookupStreamErrorCode.UNSUPPORTED_PHRASE, REVIEWED_COVERAGE_MESSAGE)
         }
     }
 
@@ -471,12 +515,18 @@ class LookupService internal constructor(
         }
     }
 
-    /** Emit the `lookup_error` terminal for [code] and report the rejection. */
-    private fun rejected(sink: LookupEventSink, code: LookupStreamErrorCode): LookupResult =
-        LookupResult.Rejected(code, tryEmit(sink, LookupEvent.Error(streamError(code))))
-
-    private fun streamError(code: LookupStreamErrorCode): LookupStreamError =
-        LookupStreamError(code, MESSAGES.getValue(code), code.retryable)
+    /**
+     * Emit the `lookup_error` terminal for [code] and report the rejection.
+     * [message] defaults to the code's fixed §4 wording; #34's reviewed-only
+     * coverage error is the one answer that carries its own, pinned wording
+     * under the same code.
+     */
+    private fun rejected(
+        sink: LookupEventSink,
+        code: LookupStreamErrorCode,
+        message: String = MESSAGES.getValue(code),
+    ): LookupResult =
+        LookupResult.Rejected(code, tryEmit(sink, LookupEvent.Error(LookupStreamError(code, message, code.retryable))))
 
     companion object {
         /** §6: provider work is limited to six seconds elapsed. */
@@ -484,6 +534,13 @@ class LookupService internal constructor(
 
         /** §6: two generation slots; a third cold key is refused, not queued. */
         internal const val MAX_CONCURRENT_GENERATIONS: Int = 2
+
+        /**
+         * #34: the exact coverage message a reviewed-only lookup answers a
+         * miss, a generated card, or a corrected seed with, under §4's
+         * `unsupported_phrase` code and its non-retryable behavior.
+         */
+        private const val REVIEWED_COVERAGE_MESSAGE: String = "No reviewed card is available for this phrase."
 
         /** §4: user-safe messages — never SQL, stack traces, or provider responses. */
         private val MESSAGES = mapOf(

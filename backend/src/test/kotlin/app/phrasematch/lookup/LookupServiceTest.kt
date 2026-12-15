@@ -147,13 +147,24 @@ class LookupServiceTest {
             content = fixtureContent.copy(source = CardSource(displayPhrase, key.sourceLanguage)),
         )
 
+    /** A committed generation, as it sits in storage after a default-mode lookup stored it. */
+    private fun generatedCard(key: LookupKey): Card =
+        Card(
+            id = UUID.randomUUID(),
+            revision = 1,
+            updatedAt = FIXTURE_INSTANT,
+            provenance = DOUBLE_PROVENANCE,
+            content = generatedContentFor(key),
+        )
+
     private fun service(
         store: CardStore,
         provider: LookupProvider,
         providerTimeout: Duration = LookupService.DEFAULT_PROVIDER_TIMEOUT,
         clock: Clock = FIXED_CLOCK,
         nanoTime: () -> Long = NanoClock(),
-    ): LookupService = LookupService(store, provider, providerTimeout, clock, nanoTime)
+        mode: LookupMode = LookupMode.POC,
+    ): LookupService = LookupService(store, provider, providerTimeout, clock, nanoTime, mode)
 
     // ── recording doubles ───────────────────────────────────────────────────
 
@@ -173,6 +184,10 @@ class LookupServiceTest {
     private class RecordingStore(private val log: MutableList<String>) : CardStore {
         private val cardsByKey = HashMap<LookupKey, Card>()
         val history = mutableListOf<HistoryRow>()
+
+        /** How many [findCard] probes have run, so a mode's probe count is an assertion, not an inference. */
+        var findCalls: Int = 0
+            private set
 
         /** Fires once, on the first [findCard] miss, to simulate a card appearing. */
         var afterFindMissHook: (() -> Unit)? = null
@@ -199,6 +214,7 @@ class LookupServiceTest {
         fun cardFor(key: LookupKey): Card? = synchronized(this) { cardsByKey[key] }
 
         override fun findCard(key: LookupKey): Card? = synchronized(this) {
+            findCalls += 1
             if (failWithJsonOn == StoreExchange.FIND) throw checkedStoredDecodeFailure()
             if (failFind) throw IllegalStateException("db down")
             val card = cardsByKey[key]
@@ -1517,6 +1533,95 @@ class LookupServiceTest {
         assertEquals(ServedFrom.STORED, repeatSink.completedEvent().servedFrom, "and the repeat is labeled for the path it took")
     }
 
+    // ── acceptance: reviewed-only (#34) ─────────────────────────────────────
+
+    @Test
+    fun `reviewed-only serves a revision 1 seed as the stored completion with one probe, no history, and no provider call`() {
+        val log = newLog()
+        val store = RecordingStore(log)
+        val key = keyOf("закручивание гаек")
+        val seeded = seededCard(key, "Закручивание гаек").copy(revision = 1)
+        store.seed(key, seeded)
+        val provider = ScriptedProvider()
+        val subject = service(store, provider, mode = LookupMode.REVIEWED_ONLY)
+
+        val result = subject.lookup(validRequest("  Закручивание гаек  "), RecordingSink(log))
+
+        assertEquals(
+            LookupResult.StoredHit(seeded, terminalEventEmitted = true),
+            result,
+            "the authored card the probe found is the completed card",
+        )
+        assertEquals(listOf("accepted", "complete"), log, "the stored completion follows accepted directly")
+        assertEquals(1, store.findCalls, "reviewed-only calls findCard exactly once, after accepted")
+        assertEquals(emptyList<ProviderRequest>(), provider.requests, "reviewed-only never reaches the provider")
+        assertEquals(emptyList<HistoryRow>(), store.history, "a reviewed-only read records no history")
+    }
+
+    @Test
+    fun `reviewed-only answers a miss, a generated card, and a corrected seed with the exact coverage error`() {
+        val cases = listOf(
+            ReviewedOnlyCase("an absent key") { _, _ -> },
+            ReviewedOnlyCase("a generated card") { store, key ->
+                store.seed(key, generatedCard(key))
+            },
+            ReviewedOnlyCase("a corrected seed") { store, key ->
+                store.seed(key, seededCard(key, "Закручивание гаек").copy(revision = 2))
+            },
+        )
+        for (case in cases) {
+            val log = newLog()
+            val store = RecordingStore(log)
+            val key = fixtureKey
+            case.arrange(store, key)
+            val before = store.cardFor(key)
+            val provider = ScriptedProvider()
+            val subject = service(store, provider, mode = LookupMode.REVIEWED_ONLY)
+            val sink = RecordingSink(log)
+
+            val result = subject.lookup(validRequest("делать из мухи слона"), sink)
+
+            assertEquals(
+                LookupResult.Rejected(LookupStreamErrorCode.UNSUPPORTED_PHRASE, true),
+                result,
+                "${case.what}: the coverage error ends the lookup as a rejection",
+            )
+            assertEquals(
+                listOf("accepted", "error:unsupported_phrase"),
+                log,
+                "${case.what}: accepted, then exactly the coverage terminal",
+            )
+            val error = sink.errorFor(LookupStreamErrorCode.UNSUPPORTED_PHRASE)
+            assertEquals("No reviewed card is available for this phrase.", error.message, case.what)
+            assertFalse(error.retryable, "${case.what}: the coverage error is not retryable")
+            assertEquals(1, store.findCalls, "${case.what}: findCard ran exactly once")
+            assertEquals(emptyList<ProviderRequest>(), provider.requests, "${case.what}: the provider is never called")
+            assertEquals(emptyList<HistoryRow>(), store.history, "${case.what}: nothing is written")
+            assertEquals(before, store.cardFor(key), "${case.what}: the stored state is untouched")
+        }
+    }
+
+    @Test
+    fun `reviewed-only answers a failed store read with the retryable storage_failure`() {
+        val log = newLog()
+        val store = RecordingStore(log).apply { failFind = true }
+        val provider = ScriptedProvider()
+        val subject = service(store, provider, mode = LookupMode.REVIEWED_ONLY)
+
+        val result = subject.lookup(validRequest("делать из мухи слона"), RecordingSink(log))
+
+        assertEquals(
+            LookupResult.Rejected(LookupStreamErrorCode.STORAGE_FAILURE, true),
+            result,
+            "the probe's failure is answered by the existing storage-failure handling",
+        )
+        assertEquals(listOf("accepted", "error:storage_failure"), log)
+        assertEquals(emptyList<ProviderRequest>(), provider.requests, "a dead database is not papered over with a model call")
+    }
+
+    /** One ineligible reviewed-only state: [what] names it, [arrange] puts the double's storage in it. */
+    private class ReviewedOnlyCase(val what: String, val arrange: (RecordingStore, LookupKey) -> Unit)
+
     // ── Spring wiring ───────────────────────────────────────────────────────
 
     @Test
@@ -1529,6 +1634,7 @@ class LookupServiceTest {
         ApplicationContextRunner()
             .withBean(CardStore::class.java, { store })
             .withBean(LookupProvider::class.java, { provider })
+            .withBean(LookupProperties::class.java, { LookupProperties() })
             .withUserConfiguration(LookupService::class.java)
             .run { context: ApplicationContext ->
                 val subject = context.getBean(LookupService::class.java)
