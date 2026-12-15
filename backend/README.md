@@ -32,7 +32,12 @@ coverage limits and never invokes the provider.
 
 Run that backend against its own database, separate from the one the native
 PoC clients use — poc-plan §2's "one local workspace per backend/database".
-Give the reviewed-only workspace its own compose port (`PHRASEMATCH_DB_PORT`)
-and point its backend at that database with `PHRASEMATCH_DB_URL`, so cards
-and history written in one workspace never surface in the other's lookup
-results.
+From the repository root, start the web database:
+
+```sh
+PHRASEMATCH_DB_PORT=55433 docker compose -p phrasematch-web up -d --wait db
+```
+
+The distinct Compose project gives the web database its own volume. Set
+`PHRASEMATCH_DB_URL=jdbc:postgresql://127.0.0.1:55433/phrasematch` for the
+reviewed-only backend.
