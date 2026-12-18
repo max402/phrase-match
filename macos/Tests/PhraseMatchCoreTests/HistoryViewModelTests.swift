@@ -1,0 +1,664 @@
+import Foundation
+@testable import PhraseMatchCore
+import Testing
+
+// MARK: - Gated fake client
+
+/// A `HistoryClient` whose responses are controlled call by call: each
+/// `fetchHistory`/`fetchCard` call registers its continuation, and the test
+/// decides which page or card — or which failure — each call receives, and
+/// when. This is the gate that makes pagination, selection supersession,
+/// and the retry paths deterministic.
+private final class GatedHistoryClient: HistoryClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private var historyContinuations: [CheckedContinuation<HistoryPage, any Error>] = []
+    private var cardContinuations: [CheckedContinuation<FetchedCard, any Error>] = []
+    private var recordedHistoryCalls: [(limit: Int?, before: String?)] = []
+    private var recordedCardCalls: [UUID] = []
+
+    func fetchHistory(limit: Int?, before: String?) async throws -> HistoryPage {
+        try await withCheckedThrowingContinuation { continuation in
+            self.lock.lock()
+            self.recordedHistoryCalls.append((limit, before))
+            self.historyContinuations.append(continuation)
+            self.lock.unlock()
+        }
+    }
+
+    func fetchCard(id: UUID) async throws -> FetchedCard {
+        try await withCheckedThrowingContinuation { continuation in
+            self.lock.lock()
+            self.recordedCardCalls.append(id)
+            self.cardContinuations.append(continuation)
+            self.lock.unlock()
+        }
+    }
+
+    /// The `(limit, before)` arguments of every `fetchHistory` call, in
+    /// call order.
+    var historyCalls: [(limit: Int?, before: String?)] {
+        lock.lock(); defer { lock.unlock() }
+        return recordedHistoryCalls
+    }
+
+    /// The card IDs every `fetchCard` call requested, in call order.
+    var cardCalls: [UUID] {
+        lock.lock(); defer { lock.unlock() }
+        return recordedCardCalls
+    }
+
+    var historyCallCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return recordedHistoryCalls.count
+    }
+
+    var cardCallCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return recordedCardCalls.count
+    }
+
+    /// The absolute call index stays stable: continuations are never
+    /// removed, and a resumed index is skipped rather than resumed twice.
+    private var resumedHistory: Set<Int> = []
+    private var resumedCards: Set<Int> = []
+
+    func completeHistory(_ page: HistoryPage, call index: Int = 0) {
+        if let continuation = takeHistory(at: index) {
+            continuation.resume(returning: page)
+        }
+    }
+
+    func failHistory(_ error: any Error, call index: Int = 0) {
+        if let continuation = takeHistory(at: index) {
+            continuation.resume(throwing: error)
+        }
+    }
+
+    func completeCard(_ card: FetchedCard, call index: Int = 0) {
+        if let continuation = takeCard(at: index) {
+            continuation.resume(returning: card)
+        }
+    }
+
+    func failCard(_ error: any Error, call index: Int = 0) {
+        if let continuation = takeCard(at: index) {
+            continuation.resume(throwing: error)
+        }
+    }
+
+    private func takeHistory(
+        at index: Int
+    ) -> CheckedContinuation<HistoryPage, any Error>? {
+        lock.lock(); defer { lock.unlock() }
+        guard historyContinuations.indices.contains(index),
+              !resumedHistory.contains(index)
+        else { return nil }
+        resumedHistory.insert(index)
+        return historyContinuations[index]
+    }
+
+    private func takeCard(
+        at index: Int
+    ) -> CheckedContinuation<FetchedCard, any Error>? {
+        lock.lock(); defer { lock.unlock() }
+        guard cardContinuations.indices.contains(index),
+              !resumedCards.contains(index)
+        else { return nil }
+        resumedCards.insert(index)
+        return cardContinuations[index]
+    }
+}
+
+// MARK: - Fixture helpers
+
+private let epoch: Date = Date(timeIntervalSince1970: 1_765_446_300)
+
+private func makeItem(id: String,
+                      cardID: UUID,
+                      phrase: String,
+                      secondsAfterEpoch: TimeInterval = 0) -> HistoryItem {
+    HistoryItem(id: id,
+                cardId: cardID,
+                phrase: phrase,
+                sourceLanguage: "ru",
+                lookedUpAt: epoch.addingTimeInterval(secondsAfterEpoch))
+}
+
+private func makePage(items: [HistoryItem], nextBefore: String?) -> HistoryPage {
+    HistoryPage(items: items, nextBefore: nextBefore)
+}
+
+private func makeCard(id: UUID, revision: Int) -> FetchedCard {
+    FetchedCard(
+        card: CardEnvelope(
+            id: id,
+            revision: revision,
+            updatedAt: epoch.addingTimeInterval(60),
+            provenance: CardProvenance(origin: .generated,
+                                       provider: "fake",
+                                       model: "fake-deterministic",
+                                       promptVersion: "poc-1"),
+            content: CardContent(
+                source: CardSource(phrase: "делать из мухи слона", language: "ru"),
+                meaning: "To blow up a trivial matter into a big issue.",
+                targets: [
+                    CardTarget(language: "de",
+                               variants: [CardVariant(phrase: "aus einer Mücke einen Elefanten machen",
+                                                      register: "idiomatic",
+                                                      closenessNote: "Closest counterpart.",
+                                                      example: "Ein Beispiel.")],
+                               warnings: []),
+                    CardTarget(language: "en",
+                               variants: [CardVariant(phrase: "to make a mountain out of a molehill",
+                                                      register: "idiomatic",
+                                                      closenessNote: "Standard equivalent.",
+                                                      example: "An example.")],
+                               warnings: []),
+                ],
+                usageNotes: [],
+                origin: CardOrigin(status: "imagery", note: "Shared tall-tale imagery.")
+            )
+        ),
+        etag: "\"\(revision)\""
+    )
+}
+
+// MARK: - Test support
+
+/// Poll `condition` on the main actor until it holds or the timeout
+/// expires. The view model's tasks are main-actor isolated too, so
+/// suspending here lets them process the gated responses.
+@MainActor
+private func waitUntil(
+    _ condition: @MainActor () -> Bool,
+    timeout: Duration = .seconds(5)
+) async -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while !condition() {
+        if ContinuousClock.now >= deadline { return false }
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    return true
+}
+
+@MainActor
+private func waitForHistoryCall(_ client: GatedHistoryClient, count: Int) async -> Bool {
+    await waitUntil { client.historyCallCount >= count }
+}
+
+@MainActor
+private func waitForCardCall(_ client: GatedHistoryClient, count: Int) async -> Bool {
+    await waitUntil { client.cardCallCount >= count }
+}
+
+// MARK: - Tests
+
+private let cardIDA = UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!
+private let cardIDB = UUID(uuidString: "8c1e5f0a-9b73-4d6e-a2f4-1d5b6e7c8a90")!
+
+@Suite(.serialized) @MainActor
+struct HistoryViewModelTests {
+
+    // MARK: First page and pagination
+
+    /// Reopening the history refreshes the first page: the rows arrive in
+    /// the server's order — newest first, repeats included (plan §3: every
+    /// successful submission creates one entry) — and `hasMore` mirrors
+    /// `nextBefore != null`.
+    @Test func refreshLoadsFirstPageInServerOrderIncludingRepeats() async throws {
+        let client = GatedHistoryClient()
+        let model = HistoryViewModel(client: client)
+
+        model.refresh()
+        #expect(model.listState.isLoading)
+        #expect(await waitForHistoryCall(client, count: 1))
+        // The first page carries no cursor; the limit stays at the
+        // contract default.
+        let firstCall = try #require(client.historyCalls.first)
+        #expect(firstCall.before == nil)
+        #expect(firstCall.limit == nil)
+
+        // Two submissions of the *same* card (a repeat lookup) plus an
+        // older one, exactly as the server ordered them.
+        let page = makePage(items: [
+            makeItem(id: "42", cardID: cardIDA, phrase: "делать из мухи слона",
+                     secondsAfterEpoch: 300),
+            makeItem(id: "41", cardID: cardIDA, phrase: "делать из мухи слона",
+                     secondsAfterEpoch: 200),
+            makeItem(id: "40", cardID: cardIDB, phrase: "закручивание гаек",
+                     secondsAfterEpoch: 100),
+        ], nextBefore: "40")
+        client.completeHistory(page)
+        #expect(await waitUntil { !model.listState.isLoading })
+        await model.runningListTask?.value
+
+        #expect(model.listState.items == page.items)
+        #expect(model.listState.hasMore)
+        #expect(model.listState.failure == nil)
+    }
+
+    /// Load more pages with the decimal-string `nextBefore` cursor
+    /// (architect notes, T-011 review: server order preserved, bigint
+    /// precision kept), appends in that order, and stops on null: a further
+    /// load-more issues no request. The cursor is above 2^53
+    /// (review round 1, nice-to-have): a pipeline that ever round-trips it
+    /// through a `Double` or `Int64`-via-double would lose precision, so
+    /// the re-requested cursor must be the exact decimal string.
+    @Test func loadMoreUsesNextBeforeCursorAndStopsOnNull() async throws {
+        let client = GatedHistoryClient()
+        let model = HistoryViewModel(client: client)
+
+        // 2^53 + 1: the first integer a double cannot represent exactly.
+        let cursorAboveDoublePrecision = "9007199254740993"
+        model.refresh()
+        #expect(await waitForHistoryCall(client, count: 1))
+        client.completeHistory(makePage(items: [
+            makeItem(id: "62", cardID: cardIDA, phrase: "первая"),
+            makeItem(id: "61", cardID: cardIDB, phrase: "вторая"),
+        ], nextBefore: cursorAboveDoublePrecision))
+        #expect(await waitUntil { model.listState.items.count == 2 })
+
+        model.loadMore()
+        #expect(await waitForHistoryCall(client, count: 2))
+        let secondCall = try #require(client.historyCalls.last)
+        // The exact decimal string, not a precision-lost re-encoding
+        // (2^53 + 1 would collapse to 2^53 as a double).
+        #expect(secondCall.before == "9007199254740993")
+        #expect(model.listState.isLoadingMore)
+        #expect(model.listState.items.count == 2)
+
+        let page2 = makePage(items: [
+            makeItem(id: "60", cardID: cardIDA, phrase: "третья"),
+            makeItem(id: "59", cardID: cardIDB, phrase: "четвёртая"),
+        ], nextBefore: nil)
+        client.completeHistory(page2, call: 1)
+        #expect(await waitUntil { !model.listState.isLoadingMore })
+        await model.runningListTask?.value
+
+        // Server order preserved across the page boundary; the end of
+        // history is `nextBefore: null`.
+        #expect(model.listState.items.map(\.id) == ["62", "61", "60", "59"])
+        #expect(!model.listState.hasMore)
+        #expect(model.listState.failure == nil)
+
+        // A load-more at the end of history is a no-op: no further request.
+        model.loadMore()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(client.historyCallCount == 2)
+    }
+
+    /// Load more is ignored while a first page or another page is in
+    /// flight, so a double tap cannot race two requests.
+    @Test func loadMoreIsIgnoredWhileAListOperationIsInFlight() async throws {
+        let client = GatedHistoryClient()
+        let model = HistoryViewModel(client: client)
+
+        // While the first page is in flight there is no cursor yet.
+        model.refresh()
+        #expect(await waitForHistoryCall(client, count: 1))
+        model.loadMore()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        #expect(client.historyCallCount == 1)
+
+        client.completeHistory(makePage(items: [
+            makeItem(id: "10", cardID: cardIDA, phrase: "первая"),
+        ], nextBefore: "10"))
+        #expect(await waitUntil { model.listState.items.count == 1 })
+
+        // While the next page is in flight, a second load-more is ignored.
+        model.loadMore()
+        #expect(await waitForHistoryCall(client, count: 2))
+        model.loadMore()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        #expect(client.historyCallCount == 2)
+
+        client.completeHistory(makePage(items: [], nextBefore: nil), call: 1)
+        #expect(await waitUntil { !model.listState.isLoadingMore })
+        await model.runningListTask?.value
+        #expect(model.listState.items.map(\.id) == ["10"])
+        #expect(!model.listState.hasMore)
+    }
+
+    /// Reopening the history replaces the rows with the fresh first page
+    /// instead of appending to what a previous visit loaded.
+    @Test func refreshReplacesRowsOnReopen() async throws {
+        let client = GatedHistoryClient()
+        let model = HistoryViewModel(client: client)
+
+        model.refresh()
+        #expect(await waitForHistoryCall(client, count: 1))
+        client.completeHistory(makePage(items: [
+            makeItem(id: "30", cardID: cardIDA, phrase: "старая"),
+        ], nextBefore: "30"))
+        #expect(await waitUntil { model.listState.items.count == 1 })
+
+        // The user completes a new lookup elsewhere, then reopens: the
+        // refresh supersedes the stale list.
+        model.refresh()
+        #expect(await waitForHistoryCall(client, count: 2))
+        let secondCall = try #require(client.historyCalls.last)
+        #expect(secondCall.before == nil)
+        client.completeHistory(makePage(items: [
+            makeItem(id: "31", cardID: cardIDB, phrase: "новая"),
+            makeItem(id: "30", cardID: cardIDA, phrase: "старая"),
+        ], nextBefore: nil), call: 1)
+        #expect(await waitUntil { model.listState.items.count == 2 })
+        await model.runningListTask?.value
+        #expect(model.listState.items.map(\.id) == ["31", "30"])
+    }
+
+    /// An in-flight load-more superseded by a refresh cannot repaint: its
+    /// page arrives after the newer first page and is dropped.
+    @Test func supersededLoadMoreCannotRepaintRefreshedPage() async throws {
+        let client = GatedHistoryClient()
+        let model = HistoryViewModel(client: client)
+
+        model.refresh()
+        #expect(await waitForHistoryCall(client, count: 1))
+        client.completeHistory(makePage(items: [
+            makeItem(id: "20", cardID: cardIDA, phrase: "первая"),
+        ], nextBefore: "20"))
+        #expect(await waitUntil { model.listState.items.count == 1 })
+
+        model.loadMore()
+        #expect(await waitForHistoryCall(client, count: 2))
+        let supersededTask = model.runningListTask
+
+        // The user reopens before the page lands.
+        model.refresh()
+        #expect(await waitForHistoryCall(client, count: 3))
+
+        // The superseded load-more's page arrives late…
+        client.completeHistory(makePage(items: [
+            makeItem(id: "19", cardID: cardIDB, phrase: "поздняя"),
+        ], nextBefore: nil), call: 1)
+        await supersededTask?.value
+        #expect(model.listState.items.map(\.id) == ["20"])
+        #expect(model.listState.isLoading)
+
+        // …and the fresh page replaces the list.
+        client.completeHistory(makePage(items: [
+            makeItem(id: "21", cardID: cardIDB, phrase: "свежая"),
+        ], nextBefore: nil), call: 2)
+        #expect(await waitUntil { !model.listState.isLoading })
+        await model.runningListTask?.value
+        #expect(model.listState.items.map(\.id) == ["21"])
+    }
+
+    // MARK: Empty and failed states
+
+    /// Empty history is a distinct, usable state: no rows, no cursor, no
+    /// failure — and Load more has nothing to page.
+    @Test func emptyHistoryIsDistinguishableFromFailure() async throws {
+        let client = GatedHistoryClient()
+        let model = HistoryViewModel(client: client)
+
+        model.refresh()
+        #expect(await waitForHistoryCall(client, count: 1))
+        client.completeHistory(makePage(items: [], nextBefore: nil))
+        #expect(await waitUntil { !model.listState.isLoading })
+        await model.runningListTask?.value
+
+        #expect(model.listState.items.isEmpty)
+        #expect(!model.listState.hasMore)
+        #expect(model.listState.failure == nil)
+
+        model.loadMore()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        #expect(client.historyCallCount == 1)
+    }
+
+    /// A failed first page shows the typed failure (the contract envelope
+    /// survives); `retry()` refreshes the first page again and the rows
+    /// load normally.
+    @Test func failedFirstPageShowsFailureAndRetryRefreshes() async throws {
+        let client = GatedHistoryClient()
+        let model = HistoryViewModel(client: client)
+
+        model.refresh()
+        #expect(await waitForHistoryCall(client, count: 1))
+        client.failHistory(PhraseMatchClientError.http(
+            status: 503,
+            error: ErrorEnvelope(code: "storage_failure",
+                                 message: "The storage is busy.",
+                                 retryable: true)
+        ))
+        #expect(await waitUntil { model.listState.failure != nil })
+        await model.runningListTask?.value
+
+        let failure = try #require(model.listState.failure)
+        #expect(failure.code == "storage_failure")
+        #expect(failure.retryable)
+        #expect(model.listState.items.isEmpty)
+
+        // Retry re-requests the *first* page (no cursor yet).
+        model.retry()
+        #expect(await waitForHistoryCall(client, count: 2))
+        let retryCall = try #require(client.historyCalls.last)
+        #expect(retryCall.before == nil)
+        client.completeHistory(makePage(items: [
+            makeItem(id: "15", cardID: cardIDA, phrase: "первая"),
+        ], nextBefore: nil), call: 1)
+        #expect(await waitUntil { model.listState.failure == nil })
+        await model.runningListTask?.value
+        #expect(model.listState.items.map(\.id) == ["15"])
+    }
+
+    /// A failed *later* page keeps the loaded rows and the failure is
+    /// shown over them; retrying re-requests the same cursor and does not
+    /// duplicate rows — even when the retried page repeats an ID.
+    @Test func failedPageKeepsRowsAndRetryDoesNotDuplicate() async throws {
+        let client = GatedHistoryClient()
+        let model = HistoryViewModel(client: client)
+
+        model.refresh()
+        #expect(await waitForHistoryCall(client, count: 1))
+        client.completeHistory(makePage(items: [
+            makeItem(id: "52", cardID: cardIDA, phrase: "первая"),
+            makeItem(id: "51", cardID: cardIDB, phrase: "вторая"),
+        ], nextBefore: "51"))
+        #expect(await waitUntil { model.listState.items.count == 2 })
+
+        model.loadMore()
+        #expect(await waitForHistoryCall(client, count: 2))
+        client.failHistory(PhraseMatchClientError.timeout, call: 1)
+        #expect(await waitUntil { model.listState.failure != nil })
+        await model.runningListTask?.value
+
+        // The rows survive the failed page; the failure is retryable and
+        // the cursor is intact.
+        #expect(model.listState.items.map(\.id) == ["52", "51"])
+        let failure = try #require(model.listState.failure)
+        #expect(failure.code == "timeout")
+        #expect(failure.retryable)
+        #expect(model.listState.hasMore)
+
+        // Retry re-requests the same exclusive cursor.
+        model.retry()
+        #expect(await waitForHistoryCall(client, count: 3))
+        let retryCall = try #require(client.historyCalls.last)
+        #expect(retryCall.before == "51")
+
+        // The retried page repeats one ID (a defensive-dedupe check): the
+        // list must not show it twice.
+        client.completeHistory(makePage(items: [
+            makeItem(id: "51", cardID: cardIDB, phrase: "вторая"),
+            makeItem(id: "50", cardID: cardIDA, phrase: "третья"),
+        ], nextBefore: nil), call: 2)
+        #expect(await waitUntil { model.listState.failure == nil })
+        await model.runningListTask?.value
+        #expect(model.listState.items.map(\.id) == ["52", "51", "50"])
+    }
+
+    /// A transport failure on the first page becomes an understandable,
+    /// retryable failure rather than a raw error string.
+    @Test func transportFailureIsMappedToRetryableFailure() async throws {
+        let client = GatedHistoryClient()
+        let model = HistoryViewModel(client: client)
+
+        model.refresh()
+        #expect(await waitForHistoryCall(client, count: 1))
+        client.failHistory(PhraseMatchClientError.transport("boom"))
+        #expect(await waitUntil { model.listState.failure != nil })
+        await model.runningListTask?.value
+
+        let failure = try #require(model.listState.failure)
+        #expect(failure.code == "transport")
+        #expect(failure.retryable)
+    }
+
+    // MARK: Selection
+
+    /// Selecting an item fetches its card *by ID* and shows the current
+    /// revision the server returns.
+    @Test func selectingFetchesCardByIDAndShowsCurrentRevision() async throws {
+        let client = GatedHistoryClient()
+        let model = HistoryViewModel(client: client)
+
+        model.select(cardID: cardIDA)
+        #expect(model.cardState == .loading(cardIDA))
+        #expect(await waitForCardCall(client, count: 1))
+        #expect(client.cardCalls == [cardIDA])
+
+        // The card is at revision 3 — the current revision, not whatever
+        // the history row was created against.
+        client.completeCard(makeCard(id: cardIDA, revision: 3))
+        #expect(await waitUntil {
+            if case .loaded(let id, let card) = model.cardState {
+                return id == cardIDA && card.revision == 3
+            }
+            return false
+        })
+        await model.runningCardTask?.value
+    }
+
+    /// A stale selection's *failure* cannot overwrite a newer selection
+    /// that is still loading.
+    @Test func staleSelectionFailureCannotOverwriteNewerLoading() async throws {
+        let client = GatedHistoryClient()
+        let model = HistoryViewModel(client: client)
+
+        model.select(cardID: cardIDA)
+        #expect(await waitForCardCall(client, count: 1))
+        let staleTask = model.runningCardTask
+
+        model.select(cardID: cardIDB)
+        #expect(await waitForCardCall(client, count: 2))
+        #expect(model.cardState == .loading(cardIDB))
+
+        // The slow first selection fails after the newer one took over.
+        client.failCard(PhraseMatchClientError.timeout, call: 0)
+        await staleTask?.value
+        #expect(model.cardState == .loading(cardIDB))
+
+        // The newer selection completes normally.
+        client.completeCard(makeCard(id: cardIDB, revision: 1), call: 1)
+        #expect(await waitUntil {
+            if case .loaded(let id, _) = model.cardState { return id == cardIDB }
+            return false
+        })
+        await model.runningCardTask?.value
+    }
+
+    /// A stale selection's *success* cannot overwrite a newer selection's
+    /// loaded card: the more recent selection wins even when the older
+    /// fetch lands later.
+    @Test func staleSelectionSuccessCannotOverwriteNewerLoaded() async throws {
+        let client = GatedHistoryClient()
+        let model = HistoryViewModel(client: client)
+
+        model.select(cardID: cardIDA)
+        #expect(await waitForCardCall(client, count: 1))
+        let staleTask = model.runningCardTask
+
+        model.select(cardID: cardIDB)
+        #expect(await waitForCardCall(client, count: 2))
+
+        client.completeCard(makeCard(id: cardIDB, revision: 7), call: 1)
+        #expect(await waitUntil {
+            if case .loaded(let id, _) = model.cardState { return id == cardIDB }
+            return false
+        })
+
+        // The older selection's card lands last and must be dropped.
+        client.completeCard(makeCard(id: cardIDA, revision: 2), call: 0)
+        await staleTask?.value
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(model.cardState == .loaded(cardID: cardIDB,
+                                         card: makeCard(id: cardIDB, revision: 7).card))
+    }
+
+    /// A card fetch failure shows a retryable failure for the selected
+    /// item; the list state is untouched.
+    @Test func cardFailureIsShownForTheSelectedItem() async throws {
+        let client = GatedHistoryClient()
+        let model = HistoryViewModel(client: client)
+
+        model.select(cardID: cardIDA)
+        #expect(await waitForCardCall(client, count: 1))
+        client.failCard(PhraseMatchClientError.http(
+            status: 404,
+            error: ErrorEnvelope(code: "not_found",
+                                 message: "No such card.",
+                                 retryable: false)
+        ))
+        #expect(await waitUntil {
+            if case .failed(let id, let failure) = model.cardState {
+                return id == cardIDA && failure.code == "not_found"
+                    && !failure.retryable
+            }
+            return false
+        })
+        await model.runningCardTask?.value
+        #expect(model.listState.items.isEmpty)
+        #expect(model.listState.failure == nil)
+    }
+
+    /// `clearSelection` (the card page's back control) cancels the
+    /// in-flight fetch and resets to `idle`; its late result cannot
+    /// repaint.
+    @Test func clearSelectionResetsAndLateResultCannotRepaint() async throws {
+        let client = GatedHistoryClient()
+        let model = HistoryViewModel(client: client)
+
+        model.select(cardID: cardIDA)
+        #expect(await waitForCardCall(client, count: 1))
+        let pendingTask = model.runningCardTask
+
+        model.clearSelection()
+        #expect(model.cardState == .idle)
+
+        client.completeCard(makeCard(id: cardIDA, revision: 1))
+        await pendingTask?.value
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(model.cardState == .idle)
+    }
+
+    // MARK: Configuration
+
+    /// An invalid backend base URL (nil client) fails every operation
+    /// with a configuration error instead of crashing the surface.
+    @Test func missingClientFailsWithConfigurationError() async throws {
+        let model = HistoryViewModel(client: nil)
+
+        model.refresh()
+        #expect(await waitUntil { model.listState.failure != nil })
+        await model.runningListTask?.value
+        let listFailure = try #require(model.listState.failure)
+        #expect(listFailure.code == "not_configured")
+        #expect(!listFailure.retryable)
+
+        model.select(cardID: cardIDA)
+        #expect(await waitUntil {
+            if case .failed = model.cardState { return true }
+            return false
+        })
+        await model.runningCardTask?.value
+        guard case .failed(_, let cardFailure) = model.cardState else {
+            Issue.record("expected a failed card state, got \(model.cardState)")
+            return
+        }
+        #expect(cardFailure.code == "not_configured")
+        #expect(!cardFailure.retryable)
+    }
+}

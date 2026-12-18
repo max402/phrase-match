@@ -1,2 +1,11 @@
 /.idea/
 .DS_Store
+
+# iOS: build output (ios/.build holds DerivedData and the per-mode test result
+# bundles), Xcode's per-user state, and provisioning files a developer drops in
+# locally while trying a real device.
+/ios/.build/
+DerivedData/
+xcuserdata/
+/ios/**/*.mobileprovision
+/ios/**/*.provisionprofile

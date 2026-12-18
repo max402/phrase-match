@@ -1,0 +1,3 @@
+Environment notes from the coordinator:
+- Full Xcode is being installed on this Mac and its license is not accepted yet, so plain `swift` may exit with a license error. Run Swift commands with `DEVELOPER_DIR=/Library/Developer/CommandLineTools` exported (e.g. `export DEVELOPER_DIR=/Library/Developer/CommandLineTools` first). CLT has no XCTest: use swift-testing.
+- The macOS package already has a workaround for the TestingMacros plugin path in macos/Package.swift; keep it.

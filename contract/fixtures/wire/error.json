@@ -1,0 +1,5 @@
+{
+  "code": "invalid_request",
+  "message": "Phrase must contain 1-160 characters, sourceLanguage must be ru, and targetLanguages must be de, en in that order.",
+  "retryable": false
+}

@@ -1,0 +1,38 @@
+[
+  {
+    "id": "successful-save",
+    "baseRevision": 3,
+    "putStatus": 200,
+    "currentRevision": 4,
+    "structureMatches": true,
+    "draftRetained": false,
+    "canResubmit": false
+  },
+  {
+    "id": "stale-save-reread-succeeded",
+    "baseRevision": 3,
+    "putStatus": 412,
+    "currentRevision": 4,
+    "structureMatches": true,
+    "draftRetained": true,
+    "canResubmit": true
+  },
+  {
+    "id": "stale-save-reread-failed",
+    "baseRevision": 3,
+    "putStatus": 412,
+    "currentRevision": null,
+    "structureMatches": true,
+    "draftRetained": true,
+    "canResubmit": false
+  },
+  {
+    "id": "stale-save-structure-changed",
+    "baseRevision": 3,
+    "putStatus": 412,
+    "currentRevision": 4,
+    "structureMatches": false,
+    "draftRetained": true,
+    "canResubmit": false
+  }
+]

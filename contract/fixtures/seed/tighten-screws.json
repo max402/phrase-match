@@ -1,0 +1,76 @@
+{
+  "source": {
+    "phrase": "Закручивание гаек",
+    "language": "ru"
+  },
+  "meaning": "Tightening of control: making rules, oversight, or demands noticeably stricter, often harshly.",
+  "targets": [
+    {
+      "language": "de",
+      "variants": [
+        {
+          "phrase": "die Daumenschrauben anziehen",
+          "register": "idiomatic, vivid",
+          "closenessNote": "Closest match: thumbscrews carry the same hard pressure imagery as the Russian nuts and convey harsh, resented control.",
+          "example": "Nach der Serie zog der Trainer die Daumenschrauben an."
+        },
+        {
+          "phrase": "die Zügel straffer ziehen",
+          "register": "idiomatic, milder",
+          "closenessNote": "Softer: reins suggest firm guidance and discipline rather than mechanical pressure.",
+          "example": "Die neue Chefin zieht die Zügel straffer."
+        },
+        {
+          "phrase": "Verschärfung",
+          "register": "neutral, noun",
+          "closenessNote": "Neutral nominal paraphrase — a tightening or toughening of rules — with no imagery at all.",
+          "example": "Die Verschärfung der Kontrollen wurde gestern beschlossen."
+        }
+      ],
+      "warnings": [
+        {
+          "phrase": "eine Schraube anziehen",
+          "note": "Literal hardware use only, turning an actual screw; the figurative sense of tightening control needs die Daumenschrauben anziehen."
+        }
+      ]
+    },
+    {
+      "language": "en",
+      "variants": [
+        {
+          "phrase": "to tighten the screws",
+          "register": "idiomatic",
+          "closenessNote": "Direct image match: the same hardware metaphor for steadily increased pressure.",
+          "example": "The manager tightened the screws after the audit."
+        },
+        {
+          "phrase": "to crack down",
+          "register": "neutral-strong",
+          "closenessNote": "Common enforcement wording without hardware imagery; stresses decisive action against laxness.",
+          "example": "City officials cracked down on illegal parking."
+        },
+        {
+          "phrase": "to tighten the reins",
+          "register": "idiomatic, milder",
+          "closenessNote": "Control metaphor from driving; firm guidance rather than punishment.",
+          "example": "After the incident the board tightened the reins."
+        }
+      ],
+      "warnings": [
+        {
+          "phrase": "to screw someone over",
+          "note": "Means to cheat or swindle someone, not to tighten control; do not use it as an equivalent."
+        }
+      ]
+    }
+  ],
+  "usageNotes": [
+    "Imagery contrast: Russian turns nuts (гайки), German pulls thumbscrews (Daumenschrauben), English turns screws — related hardware images, none a literal copy of another.",
+    "Daumenschrauben is strongly negative and recalls torture; reserve it for harsh, resented control and prefer die Zügel straffer ziehen for firm-but-fair contexts.",
+    "Opposite direction, easing control: «ослаблять контроль», \"die Zügel locker lassen\", \"to loosen the reins\", \"to ease off\"."
+  ],
+  "origin": {
+    "status": "imagery",
+    "note": "Treat the nuts, thumbscrews, and screws wording as shared hardware imagery; this card asserts no historical derivation between the three languages."
+  }
+}

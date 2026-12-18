@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schema.phrasematch.local/contract/card-content.schema.json",
+  "title": "CardContent",
+  "description": "Card content shared by provider final output, persisted content, and PUT bodies. Variant list position is rank. Targets appear in the fixed order de, en. Structural only: normalized-equality, whitespace/control-character, and duplicate-phrase invariants live in the contract tests and the backend validator.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["source", "meaning", "targets", "usageNotes", "origin"],
+  "properties": {
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["phrase", "language"],
+      "properties": {
+        "phrase": {"type": "string", "minLength": 1, "maxLength": 160},
+        "language": {"type": "string", "const": "ru"}
+      }
+    },
+    "meaning": {"$ref": "#/$defs/note"},
+    "targets": {
+      "type": "array",
+      "minItems": 2,
+      "prefixItems": [
+        {"allOf": [{"$ref": "#/$defs/target"}, {"type": "object", "properties": {"language": {"type": "string", "const": "de"}}}]},
+        {"allOf": [{"$ref": "#/$defs/target"}, {"type": "object", "properties": {"language": {"type": "string", "const": "en"}}}]}
+      ],
+      "items": false
+    },
+    "usageNotes": {"type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/note"}},
+    "origin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "note"],
+      "properties": {
+        "status": {"type": "string", "enum": ["imagery", "unknown"]},
+        "note": {"$ref": "#/$defs/note"}
+      }
+    }
+  },
+  "$defs": {
+    "phrase": {"type": "string", "minLength": 1, "maxLength": 160},
+    "note": {"type": "string", "minLength": 1, "maxLength": 400},
+    "variant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["phrase", "register", "closenessNote", "example"],
+      "properties": {
+        "phrase": {"$ref": "#/$defs/phrase"},
+        "register": {"type": "string", "minLength": 1, "maxLength": 60},
+        "closenessNote": {"$ref": "#/$defs/note"},
+        "example": {"$ref": "#/$defs/note"}
+      }
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["language", "variants", "warnings"],
+      "properties": {
+        "language": {"type": "string", "enum": ["de", "en"]},
+        "variants": {
+          "type": "array", "minItems": 1, "maxItems": 3, "items": {"$ref": "#/$defs/variant"}
+        },
+        "warnings": {
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["phrase", "note"],
+            "properties": {
+              "phrase": {"$ref": "#/$defs/phrase"},
+              "note": {"$ref": "#/$defs/note"}
+            }
+          }
+        }
+      }
+    }
+  }
+}
