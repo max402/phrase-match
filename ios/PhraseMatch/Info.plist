@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  Only the keys this project cannot carry as INFOPLIST_KEY_ build settings: one usage
+  explanation and one development transport exception. Everything else — bundle keys, the
+  scene manifest, the launch screen — is generated (GENERATE_INFOPLIST_FILE = YES), so this
+  file adds to the generated Info.plist rather than replacing it.
+
+  NSLocalNetworkUsageDescription is what iOS shows when a build connects to a host on the
+  local network, which is what a simulator development build does when it is pointed at a
+  backend running on the Mac.
+
+  App Transport Security: NSAllowsArbitraryLoads is deliberately absent. A global exception
+  would admit plain http for every host and quietly undo, at the transport layer, the endpoint
+  policy that refuses plain http on a device for every host (ClientConfiguration .mobile).
+  The exception is scoped to the loopback hosts GH-57's development backend listens on. A
+  development backend on a LAN address gets its own exception domain per machine, or is
+  reached over https through the tunnel.
+-->
+<dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Phrase Match asks for local network access so a development build on the iOS simulator can reach a backend running on your Mac. Traffic goes only to the backend address you enter in Settings.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>127.0.0.1</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
+			<key>localhost</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
+		</dict>
+	</dict>
+</dict>
+</plist>

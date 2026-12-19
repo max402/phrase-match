@@ -1,0 +1,115 @@
+import SwiftUI
+import PhraseMatchCore
+
+/// The screen where the backend address and the visible target languages are chosen.
+///
+/// Two fields and one decision: the address is validated by `AppModel.apply` — the same
+/// `ClientConfiguration` the session is built from — so the message this screen shows for a
+/// refused address is the message the client itself produced, not a second rule written for
+/// the UI. A refused Save leaves the previous backend, its running lookup and its cached
+/// cards exactly as they were, so this screen keeps the text the user typed for them to fix.
+///
+/// Clearing the address and saving is a choice in itself: the backend is retired, the app
+/// returns to its unconfigured state, and the cleared value is what a relaunch finds (AC3).
+struct SettingsView: View {
+    private let model: AppModel
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var address: String
+    @State private var visibility: TargetVisibility
+    @State private var validationMessage: String?
+
+    init(model: AppModel) {
+        self.model = model
+        // Prefilled with the address as it was typed, not as the cache normalized it, so
+        // reopening Settings never shows a spelling the user never wrote.
+        _address = State(initialValue: model.settings.baseURL ?? "")
+        _visibility = State(initialValue: model.settings.targets)
+    }
+
+    var body: some View {
+        Form {
+            Section("Backend") {
+                TextField("https://backend.example.org", text: $address)
+                    .keyboardType(.URL)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .accessibilityIdentifier("settings.address")
+                Text("The address of the backend this device looks up against. A physical device needs https. On the simulator, plain http is allowed only for a development backend on your own machine — loopback, a private network address, or a .local name. Leave it empty and save to retire the backend.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Target languages") {
+                Picker("Visible target languages", selection: $visibility) {
+                    Text("Both").tag(TargetVisibility.both)
+                    Text("German").tag(TargetVisibility.german)
+                    Text("English").tag(TargetVisibility.english)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("settings.visibility")
+                Text("Visibility changes only what is shown. Every lookup still asks the backend for both languages, and every card keeps both.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Button("Save") { save() }
+                    .accessibilityIdentifier("settings.save")
+                if let validationMessage {
+                    Text(validationMessage)
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("settings.validationMessage")
+                }
+            }
+        }
+        .navigationTitle("Settings")
+    }
+
+    /// Commit what is on the screen.
+    ///
+    /// An empty field means no backend, and trimming is this screen's doing rather than the
+    /// validator's: copy-pasted whitespace is not part of the address the user meant. Anything
+    /// the validator refuses is reported here and changes nothing else (AC4).
+    private func save() {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requested = AppSettings(baseURL: trimmed.isEmpty ? nil : trimmed,
+                                    targets: visibility)
+        do {
+            try model.apply(requested)
+        } catch let error as ClientConfigurationError {
+            validationMessage = Self.message(for: error)
+            return
+        } catch {
+            validationMessage = "The settings could not be saved: \(error.localizedDescription)"
+            return
+        }
+        validationMessage = nil
+        dismiss()
+    }
+
+    /// The user-facing reason for a refusal, wording the fix rather than the rule.
+    private static func message(for error: ClientConfigurationError) -> String {
+        switch error {
+        case let .invalidBaseURL(value):
+            "Enter a full address beginning with https://, such as https://backend.example.org. Refused: \(value)"
+        case let .schemeNotAllowed(scheme):
+            "Only http and https are supported. Refused scheme: \(scheme)."
+        case let .invalidHost(host):
+            "That address has no usable host name. Refused: \(host)"
+        case let .invalidPort(port):
+            "The port “\(port)” is not a number between 1 and 65535."
+        case .credentialsNotAllowed:
+            "Remove the user name and password from the address."
+        case .queryNotAllowed:
+            "Remove the query (the part after ?) from the address."
+        case .fragmentNotAllowed:
+            "Remove the part after # from the address."
+        case let .hostNotAllowedByPolicy(host):
+            "On a physical device the backend address must be https. On the simulator plain http works only for a backend on your own machine. Refused: \(host)"
+        case let .invalidDeadline(field, value):
+            "The \(field) of \(value) seconds is not a usable deadline."
+        }
+    }
+}

@@ -36,8 +36,19 @@
 		AA000000000000000000000B /* PhraseMatchUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.plug-in; includeInIndex = 0; path = PhraseMatchUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		AA0000000000000000000040 /* Exceptions for "PhraseMatch" folder in "PhraseMatch" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+				PhraseMatch.entitlements,
+			);
+			target = AA0000000000000000000013 /* PhraseMatch */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
 /* Begin PBXFileSystemSynchronizedRootGroup section */
-		AA0000000000000000000004 /* PhraseMatch */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = PhraseMatch; sourceTree = "<group>"; };
+		AA0000000000000000000004 /* PhraseMatch */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (AA0000000000000000000040 /* Exceptions for "PhraseMatch" folder in "PhraseMatch" target */); explicitFileTypes = {}; explicitFolders = (); path = PhraseMatch; sourceTree = "<group>"; };
 		AA0000000000000000000005 /* Shared */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = Shared; sourceTree = "<group>"; };
 		AA0000000000000000000006 /* PhraseMatchTests */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = PhraseMatchTests; sourceTree = "<group>"; };
 		AA0000000000000000000007 /* PhraseMatchUITests */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = PhraseMatchUITests; sourceTree = "<group>"; };
@@ -312,10 +323,12 @@
 		AA0000000000000000000034 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = PhraseMatch/PhraseMatch.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = PhraseMatch/Info.plist;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -337,10 +350,12 @@
 		AA0000000000000000000035 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = PhraseMatch/PhraseMatch.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = PhraseMatch/Info.plist;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
