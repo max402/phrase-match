@@ -14,15 +14,18 @@
   App Transport Security: NSAllowsArbitraryLoads is deliberately absent. A global exception
   would admit plain http for every host and quietly undo, at the transport layer, the endpoint
   policy that refuses plain http on a device for every host (ClientConfiguration .mobile).
-  The exception is scoped to the loopback hosts GH-57's development backend listens on. A
-  development backend on a LAN address gets its own exception domain per machine, or is
-  reached over https through the tunnel.
+  NSAllowsLocalNetworking admits plain http to loopback, RFC 1918 and .local hosts — the same
+  local-only set the simulator policy already accepts — so a Settings address that policy
+  allows is not then refused by ATS. The loopback exception domains stay for 127.0.0.1 and
+  localhost. A public host still needs https.
 -->
 <dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Phrase Match asks for local network access so a development build on the iOS simulator can reach a backend running on your Mac. Traffic goes only to the backend address you enter in Settings.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
 		<key>NSExceptionDomains</key>
 		<dict>
 			<key>127.0.0.1</key>

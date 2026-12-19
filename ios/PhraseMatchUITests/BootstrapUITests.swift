@@ -6,7 +6,7 @@ import XCTest
 /// `@MainActor` because `XCUIApplication` and its element queries are main-actor-isolated, and
 /// Swift 6 rejects the unsynchronized access otherwise.
 ///
-/// Three launches, three starting points, and no cleanup step to depend on:
+/// Three launches and three starting points:
 ///
 /// - the defaults the installed app really has, which is the launched-app proof of AC1: a first
 ///   run on the Debug simulator has a backend, and the lookup screen is on screen;
@@ -27,11 +27,13 @@ import XCTest
 /// documented seam, and it is read once at launch — saving during the launch writes what the user
 /// chose, and the next launch without arguments sees the stored value again.
 ///
-/// Nothing here relies on a teardown: the two forced cases never save, so the plain launch keeps
-/// finding the fresh install AC1 describes, whatever order XCTest runs the three in. XCTest may
-/// leave one test's app process running for the next, and launch arguments die with the process,
-/// so every launch here stops a running process first: a plain launch that attached to the
-/// previous test's process would carry that test's starting point.
+/// The two forced cases never save. The Settings walk does: it clears the address, then saves
+/// loopback plus English. That walk restores the Debug simulator default — loopback and
+/// Both — before it finishes, so a later plain launch still finds the fresh-install settings
+/// AC1 describes, whatever order XCTest runs the three in. XCTest may leave one test's app
+/// process running for the next, and launch arguments die with the process, so every launch
+/// here stops a running process first: a plain launch that attached to the previous test's
+/// process would carry that test's starting point.
 @MainActor
 final class BootstrapUITests: XCTestCase {
     /// The versioned settings key, duplicated here on purpose: a UI test target cannot import the
@@ -86,6 +88,7 @@ final class BootstrapUITests: XCTestCase {
     /// retiring the backend when the field is cleared, and configuring the app again when a usable
     /// address is saved (AC3's and AC4's visible half, and AC9's "nothing else moved").
     func testSettingsValidatesAndSavingAnAddressConfiguresTheApp() {
+        defer { restoreDebugSimulatorDefaults() }
         let app = launch(overridingSettingsWith: Self.loopbackSettingsJSON)
 
         let input = element(app, "settings.address")
@@ -141,6 +144,33 @@ final class BootstrapUITests: XCTestCase {
     }
 
     // MARK: - Interaction helpers
+
+    /// Writes the Debug simulator default the plain launch expects: loopback and Both.
+    ///
+    /// Saving during a launch-argument override persists the chosen value, so the Settings
+    /// walk would otherwise leave English (or a cleared address, if it failed mid-way) for
+    /// the next process that starts with no arguments.
+    private func restoreDebugSimulatorDefaults() {
+        let app = XCUIApplication()
+        stopIfRunning(app)
+        app.launch()
+
+        let settingsAction = element(app, "settings.action")
+        XCTAssertTrue(wait(for: settingsAction, timeout: 30),
+                      "restore needs the Settings action on whichever screen is showing")
+        settingsAction.tap()
+
+        let input = element(app, "settings.address")
+        XCTAssertTrue(wait(for: input), "restore needs the backend address field")
+        let picker = visibilityPicker(in: app)
+        XCTAssertTrue(picker.buttons["Both"].exists, "restore needs the Both segment")
+        picker.buttons["Both"].tap()
+        enter(Self.loopbackAddress, in: input)
+        element(app, "settings.save").tap()
+        XCTAssertTrue(wait(for: element(app, "lookup.input"), timeout: 20),
+                      "restoring the Debug default must configure the loopback backend")
+        app.terminate()
+    }
 
     /// Launches with a settings value that is readable for this launch only.
     private func launch(overridingSettingsWith settingsJSON: String) -> XCUIApplication {

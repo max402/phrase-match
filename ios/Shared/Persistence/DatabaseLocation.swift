@@ -65,11 +65,20 @@ enum DatabaseLocation {
     ///     place and must not be chosen separately.
     ///   - containerURL: the group container to use, injected so a test can pass the same
     ///     container to two "processes" on a simulator with no developer team, and pass nil
-    ///     to exercise the fallback. Defaults to the container this process really has.
+    ///     to exercise the fallback. Omit it to look up the container for `groupIdentifier`.
+    static func resolveStorage(
+        groupIdentifier: String = appGroupIdentifier
+    ) -> StorageLocations {
+        resolveStorage(
+            groupIdentifier: groupIdentifier,
+            containerURL: FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: groupIdentifier)
+        )
+    }
+
     static func resolveStorage(
         groupIdentifier: String = appGroupIdentifier,
-        containerURL: URL? = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: appGroupIdentifier)
+        containerURL: URL?
     ) -> StorageLocations {
         if let containerURL, let defaults = UserDefaults(suiteName: groupIdentifier) {
             return StorageLocations(defaults: defaults,

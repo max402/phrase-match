@@ -571,8 +571,9 @@ struct SharedStorageTests {
 /// (AC13).
 @Suite("AppTransportPolicy")
 struct AppTransportPolicyTests {
-    /// No global arbitrary-load exception, and insecure http scoped to the loopback hosts the
-    /// simulator's development backend listens on.
+    /// No global arbitrary-load exception. Local networking is allowed so the simulator can
+    /// reach the RFC 1918 and .local hosts the endpoint policy already accepts; insecure http
+    /// remains scoped to those local hosts plus the loopback exception domains.
     @Test("App Transport Security has no global arbitrary-load exception")
     func noGlobalArbitraryLoadsException() throws {
         let info = try #require(Bundle.main.infoDictionary, "the app bundle has no Info.plist")
@@ -581,6 +582,8 @@ struct AppTransportPolicyTests {
 
         #expect(ats["NSAllowsArbitraryLoads"] == nil,
                 "a global exception would undo the device rule that refuses plain http")
+        #expect(ats["NSAllowsLocalNetworking"] as? Bool == true,
+                "simulator LAN http that policy accepts must not then fail at ATS")
 
         let domains = try #require(ats["NSExceptionDomains"] as? [String: Any],
                                    "no exception domains for the development hosts")
