@@ -1,15 +1,25 @@
 <!doctype html>
-<!-- Phrase Match browser lookup companion (T-015). English page; the
-     Russian source phrase is entered into a labelled input marked lang="ru"
-     and submitted explicitly. #status is the accessible status region and the
-     only place a message is written, so a failure's detailed explanation
-     stays on screen; #result receives the provisional preview and then the
-     completed card. The input has no maxlength: the attribute counts UTF-16
-     code units while the contract caps the phrase at 160 Unicode code points,
-     so a maxlength of 160 would block a phrase of 100 emoji (100 code points
-     the backend accepts, 200 UTF-16 units the attribute counts). The typed
-     length refusal is the contract's, and the proxy's 32 KiB body cap bounds
-     the request either way. -->
+<!-- Phrase Match browser lookup companion (T-015, extended by T-022). English
+     page; the Russian source phrase is entered into a labelled input marked
+     lang="ru" and submitted explicitly. #status is the accessible lookup
+     status region and the only place request feedback is written, so a
+     failure's detailed explanation stays on screen; #result receives the
+     provisional preview and then the completed card, whose variants carry
+     Copy controls announcing through the separate mounted polite live
+     region #copy-status. #retry offers the explicit recovery for a
+     retryable failure while the field still holds the failed phrase. The
+     example buttons are native <button type="button"> controls labelled
+     with their exact seed phrases (marked lang="ru"); activating one fills
+     the field and focuses it without making a request. Enter in the field
+     and the Look up button run the same form submit handler. The form
+     controls stack and wrap, and long phrases, variant text, examples and
+     warning text wrap within the viewport (styles.css). The input has no
+     maxlength: the attribute counts UTF-16 code units while the contract
+     caps the phrase at 160 Unicode code points, so a maxlength of 160
+     would block a phrase of 100 emoji (100 code points the backend
+     accepts, 200 UTF-16 units the attribute counts). The typed length
+     refusal is the contract's, and the proxy's 32 KiB body cap bounds the
+     request either way. -->
 <html lang="en">
   <head>
     <meta charset="utf-8" />
@@ -35,10 +45,18 @@
           autocomplete="off"
           placeholder="делать из мухи слона"
         />
+        <div id="examples" role="group" aria-label="Example phrases">
+          <button type="button" id="example-tighten-screws" lang="ru">Закручивание гаек</button>
+          <button type="button" id="example-dirty-laundry" lang="ru">копаться в грязном белье</button>
+        </div>
         <button type="submit" id="submit">Look up</button>
       </form>
 
       <p id="status" role="status" aria-live="polite"></p>
+
+      <button type="button" id="retry" hidden>Retry</button>
+
+      <p id="copy-status" role="status" aria-live="polite"></p>
 
       <div id="result"></div>
     </main>
