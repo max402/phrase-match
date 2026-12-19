@@ -2,6 +2,7 @@ package app.phrasematch.provider.live
 
 import app.phrasematch.domain.DomainJson
 import com.fasterxml.jackson.core.JacksonException
+import com.fasterxml.jackson.core.JsonFactory
 import com.fasterxml.jackson.core.JsonParser
 import com.fasterxml.jackson.core.JsonToken
 import com.fasterxml.jackson.databind.DeserializationFeature
@@ -468,8 +469,22 @@ internal object DraftCardDecoder {
      * just no longer bite below it. Number length is unlimited for the same reason
      * the scan never converts numerics, and the default string-value cap already
      * sits far above the body bound.
+     *
+     * Field-name canonicalization is off on this factory only. Jackson interns every
+     * distinct property name into a shared symbol table and, with its symbol-hash
+     * overflow guard on, throws a [com.fasterxml.jackson.core.exc.StreamConstraintsException]
+     * once enough distinct names collide — a limit set by the *count* of distinct
+     * names, not their byte length, so a body well under [MAX_ENVELOPE_BYTES] can still
+     * be rejected for the shape of its ignored metadata before a cap signal is read.
+     * Dropping canonicalization removes that name-count wall. Strict duplicate
+     * detection is untouched: the parser compares decoded property names by value, so
+     * a key spelled literally and the same key spelled with `𐈀`-style Unicode escapes
+     * still collide and are refused (see `DraftCardDecoderTest`). The inner reader
+     * keeps the mapper's own canonicalized factory, where a tree never lets a
+     * near-collision decide anything.
      */
     private val envelopeFactory = strictMapper.factory.copy()
+        .disable(JsonFactory.Feature.CANONICALIZE_FIELD_NAMES)
         .setStreamReadConstraints(
             strictMapper.factory.streamReadConstraints().rebuild()
                 .maxNumberLength(Int.MAX_VALUE)
