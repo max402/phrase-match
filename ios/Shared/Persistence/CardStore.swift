@@ -113,4 +113,20 @@ protocol CardStore: Sendable {
     /// the normalized key). A display list may reverse this; the store keeps
     /// the order the submissions happened in.
     func deviceHistory() async throws -> [DeviceHistoryEntry]
+
+    /// Caches one page of the server's history in this scope, beside — never
+    /// merged into — the device history. The merge is transactional and
+    /// idempotent: the rows key on the backend scope plus the history id the
+    /// server gave, so merging the same page twice leaves exactly the same
+    /// rows, and a page merged twice never duplicates a row. Each item keeps
+    /// its original fields, including the id as the exact decimal string the
+    /// wire carried, whether or not this device has a snapshot of the card.
+    func mergeServerHistory(_ page: HistoryPage) async throws
+
+    /// This scope's cached server history, newest first: ids are compared
+    /// numerically as the exact decimal strings they are — by significant
+    /// digit count and then lexicographic value, never through a float — so
+    /// an id beyond a float's exact range still orders correctly. Device
+    /// history is untouched by these reads and writes.
+    func serverHistory() async throws -> [HistoryItem]
 }

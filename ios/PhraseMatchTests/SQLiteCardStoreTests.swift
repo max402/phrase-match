@@ -765,8 +765,8 @@ struct SQLiteCardStoreTests {
 
     // MARK: - Schema initialization
 
-    @Test("A fresh install reaches schema version 1 and reopening runs no further step")
-    func freshInstallReachesVersionOne() async throws {
+    @Test("A fresh install reaches schema version 2 and reopening runs no further step")
+    func freshInstallReachesVersionTwo() async throws {
         try await withDatabaseURL { url in
             try await withStore(at: url) { store in
                 try await store.upsert(cardEnvelope(id: UUID(), revision: 3, sourcePhrase: "ЁЖ"))
@@ -777,9 +777,9 @@ struct SQLiteCardStoreTests {
 
             let raw = try RawConnection(url: url)
             let version = try raw.int64("PRAGMA user_version;")
-            #expect(version == 1, "a fresh install is at the version this build knows")
+            #expect(version == 2, "a fresh install is at the version this build knows")
             let tables = try raw.int64("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table';")
-            #expect(tables == 3, "cards, card_phrase_keys and device_history")
+            #expect(tables == 4, "cards, card_phrase_keys, device_history and server_history")
 
             // The version is already current, so the second open runs no DDL at
             // all and finds both collections exactly as they were left.
@@ -788,14 +788,16 @@ struct SQLiteCardStoreTests {
                 #expect(cached != nil)
                 let history = try await store.deviceHistory()
                 #expect(history.count == 1)
+                let serverRows = try await store.serverHistory()
+                #expect(serverRows.isEmpty)
                 let settings = try await store.storageSettings
                 #expect(settings.journalMode == "wal")
             }
             let versionAfterReopen = try raw.int64("PRAGMA user_version;")
-            #expect(versionAfterReopen == 1)
+            #expect(versionAfterReopen == 2)
             let tablesAfterReopen = try raw.int64(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table';")
-            #expect(tablesAfterReopen == 3, "the current file ran no further step")
+            #expect(tablesAfterReopen == 4, "the current file ran no further step")
         }
     }
 
@@ -828,23 +830,24 @@ struct SQLiteCardStoreTests {
             #expect(keyTable == 0, "so did the phrase mapping it created on the way")
 
             // And the file is still openable by a build that knows the schema:
-            // with the impostor table gone, the same step applies cleanly.
+            // with the impostor table gone, the same step applies cleanly, and
+            // the version-2 step that follows it lands in the same open.
             try blocking.run("DROP TABLE cards;")
             try await withStore(at: url) { store in
                 let history = try await store.deviceHistory()
                 #expect(history.isEmpty)
             }
             let versionAfterRepair = try raw.int64("PRAGMA user_version;")
-            #expect(versionAfterRepair == 1)
+            #expect(versionAfterRepair == 2)
         }
     }
 
     /// What a file looks like when two openers planned the same migration and one
     /// of them got there first: the schema and the rows are already there, and the
-    /// recorded version is behind. Running the step again over that has to change
-    /// nothing but the version it records — the DDL is `IF NOT EXISTS` for exactly
+    /// recorded version is behind. Running the steps again over that has to change
+    /// nothing but the version they record — the DDL is `IF NOT EXISTS` for exactly
     /// this, and `DatabaseMigration.apply` reads the version under the same write
-    /// lock it applies the step under so an opener that waits behind another
+    /// lock it applies the steps under so an opener that waits behind another
     /// commit re-plans from the version the first one recorded.
     @Test("Re-running a step over a schema that is already there keeps every row")
     func migrationReplaysOverExistingTables() async throws {
@@ -854,11 +857,14 @@ struct SQLiteCardStoreTests {
                 try await store.recordCompletion(card: cardEnvelope(id: UUID(), revision: 1,
                                                                     sourcePhrase: "всё"),
                                                  submittedPhrase: "всё", completedAt: instant(0))
+                try await store.mergeServerHistory(HistoryPage(
+                    items: [serverItem(id: "77", cardId: UUID(), phrase: "ЁЖ")],
+                    nextBefore: nil))
             }
 
             let raw = try RawConnection(url: url)
             let versionBeforeReplay = try raw.int64("PRAGMA user_version;")
-            #expect(versionBeforeReplay == 1)
+            #expect(versionBeforeReplay == 2)
             // The version record goes missing while every table and row stays.
             try raw.run("PRAGMA user_version = 0;")
 
@@ -867,14 +873,18 @@ struct SQLiteCardStoreTests {
                 #expect(cached != nil, "the replayed step did not disturb the snapshot")
                 let history = try await store.deviceHistory()
                 #expect(history.count == 1, "or the submission")
+                let serverRows = try await store.serverHistory()
+                #expect(serverRows.count == 1, "or the server row")
             }
 
             let versionAfterReplay = try raw.int64("PRAGMA user_version;")
-            #expect(versionAfterReplay == 1, "the version is recorded again")
+            #expect(versionAfterReplay == 2, "the version is recorded again")
             let snapshotRows = try raw.int64("SELECT COUNT(*) FROM cards;")
             #expect(snapshotRows == 2, "the replay added no snapshot")
             let keyRows = try raw.int64("SELECT COUNT(*) FROM card_phrase_keys;")
             #expect(keyRows == 2, "or no phrase key: still one per normalized phrase")
+            let serverHistoryRows = try raw.int64("SELECT COUNT(*) FROM server_history;")
+            #expect(serverHistoryRows == 1, "or a duplicated server row")
         }
     }
 
@@ -895,6 +905,305 @@ struct SQLiteCardStoreTests {
             #expect(version == 99, "the refusal changed nothing")
             let objects = try raw.int64("SELECT COUNT(*) FROM sqlite_master;")
             #expect(objects == 0, "nothing was created in a file this build refused")
+        }
+    }
+
+    // MARK: - Server history (GH-131)
+
+    /// AC1, the fresh-install half: a page merged into a database this build
+    /// created survives the relaunch field for field — the id as the exact
+    /// decimal string, the phrase and source language as the server's text,
+    /// and the instant to the microsecond — even though no snapshot of the
+    /// card was ever cached beside it.
+    @Test("A fresh install caches a server-history page and reopens it unchanged")
+    func freshInstallCachesAndReopensServerHistory() async throws {
+        try await withDatabaseURL { url in
+            let cardID = UUID()
+            // The wire instant, partway through a second at microsecond
+            // precision: a store that cut the fraction fails the equality.
+            let lookedUpAt = microInstant(11, 654_321)
+
+            try await withStore(at: url) { store in
+                try await store.mergeServerHistory(HistoryPage(
+                    items: [serverItem(id: "42", cardId: cardID, phrase: "ЁЖ",
+                                       sourceLanguage: "ru", lookedUpAt: lookedUpAt)],
+                    nextBefore: "42"))
+            }
+
+            let reopened = try SQLiteCardStore(databaseURL: url, backendKey: pilotBackend)
+            let history = try await reopened.serverHistory()
+            #expect(history.count == 1, "one server row, one cache entry")
+            #expect(history[0] == HistoryItem(id: "42", cardId: cardID, phrase: "ЁЖ",
+                                              sourceLanguage: "ru", lookedUpAt: lookedUpAt),
+                    "the reopened row keeps every field the wire carried")
+            #expect(history[0].lookedUpAt == lookedUpAt,
+                    "the instant survives to the microsecond it arrived at")
+
+            // The row persisted although this device never cached the card:
+            // `server_history` names the card by the id the server gave it and
+            // holds no reference into `cards`.
+            let raw = try RawConnection(url: url)
+            let snapshotRows = try raw.int64("SELECT COUNT(*) FROM cards;")
+            #expect(snapshotRows == 0, "no snapshot was needed for the server row")
+            let version = try raw.int64("PRAGMA user_version;")
+            #expect(version == 2, "the fresh install is at the version that has the table")
+        }
+    }
+
+    /// AC1, the upgrade half: a file left by a version-1 build — the three
+    /// original tables and a device submission in them — is brought to version
+    /// 2 in place, keeps every row it already had, and then supports server
+    /// history exactly like a fresh install.
+    @Test("A version-1 database upgrades to server history and keeps its rows")
+    func versionOneDatabaseUpgradesToServerHistory() async throws {
+        try await withDatabaseURL { url in
+            // The version-1 schema exactly as the first migration step wrote
+            // it, plus one device submission and one cached card in it.
+            let v1 = try RawConnection(url: url)
+            try v1.run("""
+                CREATE TABLE cards (
+                    backend_key TEXT NOT NULL,
+                    card_id TEXT NOT NULL,
+                    normalized_phrase TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    card_json TEXT NOT NULL,
+                    PRIMARY KEY (backend_key, card_id)
+                );
+                """)
+            try v1.run("""
+                CREATE TABLE card_phrase_keys (
+                    backend_key TEXT NOT NULL,
+                    normalized_phrase TEXT NOT NULL,
+                    card_id TEXT NOT NULL,
+                    PRIMARY KEY (backend_key, normalized_phrase)
+                );
+                """)
+            try v1.run("""
+                CREATE TABLE device_history (
+                    id TEXT NOT NULL,
+                    backend_key TEXT NOT NULL,
+                    card_id TEXT NOT NULL,
+                    phrase TEXT NOT NULL,
+                    completed_at_reference_seconds REAL NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    PRIMARY KEY (backend_key, id)
+                );
+                """)
+            try v1.run("PRAGMA user_version = 1;")
+            let legacyCardID = UUID()
+            let legacyCompletedAt = microInstant(3, 111_222)
+            try v1.run("INSERT INTO device_history "
+                + "(id, backend_key, card_id, phrase, completed_at_reference_seconds, sequence) "
+                + "VALUES ('\(UUID().uuidString)', '\(pilotBackend)', "
+                + "'\(legacyCardID.uuidString)', 'старое', "
+                + "\(legacyCompletedAt.timeIntervalSinceReferenceDate), 1);")
+
+            // Opening the upgraded file runs the version-2 step in place.
+            try await withStore(at: url) { store in
+                let legacyHistory = try await store.deviceHistory()
+                #expect(legacyHistory.count == 1, "the version-1 row survived the upgrade")
+                #expect(legacyHistory[0].cardID == legacyCardID)
+                #expect(legacyHistory[0].completedAt == legacyCompletedAt)
+
+                try await store.mergeServerHistory(HistoryPage(
+                    items: [serverItem(id: "5", cardId: UUID(), phrase: "всё")],
+                    nextBefore: nil))
+                let serverRows = try await store.serverHistory()
+                #expect(serverRows.count == 1, "the upgraded database supports server history")
+            }
+
+            let raw = try RawConnection(url: url)
+            let version = try raw.int64("PRAGMA user_version;")
+            #expect(version == 2, "the upgrade recorded version 2")
+            let deviceHistoryRows = try raw.int64("SELECT COUNT(*) FROM device_history;")
+            #expect(deviceHistoryRows == 1, "the upgrade added no device row")
+            let serverHistoryRows = try raw.int64("SELECT COUNT(*) FROM server_history;")
+            #expect(serverHistoryRows == 1, "one server row from the merge")
+        }
+    }
+
+    /// AC2: the merge is idempotent. The rows key on the backend scope plus
+    /// the history id the server gave, so replaying the same page — within one
+    /// session or across a relaunch — lands on the same keys and leaves the
+    /// cache exactly as the first merge left it.
+    @Test("Merging one page twice does not duplicate rows")
+    func mergingOnePageTwiceDoesNotDuplicateRows() async throws {
+        try await withDatabaseURL { url in
+            let firstID = UUID()
+            let secondID = UUID()
+            let page = HistoryPage(
+                items: [serverItem(id: "10", cardId: firstID, phrase: "ЁЖ",
+                                   lookedUpAt: instant(1)),
+                        serverItem(id: "9", cardId: secondID, phrase: "всё",
+                                   lookedUpAt: instant(0))],
+                nextBefore: "9")
+
+            try await withStore(at: url) { store in
+                try await store.mergeServerHistory(page)
+                // The same page again, then again: idempotent by contract.
+                try await store.mergeServerHistory(page)
+                try await store.mergeServerHistory(page)
+
+                let history = try await store.serverHistory()
+                // The page was built newest-id-first ("10" then "9"), which is
+                // exactly the order the store answers with.
+                #expect(history == page.items, "the cache holds exactly the page, once")
+            }
+
+            // And the same merge replayed by a later session changes nothing
+            // either, because the keys the rows carry are the server's own.
+            let reopened = try SQLiteCardStore(databaseURL: url, backendKey: pilotBackend)
+            try await reopened.mergeServerHistory(page)
+            let afterRelaunch = try await reopened.serverHistory()
+            #expect(afterRelaunch == page.items)
+
+            let raw = try RawConnection(url: url)
+            let serverHistoryRows = try raw.int64("SELECT COUNT(*) FROM server_history;")
+            #expect(serverHistoryRows == 2, "two server ids, two rows — three merges later")
+        }
+    }
+
+    /// AC3: the server-history half never touches the device-history half. A
+    /// page merged over a card this device also submitted keeps both rows as
+    /// they were — the submission still shows the spelling the writer typed,
+    /// the snapshot still answers, and no row count moved.
+    @Test("A server-history merge changes no device-history rows")
+    func serverHistoryMergeChangesNoDeviceHistoryRows() async throws {
+        try await withDatabaseURL { url in
+            let cardID = UUID()
+            let card = cardEnvelope(id: cardID, revision: 2, sourcePhrase: "ЁЖ")
+
+            try await withStore(at: url) { store in
+                try await store.recordCompletion(card: card, submittedPhrase: " ЁЖ ",
+                                                 completedAt: instant(7))
+                // A server row for the same card, under a server id of its own.
+                try await store.mergeServerHistory(HistoryPage(
+                    items: [serverItem(id: "77", cardId: cardID, phrase: "ЁЖ",
+                                       sourceLanguage: "ru", lookedUpAt: instant(6))],
+                    nextBefore: nil))
+
+                let history = try await store.deviceHistory()
+                #expect(history.count == 1, "still exactly the one submission")
+                #expect(history[0].cardID == cardID)
+                #expect(history[0].phrase.utf8.elementsEqual(" ЁЖ ".utf8),
+                        "the submission keeps the spelling the writer typed")
+                #expect(history[0].completedAt == instant(7))
+                let cached = try await store.card(id: cardID)
+                #expect(cached == card, "the device's own snapshot is untouched")
+
+                let raw = try RawConnection(url: url)
+                let deviceHistoryRows = try raw.int64("SELECT COUNT(*) FROM device_history;")
+                #expect(deviceHistoryRows == 1)
+                let snapshotRows = try raw.int64("SELECT COUNT(*) FROM cards;")
+                #expect(snapshotRows == 1)
+                let serverHistoryRows = try raw.int64("SELECT COUNT(*) FROM server_history;")
+                #expect(serverHistoryRows == 1, "the merge wrote to its own table only")
+            }
+        }
+    }
+
+    /// AC4 and the ticket's worked example: ids `9`, `10` and `9007199254740993`
+    /// order `9007199254740993`, `10`, `9`. The comparison runs on the decimal
+    /// strings by significant digit count and lexicographic value, never
+    /// through a float — `9007199254740993` is past the first integer a
+    /// `Double` cannot hold exactly — and two rows sharing one card UUID both
+    /// persist.
+    @Test("Server-history order treats large ids as exact decimal strings")
+    func serverHistoryOrdersLargeIdsExactly() async throws {
+        try await withDatabaseURL { url in
+            // One card behind three server rows: the primary key is the scope
+            // plus the history id, so rows sharing a card UUID are three rows.
+            let sharedCardID = UUID()
+            let otherCardID = UUID()
+            let page = HistoryPage(
+                items: [serverItem(id: "9", cardId: sharedCardID, phrase: "девять",
+                                   lookedUpAt: instant(0)),
+                        serverItem(id: "10", cardId: sharedCardID, phrase: "десять",
+                                   lookedUpAt: instant(1)),
+                        serverItem(id: "9007199254740993", cardId: sharedCardID,
+                                   phrase: "за пределами double", lookedUpAt: instant(2)),
+                        serverItem(id: "8", cardId: otherCardID, phrase: "восемь",
+                                   lookedUpAt: instant(3))],
+                nextBefore: nil)
+
+            try await withStore(at: url) { store in
+                try await store.mergeServerHistory(page)
+                let history = try await store.serverHistory()
+
+                // Descending by exact value: a lexicographic order would put
+                // "9" first and a float cast would collide the two 16-digit
+                // neighbours; both failures show up here.
+                #expect(history.map(\.id) == ["9007199254740993", "10", "9", "8"],
+                        "the order is numeric on the exact decimal strings")
+                let bySharedID = history.filter { $0.cardId == sharedCardID }
+                #expect(bySharedID.count == 3, "two rows sharing one card UUID both persist")
+                #expect(history.map(\.phrase) == ["за пределами double", "десять", "девять",
+                                                  "восемь"])
+            }
+
+            // The large id came back as the exact wire string, not a rounded
+            // number wearing one.
+            let raw = try RawConnection(url: url)
+            let storedID = try raw.text("""
+                SELECT history_id FROM server_history WHERE length(history_id) = 16;
+                """)
+            #expect(storedID == "9007199254740993", "the column holds the wire string exactly")
+        }
+    }
+
+    /// ADR 0001 item 8 for the new table: the partition is the backend scope,
+    /// so the same server id merged into two scopes is two rows, and each
+    /// scope's list answers with only its own.
+    @Test("Server history is partitioned by backend scope in one file")
+    func serverHistoryIsPartitionedByBackendScope() async throws {
+        try await withDatabaseURL { url in
+            let pilotCardID = UUID()
+            let betaCardID = UUID()
+
+            let pilot = try SQLiteCardStore(databaseURL: url, backendKey: pilotBackend)
+            let beta = try SQLiteCardStore(databaseURL: url, backendKey: betaBackend)
+
+            // The same server id in both scopes on purpose: the primary key is
+            // the scope plus the id, so it stays two rows.
+            try await pilot.mergeServerHistory(HistoryPage(
+                items: [serverItem(id: "77", cardId: pilotCardID, phrase: "пилот")],
+                nextBefore: nil))
+            try await beta.mergeServerHistory(HistoryPage(
+                items: [serverItem(id: "77", cardId: betaCardID, phrase: "бета")],
+                nextBefore: nil))
+
+            let inPilot = try await pilot.serverHistory()
+            #expect(inPilot.count == 1, "one scope's cache holds only its own rows")
+            #expect(inPilot[0].cardId == pilotCardID)
+            #expect(inPilot[0].phrase == "пилот")
+            let inBeta = try await beta.serverHistory()
+            #expect(inBeta.count == 1)
+            #expect(inBeta[0].cardId == betaCardID)
+            #expect(inBeta[0].phrase == "бета")
+
+            let raw = try RawConnection(url: url)
+            let serverHistoryRows = try raw.int64("SELECT COUNT(*) FROM server_history;")
+            #expect(serverHistoryRows == 2, "the same server id is one row per scope")
+        }
+    }
+
+    /// The store is reachable through the protocol for the new methods too:
+    /// later tickets hold a `CardStore`, not a `SQLiteCardStore`.
+    @Test("Server history is usable through the CardStore protocol")
+    func serverHistoryUsableThroughTheCardStoreProtocol() async throws {
+        try await withDatabaseURL { url in
+            let store: CardStore = try SQLiteCardStore(databaseURL: url, backendKey: pilotBackend)
+            let cardID = UUID()
+            try await store.mergeServerHistory(HistoryPage(
+                items: [serverItem(id: "3", cardId: cardID, phrase: "ЁЖ",
+                                   lookedUpAt: instant(0))],
+                nextBefore: nil))
+            let history = try await store.serverHistory()
+            #expect(history.count == 1)
+            #expect(history[0].id == "3")
+            #expect(history[0].cardId == cardID)
+            let deviceHistory = try await store.deviceHistory()
+            #expect(deviceHistory.isEmpty, "the device half is a separate collection")
         }
     }
 
@@ -1011,6 +1320,16 @@ private func cardEnvelope(id: UUID, revision: Int, sourcePhrase: String,
             ],
             usageNotes: ["Used about small problems made large."],
             origin: CardOrigin(status: "imagery", note: "From the image of a flea made large.")))
+}
+
+/// One server-history page item in the wire shape: the id is the decimal
+/// string the server sent, and the instant defaults to a whole second unless
+/// a test names one.
+private func serverItem(id: String, cardId: UUID, phrase: String,
+                        sourceLanguage: String = "ru",
+                        lookedUpAt: Date = instant(0)) -> HistoryItem {
+    HistoryItem(id: id, cardId: cardId, phrase: phrase,
+                sourceLanguage: sourceLanguage, lookedUpAt: lookedUpAt)
 }
 
 /// An instant a whole number of seconds after the epoch.
