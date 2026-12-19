@@ -97,6 +97,37 @@ The last line comes from a query that answered, not from a missing one: the harn
 
 > Note (2026-12-14, from the first harness run): the history check initially required stored phrases to be trim-stable, but §3 and §4 keep history query text exactly as submitted — padding included. The first run therefore failed on a harness expectation, not on the backend; the check now asserts only that the as-submitted phrase is not blank, and the reruns passed.
 
+## Latency gate (GH-39)
+
+`scripts/poc-latency.py` measures the poc-plan §6 first-useful gate on the warmed disposable stack, with the two cohorts measured separately: **stored** — fixture hits on the two curated seeds, alternated, where the complete stored card is the useful result — and **cold** — the generated fixture phrase, where the useful result is the preview of `accepted → preview → complete` under `servedFrom: "generated"`. Each cohort runs five warm-up submissions then thirty serial measured submissions. One monotonic clock starts at request submission and stops when the useful event and the terminal `complete` have been parsed; header arrival and `accepted` do not count. Every sample is checked for its expected event order, `servedFrom` and terminal event. Before every cold submission — warm-ups included — only the designated generated fixture card and the history rows linked to it are deleted, by canonical key with `origin = 'generated'`, inside the Compose project the harness claimed (`PHRASEMATCH_SMOKE_COMPOSE_PROJECT`, never through a host port or JDBC URL), outside the timed interval. The gate fails on any sample error or a nearest-rank p95 for first-useful content above 1,000 ms in either cohort; p50 and p95 are reported per cohort for first useful and completion. The measurement pieces that need no backend — the nearest-rank percentile, the 1,000 ms boundary, the accepted-only sample, the reset scoping and its ordering — are unit-tested in `scripts/tests/test_poc_latency.py`.
+
+### Commands
+
+```console
+$ python3 -m unittest discover -s scripts/tests -p 'test_poc_latency.py'
+$ PHRASEMATCH_DB_PORT=55443 ./scripts/poc-smoke.sh scripts/poc-latency.py
+```
+
+### Observed outcome
+
+Run on Maxim's Mac on 2026-12-19. Hardware as the scenario recorded it: `macOS-27.2.1-arm64-arm-64bit-Mach-O on arm64, 10 CPUs, Python 3.15.2`; the backend built and ran on Temurin JDK 21.0.11 (the `java` on the PATH), Docker 29.9.2 with Compose v5.7.0. `55433` was held by an unrelated `ssh` tunnel, so the run passed `PHRASEMATCH_DB_PORT=55443` and kept HTTP 18081, under its own project name `phrasematch-smoke-1797692855-77242` with a fresh volume; `GET /health answered 200 after 3s over 5 probes`.
+
+- `python3 -m unittest discover -s scripts/tests -p 'test_poc_latency.py'`: 36 tests, `OK` — the ticket's percentile example (thirty samples from 1 to 30 ms give p50 15 ms and p95 29 ms) and the rank arithmetic against float noise; the threshold boundary (a first-useful p95 of exactly 1,000 ms passes, 1,001 ms fails, and the rank decides it rather than the average); the accepted-only stream (no first-useful result, no terminal event — a sample error that fails the gate) together with the wrong shapes in both directions (a stored hit answered from `generated`, a cold miss answered from `stored`, a cold miss without its preview, a stored hit carrying one, a preview without its example); the reset scoping (the command names the claimed project and this repository's `compose.yaml` with no JDBC URL or host port, and the SQL deletes only the fixture key's generated card and only its own history rows) and the ordering (on one shared log, reset and submit alternate thirty-five times, warm-ups included, and a failed reset is still followed by its submission); and a full canned run recording five warm-ups and thirty measured submissions per cohort with separate p50 and p95 for first useful and completion, its evidence line passing the same audit the harness runs.
+- `PHRASEMATCH_DB_PORT=55443 ./scripts/poc-smoke.sh scripts/poc-latency.py`: exit 0, all 8 checks `pass`, 0 errors. Measured counts: 5 warm-ups and 30 measured submissions per cohort; 35/35 cold-cohort fixture resets. Nearest-rank percentiles over the 30 measured samples of each cohort:
+
+| Cohort | Metric | p50 | p95 |
+|---|---|---|---|
+| stored (fixture hits) | first useful | 7.0 ms | 9.5 ms |
+| stored (fixture hits) | complete | 7.0 ms | 9.5 ms |
+| cold (generated fixture) | first useful | 4.8 ms | 5.2 ms |
+| cold (generated fixture) | complete | 174.6 ms | 181.3 ms |
+
+  First-useful p95 is 9.5 ms stored and 5.2 ms cold against the 1,000 ms gate: **pass** in both cohorts. Every stored sample carried `accepted → complete` under `servedFrom: "stored"`; every cold sample carried `accepted → preview → complete` under `servedFrom: "generated"`, which is also the standing proof that each reset left the phrase cold. Teardown removed only the project this run claimed, verified by `no container, network or volume remains for project phrasematch-smoke-1797692855-77242`. The run's logs are in the temporary directory the harness printed (`poc-smoke.rup89v`); the per-sample durations are in that run's captured scenario log, and the whole outcome is reproducible with the command above.
+
+### GUI spot check (app timer) — pending
+
+§6 records the GUI spot checks separately from this automated record: the macOS app's own timer on a warmed stack, checked in the editor flows rather than by the harness. That record is **pending** with the manual acceptance work tracked in GH-37; the automated numbers above do not stand in for it.
+
 ## Manual acceptance — pending
 
-The browser companion check against the real backend and the macOS GUI flows need the browser acceptance work tracked in GH-37; that record is **pending** until the separate manual acceptance PR files it. Latency cohorts (poc-plan §6) are likewise not part of the automated record above.
+The browser companion check against the real backend and the macOS GUI flows need the browser acceptance work tracked in GH-37; that record is **pending** until the separate manual acceptance PR files it. The §6 latency cohorts are recorded above, under the Latency gate (GH-39); their GUI spot checks are pending there as well.
