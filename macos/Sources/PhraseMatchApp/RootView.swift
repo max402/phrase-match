@@ -31,17 +31,26 @@ final class RootView: NSView {
     static let contentWidth: CGFloat = panelContentWidth - 32
 
     /// The phrase input. Focused by `PanelController` on each show.
+    ///
+    /// Submission is bound to an explicit Return (or the Look up button)
+    /// only: ending editing must not fire the action (GH-189). Focusing
+    /// the field on every panel show ends and restarts editing, and the
+    /// cell's default `sendsActionOnEndEditing` behavior turned that
+    /// focus change into an empty submit — greeting the writer with
+    /// "Type a phrase to look up." before any input.
     let phraseField: NSTextField = {
         let field = NSTextField(string: "")
         field.placeholderString = "Phrase"
         field.bezelStyle = .roundedBezel
+        field.cell?.sendsActionOnEndEditing = false
         field.translatesAutoresizingMaskIntoConstraints = false
         return field
     }()
 
     /// The explicit submit control. Its Return key equivalent makes
-    /// pressing Return in the focused field submit as well.
-    private let submitButton: NSButton = {
+    /// pressing Return in the focused field submit as well. Internal so
+    /// the offscreen open-path tests (GH-189) can press it.
+    let submitButton: NSButton = {
         let button = NSButton(title: "Look up", target: nil, action: nil)
         button.bezelStyle = .rounded
         button.keyEquivalent = "\r"
