@@ -569,6 +569,19 @@ class DraftCardDecoderTest {
             DraftCardDecoder.decodeResponse(trailingAfterDeep, DraftLanguage.ENGLISH, 16_000),
             "a second document after a deep-metadata envelope is refused",
         )
+
+        // A duplicate whose two spellings agree only once JSON `\uXXXX` escapes are decoded —
+        // one key in literal Cyrillic, the same key with one letter spelled as a `\uXXXX`
+        // escape — proves the envelope parser keeps refusing repeated properties even with its
+        // field-name canonicalization disabled: detection compares decoded names, not raw bytes
+        // or interned symbols. finish=length does not outrank it, because the complete outer
+        // document is validated before either cap signal is read.
+        val escapedDuplicate = "\"метрики\":1,\"мет\\u0440ики\":2"
+        assertEquals(
+            DraftDecodeResult.InvalidOutput,
+            decode(englishDraftInner, finish = "length", tokensJson = "10", metricsJson = escapedDuplicate),
+            "a duplicate that only matches after Unicode-escape decoding is still a duplicate",
+        )
     }
 
     @Test
