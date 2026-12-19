@@ -1,0 +1,143 @@
+import Foundation
+import PhraseMatchCore
+
+/// The device's live connection to one backend: its client, its scoped local data, and the
+/// operations a retiring backend has to stop.
+///
+/// One session exists per active *normalized* endpoint, so `https://PILOT.example.org:443/`
+/// and `https://pilot.example.org` are the same session rather than two caches of one
+/// backend, while `https://pilot.example.org/pilot-a` and `.../pilot-b` are two sessions
+/// that can never see each other's cards (ADR 0001 item 8). The key is the validated base
+/// URL's absolute string, produced once by `ClientConfiguration` and then immutable, which
+/// is also what makes the "did the backend change?" comparison a string comparison instead
+/// of a re-parse.
+///
+/// A session is retired, not reused: `AppModel` replaces it on a genuine backend change and
+/// calls `cancel` on the old one. `isRetired` is what every callback that still carries the
+/// old session checks — through `AppModel.deliverIfCurrent` — so a late frame, a late
+/// history page or a late card read cannot update the screen the new backend owns (AC8).
+@MainActor
+final class BackendSession {
+    /// This session's identity, unique among all sessions the app has created — including
+    /// two sessions pointing at the same backend, which is why a settings value that merely
+    /// respells the current address keeps the session it already had.
+    let id: UUID
+
+    /// The immutable backend key: the normalized base URL's absolute string. `CardStore`
+    /// scopes both of its collections by exactly this string, so the key the cache is
+    /// partitioned by and the key a settings change is compared against cannot drift apart.
+    let backendKey: String
+
+    /// The client for this backend, built from the configuration the key came from.
+    let client: PhraseMatchClient
+
+    /// This backend's cache and device history, and nothing else's (AC7).
+    let store: any CardStore
+
+    /// Whether this session has been retired by `cancel`.
+    private(set) var isRetired = false
+
+    /// The lookup stream deadline a mobile client runs on, seconds (AC10): a generated
+    /// lookup outlives a JSON request, so the two operations get their own budgets.
+    ///
+    /// `nonisolated` because `productionConfiguration` is a plain `@Sendable` closure that has
+    /// to read them, and they are two immutable numbers nothing about them ties to the main
+    /// actor.
+    nonisolated static let lookupDeadline: TimeInterval = 120
+
+    /// A single JSON request's deadline, seconds (AC10).
+    nonisolated static let requestDeadline: TimeInterval = 15
+
+    /// How a raw endpoint string becomes a validated, normalized `ClientConfiguration`.
+    typealias EndpointConfiguration = @Sendable (String) throws -> ClientConfiguration
+
+    /// The production validator: the mobile policy, the two mobile deadlines, and this
+    /// environment's own device-or-simulator answer — a physical device refuses plain http
+    /// for every host, and the simulator accepts it only against local-only hosts.
+    ///
+    /// Tests inject a different validator to exercise the other half of that split on the
+    /// simulator they run on; production never does.
+    nonisolated static let productionConfiguration: EndpointConfiguration = { rawEndpoint in
+        try ClientConfiguration(baseURLString: rawEndpoint,
+                                policy: .mobile,
+                                lookupDeadline: BackendSession.lookupDeadline,
+                                requestDeadline: BackendSession.requestDeadline)
+    }
+
+    init(id: UUID = UUID(), backendKey: String, client: PhraseMatchClient, store: any CardStore) {
+        self.id = id
+        self.backendKey = backendKey
+        self.client = client
+        self.store = store
+    }
+
+    /// The key `rawEndpoint` normalizes to, or nil for no backend.
+    ///
+    /// Validation is the same call `make` performs, so a caller can decide whether an edit
+    /// is a backend change *before* building any replacement resources — which is what keeps
+    /// an equivalent spelling (`https://PILOT.example.org:443/` typed again as
+    /// `https://pilot.example.org`) from opening a second store and cancelling a lookup that
+    /// is running happily against the same backend (AC6, AC9).
+    static func backendKey(for rawEndpoint: String?,
+                           configuration: EndpointConfiguration = productionConfiguration) throws
+        -> String? {
+        guard let rawEndpoint else { return nil }
+        return try configuration(rawEndpoint).baseURL.absoluteString
+    }
+
+    /// Validate `rawEndpoint` and build everything the session needs: the client for the
+    /// normalized endpoint and the cache scoped to its key.
+    ///
+    /// Everything happens before anything is committed, and a throw leaves the caller's
+    /// current session and stored settings untouched (AC4). Nothing here sends a request:
+    /// a refused address never reaches the network, because `ClientConfiguration` rejects it
+    /// during parsing (AC5).
+    ///
+    /// - Parameter session: the transport the client is built over. nil lets the client build its
+    ///   own, which is what the app does; a test hands in a transport that counts requests to see
+    ///   that a refused endpoint never reached one.
+    static func make(rawEndpoint: String,
+                     databaseURL: URL,
+                     configuration: EndpointConfiguration = productionConfiguration,
+                     session: URLSession? = nil) throws -> BackendSession {
+        let validated = try configuration(rawEndpoint)
+        let key = validated.baseURL.absoluteString
+        return BackendSession(backendKey: key,
+                              client: try PhraseMatchClient(configuration: validated,
+                                                           session: session),
+                              store: try SQLiteCardStore(databaseURL: databaseURL,
+                                                         backendKey: key))
+    }
+
+    /// Register `cancel` to run when this session is retired.
+    ///
+    /// The owner of an in-flight lookup, a history page, or any other backend operation
+    /// registers here rather than holding a private reference, so replacing the session is
+    /// enough to stop every operation the retired backend started (AC7). A registration made
+    /// after retirement is run at once: the operation it guards has already lost its right to
+    /// be seen, so leaving it running would only cost work.
+    func registerCancellation(_ cancel: @escaping @MainActor () -> Void) {
+        guard !isRetired else {
+            cancel()
+            return
+        }
+        cancellations.append(cancel)
+    }
+
+    /// Retire this session: run every registered cancellation exactly once, and mark the
+    /// session retired so nothing it still has in flight can paint.
+    ///
+    /// Calling it again does nothing, which lets `AppModel` retire a session from more than
+    /// one path without double-cancelling.
+    func cancel() {
+        guard !isRetired else { return }
+        isRetired = true
+        let registered = cancellations
+        cancellations.removeAll()
+        for cancel in registered {
+            cancel()
+        }
+    }
+
+    private var cancellations: [@MainActor () -> Void] = []
+}
