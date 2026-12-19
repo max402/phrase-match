@@ -228,6 +228,18 @@ public struct PhraseMatchClient: Sendable {
         session.configuration.timeoutIntervalForResource
     }
 
+    /// The idle timeout the client's own session carries: also the longest of
+    /// the two operation deadlines. Foundation lets a *more restrictive*
+    /// session policy beat a request's own `timeoutInterval`, so the default
+    /// sixty-second session value would otherwise cut a lookup configured for
+    /// 120 seconds short while it waited for more data — the per-operation
+    /// value on the `URLRequest` is only the ceiling the session does not
+    /// clamp. An injected session reports whatever it was built with; there
+    /// the client-side race in `withResourceDeadline` is authoritative.
+    var configuredRequestTimeout: TimeInterval {
+        session.configuration.timeoutIntervalForRequest
+    }
+
     /// Create a client from a validated endpoint and its operation deadlines
     /// (ticket #62, GH-57): the configuration's normalised base URL, the
     /// lookup stream on `lookupDeadline`, and a single JSON request on
@@ -235,9 +247,9 @@ public struct PhraseMatchClient: Sendable {
     /// deployed backend; the macOS defaults stay on `init(baseURLString:)`.
     ///
     /// - Parameter session: an injected session (tests register mock
-    ///   protocols); otherwise a session whose resource timeout covers the
-    ///   longest operation, with each request's idle timeout set to its own
-    ///   operation.
+    ///   protocols); otherwise a session whose timeout intervals cover the
+    ///   longest operation — so the session never clamps a shorter request
+    ///   policy — with each request's idle timeout set to its own operation.
     public init(configuration: ClientConfiguration, session: URLSession? = nil) throws {
         self.init(baseURL: configuration.baseURL,
                   session: session,
@@ -308,12 +320,20 @@ public struct PhraseMatchClient: Sendable {
             self.session = session
         } else {
             let configuration = URLSessionConfiguration.default
+            let longestOperation = max(lookupDeadline, requestDeadline)
             // `timeoutIntervalForResource` is a ceiling on the whole transfer,
             // so it takes the *longest* operation: a lookup may legitimately run
             // for its full budget while a JSON request is cut off far earlier.
-            // Each request's *idle* timeout is the shorter, per-operation value,
-            // set on the `URLRequest` itself in `send` and `runLookup`.
-            configuration.timeoutIntervalForResource = max(lookupDeadline, requestDeadline)
+            // `timeoutIntervalForRequest` takes the same value only because a
+            // more restrictive *session* policy outranks a request's own
+            // `timeoutInterval`: left at the sixty-second default it would cap a
+            // 120-second lookup stream at 60 seconds of waiting for data. It
+            // stays above every per-operation idle timeout, so it never decides
+            // which operation ends when — the shorter per-operation value on the
+            // `URLRequest` in `send` and `runLookup`, plus the client-side race,
+            // do that.
+            configuration.timeoutIntervalForResource = longestOperation
+            configuration.timeoutIntervalForRequest = longestOperation
             self.session = URLSession(configuration: configuration)
         }
     }

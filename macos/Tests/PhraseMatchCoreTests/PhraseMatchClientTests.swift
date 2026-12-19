@@ -5,8 +5,9 @@ import Darwin
 #endif
 // `@testable` for the internal initializer that carries the shortened
 // resource deadline and the redirect-allowance control: both stay out of
-// the public API, and for `configuredResourceTimeout`, the resource timeout
-// the client's own session carries.
+// the public API, and for `configuredResourceTimeout` and
+// `configuredRequestTimeout`, the timeout intervals the client's own session
+// carries.
 @testable import PhraseMatchCore
 import Testing
 
@@ -561,8 +562,9 @@ func makeFittingContent() -> CardContent {
         #expect(PhraseMatchClient.defaultBaseURLString == "http://127.0.0.1:8080")
         #expect(PhraseMatchClient.resourceDeadline == 12)
         // Both operations on the default paths keep the twelve-second budget,
-        // which is what the session's resource timeout then carries.
+        // which is what both of the session's timeout intervals then carry.
         #expect(client.configuredResourceTimeout == 12)
+        #expect(client.configuredRequestTimeout == 12)
     }
 
     // MARK: Configured client (ticket #62 / GH-57)
@@ -652,12 +654,18 @@ func makeFittingContent() -> CardContent {
         #expect(MockURLProtocol.recordedRequests.count == 1)
     }
 
-    /// Foundation measures `timeoutIntervalForResource` over the *whole*
-    /// transfer, so the session the client builds for itself takes the longest
-    /// of the two operation deadlines — a lookup may run its full budget even
-    /// though a JSON request is cut off far earlier — and the macOS default
-    /// paths keep the twelve-second ceiling.
-    @Test func productionSessionResourceTimeoutCoversTheLongestOperation() throws {
+    /// The session the client builds for itself lifts *both* of its timeout
+    /// intervals to the longest of the two operation deadlines.
+    /// `timeoutIntervalForResource` is a ceiling on the whole transfer, so it
+    /// must cover a full lookup even though a JSON request is cut off far
+    /// earlier; `timeoutIntervalForRequest` matters for the same reason a more
+    /// restrictive session policy outranks a request's own `timeoutInterval` —
+    /// at Foundation's sixty-second default it would cap a lookup configured
+    /// for 120 seconds at 60 seconds of waiting for data. Neither interval ever
+    /// decides which operation ends first (the per-request idle timeouts and the
+    /// client-side race do), and the macOS default paths keep both at the
+    /// twelve-second ceiling.
+    @Test func productionSessionTimeoutsCoverTheLongestOperation() throws {
         let mobile = try PhraseMatchClient(configuration: ClientConfiguration(
             baseURLString: "https://pilot.example.org",
             policy: .mobile,
@@ -665,6 +673,7 @@ func makeFittingContent() -> CardContent {
             requestDeadline: 15
         ))
         #expect(mobile.configuredResourceTimeout == 120)
+        #expect(mobile.configuredRequestTimeout == 120)
 
         // The other way round: the longest operation is the JSON budget.
         let inverted = try PhraseMatchClient(configuration: ClientConfiguration(
@@ -674,9 +683,28 @@ func makeFittingContent() -> CardContent {
             requestDeadline: 120
         ))
         #expect(inverted.configuredResourceTimeout == 120)
+        #expect(inverted.configuredRequestTimeout == 120)
 
         let mac = try PhraseMatchClient(baseURLString: "http://127.0.0.1:8080")
         #expect(mac.configuredResourceTimeout == PhraseMatchClient.resourceDeadline)
+        #expect(mac.configuredRequestTimeout == PhraseMatchClient.resourceDeadline)
+    }
+
+    /// A session the caller injects is never reconfigured: the client reports
+    /// its timeouts as they were built, and its own deadline race is what makes
+    /// the operation budgets authoritative on such a session.
+    @Test func injectedSessionsKeepTheirOwnTimeouts() throws {
+        let plain = URLSessionConfiguration.default
+        plain.timeoutIntervalForRequest = 60
+        plain.timeoutIntervalForResource = 60
+        let client = try PhraseMatchClient(configuration: ClientConfiguration(
+            baseURLString: "https://pilot.example.org",
+            policy: .mobile,
+            lookupDeadline: 120,
+            requestDeadline: 15
+        ), session: URLSession(configuration: plain))
+        #expect(client.configuredResourceTimeout == 60)
+        #expect(client.configuredRequestTimeout == 60)
     }
 
     /// A configured base path is the only prefix: the contract path is not

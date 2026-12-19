@@ -714,7 +714,7 @@ struct HistoryViewModelTests {
         let model = HistoryViewModel(client: client)
 
         model.refresh()
-        #expect(await waitForHistoryCall(client, count: 1))
+        try await waitForHistoryCall(client, count: 1)
         client.failHistory(PhraseMatchClientError.offline)
         #expect(await waitUntil { model.listState.failure != nil })
         await model.runningListTask?.value
