@@ -116,6 +116,46 @@ enum DatabaseMigration {
                                         "completed_at_reference_seconds", "sequence"]),
             ]
         ),
+        // Version 2 adds the server-history half of GH-131 (#57): a locally
+        // cached copy of `GET /history` rows, kept beside — never merged into —
+        // `device_history`.
+        //
+        // - `server_history` holds one row per server history row this device
+        //   has seen. Its primary key is the backend scope plus `history_id`,
+        //   the same partition ADR 0001 item 8 applies everywhere, so two
+        //   backends' histories coexist in one file and merging a page twice
+        //   lands on the same keys instead of duplicating rows.
+        // - `history_id` is the id the server gave the row, kept as the exact
+        //   decimal string the wire carried: server ids are bigints, and a
+        //   float cannot hold every one exactly (2^53+1 is the first that a
+        //   REAL rounds away), so the column is TEXT and the store orders it
+        //   by significant digit count and lexicographic value rather than
+        //   casting it to a number.
+        // - The item's original fields are stored even when this device has
+        //   no snapshot of the card: `card_id` is the id the server named,
+        //   not a reference into `cards`, so a server row for a card never
+        //   cached here still persists and re-reads as it arrived.
+        Step(
+            version: 2,
+            statements: [
+                """
+                CREATE TABLE IF NOT EXISTS server_history (
+                    backend_key TEXT NOT NULL,
+                    history_id TEXT NOT NULL,
+                    card_id TEXT NOT NULL,
+                    phrase TEXT NOT NULL,
+                    source_language TEXT NOT NULL,
+                    looked_up_at REAL NOT NULL,
+                    PRIMARY KEY (backend_key, history_id)
+                );
+                """,
+            ],
+            tables: [
+                TableContract(table: "server_history",
+                              columns: ["backend_key", "history_id", "card_id", "phrase",
+                                        "source_language", "looked_up_at"]),
+            ]
+        ),
     ]
 
     /// The highest version this build can bring a file to.

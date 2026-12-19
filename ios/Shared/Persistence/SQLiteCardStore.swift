@@ -42,6 +42,8 @@ actor SQLiteCardStore: CardStore {
     private let updatePhraseKey: SQLiteStatement
     private let appendDeviceRow: SQLiteStatement
     private let selectDeviceHistory: SQLiteStatement
+    private let mergeServerRow: SQLiteStatement
+    private let selectServerHistory: SQLiteStatement
 
     /// Opens (creating the file when it is not there yet) the database at
     /// `databaseURL` and looks every row up under `backendKey`.
@@ -139,6 +141,32 @@ actor SQLiteCardStore: CardStore {
             SELECT id, card_id, phrase, completed_at_reference_seconds
                 FROM device_history WHERE backend_key = ?1 ORDER BY sequence ASC;
             """)
+        // The merge is the idempotent half of the server-history contract:
+        // the row keys on the scope plus the history id the server gave, so a
+        // page merged twice lands on the same keys and the second pass
+        // rewrites the same rows to the same values instead of duplicating
+        // them. The id is bound as text — the exact decimal string the wire
+        // carried — because server ids are bigints and a float cannot hold
+        // every one exactly.
+        self.mergeServerRow = try database.prepare(
+            """
+            INSERT INTO server_history
+                (backend_key, history_id, card_id, phrase, source_language, looked_up_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT (backend_key, history_id) DO UPDATE SET
+                    card_id = excluded.card_id,
+                    phrase = excluded.phrase,
+                    source_language = excluded.source_language,
+                    looked_up_at = excluded.looked_up_at;
+            """)
+        // Read in any order: the numeric order of the ids is decided here in
+        // Swift from the stored decimal strings, never by casting the column
+        // to a number SQLite or a float could round.
+        self.selectServerHistory = try database.prepare(
+            """
+            SELECT history_id, card_id, phrase, source_language, looked_up_at
+                FROM server_history WHERE backend_key = ?1;
+            """)
     }
 
     /// The settings this store's connection is actually running with.
@@ -184,6 +212,35 @@ actor SQLiteCardStore: CardStore {
         return entries
     }
 
+    /// This scope's cached server history, newest id first.
+    ///
+    /// The order is computed here from the stored decimal strings — never by
+    /// casting `history_id` to an integer or a float, which would round away
+    /// the last digit of any id past 2^53 — so an id like
+    /// `9007199254740993` compares exactly and the list matches the order the
+    /// server's own descending id order gives.
+    func serverHistory() throws -> [HistoryItem] {
+        try selectServerHistory.reset()
+        defer { try? selectServerHistory.reset() }
+        try selectServerHistory.bind(backendKey, at: 1)
+
+        var items: [HistoryItem] = []
+        while try selectServerHistory.step() {
+            // Every field comes back as the wire carried it: the id is the
+            // exact decimal string, the phrase and the source language are
+            // the server's own text, and the instant is the same REAL round
+            // trip a device-history completion takes.
+            let id = try selectServerHistory.text(at: 0)
+            let cardID = try Self.decodedUUID(selectServerHistory.text(at: 1), column: "card_id")
+            let phrase = try selectServerHistory.text(at: 2)
+            let sourceLanguage = try selectServerHistory.text(at: 3)
+            let lookedUpAt = Date(timeIntervalSinceReferenceDate: try selectServerHistory.double(at: 4))
+            items.append(HistoryItem(id: id, cardId: cardID, phrase: phrase,
+                                     sourceLanguage: sourceLanguage, lookedUpAt: lookedUpAt))
+        }
+        return items.sorted { Self.decimalGreater($0.id, than: $1.id) }
+    }
+
     // MARK: - Writing
 
     /// Stores `card` as this scope's snapshot for its own id and gives the card's
@@ -222,6 +279,20 @@ actor SQLiteCardStore: CardStore {
             try self.writeSnapshot(card)
             try self.mapSourceKey(card)
             try self.mapSubmittedKey(cardID: card.id, submittedPhrase: submittedPhrase)
+        }
+    }
+
+    /// Caches one page of the server's history in this scope in a single
+    /// transaction: every row keys on the scope plus the history id the
+    /// server gave, so the merge is idempotent — replaying the same page
+    /// rewrites the same rows to the same values instead of adding rows — and
+    /// a failure partway through the page takes the whole page back with it.
+    /// Device history and the card cache are not touched.
+    func mergeServerHistory(_ page: HistoryPage) throws {
+        try inTransaction {
+            for item in page.items {
+                try self.writeServerHistoryRow(item)
+            }
         }
     }
 
@@ -324,6 +395,39 @@ actor SQLiteCardStore: CardStore {
         // entries are stamped mid-second, not on a millisecond boundary.
         try appendDeviceRow.bind(completedAt.timeIntervalSinceReferenceDate, at: 5)
         try appendDeviceRow.execute()
+    }
+
+    /// Writes one server-history row exactly as its wire item arrived: the
+    /// id as the decimal string the server sent (never converted to a number),
+    /// the phrase and source language as the server's text, and the card by the
+    /// id the server named — which needs no snapshot of the card to exist here.
+    private func writeServerHistoryRow(_ item: HistoryItem) throws {
+        try mergeServerRow.reset()
+        defer { try? mergeServerRow.reset() }
+        try mergeServerRow.bind(backendKey, at: 1)
+        try mergeServerRow.bind(item.id, at: 2)
+        try mergeServerRow.bind(item.cardId.uuidString, at: 3)
+        try mergeServerRow.bind(item.phrase, at: 4)
+        try mergeServerRow.bind(item.sourceLanguage, at: 5)
+        try mergeServerRow.bind(item.lookedUpAt.timeIntervalSinceReferenceDate, at: 6)
+        try mergeServerRow.execute()
+    }
+
+    /// Orders two server ids numerically without a floating point anywhere:
+    /// the string with more significant digits is the greater number, and
+    /// equal-length digit strings compare lexicographically, which is exactly
+    /// numeric order for digits. Leading zeros are not significant, so they
+    /// are dropped before either rule; a string that is all zeros ties with
+    /// every other zero. This is what keeps `9007199254740993` — past the
+    /// first integer a `Double` cannot represent exactly — sorting above `10`
+    /// and `9` by its exact value.
+    private static func decimalGreater(_ lhs: String, than rhs: String) -> Bool {
+        let left = lhs.drop(while: { $0 == "0" })
+        let right = rhs.drop(while: { $0 == "0" })
+        if left.count != right.count {
+            return left.count > right.count
+        }
+        return left > right
     }
 
     private func inTransaction(_ body: () throws -> Void) throws {
