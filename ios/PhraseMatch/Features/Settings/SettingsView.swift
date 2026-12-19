@@ -94,6 +94,8 @@ struct SettingsView: View {
         switch error {
         case let .invalidBaseURL(value):
             "Enter a full address beginning with https://, such as https://backend.example.org. Refused: \(value)"
+        case let .schemeNotAllowed(scheme) where scheme == "http":
+            "On a physical device the backend address must be https. On the simulator plain http works only for a backend on your own machine. Refused: \(scheme)"
         case let .schemeNotAllowed(scheme):
             "Only http and https are supported. Refused scheme: \(scheme)."
         case let .invalidHost(host):
