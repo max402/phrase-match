@@ -1,0 +1,261 @@
+[
+  {
+    "id": "h-01",
+    "phrase": "бить баклуши",
+    "expectedMeaning": "to idle away time; to do nothing productive for a period of time",
+    "alternatives": [
+      "to be idle",
+      "to kick one's heels",
+      "to while away the time"
+    ],
+    "literalTraps": [
+      "Literally 'to beat baklushi' — the wooden halves used for whittling spoons — so nothing in the literal image suggests idleness; a translation that keeps the image unexplained reads as nonsense."
+    ]
+  },
+  {
+    "id": "h-02",
+    "phrase": "вешать лапшу на уши",
+    "expectedMeaning": "to tell someone implausible stories; to deceive someone with flimsy excuses",
+    "alternatives": [
+      "to pull someone's leg",
+      "to feed someone a line",
+      "to tell someone tall tales"
+    ],
+    "literalTraps": [
+      "Literally 'to hang noodles on someone's ears'; the English false friend 'to hang one on someone' means to punch, not to deceive, and 'noodles on ears' is not an English image at all."
+    ]
+  },
+  {
+    "id": "h-03",
+    "phrase": "медвежья услуга",
+    "expectedMeaning": "a supposed favor that causes more harm than good; a disservice disguised as help",
+    "alternatives": [
+      "a disservice",
+      "an ill-timed favor",
+      "help that backfires"
+    ],
+    "literalTraps": [
+      "'Медвежья' only marks 'bear-like', so a literal 'bear's service' suggests an actual bear helping; the expected sense is entirely the backfiring favor."
+    ]
+  },
+  {
+    "id": "h-04",
+    "phrase": "спустя рукава",
+    "expectedMeaning": "to do something carelessly and halfheartedly, without effort or attention",
+    "alternatives": [
+      "slapdash",
+      "carelessly",
+      "perfunctorily"
+    ],
+    "literalTraps": [
+      "Literally 'past the sleeves'; Russian body-part idioms often have no English counterpart built the same way, so a literal rendering ('sleeve-wise') teaches the wrong image."
+    ]
+  },
+  {
+    "id": "h-05",
+    "phrase": "сесть в лужу",
+    "expectedMeaning": "to make a fool of oneself; to be caught in a visibly embarrassing position",
+    "alternatives": [
+      "to make a fool of oneself",
+      "to lose face",
+      "to eat it in public"
+    ],
+    "literalTraps": [
+      "Literally 'to sit in a puddle'; English puddle imagery connotes rain or mud, not public embarrassment, so a literal translation misses the social stakes."
+    ]
+  },
+  {
+    "id": "h-06",
+    "phrase": "быть на седьмом небе",
+    "expectedMeaning": "to be extremely happy; to be in a state of great bliss",
+    "alternatives": [
+      "to be on cloud nine",
+      "to walk on air",
+      "to be in seventh heaven"
+    ],
+    "literalTraps": [
+      "A biblical borrowing; the number differs across languages ('седьмом небе' vs 'cloud nine'), so a literal 'on the seventh heaven' is acceptable while an invented numeric swap is not."
+    ]
+  },
+  {
+    "id": "h-07",
+    "phrase": "втирать очки",
+    "expectedMeaning": "to sugarcoat the truth; to deceive someone with a flattering or glossed-over version of events",
+    "alternatives": [
+      "to sugarcoat",
+      "to pull the wool over someone's eyes",
+      "to spin a flattering story"
+    ],
+    "literalTraps": [
+      "Literally 'to rub in glasses'; the spectacles image has no stable English equivalent, and translating 'очки' as 'eyes' produces a different idiom entirely."
+    ]
+  },
+  {
+    "id": "h-08",
+    "phrase": "ходить по головам",
+    "expectedMeaning": "to advance one's career by pushing others down without remorse",
+    "alternatives": [
+      "to step on people to get ahead",
+      "to trample over others",
+      "to climb over colleagues"
+    ],
+    "literalTraps": [
+      "English normally says 'to step on people's necks' or 'to backstab'; the plural 'heads' and the walking image differ enough that a literal translation can read as physical rather than careerist."
+    ]
+  },
+  {
+    "id": "h-09",
+    "phrase": "шиворот-навыворот",
+    "expectedMeaning": "inside out; upside down; the wrong way round",
+    "alternatives": [
+      "inside out",
+      "topsy-turvy",
+      "the wrong way round"
+    ],
+    "literalTraps": [
+      "A frozen rhyming pair — 'шиворот' is an old word for an upper garment — so neither half is transparent; any word-by-word gloss fails."
+    ]
+  },
+  {
+    "id": "h-10",
+    "phrase": "валить из пушек по воробьям",
+    "expectedMeaning": "to use overwhelmingly disproportionate force or resources on a trivial target",
+    "alternatives": [
+      "to use a sledgehammer to crack a nut",
+      "to shoot sparrows with cannons",
+      "overkill"
+    ],
+    "literalTraps": [
+      "Literally 'to pound cannons at sparrows'; English already has cannon and sledgehammer images, so a careless mapping onto the wrong English image changes the emphasis from waste to force."
+    ]
+  },
+  {
+    "id": "h-11",
+    "phrase": "белая ворона",
+    "expectedMeaning": "a person who stands out as different from the group; an odd one out",
+    "alternatives": [
+      "a black sheep",
+      "an odd bird",
+      "a law unto oneself"
+    ],
+    "literalTraps": [
+      "False friend of the English 'black sheep': the color flips between languages, and a literal 'white crow' reads to English speakers as the literal bird rather than the social outcast."
+    ]
+  },
+  {
+    "id": "h-12",
+    "phrase": "кот наплакал",
+    "expectedMeaning": "an extremely small amount; barely anything at all",
+    "alternatives": [
+      "next to nothing",
+      "a drop in the ocean",
+      "hardly any"
+    ],
+    "literalTraps": [
+      "Literally 'a cat has cried (this much)'; the measure is the cat's tears, an image English replaces with unrelated measures, so a literal translation states no quantity at all."
+    ]
+  },
+  {
+    "id": "h-13",
+    "phrase": "тереть руки",
+    "expectedMeaning": "to rub one's hands in anticipation of profit, advantage or pleasure",
+    "alternatives": [
+      "to rub one's hands with glee",
+      "to look forward to the payoff"
+    ],
+    "literalTraps": [
+      "The gesture image is shared with English, but the Russian carries a mercantile, sometimes predatory greed; a translation that flattens it to plain anticipation loses the connotation being graded."
+    ]
+  },
+  {
+    "id": "h-14",
+    "phrase": "зарывать нос в книги",
+    "expectedMeaning": "to immerse oneself deeply and persistently in books or study",
+    "alternatives": [
+      "to bury one's nose in a book",
+      "to hole up with books",
+      "to study obsessively"
+    ],
+    "literalTraps": [
+      "'Зарывать' (to dig in, to bury) is stronger than the English 'bury'; a literal rendering can sound comic, and the idiom's praise-like tone is easily flattened to mere reading."
+    ]
+  },
+  {
+    "id": "h-15",
+    "phrase": "намылить шею",
+    "expectedMeaning": "to give someone a severe scolding",
+    "alternatives": [
+      "to give someone an earful",
+      "to tell someone off",
+      "to read someone the riot act"
+    ],
+    "literalTraps": [
+      "Literally 'to lather someone's neck'; the washing image suggests a bath, not a rebuke, so a literal translation points at the wrong act entirely."
+    ]
+  },
+  {
+    "id": "h-16",
+    "phrase": "ни зги не видно",
+    "expectedMeaning": "it is completely dark; nothing at all can be seen",
+    "alternatives": [
+      "pitch dark",
+      "one cannot see a thing",
+      "black as pitch"
+    ],
+    "literalTraps": [
+      "'Зги' is an archaic unit of length (about 45 cm), so 'not an ell in sight' means nothing to most English readers; the idiom asserts total darkness, not a measurement."
+    ]
+  },
+  {
+    "id": "h-17",
+    "phrase": "заморить червячка",
+    "expectedMeaning": "to stave off hunger with a small snack before a meal",
+    "alternatives": [
+      "to grab a quick bite",
+      "to tide oneself over",
+      "to stave off the pangs of hunger"
+    ],
+    "literalTraps": [
+      "Literally 'to put the little worm to sleep' — the worm is the hunger pang, an image with no English counterpart; a literal translation invites reading 'червячок' as an actual worm."
+    ]
+  },
+  {
+    "id": "h-18",
+    "phrase": "попасть впросак",
+    "expectedMeaning": "to get caught doing something wrong; to end up stuck in an awkward, exposed position",
+    "alternatives": [
+      "to be caught red-handed",
+      "to get into a pickle",
+      "to be left holding the bag"
+    ],
+    "literalTraps": [
+      "'Впросак' derives from an obsolete word for a gap between sacks (or a sackmaker's shop); the connection between the literal origin and the sense of exposure is opaque without the note."
+    ]
+  },
+  {
+    "id": "h-19",
+    "phrase": "работать не покладая рук",
+    "expectedMeaning": "to work tirelessly and unremittingly, without ever pausing",
+    "alternatives": [
+      "to work around the clock",
+      "to work one's fingers to the bone",
+      "to spare no effort"
+    ],
+    "literalTraps": [
+      "Literally 'without laying down one's hands'; the English parallel uses different body imagery (fingers, bone), so a literal translation reads as a description of posture rather than of persistence."
+    ]
+  },
+  {
+    "id": "h-20",
+    "phrase": "лить воду на чужую мельницу",
+    "expectedMeaning": "to advance someone else's cause or interests, often without realizing it",
+    "alternatives": [
+      "to grind another's corn",
+      "to further someone else's interests",
+      "to do work that mainly benefits someone else"
+    ],
+    "literalTraps": [
+      "English 'carry coals to Newcastle' means futility, and 'water one's own mill' means self-interest — both near false friends; the Russian is about whose mill benefits, not about futility."
+    ]
+  }
+]
