@@ -30,6 +30,18 @@
 #
 # Usage:  ./scripts/poc-smoke.sh [repository-relative-python-scenario]
 #
+# A scenario is resolved to a canonical regular file *inside this checkout* and then run
+# once with the backend URL as its argv[1]. A path that traverses out of the repository,
+# and a link that resolves outside it, are refused before the project name is claimed, the
+# ports are probed or the build spends its minutes.
+#
+# The backend is launched with an allowlisted environment — the OS variables a JVM needs
+# and nothing else — with spring.config.location pinned to the packaged
+# classpath:/application.yml and the selected port and JDBC URL named on its own command
+# line, so neither an inherited SPRING_DATASOURCE_URL nor SPRING_FLYWAY_URL nor
+# JAVA_TOOL_OPTIONS can move a disposable run off the database this run created. Both
+# launches, the first and the one that follows the restart, go through that path.
+#
 # Ports default to HTTP 18081 and DB 55433 — the disposable pair, offset from the
 # everyday 8080/55432 of poc-plan §7 so this harness can run next to a developer's
 # own stack. PHRASEMATCH_PORT and PHRASEMATCH_DB_PORT override them;
@@ -47,7 +59,9 @@
 
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# `pwd -P`: the scenario guard compares the scenario's canonical path against this, and
+# a root that still carried a symlinked ancestor would look like an outside path.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 HTTP_PORT="${PHRASEMATCH_PORT:-18081}"
 DB_PORT="${PHRASEMATCH_DB_PORT:-55433}"
 PROJECT="${PHRASEMATCH_SMOKE_COMPOSE_PROJECT:-phrasematch-smoke-$(date +%s)-$$}"
@@ -82,6 +96,7 @@ COMPOSE_STARTED=0
 COMPOSE_LOCK=""
 COMPOSE_LOCK_HELD=0
 STATE_FILE=""
+SCENARIO_PATH=""
 
 log() { printf 'poc-smoke: %s\n' "$*"; }
 die() { printf 'poc-smoke: error: %s\n' "$*" >&2; exit 1; }
@@ -315,12 +330,75 @@ cleanup() {
 }
 trap cleanup EXIT
 
+require_scenario_inside_repository() {
+  # The argument's own path is only a name: `../other/probe.py` is relative yet leaves the
+  # checkout, and a link inside it can resolve anywhere on the disk. Both spellings would
+  # make this run execute a file from outside the repository the ticket documents its
+  # scenarios as belonging to, so the candidate is resolved to its canonical self first —
+  # every directory component through `cd -P`/`pwd -P`, and the file itself through
+  # readlink — and only a canonical path under the canonical $REPO_ROOT is accepted.
+  #
+  # Prints the validated path and returns 1 when $SCENARIO names nothing runnable here.
+  local dir name candidate target link_dir resolved guard=0
+  dir="${SCENARIO%/*}"
+  name="${SCENARIO##*/}"
+  if [ "$dir" = "$SCENARIO" ]; then dir="."; fi
+  candidate="$(cd -P "$REPO_ROOT/$dir" 2>/dev/null && pwd -P)" || {
+    printf 'poc-smoke: error: scenario %s not found in this repository\n' "$SCENARIO" >&2
+    return 1
+  }
+  candidate="$candidate/$name"
+  # A link target is a path too, and it can carry `..` or be absolute: the target's own
+  # directory is resolved physically before its basename is put back on it, so `$candidate`
+  # stays canonical at every step and a link whose target reads its way back out of the
+  # checkout is caught by the containment test below rather than looking like it passed.
+  while [ -L "$candidate" ]; do
+    guard=$((guard + 1))
+    [ "$guard" -le 20 ] || {
+      printf 'poc-smoke: error: the scenario link %s loops\n' "$SCENARIO" >&2
+      return 1
+    }
+    target="$(readlink "$candidate")" || {
+      printf 'poc-smoke: error: could not resolve the scenario link %s\n' "$SCENARIO" >&2
+      return 1
+    }
+    if [ "${target#/}" = "$target" ]; then
+      link_dir="$(cd -P "$(dirname "$candidate")" 2>/dev/null && pwd -P)" || {
+        printf 'poc-smoke: error: could not resolve the scenario link %s\n' "$SCENARIO" >&2
+        return 1
+      }
+      target="$link_dir/$target"
+    fi
+    resolved="$(cd -P "$(dirname "$target")" 2>/dev/null && pwd -P)" || {
+      printf 'poc-smoke: error: scenario %s names a link whose target directory does not exist\n' "$SCENARIO" >&2
+      return 1
+    }
+    candidate="$resolved/$(basename "$target")"
+  done
+  case "$candidate" in
+    "$REPO_ROOT"/*) ;;
+    *)
+      printf 'poc-smoke: error: scenario %s resolves to %s, outside this repository (%s); the scenario must be a repository-relative path that stays inside the checkout\n' \
+        "$SCENARIO" "$candidate" "$REPO_ROOT" >&2
+      return 1
+      ;;
+  esac
+  [ -f "$candidate" ] || {
+    printf 'poc-smoke: error: scenario %s not found in this repository\n' "$SCENARIO" >&2
+    return 1
+  }
+  printf '%s' "$candidate"
+}
+
 check_scenario_argument() {
+  # A nonzero return here ends the run the same way `die` does: main calls this plainly,
+  # so `set -e` stops it, and it is called before the project lock, the port probes and
+  # the build — a rejected argument claims nothing and removes nothing.
   case "$SCENARIO" in
     "") return 0 ;;
     /*) die "the scenario must be repository-relative, got $SCENARIO" ;;
   esac
-  [ -f "$REPO_ROOT/$SCENARIO" ] || die "scenario $SCENARIO not found in this repository"
+  SCENARIO_PATH="$(require_scenario_inside_repository)" || return 1
 }
 
 build_backend_jar() {
@@ -392,11 +470,37 @@ poll_health() {
 }
 
 start_backend() {
+  # A Boot JAR takes configuration from the environment it inherits, and a caller's shell
+  # can hold Spring settings that would silently move a disposable run off the database
+  # this run created: SPRING_DATASOURCE_URL overrides the packaged datasource property
+  # outright, SPRING_FLYWAY_URL sends the migrations to another database while this log
+  # line still prints the harness's own JDBC URL, SPRING_CONFIG_LOCATION and
+  # SPRING_CONFIG_ADDITIONAL_LOCATION replace or add config files, and JAVA_TOOL_OPTIONS,
+  # _JAVA_OPTIONS and JDK_JAVA_OPTIONS reach the JVM itself. A stray application.yml in the
+  # working directory or in ./config is one of Boot's default search locations too.
+  #
+  # So the launch runs under `env -i`: nothing inherited, only the OS variables a JVM
+  # needs plus the two application variables this harness selects. The rest of what the run
+  # depends on is named on the java command line, where a command-line property outranks
+  # every environment spelling and every config file: the packaged
+  # classpath:/application.yml as the only config file, and the selected port and JDBC URL.
+  # Flyway then keeps its packaged default of migrating the datasource it is given, and
+  # nothing in the caller's environment can move it or switch it off. Both launches — the
+  # first and the one after the restart — come through here.
   BACKEND_LAUNCHES=$((BACKEND_LAUNCHES + 1))
   local logf="$RUN_DIR/backend-${BACKEND_LAUNCHES}.log"
+  local name
+  local -a java_env=("PATH=$PATH")
+  for name in HOME USER LOGNAME SHELL TMPDIR LANG LC_ALL LC_CTYPE TZ JAVA_HOME; do
+    if [ -n "${!name-}" ]; then java_env+=("$name=${!name}"); fi
+  done
+  java_env+=("PHRASEMATCH_PORT=$HTTP_PORT" "PHRASEMATCH_DB_URL=$DB_URL")
   log "backend launch $BACKEND_LAUNCHES: $HTTP_PORT -> $DB_URL (log $logf)"
-  PHRASEMATCH_PORT="$HTTP_PORT" PHRASEMATCH_DB_URL="$DB_URL" \
-    java -jar "$BOOT_JAR" >"$logf" 2>&1 &
+  env -i "${java_env[@]}" java -jar "$BOOT_JAR" \
+    --spring.config.location=classpath:/application.yml \
+    --server.port="$HTTP_PORT" \
+    --spring.datasource.url="$DB_URL" \
+    >"$logf" 2>&1 &
   BACKEND_PID=$!
   poll_health
 }
@@ -451,24 +555,33 @@ run_default_phases() {
 
 run_scenario() {
   # The scenario replaces both default phases and gets the backend URL as argv[1],
-  # the same contract scripts/poc-smoke.py documents for its scenario mode.
-  log "running scenario $SCENARIO once against $BASE_URL"
-  case "$SCENARIO" in
-    *.sh) run_logged "$RUN_DIR/scenario.log" bash "$REPO_ROOT/$SCENARIO" "$BASE_URL" ;;
-    *) run_logged "$RUN_DIR/scenario.log" python3 "$REPO_ROOT/$SCENARIO" "$BASE_URL" ;;
+  # the same contract scripts/poc-smoke.py documents for its scenario mode. It runs from
+  # the canonical path the argument check settled on, not from a re-reading of the
+  # argument, so the file that is executed is the one that was validated.
+  log "running scenario $SCENARIO ($SCENARIO_PATH) once against $BASE_URL"
+  case "$SCENARIO_PATH" in
+    *.sh) run_logged "$RUN_DIR/scenario.log" bash "$SCENARIO_PATH" "$BASE_URL" ;;
+    *) run_logged "$RUN_DIR/scenario.log" python3 "$SCENARIO_PATH" "$BASE_URL" ;;
   esac
 }
 
 main() {
   [ "$#" -le 1 ] || die "usage: ./scripts/poc-smoke.sh [repository-relative-python-scenario]"
-  require_tools
+  # The argument is checked before the tools are probed: a scenario that resolves outside
+  # this checkout is a bad argument, and it is worth refusing before the run has gone
+  # looking for Docker, a JDK and a free port.
   check_scenario_argument
+  require_tools
 
   # Claimed before anything is created, and held until the stack is accounted for: the
   # name has to be refused before the build spends its minutes on a stack this run is
   # not allowed to remove, and a second run with the same name must not slip past the
   # same preflight while this one is still using it.
   check_project_name
+  # Exported because the check set resets the one generated fixture inside this stack
+  # between its cold completion and its interrupted lookup (§6), and it can only name the
+  # database it is resetting by the project this harness claimed.
+  export PHRASEMATCH_SMOKE_COMPOSE_PROJECT="$PROJECT"
   acquire_project_lock
   preflight_project
 
@@ -491,4 +604,12 @@ main() {
   log "smoke passed; evidence kept in $RUN_DIR"
 }
 
-main "$@"
+# Run the harness when this file is executed; define its functions and stop when it is
+# sourced. scripts/tests/test_poc_smoke.py sources it to exercise check_scenario_argument
+# on its own — a scenario that resolves outside the checkout is a bad argument, and the test
+# that pins that must run on a machine with no Docker, no JDK and no free port. Every real
+# invocation of this file, including `bash "$SCENARIO_PATH"` for a shell scenario, has
+# ${BASH_SOURCE[0]} equal to $0 and runs main.
+if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
+  main "$@"
+fi

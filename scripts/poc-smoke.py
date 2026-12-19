@@ -14,7 +14,11 @@ Three invocations, in the order the harness uses them:
         Scenario mode. `argv[1]` is the backend's base URL — this is the shape a
         custom scenario receives from the harness, so this file is itself a
         runnable scenario. It runs the whole no-restart check set once against
-        one fresh database and prints the evidence line.
+        one fresh database and prints the evidence line. That check set makes one
+        §6 fixture-only delete (see the reset note below), so the harness's
+        `PHRASEMATCH_SMOKE_COMPOSE_PROJECT` has to name the stack it is run
+        against — the harness exports it, and running this file against some other
+        backend fails that check instead of writing to a database it does not own.
 
     poc-smoke.py --phase one --base-url URL --state FILE
     poc-smoke.py --phase two --base-url URL --state FILE
@@ -27,6 +31,15 @@ Three invocations, in the order the harness uses them:
         Audit of a captured scenario log against the status the scenario exited
         with. It is how the harness refuses a scenario that reported success it
         did not earn, or that never recorded anything at all.
+
+The interruption check needs a cold phrase, and only one phrase is generatable here, so
+the cold path is read twice with §6's fixture-only reset between the two reads: first the
+uninterrupted `accepted → preview → complete` with `servedFrom: generated` on the fresh
+database — which is what proves the cold result really delivered its terminal frame, since
+a committed-but-undelivered cold card makes every later read a stored hit — then the
+designated card and its linked history are deleted inside the Compose database this harness
+owns, so the interrupted lookup starts cold too and §4's two legal recoveries are both still
+possible.
 
 Every mode ends by printing one evidence line — `poc-smoke-evidence: {"checks":
 [{"name": ...,"outcome":"pass"|"fail"}...]}` — as its last line, so a caller that
@@ -42,8 +55,10 @@ import copy
 import datetime as datetime_module
 import http.client
 import json
+import os
 import re
 import socket
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -74,6 +89,18 @@ EDITED_MEANING = "Corrected by the automated smoke: treating a small problem as 
 STALE_SAVE_MEANING = "This save carries a superseded If-Match and must never reach the database."
 
 EVIDENCE_MARKER = "poc-smoke-evidence:"
+
+# §6's fixture-only reset, and the one spelling that names the stack it may write to. §6
+# removes "only the designated generated fixture card and its linked history … in a
+# disposable acceptance database", and the database this run may write to is the one its
+# Compose project owns — so the reset is addressed by project name, which the harness
+# exports, and it runs inside the service rather than through a route §4 does not define.
+COMPOSE_PROJECT_ENV = "PHRASEMATCH_SMOKE_COMPOSE_PROJECT"
+COMPOSE_FILE = REPO_ROOT / "compose.yaml"
+COMPOSE_DB_SERVICE = "db"
+DATABASE_NAME = "phrasematch"
+DATABASE_USER = "phrasematch"
+RESET_TIMEOUT_SECONDS = 30.0
 
 # §6's twelve-second client budget for one lookup request, and the short bounds on
 # the plain JSON routes.
@@ -745,6 +772,65 @@ def require_error_envelope(envelope: Any, context: str) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------------------
+# §6's fixture-only reset
+# --------------------------------------------------------------------------------------
+
+
+def fixture_reset_sql(card_id: str) -> str:
+    """The reset as SQL: the designated card, and only the history linked to it.
+
+    The id comes from this run's own cold lookup and is required to be a canonical UUID
+    before it is interpolated, so each statement can name at most one row; `origin =
+    'generated'` is what keeps even that one row from being an authored reference card. The
+    history rows go first so the delete does not depend on §5's cascade, which matters here
+    because "and its linked history" is part of what §6 asks for, not a detail of the
+    schema that happens to provide it.
+    """
+    parse_card_id(card_id)
+    return (
+        f"DELETE FROM lookup_history WHERE card_id = '{card_id}'; "
+        f"DELETE FROM card_documents WHERE id = '{card_id}' AND origin = 'generated'"
+    )
+
+
+def fixture_reset_command(project: str, card_id: str) -> list[str]:
+    """psql inside the owned Compose service: the host port and URL never enter here.
+
+    `exec -p <project>` reaches the container of the project named on this command line,
+    which is the only database this run is allowed to write to, and `ON_ERROR_STOP` turns a
+    refused statement into a nonzero exit instead of a warning psql shrugs off. The
+    credentials are the compose service's own fixed local workspace user, over the
+    container's socket — the same identity the backend's datasource uses.
+    """
+    return [
+        "docker", "compose", "-p", project, "-f", str(COMPOSE_FILE),
+        "exec", "-T", COMPOSE_DB_SERVICE,
+        "psql", "-v", "ON_ERROR_STOP=1", "-q", "-U", DATABASE_USER, "-d", DATABASE_NAME,
+        "-c", fixture_reset_sql(card_id),
+    ]
+
+
+def run_fixture_reset(project: str, card_id: str) -> None:
+    """Run the reset, and report whatever docker or the database answered badly."""
+    try:
+        completed = subprocess.run(
+            fixture_reset_command(project, card_id), capture_output=True, text=True, timeout=RESET_TIMEOUT_SECONDS
+        )
+    except FileNotFoundError as failure:
+        raise SmokeFailure(f"the fixture-only reset could not run docker: {failure}") from failure
+    except subprocess.TimeoutExpired:
+        # Bounded like every other wait here: a container that is stopping, or a database
+        # that is not answering, cannot hold the smoke open indefinitely.
+        raise SmokeFailure(f"the fixture-only reset for card {card_id} did not answer within {RESET_TIMEOUT_SECONDS}s")
+    if completed.returncode != 0:
+        # One line, because the verdict this failure becomes is one line of the scenario's
+        # captured evidence: docker and psql write their complaints across as many lines as
+        # they like, and the evidence line still has to be the last thing in the log.
+        detail = clip(" ".join((completed.stderr or completed.stdout).split()))
+        raise SmokeFailure(f"the fixture-only reset for card {card_id} exited {completed.returncode}: {detail}")
+
+
+# --------------------------------------------------------------------------------------
 # The scenarios
 # --------------------------------------------------------------------------------------
 
@@ -756,6 +842,9 @@ class Smoke:
         self.client = BackendClient(base_url)
         self.fake_generated = load_fixture(FAKE_GENERATED_FIXTURE)
         self.edited_content = self.expected_edited_content()
+        # The reset is a subprocess rather than a request, so it is one attribute away
+        # from a canned runner in the unit tests.
+        self.reset_runner = run_fixture_reset
         self.state_path: Optional[Path] = None
         self.generated_card_id: Optional[str] = None
         self.edited_revision: Optional[int] = None
@@ -783,6 +872,8 @@ class Smoke:
             ("seed-hit-tighten-screws-normalized", self.check_seed_hit_tighten_screws_normalized),
             ("seed-hit-dirty-laundry", self.check_seed_hit_dirty_laundry),
             ("unsupported-phrase", self.check_unsupported_phrase),
+            ("cold-generated-completion", self.check_cold_generated_completion),
+            ("cold-fixture-reset", self.check_cold_fixture_reset),
             ("interrupted-stream-abort", self.check_interrupted_stream_abort),
             ("interrupted-stream-recovery", self.check_interrupted_stream_recovery),
             ("generated-card-snapshot", self.check_generated_card_snapshot),
@@ -885,13 +976,100 @@ class Smoke:
 
     # -- the interrupted generation --
 
+    def _require_generated_complete(self, complete: Any, label: str) -> dict[str, Any]:
+        """The fake provider's card out of a `complete` payload, at its first revision.
+
+        The uninterrupted cold read and the recovery from an interrupted lookup expect the
+        same card, so the card assertions live here; where the card *came from* differs
+        between them, and that is the caller's `servedFrom` check, not this one.
+        """
+        require(set(complete) == {"card", "servedFrom"}, f"{label}: complete fields are {sorted(complete)}")
+        card = require_valid_card(complete["card"], label)
+        require(card["revision"] == 1, f"{label} is at revision {card['revision']}, expected a first revision of 1")
+        require(
+            card["provenance"]
+            == {"origin": "generated", "provider": "fake", "model": "fake-deterministic", "promptVersion": "poc-1"},
+            f"{label} carries provenance {card['provenance']!r}",
+        )
+        require(card["content"] == self.fake_generated, f"{label} is not the curated fake provider's card")
+        return card
+
+    def check_cold_generated_completion(self) -> None:
+        """The one generatable phrase, read to its end on the fresh database.
+
+        §4's cold path is `accepted → preview → complete` with `servedFrom: generated`, and
+        this is the only point in the run that can tell that completion from one the server
+        committed but never delivered a terminal frame for. The interruption below spends the
+        phrase's next cold lookup, and from then on every read of it is a stored hit: a cold
+        result that was saved while its `complete` frame went unsent therefore leaves the
+        recovery, the repeat, the snapshot and the history all carrying a complete card and a
+        passing run. Reading it here, uninterrupted, is what closes that hole.
+        """
+        reading = self.client.lookup(PHRASE_FAKE_GENERATED)
+        require(
+            reading.tail is None,
+            f"the cold generated stream ended incomplete: {reading.tail} (stopped on {reading.stopped_on})",
+        )
+        require(
+            reading.names() == ["accepted", "preview", "complete"],
+            f"the cold generated lookup carried {reading.names()}, expected "
+            f"['accepted', 'preview', 'complete'] with its terminal frame delivered",
+        )
+        require_valid_preview(reading.payload("preview"))
+        complete = reading.payload("complete")
+        require(
+            complete.get("servedFrom") == "generated",
+            f"the cold lookup on a fresh database was served from {complete.get('servedFrom')!r}, expected 'generated'",
+        )
+        card = self._require_generated_complete(complete, "the cold generated card")
+        self.generated_card_id = parse_card_id(card["id"])
+
+    def check_cold_fixture_reset(self) -> None:
+        """§6's fixture-only reset: the generatable phrase is cold again.
+
+        The card removed here is the one the uninterrupted cold read just wrote, so the
+        interrupted lookup that follows starts from a miss and §4's two legal recoveries stay
+        open to it. The delete is addressed to that card id and runs inside the Compose
+        database this harness owns, and the two reads after it are what turn "psql exited 0"
+        into evidence: the card this run generated is gone where the interruption needs it
+        gone, and the curated seed card the reset never named is still stored at revision 1.
+        """
+        require(self.generated_card_id is not None, "the cold generated lookup recorded no card id to reset")
+        require(self.seed_tighten_card_id is not None, "the seed lookups recorded no card id to keep")
+        project = os.environ.get(COMPOSE_PROJECT_ENV, "").strip()
+        require(
+            project != "",
+            f"the fixture-only reset needs {COMPOSE_PROJECT_ENV}=<compose project> so it can name the "
+            f"disposable database it may write to; ./scripts/poc-smoke.sh exports it",
+        )
+        self.reset_runner(project, self.generated_card_id)
+        removed = self.client.get_card(self.generated_card_id)
+        require(
+            removed.status == 404,
+            f"after the fixture reset GET /api/v1/cards/{self.generated_card_id} answered {removed.status}, "
+            f"expected 404: the card this run generated is still stored, so the interrupted lookup "
+            f"would not start cold",
+        )
+        kept = self.client.get_card(self.seed_tighten_card_id)
+        require(
+            kept.status == 200,
+            f"the fixture reset removed the curated seed card {self.seed_tighten_card_id}: GET answers {kept.status}",
+        )
+        seed = require_valid_card(kept.document, "the curated seed card after the fixture reset")
+        require(seed["revision"] == 1, f"the fixture reset moved the curated seed card to revision {seed['revision']}")
+        # This run's answer is no longer the card it deleted: the interrupted lookup
+        # regenerates the phrase, and the recovery check records the id that survives.
+        self.generated_card_id = None
+
     def check_interrupted_stream_abort(self) -> None:
         """Hang up after the preview and before any terminal frame.
 
         The fake provider is the only generator on this path and it knows exactly one
         phrase, so the interruption has to land on that phrase's cold lookup: read the
         preview — the first useful content, and proof the frame really arrived before
-        the hang-up — and close the connection without waiting for `complete`.
+        the hang-up — and close the connection without waiting for `complete`. The fixture
+        reset above is what makes this lookup cold rather than a stored hit with no preview
+        to hang up on.
         """
         reading = self.client.lookup(PHRASE_FAKE_GENERATED, stop_after="preview")
         require(
@@ -920,7 +1098,10 @@ class Smoke:
         An attempt that aborted before persistence leaves a cold miss, and §4 answers a
         cold miss with the generated sequence: `accepted → preview → complete`. Both are
         a healthy recovery from the hang-up — rejecting the second one would fail the
-        smoke on a backend that behaved exactly as the contract says it may.
+        smoke on a backend that behaved exactly as the contract says it may. The fixture
+        reset above is what keeps both readings open here: without it, whichever outcome the
+        uninterrupted cold read produced, this lookup's shape would already be settled by the
+        card that read wrote.
         """
         attempts = 0
         while True:
@@ -968,13 +1149,7 @@ class Smoke:
                 reading.names() == ["accepted", "complete"],
                 f"the recovery served the stored card but carried {reading.names()}, expected ['accepted', 'complete'] with no preview",
             )
-        card = require_valid_card(complete["card"], "the recovered card")
-        require(card["revision"] == 1, f"the recovered card is at revision {card['revision']}, expected a first revision of 1")
-        require(
-            card["provenance"] == {"origin": "generated", "provider": "fake", "model": "fake-deterministic", "promptVersion": "poc-1"},
-            f"the recovered card carries provenance {card['provenance']!r}",
-        )
-        require(card["content"] == self.fake_generated, "the recovered card is not the curated fake provider's card")
+        card = self._require_generated_complete(complete, "the recovered card")
         self.generated_card_id = parse_card_id(card["id"])
 
     def check_generated_card_snapshot(self) -> None:
