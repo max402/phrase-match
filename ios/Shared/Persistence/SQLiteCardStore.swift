@@ -201,8 +201,10 @@ actor SQLiteCardStore: CardStore {
 
         var entries: [DeviceHistoryEntry] = []
         while try selectDeviceHistory.step() {
-            let entryID = try Self.decodedUUID(selectDeviceHistory.text(at: 0), column: "id")
-            let cardID = try Self.decodedUUID(selectDeviceHistory.text(at: 1), column: "card_id")
+            let entryID = try Self.decodedUUID(selectDeviceHistory.text(at: 0),
+                                               table: "device_history", column: "id")
+            let cardID = try Self.decodedUUID(selectDeviceHistory.text(at: 1),
+                                              table: "device_history", column: "card_id")
             let phrase = try selectDeviceHistory.text(at: 2)
             let completedAt =
                 Date(timeIntervalSinceReferenceDate: try selectDeviceHistory.double(at: 3))
@@ -231,7 +233,8 @@ actor SQLiteCardStore: CardStore {
             // the server's own text, and the instant is the same REAL round
             // trip a device-history completion takes.
             let id = try selectServerHistory.text(at: 0)
-            let cardID = try Self.decodedUUID(selectServerHistory.text(at: 1), column: "card_id")
+            let cardID = try Self.decodedUUID(selectServerHistory.text(at: 1),
+                                              table: "server_history", column: "card_id")
             let phrase = try selectServerHistory.text(at: 2)
             let sourceLanguage = try selectServerHistory.text(at: 3)
             let lookedUpAt = Date(timeIntervalSinceReferenceDate: try selectServerHistory.double(at: 4))
@@ -480,10 +483,10 @@ actor SQLiteCardStore: CardStore {
         }
     }
 
-    private static func decodedUUID(_ text: String, column: String) throws -> UUID {
+    private static func decodedUUID(_ text: String, table: String, column: String) throws -> UUID {
         guard let uuid = UUID(uuidString: text) else {
             throw CardStoreFailure.sql(
-                operation: "read device_history.\(column)",
+                operation: "read \(table).\(column)",
                 result: SQLITE_ERROR,  // SQLite stored it; this build cannot read it back.
                 message: "\(text) is not a UUID")
         }
