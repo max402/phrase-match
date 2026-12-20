@@ -111,10 +111,11 @@ dependencies {
  * Flyway migrations to it, generates `app.phrasematch.storage.jooq` from the
  * migrated schema, and stops the instance again, on success or failure.
  *
- * The generator's JDBC URL is always the disposable instance's own mapped
- * port. Runtime datasource properties such as `PHRASEMATCH_DB_URL` (the
- * `application.yml` default) are never consulted, so generation cannot be
- * redirected at a long-running database by the environment.
+ * The disposable instance is published on loopback only (#198), and the
+ * generator's JDBC URL is always that instance's own mapped port. Runtime
+ * datasource properties such as `PHRASEMATCH_DB_URL` (the `application.yml`
+ * default) are never consulted, so generation cannot be redirected at a
+ * long-running database by the environment.
  */
 abstract class GenerateJooqTask : DefaultTask() {
 
@@ -145,6 +146,9 @@ abstract class GenerateJooqTask : DefaultTask() {
     abstract val codegenConfigFile: RegularFileProperty
 
     private var lastErrorOutput = ""
+
+    /** #198: the only Docker port mapping this task accepts, one loopback line. */
+    private val loopbackPortMapping = Regex("""127\.0\.0\.1:(\d{1,5})""")
 
     private fun docker(args: List<String>, captureStdout: Boolean = false): Pair<Int, String> {
         val stdout = ByteArrayOutputStream()
@@ -198,7 +202,11 @@ abstract class GenerateJooqTask : DefaultTask() {
                     "-e", "POSTGRES_USER=phrasematch",
                     "-e", "POSTGRES_PASSWORD=phrasematch",
                     "-e", "POSTGRES_DB=phrasematch",
-                    "-P", images.single(),
+                    // #198: publish the disposable database on loopback only,
+                    // so other machines cannot connect to it. Docker still
+                    // assigns the ephemeral host port itself.
+                    "-p", "127.0.0.1::5432",
+                    images.single(),
                 )
             )
             check(runStatus == 0) {
@@ -244,8 +252,17 @@ abstract class GenerateJooqTask : DefaultTask() {
     }
 
     /**
-     * Polls the container until PostgreSQL answers on its mapped host port,
-     * then returns that instance's JDBC URL — the only URL this task uses.
+     * Polls the container until Docker reports its published port mapping,
+     * validates that the mapping is loopback-only (#198), then polls until
+     * PostgreSQL answers on it, and returns that instance's JDBC URL — the
+     * only URL this task uses.
+     *
+     * The mapping must be exactly one `127.0.0.1:<port>` line: once Docker
+     * reports a successful, nonempty result, any other output — `0.0.0.0:<port>`,
+     * `[::]:<port>`, or several mappings — means the `-p 127.0.0.1::5432`
+     * publication did not take effect, and generation fails instead of
+     * connecting to a database the whole network can reach. An unavailable
+     * mapping (no successful result yet) keeps polling until the deadline.
      *
      * `-h 127.0.0.1` forces the probe over TCP for the same reason the
      * compose.yaml healthcheck does: a fresh volume's entrypoint briefly runs
@@ -254,21 +271,38 @@ abstract class GenerateJooqTask : DefaultTask() {
      */
     private fun waitUntilReady(containerName: String): String {
         val deadline = System.currentTimeMillis() + 180_000
-        while (true) {
+        var port = ""
+        while (port.isEmpty()) {
             val (portStatus, portOutput) = docker(listOf("port", containerName, "5432/tcp"), captureStdout = true)
-            if (portStatus == 0) {
-                val port = Regex(":(\\d+)").find(portOutput)?.groupValues?.get(1)
-                if (port != null) {
-                    val (readyStatus, _) = docker(
-                        listOf(
-                            "exec", containerName,
-                            "pg_isready", "-h", "127.0.0.1", "-U", "phrasematch", "-d", "phrasematch",
-                        )
-                    )
-                    if (readyStatus == 0) {
-                        return "jdbc:postgresql://127.0.0.1:$port/phrasematch"
-                    }
+            if (portStatus == 0 && portOutput.isNotEmpty()) {
+                val mapping = loopbackPortMapping.matchEntire(portOutput)
+                check(mapping != null) {
+                    "Disposable $containerName is published at \"$portOutput\", " +
+                        "not a single 127.0.0.1:<port> mapping"
                 }
+                val mappedPort = mapping.groupValues[1]
+                check(mappedPort.toInt() in 1..65535) {
+                    "Disposable $containerName published port $mappedPort, which is not a TCP port"
+                }
+                port = mappedPort
+            } else {
+                check(System.currentTimeMillis() < deadline) {
+                    "Disposable PostgreSQL $containerName did not become ready: $lastErrorOutput"
+                }
+                Thread.sleep(1000)
+            }
+        }
+        logger.lifecycle("generateJooq: verified PostgreSQL mapping 127.0.0.1:$port")
+
+        while (true) {
+            val (readyStatus, _) = docker(
+                listOf(
+                    "exec", containerName,
+                    "pg_isready", "-h", "127.0.0.1", "-U", "phrasematch", "-d", "phrasematch",
+                )
+            )
+            if (readyStatus == 0) {
+                return "jdbc:postgresql://127.0.0.1:$port/phrasematch"
             }
             check(System.currentTimeMillis() < deadline) {
                 "Disposable PostgreSQL $containerName did not become ready: $lastErrorOutput"

@@ -115,6 +115,23 @@ class JooqGenerationIntegrationTest {
             Regex("""TableField<\w+, Long> REVISION = createField\(DSL\.name\("revision"\), SQLDataType\.BIGINT""").containsMatchIn(cardDocuments),
             "card_documents' revision is not generated as a bigint column:\n$cardDocuments"
         )
+
+        // #198: the real generation log names exactly one verified loopback
+        // mapping, on a positive ephemeral Docker port.
+        val verifiedMappings = Regex("""generateJooq: verified PostgreSQL mapping 127\.0\.0\.1:(\d+)""")
+            .findAll(run.log)
+            .map { it.groupValues[1].toInt() }
+            .toList()
+        assertEquals(
+            1,
+            verifiedMappings.size,
+            "expected exactly one verified 127.0.0.1 mapping in the generateJooq log:\n${run.log}"
+        )
+        val mappedPort = verifiedMappings.single()
+        assertTrue(
+            mappedPort in 32768..65535,
+            "verified mapping port $mappedPort is not an ephemeral Docker port"
+        )
     }
 
     @Test
