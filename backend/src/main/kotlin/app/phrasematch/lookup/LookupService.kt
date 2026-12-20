@@ -15,11 +15,13 @@ import app.phrasematch.provider.ProviderRequest
 import app.phrasematch.provider.ProviderResult
 import app.phrasematch.storage.CardStore
 import app.phrasematch.storage.GeneratedCard
+import io.micrometer.core.instrument.MeterRegistry
 import java.io.IOException
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
+import org.springframework.beans.factory.ObjectProvider
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Component
 
@@ -112,19 +114,37 @@ class LookupService internal constructor(
     private val clock: Clock,
     private val nanoTime: () -> Long,
     private val mode: LookupMode = LookupMode.POC,
+    private val telemetry: LookupTelemetry = LookupTelemetry.disabled(),
 ) {
 
     init {
         require(!providerTimeout.isNegative) { "provider timeout must not be negative, got $providerTimeout" }
     }
 
-    /** The Spring-wired form: real clock, §6's six-second provider budget, the configured [LookupMode]. */
+    /**
+     * The Spring-wired form: real clock, §6's six-second provider budget, the
+     * configured [LookupMode], and GH-149's outcome measurement against the
+     * application's [MeterRegistry] — the Actuator auto-configuration's, which
+     * records in-process under the approved access setting (#44: no HTTP
+     * metrics surface until hosting is ready). An [ObjectProvider] keeps a
+     * context that wires the service without registry infrastructure working:
+     * the service gets [LookupTelemetry.disabled] instead of failing to start.
+     */
     @Autowired
     constructor(
         store: CardStore,
         provider: LookupProvider,
         properties: LookupProperties,
-    ) : this(store, provider, DEFAULT_PROVIDER_TIMEOUT, Clock.systemUTC(), { System.nanoTime() }, properties.lookupMode)
+        meterRegistry: ObjectProvider<MeterRegistry>,
+    ) : this(
+        store,
+        provider,
+        DEFAULT_PROVIDER_TIMEOUT,
+        Clock.systemUTC(),
+        { System.nanoTime() },
+        properties.lookupMode,
+        LookupTelemetry(meterRegistry.getIfAvailable()),
+    )
 
     /** Guards [reservedKeys]; held only for the O(1) admission check, never across the provider call. */
     private val generationGuard = Any()
@@ -144,6 +164,18 @@ class LookupService internal constructor(
      * caller: every outcome is a [LookupResult].
      */
     fun lookup(validated: RequestValidator.Result.Valid, sink: LookupEventSink): LookupResult {
+        // GH-149: one duration sample per returned result, whatever path it
+        // took — the elapsed time is measured on the same monotonic clock the
+        // §6 budget runs on, and every exit from the lookup below reaches
+        // this single recording point.
+        val startedAt = nanoTime()
+        val result = runLookup(validated, sink)
+        telemetry.recordOutcome(result, Duration.ofNanos(nanoTime() - startedAt))
+        return result
+    }
+
+    /** The lookup itself, one decision to every exit; [lookup] measures and records it. */
+    private fun runLookup(validated: RequestValidator.Result.Valid, sink: LookupEventSink): LookupResult {
         val request = validated.request
         val key = validated.key
         val deadline = MonotonicDeadline(nanoTime(), providerTimeout.toNanos())
