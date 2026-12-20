@@ -82,9 +82,9 @@ hosted service never share a database or a process.
 
 ```mermaid
 flowchart LR
-    U["Remote browser<br/>https://&lt;host&gt;"] --> R["HTTPS reverse proxy<br/>TLS termination, port 443"]
+    U["Remote browser<br/>https://host.example"] --> R["HTTPS reverse proxy<br/>TLS termination, port 443"]
     R -->|"private network"| W["Web companion container<br/>companion proxy"]
-    R -->|"private network"| S["Spring Boot container"]
+    W -->|"private network"| S["Spring Boot container"]
     S --> DB[("PostgreSQL<br/>private, not published publicly")]
     OCI["OCI secret store / deployment approval"] -.-> S
     OCI -.-> DB
@@ -110,13 +110,14 @@ flowchart LR
   same CI that gates `main`. The Node proxy keeps its current contract: it
   serves the companion page and forwards `POST /api/v1/lookups` to the
   backend.
-- In the hosted configuration the proxy and backend addresses are a deployment
-  configuration decision, not a code change: the existing loopback checks in
-  `web/server.mjs` and `ApiRequestGuard.kt` accept the addresses the services
-  actually bind and serve on the VM, so the boundary logic itself stays as it
-  is while the bind configuration differs from the Mac's. This document fixes
-  the plan; the exact bind configuration is settled when the deployment work
-  implements it and must not silently widen what the checks accept.
+- The existing loopback checks are loopback-only today and this ticket does
+  not change them or the bind addresses: the proxy accepts only
+  `127.0.0.1:<port>`/`localhost:<port>` Hosts and only loopback upstreams
+  (`parseBackendUrl`), and `ApiRequestGuard.kt` accepts only loopback
+  literals. A VM private-interface bind (§2.1) is therefore *not* covered by
+  the current checks. Handling hosted bind and Host values is later deployment
+  work that must not silently widen what the checks accept; remote exposure
+  stays blocked until that work exists and ships with sign-in.
 
 ### 2.3 Private database connectivity
 
@@ -175,7 +176,7 @@ flowchart LR
 
 ### 2.8 Rollback and database recovery
 
-- **Rollback** redeployes the previous named image tag. Because migrations are
+- **Rollback** redeploys the previous named image tag. Because migrations are
   backward-compatible (§2.6), rolling the application back does not require a
   schema rollback; a schema change is undone by a forward migration, not by
   downgrading under a new schema.
