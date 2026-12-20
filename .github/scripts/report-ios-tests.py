@@ -45,22 +45,33 @@ def _source_identifiers(node: dict, ancestors: list) -> tuple:
     """The source (suite, method) pair for one Test Case node.
 
     ``nodeIdentifier`` carries it for Swift Testing cases
-    ("SQLiteCardStoreTests/reopeningPreservesCachedCardAndSubmissionOrder()").
-    Without one, the nearest ancestor that carries an identifier — a suite's
-    ``nodeIdentifierURL`` names its source type — provides the suite, and the
-    case's own name is the last resort for the method.
+    ("SQLiteCardStoreTests/reopeningPreservesCachedCardAndSubmissionOrder()"),
+    and a bare ``nodeIdentifier`` may carry only the method identifier. The
+    case's ``nodeIdentifierURL`` ("test://…/SQLiteCardStoreTests/
+    reopeningPreservesCachedCardAndSubmissionOrder()") names both in turn,
+    and without any identifier on the case, the nearest ancestor that carries
+    an identifier — a suite's ``nodeIdentifierURL`` names its source type —
+    provides the suite. The case's display ``name`` is never used as the
+    method: a missing source method identifier is reported by ``report_tests``.
     """
     identifier = node.get("nodeIdentifier")
     if isinstance(identifier, str) and "/" in identifier:
         suite, _, method = identifier.rpartition("/")
         return suite, method.removesuffix("()")
+    method = identifier if isinstance(identifier, str) else ""
     suite = ""
-    for ancestor in ancestors:
-        url = ancestor.get("nodeIdentifierURL")
-        if isinstance(url, str) and url.startswith("test://"):
-            suite = url.rstrip("/").rpartition("/")[2]
-    method = node.get("name") if isinstance(node.get("name"), str) else "<unnamed>"
-    return suite, method
+    url = node.get("nodeIdentifierURL")
+    if isinstance(url, str) and url.startswith("test://"):
+        components = url[len("test://"):].rstrip("/").split("/")
+        if len(components) >= 2:
+            suite = components[-2]
+            method = components[-1]
+    if not suite:
+        for ancestor in ancestors:
+            ancestor_url = ancestor.get("nodeIdentifierURL")
+            if isinstance(ancestor_url, str) and ancestor_url.startswith("test://"):
+                suite = ancestor_url.rstrip("/").rpartition("/")[2]
+    return suite, method.removesuffix("()")
 
 
 def _iter_cases(nodes, bundle_name, ancestors):
@@ -107,6 +118,10 @@ def report_tests(document: dict) -> int:
     for case, bundle_name, ancestors in _iter_cases(nodes, None, []):
         outcome = _outcome_of(case)
         suite, method = _source_identifiers(case, ancestors)
+        if not method or method == "<unnamed>" or " " in method:
+            print("error: case %r has no source method identifier" % (case.get("name"),),
+                  file=sys.stderr)
+            return 1
         print(_format_line(bundle_name, suite, method, outcome, case))
         if outcome == "skipped":
             skipped += 1
