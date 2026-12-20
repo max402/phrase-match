@@ -1228,6 +1228,7 @@ class CardValidationTest {
         data class CodeCase(val code: ApiErrorCode, val wire: String, val status: Int, val retryable: Boolean)
         val table = listOf(
             CodeCase(ApiErrorCode.INVALID_REQUEST, "invalid_request", 400, false),
+            CodeCase(ApiErrorCode.UNAUTHORIZED, "unauthorized", 401, false),
             CodeCase(ApiErrorCode.FORBIDDEN_ORIGIN, "forbidden_origin", 403, false),
             CodeCase(ApiErrorCode.NOT_FOUND, "not_found", 404, false),
             CodeCase(ApiErrorCode.STALE_REVISION, "stale_revision", 412, false),

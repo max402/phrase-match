@@ -34,6 +34,12 @@ enum class ApiErrorCode(val wireValue: String, val status: Int, val retryable: B
     @JsonProperty("invalid_request")
     INVALID_REQUEST("invalid_request", 400, false),
 
+    // GH-155: the v2 anonymous-session routes answer an absent, unknown, or
+    // expired credential with this code — the envelope's 401, which the v1
+    // §4 table never needed because v1 has no authenticated route.
+    @JsonProperty("unauthorized")
+    UNAUTHORIZED("unauthorized", 401, false),
+
     @JsonProperty("forbidden_origin")
     FORBIDDEN_ORIGIN("forbidden_origin", 403, false),
 
