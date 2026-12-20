@@ -65,13 +65,24 @@ pinned AGP/SDK combination:
    `cmdline-tools/latest`. It then installs `platform-tools`,
    `platforms;android-36`, `build-tools;35.0.0`, `emulator` and
    `system-images;android-36;google_apis;arm64-v8a` (Apple Silicon) or
-   `…;x86_64` (Linux x64). Re-running preserves an existing compatible
-   installation: an already present command-line tools directory (including
-   one relocated from the unversioned layout) is reused, and installed
-   packages are skipped.
-   * Licenses are **interactive locally**: the script asks for explicit
-     acceptance and refuses to continue otherwise. In **CI** (`CI=true`) the
-     same acceptance happens noninteractively.
+   `…;x86_64` (Linux x64). Re-running preserves what is already there. A
+   *complete* command-line tools directory means both `bin/sdkmanager` and
+   `bin/avdmanager` are executable; one that is not is never reused.
+   Resolution order: a complete `cmdline-tools/latest`, else the newest
+   complete **versioned** directory (`cmdline-tools/9.x/…`) reused in place,
+   else the validated **unversioned** parent relocated into `latest`, else a
+   fresh download. A relocation stages the distribution only (sibling
+   directories under `cmdline-tools/` stay exactly where they are), and any
+   failure restores the staged entries and the previous `latest` before
+   exiting nonzero. Installed packages are skipped; when nothing is pending,
+   the license state is reported unchanged and nothing is written.
+   * Licenses are **interactive locally**: the script prints the Terms of
+     Service URL with the exact package coordinates it wants and refuses to
+     continue without a `y`. sdkmanager then reads this run's own stdin, so
+     a later prompt can be answered in the same terminal, and **sdkmanager**
+     records the accepted license hash — the runner never writes
+     `$ANDROID_HOME/licenses` itself. In **CI** (`CI=true`) package
+     installation answers the prompt automatically and says so in the log.
 4. **AVD (emulator image):**
    ```sh
    ./android/scripts/sdk.sh avd
@@ -96,37 +107,90 @@ All commands run from the **repository root**:
 
 The wrapper is always invoked with `--no-daemon`. Prerequisites (SDK home,
 JDK 21, required SDK components, AVD) are validated up front and missing
-pieces produce actionable nonzero exits. Task failures propagate. After
-each test mode the runner deletes the previous XML report directory before
-the run and afterwards requires at least one executed test in the fresh
-Gradle XML reports, so an emulator boot timeout or a silent zero-test run
-exits nonzero. Runner-owned emulators are stopped on success **and** on
-failure (EXIT trap).
+pieces produce actionable nonzero exits. Task failures propagate.
+
+**Report checking.** Before each test mode the runner deletes the previous
+XML report directory; afterwards it counts *executed cases* in the fresh
+Gradle XML reports. An executed case is a `<testcase>` with no `<skipped>`
+child, counted at testcase level (a suite's `tests=` attribute is not
+trusted). An all-skipped suite, a `tests="1"` suite that carries no
+`<testcase>`, a missing report directory and malformed XML all count as zero
+executed cases and exit nonzero. Gradle's own report bookkeeping
+(`<properties>`, `<system-out>`, `<system-err>`) holds no test case.
+
+**Bounded waits.** Emulator selection runs on elapsed-time deadlines, not
+per-probe timeouts: every adb call is a capped subprocess that is killed at
+the deadline (exit `124`), and no probe starts after the deadline, so a
+wedged adb costs at most the remaining wait instead of hanging the run. A
+`sys.boot_completed=1` answer counts only when adb exited 0. adb's own
+stderr is kept and quoted in the failure report, so an adb that *answers
+with an error* is reported as an adb failure with its reason (plus the
+`adb kill-server` remedy), never as a timeout. A listing probe that fails
+outright — the usual shape of an adb daemon-start race — is retried once
+inside the same budget.
+
+**Emulator API level.** The selected serial must report
+`ro.build.version.sdk=36`, checked on both selection paths (the default port
+and an explicit `ANDROID_SERIAL`). A booted API 35 emulator on the selected
+serial fails before Gradle runs, naming the serial and the level it saw.
+
+**Timeouts** (seconds, all overridable): `EMULATOR_BOOT_TIMEOUT` 600,
+`EMULATOR_STOP_TIMEOUT` 90, `EMULATOR_LOCK_TIMEOUT` 600,
+`EMULATOR_DRAIN_TIMEOUT` 30 in `emulator.sh`; `ADB_CALL_TIMEOUT` 60 (the
+API-level probe), `DEVICE_WAIT_TIMEOUT` 120 (an explicitly supplied
+emulator) and `DIAGNOSTIC_ADB_TIMEOUT` 10 (the separately capped
+`adb devices` dump printed after an expired wait) in `test.sh`.
+Runner-owned emulators are stopped on success **and** on failure (EXIT
+trap).
 
 ### Emulator control
 
 ```sh
-./android/scripts/emulator.sh start   # headless boot + bounded sys.boot_completed wait
-./android/scripts/emulator.sh stop    # stops only the emulator the runner started
+./android/scripts/emulator.sh start [token]   # headless boot + bounded sys.boot_completed wait
+./android/scripts/emulator.sh stop [token]    # stops only the launch this command can identify
 ```
 
 `start` uses `-no-window -no-audio -no-boot-anim -no-snapshot -gpu software`
 on port 5554 (`EMULATOR_PORT` to override) and reports
-`emulator -accel-check` results as hardware-acceleration diagnostics. It
-tracks the child PID under `$ANDROID_HOME/phrasematch-runner/`. A
-pre-existing emulator (or any device already booted on that port) is adopted
-for testing but never stopped; `stop` never touches it. Physical devices are
-never selected: `ANDROID_SERIAL` pointing at a non-`emulator-*` serial is
-rejected.
+`emulator -accel-check` results as hardware-acceleration diagnostics (never
+fatal: software rendering works, just slower).
+
+**Ownership, by launch token and process identity.** Runner state lives in
+`$ANDROID_HOME/phrasematch-runner` (`PHRASEMATCH_EMULATOR_STATE_DIR` to
+relocate): `<serial>.lockdir/` is a per-port lock held only while a command
+runs, `<serial>.state` records the launch token, the child PID and the
+child's `ps -o lstart=` process start time, and `<serial>.log` holds the
+emulator's output. `test.sh` generates one token per run, passes it to
+`start`, and hands the same token to `stop`.
+
+* `stop` signals only what it can positively identify: the recorded token
+  must match **and** the recorded PID must still have the recorded start
+  identity (a zombie, a reused PID or a replaced process is left alone). A
+  token belonging to another invocation is refused, so a pre-existing
+  emulator, a device already booted on the port, or a leftover launch from
+  another run is never signalled.
+* Without a token argument, `stop` authorizes itself for the launch recorded
+  in the state file — that is how a leftover run is cleaned up by hand.
+* State is kept until the process is confirmed gone, so an interrupted or
+  failed start still knows what to terminate; startup failure and interrupts
+  go through the same termination path, and the state file is removed only
+  after the exit is confirmed.
+
+Physical devices are never selected: `ANDROID_SERIAL` pointing at a
+non-`emulator-*` serial is rejected.
 
 ### Selecting an emulator explicitly
 
 `ANDROID_SERIAL=emulator-5554 ./android/scripts/test.sh ui` runs
-instrumentation against a supplied emulator (it must already be booted). The
-variable is exported to Gradle; AGP 8.11.1's connected-test and install
-tasks restrict themselves to `ANDROID_SERIAL`, so instrumentation stays on
-the selected emulator even when other adb devices are connected. A
-non-`emulator-*` serial is rejected before Gradle runs.
+instrumentation against a supplied emulator. The runner waits for it to list
+as `device` with `sys.boot_completed=1` on a bounded deadline
+(`DEVICE_WAIT_TIMEOUT`), applies the same `ro.build.version.sdk=36` gate, and
+prints one separately capped `adb devices` dump before failing an expired
+wait. The variable is exported to Gradle; AGP 8.11.1's connected-test and
+install tasks restrict themselves to `ANDROID_SERIAL`, so instrumentation
+stays on the selected emulator even when other adb devices are connected. A
+non-`emulator-*` serial is rejected before Gradle runs, and an emulator this
+run did not launch is never claimed or stopped.
 
 ## Contract fixtures
 
@@ -151,7 +215,7 @@ material and in-repo SDK/AVD homes are gitignored. The wrapper JAR,
 `gradlew`, `gradlew.bat` and the wrapper properties (with the distribution
 SHA-256) **are** committed.
 
-## Verified run on Maxim's Apple Silicon Mac (2026-12-13)
+## Verified run on Maxim's Apple Silicon Mac (2026-12-13, the runner as merged)
 
 Host: Darwin 27.2.0, Apple Silicon (`arm64`, emulator ABI `arm64-v8a`),
 JDK 21.0.11 LTS (Temurin, resolved via `/usr/libexec/java_home -v 21`), no
@@ -179,16 +243,65 @@ empty SDK directory (rc 1, names the missing component), `JAVA_HOME` that
 is not JDK 21 (rc 1), `ANDROID_SERIAL=R58A123456` (physical-device serial)
 in ui mode (rc 1, rejected before Gradle runs).
 
+## Verified run on Maxim's Apple Silicon Mac (2026-12-20, review-repair round)
+
+Same host, JDK 21.0.11 LTS (Temurin), emulator 37.3.10.0 (build 16970787) with
+Hypervisor.framework acceleration. Everything below ran on that machine against
+the real SDK, the real emulator and the committed Gradle wrapper.
+
+| Step | Command | Result |
+|---|---|---|
+| SDK repeat | `./android/scripts/sdk.sh install` | reused `cmdline-tools/latest`; all five packages "already installed"; **"no packages to install; license state unchanged"** — no prompt, no license file written |
+| AVD repeat | `./android/scripts/sdk.sh avd` | "AVD PhraseMatch_API_36 already exists at `~/.android/avd`; preserving it" |
+| Unit | `./android/scripts/test.sh unit` | BUILD SUCCESSFUL in 6 s (warm cache); **JVM unit tests executed 3 test(s)** |
+| Unit, release variant | `./android/gradlew --no-daemon :app:testReleaseUnitTest` | 3 executed cases, 0 failures — `applicationIdMatchesBuildType` expects the `.debug` suffix only in Debug |
+| All | `./android/scripts/test.sh all` | launch token recorded before the spawn; `STARTED emulator-5554 (pid 17810, boot_completed=1 after 21 s, token 4492e7…)`; "this run started emulator-5554; it will be stopped after the tests"; "selected emulator emulator-5554 is API level 36"; BUILD SUCCESSFUL in 22 s — assembleDebug, 3 unit tests, lintDebug (`app/build/reports/lint-results-debug.html`), **2 instrumentation tests**; teardown "stopping runner-owned emulator emulator-5554 (pid 17810)" → "sending TERM to pid 17810" → "launch state removed after confirming pid 17810 exited" → "emulator-5554 is no longer listed by adb" |
+| Runner state afterwards | `ls ~/Library/Android/sdk/phrasematch-runner` | `emulator-5554.log` only: no `.state`, no `.lockdir`; `adb devices` empty |
+
+One failure path seen on this machine shaped the reporting: a wedged adb daemon
+made the first listing probe fail outright. The runner retried it once inside
+the same budget and then reported, after two seconds rather than after the
+whole boot budget,
+
+```text
+adb devices failed (exit 1) with 416s of the 420s startup budget left; no boot
+wait started for emulator-5554: … could not install *smartsocket* listener:
+Address already in use … (a wedged adb server is cleared by
+"…/platform-tools/adb" kill-server)
+```
+
+`adb kill-server` cleared the daemon and the run above then succeeded. An adb
+client whose stdin is *closed* (instead of redirected from `/dev/null`) reads a
+live adb daemon as absent and then cannot start one, which is why the probes
+redirect stdin rather than closing it.
+
 ## Troubleshooting
 
 * `sdk.sh: ANDROID_HOME is not set` — export it (see step 2 above).
 * `incompatible JDK … Gradle must run on JDK 21` — install/select JDK 21.
 * `missing SDK component …` — run `./android/scripts/sdk.sh install`.
 * `AVD PhraseMatch_API_36 not found` — run `./android/scripts/sdk.sh avd`.
-* Boot timeout — check the emulator log printed as
+* Boot timeout (`timed out after Ns waiting for sys.boot_completed=1`) —
+  check the emulator log printed as
   `$ANDROID_HOME/phrasematch-runner/emulator-<port>.log`; on machines without
   hardware acceleration (no Hypervisor.framework/KVM) the first boot is
   slow: the accel-check diagnostic in `emulator.sh start` says so. Raise
   `EMULATOR_BOOT_TIMEOUT` (seconds) if needed.
-* A leftover runner-owned emulator from a killed run is stopped by
-  `./android/scripts/emulator.sh stop`.
+* `adb devices failed (exit N) … no boot wait started for <serial>: <adb's
+  own message>` — adb answered with an error rather than hanging, and the
+  report quotes it. A wedged adb daemon ("ADB server didn't ACK", "Address
+  already in use", "cannot connect to daemon") is cleared with
+  `"$ANDROID_HOME/platform-tools/adb" kill-server` and re-running.
+* `adb devices ran past the Ns startup budget` — adb stalled and was killed
+  at the deadline; no boot wait was started.
+* `selected emulator emulator-<port> reports API level 35` — the booted
+  image is not the pinned one: run `./android/scripts/sdk.sh avd`, or point
+  `ANDROID_SERIAL` at a booted API 36 emulator.
+* `the launch recorded for <serial> belongs to another invocation; leaving
+  pid N running` — another run owns that emulator; it is deliberately left
+  alone. A leftover runner-owned emulator from a killed run is stopped by
+  `./android/scripts/emulator.sh stop` (no token: it authorizes itself for
+  the recorded launch).
+* `could not confirm termination of pid N; …state is kept` — the recorded
+  process could not be verified as gone: hand-stop it and remove that state
+  file.

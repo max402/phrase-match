@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -38,7 +39,9 @@ fun PhraseMatchApp(viewModel: MainViewModel = viewModel()) {
 
     MaterialTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
-            Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+            // target SDK 36 draws edge-to-edge, so keep the field clear of the
+            // status bar and any cutout before applying the content padding.
+            Column(modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
                 TextField(
                     value = lookupInput,
                     onValueChange = viewModel::updateLookupInput,
