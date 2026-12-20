@@ -170,17 +170,24 @@ class CardStoreIntegrationTest {
     /**
      * #146's clean-install case: this suite's Testcontainers database is
      * created blank for the run, so the Flyway history below is the history a
-     * fresh database gets — V1 and V2, both successful, and nothing else.
-     * V2 must have registered the vector extension, and the extension must
-     * actually work: a vector literal casts on the migrated database.
+     * fresh database gets — every shipped migration, all successful, and
+     * nothing else. V2 must have registered the vector extension, and the
+     * extension must actually work: a vector literal casts on the migrated
+     * database.
      */
     @Test
     fun cleanDatabaseInstallsVector() {
         val history = jdbc.query("SELECT version, description, success FROM flyway_schema_history ORDER BY installed_rank", MigrationRowMapper)
         assertEquals(
-            listOf(listOf("1", "cards and history", true), listOf("2", "enable vector", true)),
+            listOf(
+                listOf("1", "cards and history", true),
+                listOf("2", "enable vector", true),
+                // GH-155: the anonymous-session migration is part of a fresh
+                // database's history like any other shipped migration.
+                listOf("3", "anonymous sessions", true),
+            ),
             history,
-        ) { "a clean database must be migrated by V1 and V2, both successful" }
+        ) { "a clean database must be migrated by every shipped migration, all successful" }
 
         assertEquals(
             true,
