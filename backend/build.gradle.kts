@@ -1,3 +1,6 @@
+import org.gradle.api.tasks.testing.TestDescriptor
+import org.gradle.api.tasks.testing.TestListener
+import org.gradle.api.tasks.testing.TestResult
 import org.gradle.jvm.toolchain.JavaLanguageVersion
 import org.gradle.jvm.toolchain.JavaToolchainService
 import org.gradle.process.ExecOperations
@@ -382,4 +385,29 @@ tasks.withType<Test> {
         environment("DOCKER_HOST", "unix://${rancherSocket.absolutePath}")
         environment("TESTCONTAINERS_RYUK_DISABLED", "true")
     }
+
+    // #208: one reviewer-readable result line per executed case, in the
+    // "<class> > <method> PASSED|FAILED|SKIPPED" format, with the nested
+    // suite identity preserved ("LookupControllerTest$ReviewedOnlyMode > …").
+    // Gradle's default plain-console output names no passing case, and a
+    // testLogging events stream would print a second result beside this
+    // listener, so this listener is the only per-case output. The JUnit
+    // Platform reports a nested class's binary name in className
+    // ("app.phrasematch.http.LookupControllerTest$ReviewedOnlyMode");
+    // dropping the package keeps the "$" nested identity intact.
+    val taskLogger = logger
+    addTestListener(object : TestListener {
+        override fun beforeSuite(suite: TestDescriptor) = Unit
+        override fun afterSuite(suite: TestDescriptor, result: TestResult) = Unit
+        override fun beforeTest(test: TestDescriptor) = Unit
+        override fun afterTest(test: TestDescriptor, result: TestResult) {
+            val outcome = when (result.resultType) {
+                TestResult.ResultType.SUCCESS -> "PASSED"
+                TestResult.ResultType.FAILURE -> "FAILED"
+                TestResult.ResultType.SKIPPED -> "SKIPPED"
+            }
+            val className = test.className?.substringAfterLast('.') ?: test.name
+            taskLogger.lifecycle("$className > ${test.name} $outcome")
+        }
+    })
 }

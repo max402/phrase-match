@@ -72,8 +72,13 @@ jobs:
       - name: Run backend tests
         working-directory: backend
         run: bash ../.github/scripts/run-backend-tests.sh
-      - name: List executed test classes
-        run: ls backend/build/test-results/test/
+      - name: Report retry-wrapper unit test results
+        # The wrapper's six regression cases in verbose mode: python
+        # unittest -v prints one "... ok" / "... FAIL" line per case with
+        # its full name, plus the Ran/OK summary, so the job log names
+        # every case and its actual outcome instead of listing XML
+        # filenames.
+        run: python3 -m unittest discover -s .github/scripts -p test_run_backend_tests.py -v
 
   macos:
     name: CI / macOS
@@ -126,3 +131,80 @@ jobs:
             exit 1
           fi
           exit "$test_status"
+
+  ios:
+    name: CI / iOS
+    runs-on: macos-26
+    timeout-minutes: 15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Log selected toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+      - name: Resolve toolchain for cache key
+        id: xcode
+        run: |
+          xcodebuild -version > "$RUNNER_TEMP/xcode-version.txt"
+          echo "version=$(awk '/^Xcode /{print $2}' "$RUNNER_TEMP/xcode-version.txt")" >> "$GITHUB_OUTPUT"
+          echo "build=$(awk '/^Build version/{print $3}' "$RUNNER_TEMP/xcode-version.txt")" >> "$GITHUB_OUTPUT"
+      - name: Restore iOS build cache
+        uses: actions/cache@v4
+        with:
+          # Only the DerivedData build tree is cached. The fresh result
+          # bundle lives in ios/.build/TestResults, outside this path, so a
+          # run always reports its own results and never restores them.
+          path: ios/.build/DerivedData
+          # The iOS project's inputs: the project file, the app, test, and
+          # shared Swift sources, and the local Swift package the project
+          # references (../macos) — its manifest, pins, and sources.
+          key: ios-deriveddata-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.version }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('ios/PhraseMatch.xcodeproj/project.pbxproj', 'ios/PhraseMatch/**/*.swift', 'ios/PhraseMatchTests/**/*.swift', 'ios/PhraseMatchUITests/**/*.swift', 'ios/Shared/**/*.swift', 'macos/Package.swift', 'macos/Package.resolved', 'macos/Sources/**/*.swift') }}
+      - name: Run iOS unit tests
+        # The existing driver, unit mode only: its simulator selection and
+        # its exit status are preserved as-is; a failed case fails this
+        # step and therefore this job.
+        shell: bash
+        run: bash ios/scripts/test.sh unit
+      - name: Report iOS unit test results
+        # Runs even when the test step failed, so a failing case is still
+        # named in the log. The driver's unsuccessful exit keeps failing
+        # this job through the step above even when every case in the
+        # bundle passed; the reporter rejects a missing or unreadable
+        # bundle, zero executed cases, and any failed case.
+        if: always()
+        shell: bash
+        run: python3 .github/scripts/report-ios-tests.py ios/.build/TestResults/unit.xcresult
+
+  workflows:
+    name: CI / Workflows
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Download and verify actionlint 1.7.9
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/actionlint_1.7.9_linux_amd64.tar.gz"
+          curl -sSfL -o "$archive" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.9/actionlint_1.7.9_linux_amd64.tar.gz
+          # The published SHA-256 for actionlint_1.7.9_linux_amd64.tar.gz,
+          # taken from the v1.7.9 release's own checksums file and verified
+          # against the downloaded archive before extraction.
+          echo '233b280d05e100837f4af1433c7b40a5dcb306e3aa68fb4f17f8a7f45a7df7b4  '"$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/actionlint"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/actionlint" actionlint
+          "$RUNNER_TEMP/actionlint/actionlint" --version
+      - name: Lint every workflow
+        # One named outcome per workflow file: ✔/✖ actionlint <path>
+        # (<elapsed>ms), all files checked even after a finding, failure
+        # when any file has findings or the inventory is empty.
+        run: python3 .github/scripts/lint-workflows.py "$RUNNER_TEMP/actionlint/actionlint" .
