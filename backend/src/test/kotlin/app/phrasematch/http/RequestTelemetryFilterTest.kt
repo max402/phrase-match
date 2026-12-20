@@ -93,8 +93,9 @@ import org.testcontainers.utility.DockerImageName
  *   failure rather than a race. The stream itself is read as bytes to its end, so
  *   "the stream completed" is an observation about the response.
  * - By calling the filter directly with servlet mocks, where the shapes a real
- *   exchange reaches only by waiting are put there on purpose: an ID claimed in
- *   `X-Request-Id` in every spelling worth honoring or refusing, an async cycle
+ *   exchange reaches only by waiting are put there on purpose: an arriving
+ *   `X-Request-Id` in every spelling — every one of them refused, because the
+ *   service generates every ID — an async cycle
  *   ended by completion, timeout, or error, a body that raises if anything reads
  *   it, a dispatch that fails, and a request run through the filter a second time
  *   the way a re-dispatch runs it. The container's real async wiring is the real
@@ -420,18 +421,34 @@ class RequestTelemetryFilterTest {
         assertSentinelsAbsent("the log of the sentinel exchange")
     }
 
-    /** A claimed ID that survives the incoming-ID rule travels the same path, and so does its claimant's own text. */
+    /**
+     * The approved incoming-ID rule is that this service generates every ID, so a
+     * caller's [RequestTelemetryFilter.HEADER_NAME] changes nothing about the
+     * exchange: the response carries a minted UUID rather than the claim, the
+     * record names that UUID, and the claim is caller-supplied text that stays out
+     * of the log beside the three sentinels.
+     */
     @Test
-    fun `a claimed id reaches the record only as an id, never as the text that claimed it`() {
-        val claimed = "telemetry-claim-9d3f"
+    fun `an incoming claim id is replaced with a minted uuid and never logged`() {
+        val claimed = "trace-1_2.3"
         provider.release()
         val exchange = startLookup(PHRASE_SENTINEL, authorization = "Bearer $AUTHORIZATION_SENTINEL", claimedId = claimed)
 
         exchange.drainBody()
-        val record = awaitSingleCompletion(claimed)
-        assertEquals(claimed, record.get(RequestTelemetryFilter.FIELD_REQUEST_ID).asText(), "the claim is the correlation ID")
-        assertFields(record, claimed, "POST", "/api/v1/lookups", 200)
+        assertNotEquals(claimed, exchange.requestId, "the answer carries this service's own ID, not the caller's claim")
+        assertTrue(
+            runCatching { UUID.fromString(exchange.requestId) }.isSuccess,
+            "the ID this service mints is a UUID, got '${exchange.requestId}'",
+        )
+
+        val record = awaitSingleCompletion(exchange.requestId)
+        assertEquals(exchange.requestId, record.get(RequestTelemetryFilter.FIELD_REQUEST_ID).asText(), "the minted ID is the correlation ID")
+        assertFields(record, exchange.requestId, "POST", "/api/v1/lookups", 200)
         assertSentinelsAbsent("the log of the claimed-ID exchange")
+        val claimCarriers = captured.list
+            .filter { event -> event.loggerName.startsWith(APP_LOGGER_PREFIX) }
+            .filter { event -> event.formattedMessage.contains(claimed) }
+        assertTrue(claimCarriers.isEmpty(), "the log of the claimed-ID exchange repeats the claim '$claimed', in ${show(claimCarriers)}")
     }
 
     // ── the filter itself, on servlet mocks ─────────────────────────────────
@@ -454,26 +471,31 @@ class RequestTelemetryFilterTest {
         assertFields(awaitSingleCompletion(requestId), requestId, "GET", RequestTelemetryFilter.UNCLASSIFIED_ROUTE, 200)
     }
 
+    /**
+     * The service generates every ID, so no arriving [RequestTelemetryFilter.HEADER_NAME]
+     * value is adopted — not the well-formed claim a proxy would most like
+     * honored, not an empty or oddly-shaped one, not either of two conflicting
+     * ones. Each of these exchanges is answered with a fresh UUID, and its record
+     * names that same UUID.
+     */
     @Test
-    fun `one well formed claim is honored and every other claim is replaced with a fresh id`() {
-        val honored = "trace-1_2.3"
-        val request = MockHttpServletRequest("GET", "/health").apply { addHeader(RequestTelemetryFilter.HEADER_NAME, honored) }
-        val response = MockHttpServletResponse()
-        filter.doFilter(request, response, FilterChain { _, _ -> })
-        assertEquals(honored, response.getHeader(RequestTelemetryFilter.HEADER_NAME), "an unambiguous, well-formed claim is the ID")
-        assertEquals(honored, awaitSingleCompletion(honored).get(RequestTelemetryFilter.FIELD_REQUEST_ID).asText(), "and it is what the record names")
-
-        for (claim in listOf("", "spaced claim", "quote\"claim", "braced{claim}", "a".repeat(65), "слон")) {
+    fun `every incoming claim id is replaced with a fresh uuid that the record then names`() {
+        for (claim in listOf("trace-1_2.3", "telemetry-claim-9d3f", "", "spaced claim", "quote\"claim", "braced{claim}", "a".repeat(65), "слон")) {
+            captured.list.clear()
             val claimed = MockHttpServletRequest("GET", "/health").apply { addHeader(RequestTelemetryFilter.HEADER_NAME, claim) }
             val answered = MockHttpServletResponse()
             filter.doFilter(claimed, answered, FilterChain { _, _ -> })
-            val minted = checkNotNull(answered.getHeader(RequestTelemetryFilter.HEADER_NAME)) { "a refused claim still gets an ID header" }
+            val minted = checkNotNull(answered.getHeader(RequestTelemetryFilter.HEADER_NAME)) { "an incoming claim '$claim' still gets an ID header" }
             assertNotEquals(claim, minted, "'$claim' is not a claim this service repeats")
-            assertTrue(runCatching { UUID.fromString(minted) }.isSuccess, "a refused claim is replaced by a UUID, got '$minted'")
-            awaitSingleCompletion(minted)
+            assertTrue(runCatching { UUID.fromString(minted) }.isSuccess, "the replacement for '$claim' is a UUID, got '$minted'")
+            assertEquals(
+                minted,
+                awaitSingleCompletion(minted).get(RequestTelemetryFilter.FIELD_REQUEST_ID).asText(),
+                "the minted ID is what the record names, for the claim '$claim'",
+            )
         }
 
-        // Two headers are two claims, and no rule picks between them.
+        // Two headers are two claims; neither of them is the ID either.
         val doubled = MockHttpServletRequest("GET", "/health").apply {
             addHeader(RequestTelemetryFilter.HEADER_NAME, "claim-one")
             addHeader(RequestTelemetryFilter.HEADER_NAME, "claim-two")
@@ -482,6 +504,11 @@ class RequestTelemetryFilterTest {
         filter.doFilter(doubled, doubledResponse, FilterChain { _, _ -> })
         val minted = checkNotNull(doubledResponse.getHeader(RequestTelemetryFilter.HEADER_NAME)) { "conflicting claims still get an ID" }
         assertTrue(runCatching { UUID.fromString(minted) }.isSuccess, "conflicting claims are replaced by a UUID, got '$minted'")
+        assertEquals(
+            listOf("claim-one", "claim-two").filter { claim -> minted != claim },
+            listOf("claim-one", "claim-two"),
+            "neither conflicting claim is the minted ID, got '$minted'",
+        )
     }
 
     /** MVC stores a String or a PathPattern; both reach the record as the template text, and neither as the URI. */
