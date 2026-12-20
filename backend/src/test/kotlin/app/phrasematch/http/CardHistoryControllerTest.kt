@@ -6,6 +6,7 @@ import app.phrasematch.domain.DomainJson
 import app.phrasematch.domain.LookupKey
 import app.phrasematch.storage.CardLibrary
 import app.phrasematch.storage.CardStore
+import app.phrasematch.storage.POSTGRES_TEST_IMAGE
 import app.phrasematch.storage.SeedCards
 import app.phrasematch.storage.forPostgres
 import com.fasterxml.jackson.databind.JsonNode
@@ -42,7 +43,6 @@ import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.testcontainers.containers.PostgreSQLContainer
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
-import org.testcontainers.utility.DockerImageName
 
 /**
  * T-009's HTTP suite: the §4 envelope and ETag contract of
@@ -82,7 +82,7 @@ class CardHistoryControllerTest {
 
         @JvmField
         @Container
-        val postgres: PostgreSQLContainer<*> = PostgreSQLContainer(DockerImageName.parse("postgres:18"))
+        val postgres: PostgreSQLContainer<*> = PostgreSQLContainer(POSTGRES_TEST_IMAGE)
             .withDatabaseName("phrasematch")
             .withUsername("phrasematch")
             .withPassword("phrasematch")

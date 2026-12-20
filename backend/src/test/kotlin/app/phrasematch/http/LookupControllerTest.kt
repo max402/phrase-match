@@ -21,6 +21,7 @@ import app.phrasematch.provider.ProviderResult
 import app.phrasematch.storage.CardStore
 import app.phrasematch.storage.GeneratedCard
 import app.phrasematch.storage.JdbcCardStore
+import app.phrasematch.storage.POSTGRES_TEST_IMAGE
 import app.phrasematch.storage.SeedCards
 import com.fasterxml.jackson.databind.JsonNode
 import jakarta.servlet.http.HttpServletRequest
@@ -77,7 +78,6 @@ import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandl
 import org.testcontainers.containers.PostgreSQLContainer
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
-import org.testcontainers.utility.DockerImageName
 
 /**
  * T-008's HTTP suite: `POST /api/v1/lookups` over a real loopback socket,
@@ -168,7 +168,7 @@ class LookupControllerTest {
 
         @JvmField
         @Container
-        val postgres: PostgreSQLContainer<*> = PostgreSQLContainer(DockerImageName.parse("postgres:18"))
+        val postgres: PostgreSQLContainer<*> = PostgreSQLContainer(POSTGRES_TEST_IMAGE)
             .withDatabaseName("phrasematch")
             .withUsername("phrasematch")
             .withPassword("phrasematch")
