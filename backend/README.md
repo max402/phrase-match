@@ -65,3 +65,78 @@ PHRASEMATCH_DB_PORT=55433 docker compose -p phrasematch-web up -d --wait db
 The distinct Compose project gives the web database its own volume. Set
 `PHRASEMATCH_DB_URL=jdbc:postgresql://127.0.0.1:55433/phrasematch` for the
 reviewed-only backend.
+
+## Owner draft attempts
+
+`provider/live/FlashNextDraftAdapter.kt` makes one explicit draft attempt
+(#40): a `LookupRequest` in, and either the validated compact draft JSON with
+the provenance of the run that produced it, or one failure code. Nothing starts
+an attempt by itself — no HTTP route, no `application.yml` setting, and no
+ordinary lookup does — so a draft exists only because someone asked for one, and
+a draft becomes servable to lookups only after review and a separate catalog
+step. Ordinary lookups, the reviewed-only web slice, and the PoC smoke all run
+with none of the settings below present.
+
+**The five settings.** An attempt reads exactly these, all of them required:
+
+| Setting | Meaning |
+| --- | --- |
+| `PHRASEMATCH_DRAFT_BASE_URL` | the endpoint's absolute `http`/`https` URL with an explicit port (1–65535) and no credentials, query, or fragment; `/chat/completions` is appended to its raw path |
+| `PHRASEMATCH_DRAFT_MODEL` | the model named in the request body and reported on the draft's provenance |
+| `PHRASEMATCH_DRAFT_PROMPT_FILE` | absolute path to the external system prompt: a regular file, strict UTF-8, at most 65,537 bytes |
+| `PHRASEMATCH_DRAFT_PROMPT_VERSION` | the prompt's version, reported on the draft's provenance |
+| `PHRASEMATCH_DRAFT_API_KEY` | the bearer key, sent as `Authorization: Bearer <key>` |
+
+Any missing, blank, or malformed setting — and an unreadable, non-regular,
+blank, or oversized prompt file — is one `DraftConfigurationException` before a
+transport exists. Its message is fixed and it carries no cause, so the failure
+report names the configuration as wrong without naming which setting was wrong
+or what value it held; `DraftConfig`'s string representation says only how many
+bytes the prompt is.
+
+**Effective provenance.** An accepted draft reports `runtime=mac-studio` — the
+owner's Mac Studio LAN runtime the approved policy names — the configured
+`PHRASEMATCH_DRAFT_MODEL`, and the configured `PHRASEMATCH_DRAFT_PROMPT_VERSION`
+(what this ticket's example calls `v1`). The prompt text itself reaches the
+model and appears in no result.
+
+**Limits, per attempt.** One attempt at a time per OS account, and at most one
+`POST` per attempt: redirects are never followed, the connection is direct, the
+client has no authenticator, and there is no application-level retry. The
+request body is capped at 65,536 UTF-8 bytes and the response body at
+1,048,576 bytes (1 MiB); `max_tokens` is 16,000 completion tokens with reasoning
+and answer counted together, so reasoning stays on. The whole attempt runs under
+one ten-minute budget of elapsed time, measured by subtracting a single
+monotonic `System.nanoTime()` reading — taken after admission and before
+encoding — from each later reading rather than against an absolute deadline, so
+a clock reading near the `Long` ceiling cannot report a fresh budget as spent.
+
+**The lock.** Admission is an exclusive, nonblocking file lock on
+`<user.home>/.phrasematch-draft/draft.lock`: the directory is created 0700 and
+the file 0600, both owned by this account and never written, and a second
+attempt while one is held is refused instead of queued. The lease covers request
+encoding, the POST, decoding, and cleanup, and is released when the attempt
+returns; a crashed holder costs nothing, because the operating system drops the
+lock when the holder's last descriptor closes.
+
+**The codes an attempt can end with.** A failure is its code and nothing else —
+no message, no response body, no endpoint, no key, no prompt:
+
+| Code | The attempt ended because |
+| --- | --- |
+| `INVALID_INPUT` | the submitted lookup request breaks a `POST /lookups` rule; refused before admission, so no lock and no connection |
+| `BUSY` | another draft holds the owner's attempt lock |
+| `REQUEST_TOO_LARGE` | the encoded body would pass 65,536 UTF-8 bytes |
+| `RESPONSE_TOO_LARGE` | the response passed 1,048,576 bytes, so it was never buffered whole |
+| `TIMEOUT` | the ten-minute budget was spent before a validated draft could be published |
+| `INTERRUPTED` | the calling thread was interrupted; its interrupt flag is set on return |
+| `OUTPUT_LIMIT` | the run hit the 16,000-token ceiling, so the answer was truncated |
+| `RATE_LIMITED` | the endpoint answered 429 |
+| `UNSUPPORTED_PHRASE` | the model's clean "this is not a set phrase" verdict |
+| `INVALID_OUTPUT` | the response could not become a draft: malformed, truncated, or refused |
+| `UNAVAILABLE` | nothing answered as this endpoint: the connection failed, a status other than 2xx or 429 arrived, the endpoint redirected, or the lock path was unusable |
+
+`backend/src/test/kotlin/app/phrasematch/provider/LiveLookupProviderTest.kt`
+runs the adapter against a loopback endpoint and pins each of those outcomes, the
+single POST and its headers, both byte caps, the deadline, the lease, and what
+may and may not appear in a result.
