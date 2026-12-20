@@ -138,9 +138,16 @@ class JdbcCardLibrary(
     }
 
     private companion object {
+        // GH-156's reverse isolation: the shared table now also carries
+        // principal-owned rows (V4), and the v1 local PoC path belongs to
+        // the legacy, unowned history only — `principal_id IS NULL` is part
+        // of the row selection, applied before the cursor and the limit, so
+        // a session-less GET /api/v1/history never exposes a principal's
+        // phrases and `nextBefore` is derived from legacy rows alone.
         const val SELECT_HISTORY_SQL = """
             SELECT id, card_id, phrase, source_language, looked_up_at
             FROM lookup_history
+            WHERE principal_id IS NULL
             ORDER BY id DESC
             LIMIT ?
         """
@@ -148,7 +155,7 @@ class JdbcCardLibrary(
         const val SELECT_HISTORY_BEFORE_SQL = """
             SELECT id, card_id, phrase, source_language, looked_up_at
             FROM lookup_history
-            WHERE id < ?
+            WHERE principal_id IS NULL AND id < ?
             ORDER BY id DESC
             LIMIT ?
         """

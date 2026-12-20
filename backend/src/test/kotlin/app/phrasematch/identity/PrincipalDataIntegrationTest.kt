@@ -42,6 +42,9 @@ import org.testcontainers.junit.jupiter.Testcontainers
  * - AC4: the migration test asserts the selected fate of the legacy row —
  *   the shared PoC history stays unowned (`principal_id` NULL) and visible
  *   on the local v1 path only, never to a v2 principal.
+ * - Reverse isolation: the v1 local PoC path returns only the legacy,
+ *   unowned rows even when principal-owned rows interleave with them, and
+ *   its `nextBefore` is derived from the legacy rows alone.
  *
  * The routes bind the principal from the session: a final case pins that
  * every v2 data route answers 401 without a resolvable credential.
@@ -167,6 +170,71 @@ class PrincipalDataIntegrationTest {
         assertTrue(
             phrases.none { it.startsWith("gh156-ac2-b") },
             "a cursor copied from B must not expose a B row",
+        )
+    }
+
+    // ── Reverse isolation: the v1 path never sees principal-owned rows ───────
+
+    @Test
+    fun theV1HistoryPathReturnsOnlyLegacyRowsAmongInterleavedPrincipalRows() {
+        val app = startApp()
+        val a = createSession(app.port)
+        val store = app.context.getBean(PrincipalDataStore::class.java)
+        val cardId = firstStoredCardId()
+
+        // Legacy shared-PoC rows (unowned, the way the running PoC wrote
+        // them) interleaved with A's principal-owned rows in insertion
+        // order, so legacy and principal ids genuinely interleave.
+        insertLegacyHistoryRow(cardId, "gh156-v1-legacy-1")
+        store.recordLookup(LookupOwnerId(a.principalId), cardId, "gh156-v1-a1", SourceLanguage.RU, FIXED_LOOKUP_AT)
+        insertLegacyHistoryRow(cardId, "gh156-v1-legacy-2")
+        store.recordLookup(LookupOwnerId(a.principalId), cardId, "gh156-v1-a2", SourceLanguage.RU, FIXED_LOOKUP_AT)
+        insertLegacyHistoryRow(cardId, "gh156-v1-legacy-3")
+
+        val idsById = storedIdsByPhrase(
+            listOf("gh156-v1-legacy-1", "gh156-v1-legacy-2", "gh156-v1-legacy-3", "gh156-v1-a1", "gh156-v1-a2"),
+        )
+        val legacyIds = listOf("gh156-v1-legacy-1", "gh156-v1-legacy-2", "gh156-v1-legacy-3")
+            .map { idsById.getValue(it) }.toSet()
+        val aIds = listOf("gh156-v1-a1", "gh156-v1-a2").map { idsById.getValue(it) }.toSet()
+
+        // The initial v1 page, session-less: the two newest *legacy* rows —
+        // an unscoped query would surface A's newest rows among them.
+        val first = getV1History(app.port, "limit=2")
+        assertEquals(200, first.statusCode())
+        val firstPhrases = readJson(first.body()).path("items").map { it.path("phrase").asText() }
+        assertEquals(
+            listOf("gh156-v1-legacy-3", "gh156-v1-legacy-2"),
+            firstPhrases,
+            "the v1 initial page returns only legacy rows",
+        )
+
+        // The cursor is derived from legacy rows alone: the second-newest
+        // legacy id, never one of A's interleaved ids.
+        val cursor = readJson(first.body()).path("nextBefore").asText()
+        assertEquals(idsById.getValue("gh156-v1-legacy-2").toString(), cursor)
+        assertTrue(cursor.toLong() in legacyIds, "nextBefore is one of the legacy ids")
+        assertTrue(cursor.toLong() !in aIds, "nextBefore is never one of A's interleaved ids")
+
+        // The cursor-based v1 page: legacy rows only, and the walk ends.
+        val second = getV1History(app.port, "limit=2&before=$cursor")
+        assertEquals(200, second.statusCode())
+        val secondBody = readJson(second.body())
+        assertEquals(
+            listOf("gh156-v1-legacy-1"),
+            secondBody.path("items").map { it.path("phrase").asText() },
+            "the v1 cursor page returns only legacy rows",
+        )
+        assertTrue(secondBody.path("nextBefore").isNull, "the v1 walk ends explicitly at the last legacy row")
+
+        // The reverse of AC2's cursor copy: a cursor taken from A's history
+        // still exposes no A row on the v1 path.
+        val withACursor = getV1History(app.port, "before=${idsById.getValue("gh156-v1-a2")}")
+        assertEquals(200, withACursor.statusCode())
+        assertEquals(
+            listOf("gh156-v1-legacy-2", "gh156-v1-legacy-1"),
+            readJson(withACursor.body()).path("items").map { it.path("phrase").asText() },
+            "even under a principal's cursor the v1 path returns only legacy rows",
         )
     }
 
@@ -475,6 +543,29 @@ class PrincipalDataIntegrationTest {
     }
 
     private fun readJson(body: String): JsonNode = DomainJson.mapper.readTree(body)
+
+    /** The local PoC path: `GET /api/v1/history`, session-less. */
+    private fun getV1History(port: Int, query: String? = null): HttpResponse<String> {
+        val url = "http://127.0.0.1:$port/api/v1/history" + (query?.let { "?$it" } ?: "")
+        return http.send(
+            HttpRequest.newBuilder(URI.create(url)).GET().build(),
+            HttpResponse.BodyHandlers.ofString(),
+        )
+    }
+
+    /** A shared-PoC history row the way the running PoC wrote it: no principal. */
+    private fun insertLegacyHistoryRow(cardId: UUID, phrase: String) {
+        DriverManager.getConnection(postgres.jdbcUrl, postgres.username, postgres.password).use { connection ->
+            connection.prepareStatement(
+                "INSERT INTO lookup_history (card_id, phrase, source_language, looked_up_at) " +
+                    "VALUES (?, ?, 'ru', '2026-01-01T00:00:00Z'::timestamptz)",
+            ).use { statement ->
+                statement.setObject(1, cardId)
+                statement.setString(2, phrase)
+                statement.execute()
+            }
+        }
+    }
 
     /** Any stored card id: the fixture history rows hang off a real card. */
     private fun firstStoredCardId(): UUID =
