@@ -5,6 +5,7 @@ import java.security.SecureRandom
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 import java.util.Base64
 import java.util.UUID
 import org.springframework.context.annotation.Bean
@@ -73,7 +74,10 @@ class SessionService(
         val credential = newCredential()
         val principalId = UUID.randomUUID()
         val sessionRowId = UUID.randomUUID()
-        val now = clock.instant()
+        // PostgreSQL timestamptz keeps microseconds only (as CardStore.forPostgres
+        // documents); truncate so the returned and post-restart-read expiry strings
+        // always match.
+        val now = clock.instant().truncatedTo(ChronoUnit.MICROS)
         val expiresAt = now.plus(SESSION_TTL)
         store.insert(principalId, sessionRowId, verifierOf(credential), now, expiresAt)
         return IssuedSession(principalId, credential, expiresAt)
