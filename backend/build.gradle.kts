@@ -1,3 +1,9 @@
+import org.gradle.jvm.toolchain.JavaLanguageVersion
+import org.gradle.jvm.toolchain.JavaToolchainService
+import org.gradle.process.ExecOperations
+import java.io.ByteArrayOutputStream
+import java.util.UUID
+
 plugins {
     kotlin("jvm") version "2.2.21"
     // Architect note (T-001): Spring proxies configuration classes and other
@@ -41,6 +47,11 @@ dependencies {
     // 1.5.x is the Jackson-2 line: 2.x/3.x pull Jackson 3, which Spring Boot 3.5
     // does not manage and this project must not dual-wield.
     implementation("com.networknt:json-schema-validator:1.5.9")
+    // Generated jOOQ models (#147) live in the main source set, so the
+    // runtime needs the jOOQ artifacts they compile against. The version
+    // comes from the Boot bill of materials (the same 3.19.x line the
+    // platform ships), keeping runtime and generator on one jOOQ version.
+    implementation("org.jooq:jooq")
 
     runtimeOnly("org.postgresql:postgresql")
 
@@ -56,6 +67,281 @@ dependencies {
     testImplementation("org.testcontainers:postgresql")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
+
+// #147: jOOQ code generation. The generator's tools (jOOQ codegen, the Flyway
+// CLI, and the PostgreSQL driver) live on their own configuration so the
+// generator never depends on — and never changes with — the runtime
+// datasource configuration. Versions come from the Boot bill of materials
+// like every other dependency here.
+val jooqGenerator: Configuration = configurations.create("jooqGenerator") {
+    description = "Classpath for the generateJooq task (#147): jOOQ codegen, Flyway CLI, PostgreSQL driver."
+    isCanBeConsumed = false
+}
+
+dependencies {
+    jooqGenerator("org.jooq:jooq-codegen")
+    jooqGenerator("org.flywaydb:flyway-commandline") {
+        // The CLI jar's Main only needs flyway-core plus the database module
+        // for the target engine; the rest of its 11.7.2 POM lists modules
+        // that were not published until later Flyway versions (the
+        // flyway-verb-* and flyway-nc-* artifacts do not exist at 11.7.2)
+        // and drags in a driver for every database the CLI can talk to.
+        // Keep the CLI and exactly the runtime's own Flyway modules.
+        exclude(group = "org.flywaydb")
+        // slf4j-nop would swallow every jOOQ log line, including the errors
+        // of a failed generation; logback-classic below replaces it.
+        exclude(module = "slf4j-nop")
+    }
+    jooqGenerator("org.flywaydb:flyway-core")
+    jooqGenerator("org.flywaydb:flyway-database-postgresql")
+    jooqGenerator("org.postgresql:postgresql")
+    jooqGenerator("ch.qos.logback:logback-classic")
+}
+
+/**
+ * #147: Generates the jOOQ models under `build/generated-src/jooq` from a
+ * disposable, migrated PostgreSQL.
+ *
+ * One invocation of this task starts the approved vector image — the single
+ * `image:` line of the repository's compose.yaml, so generation runs against
+ * the same engine development, test, and CI use — applies the backend's
+ * Flyway migrations to it, generates `app.phrasematch.storage.jooq` from the
+ * migrated schema, and stops the instance again, on success or failure.
+ *
+ * The generator's JDBC URL is always the disposable instance's own mapped
+ * port. Runtime datasource properties such as `PHRASEMATCH_DB_URL` (the
+ * `application.yml` default) are never consulted, so generation cannot be
+ * redirected at a long-running database by the environment.
+ */
+abstract class GenerateJooqTask : DefaultTask() {
+
+    @get:Inject
+    abstract val execOperations: ExecOperations
+
+    @get:Inject
+    abstract val javaToolchainServices: JavaToolchainService
+
+    /** jOOQ codegen, Flyway CLI, and driver jars; also invalidates outputs on change. */
+    @get:InputFiles
+    abstract val generatorClasspath: ConfigurableFileCollection
+
+    /** The Flyway migrations the disposable database is migrated with. */
+    @get:InputDirectory
+    abstract val migrationsDir: DirectoryProperty
+
+    /** The compose.yaml whose single `image:` line names the disposable database image. */
+    @get:InputFile
+    abstract val composeFile: RegularFileProperty
+
+    /** Where `app.phrasematch.storage.jooq` is written. */
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    /** scratch file for the jOOQ codegen XML configuration, rewritten per run. */
+    @get:Internal
+    abstract val codegenConfigFile: RegularFileProperty
+
+    private var lastErrorOutput = ""
+
+    private fun docker(args: List<String>, captureStdout: Boolean = false): Pair<Int, String> {
+        val stdout = ByteArrayOutputStream()
+        val stderr = ByteArrayOutputStream()
+        val result = execOperations.exec {
+            commandLine(listOf("docker") + args)
+            // The same Rancher Desktop socket fallback the Test task setup
+            // uses: Docker on the owner's Mac is not at the default socket
+            // path, and an externally set DOCKER_HOST always wins.
+            val externalHost = System.getenv("DOCKER_HOST")
+            when {
+                externalHost != null -> environment("DOCKER_HOST", externalHost)
+                File("/Users/max/.rd/docker.sock").exists() ->
+                    environment("DOCKER_HOST", "unix:///Users/max/.rd/docker.sock")
+            }
+            standardOutput = stdout
+            errorOutput = stderr
+            isIgnoreExitValue = true
+        }
+        lastErrorOutput = stderr.toString(Charsets.UTF_8).trim()
+        return result.exitValue to
+            if (captureStdout) stdout.toString(Charsets.UTF_8).trim() else ""
+    }
+
+    @TaskAction
+    fun generate() {
+        val compose = composeFile.get().asFile
+        val images = Regex("""(?m)^\s*image:\s*(\S+)\s*$""")
+            .findAll(compose.readText())
+            .map { it.groupValues[1] }
+            .toList()
+        require(images.size == 1) {
+            "Expected exactly one database image in $compose, found: $images"
+        }
+
+        val containerName = "phrasematch-jooq-gen-${UUID.randomUUID().toString().take(8)}"
+        val outputDirectory = outputDir.get().asFile
+        // Start every run from an empty target so a stale file from an older
+        // schema can never survive into the generated sources.
+        outputDirectory.deleteRecursively()
+        outputDirectory.mkdirs()
+
+        val java = javaToolchainServices.launcherFor {
+            languageVersion.set(JavaLanguageVersion.of(21))
+        }.get().executablePath.asFile.absolutePath
+
+        try {
+            val (runStatus, runOutput) = docker(
+                listOf(
+                    "run", "-d", "--name", containerName,
+                    "-e", "POSTGRES_USER=phrasematch",
+                    "-e", "POSTGRES_PASSWORD=phrasematch",
+                    "-e", "POSTGRES_DB=phrasematch",
+                    "-P", images.single(),
+                )
+            )
+            check(runStatus == 0) {
+                "docker run of ${images.single()} as $containerName failed " +
+                    "(exit $runStatus): $lastErrorOutput\n$runOutput"
+            }
+            logger.lifecycle("generateJooq: started disposable ${images.single()} as $containerName")
+
+            val jdbcUrl = waitUntilReady(containerName)
+            logger.lifecycle("generateJooq: disposable PostgreSQL ready at $jdbcUrl")
+
+            // Apply the shipped migrations with the Flyway the runtime uses.
+            execJava(
+                java,
+                listOf(
+                    "org.flywaydb.commandline.Main",
+                    "-url=$jdbcUrl",
+                    "-user=phrasematch",
+                    "-password=phrasematch",
+                    "-locations=filesystem:${migrationsDir.get().asFile.absolutePath}",
+                    "migrate",
+                ),
+                "Flyway migrate"
+            )
+            logger.lifecycle("generateJooq: applied Flyway migrations from ${migrationsDir.get()}")
+
+            val configFile = codegenConfigFile.get().asFile
+            configFile.parentFile.mkdirs()
+            configFile.writeText(codegenXml(jdbcUrl, outputDirectory.absolutePath))
+            execJava(
+                java,
+                listOf("org.jooq.codegen.GenerationTool", configFile.absolutePath),
+                "jOOQ code generation"
+            )
+
+            val generated = outputDirectory.walkTopDown().filter { it.isFile }.count()
+            logger.lifecycle("generateJooq: generated $generated files in $outputDirectory")
+        } finally {
+            // Stop the instance within this invocation, success or failure.
+            val (rmStatus, _) = docker(listOf("rm", "-f", containerName))
+            logger.lifecycle("generateJooq: removed $containerName (docker rm exit $rmStatus)")
+        }
+    }
+
+    /**
+     * Polls the container until PostgreSQL answers on its mapped host port,
+     * then returns that instance's JDBC URL — the only URL this task uses.
+     *
+     * `-h 127.0.0.1` forces the probe over TCP for the same reason the
+     * compose.yaml healthcheck does: a fresh volume's entrypoint briefly runs
+     * a Unix-socket-only bootstrap server that `pg_isready` alone would
+     * report as ready.
+     */
+    private fun waitUntilReady(containerName: String): String {
+        val deadline = System.currentTimeMillis() + 180_000
+        while (true) {
+            val (portStatus, portOutput) = docker(listOf("port", containerName, "5432/tcp"), captureStdout = true)
+            if (portStatus == 0) {
+                val port = Regex(":(\\d+)").find(portOutput)?.groupValues?.get(1)
+                if (port != null) {
+                    val (readyStatus, _) = docker(
+                        listOf(
+                            "exec", containerName,
+                            "pg_isready", "-h", "127.0.0.1", "-U", "phrasematch", "-d", "phrasematch",
+                        )
+                    )
+                    if (readyStatus == 0) {
+                        return "jdbc:postgresql://127.0.0.1:$port/phrasematch"
+                    }
+                }
+            }
+            check(System.currentTimeMillis() < deadline) {
+                "Disposable PostgreSQL $containerName did not become ready: $lastErrorOutput"
+            }
+            Thread.sleep(1000)
+        }
+    }
+
+    private fun execJava(java: String, args: List<String>, what: String) {
+        val stdout = ByteArrayOutputStream()
+        val stderr = ByteArrayOutputStream()
+        val result = execOperations.exec {
+            commandLine(listOf(java, "-cp", generatorClasspath.asPath) + args)
+            standardOutput = stdout
+            errorOutput = stderr
+            isIgnoreExitValue = true
+        }
+        check(result.exitValue == 0) {
+            "$what failed (exit ${result.exitValue}):\n${stdout.toString(Charsets.UTF_8)}\n" +
+                stderr.toString(Charsets.UTF_8)
+        }
+    }
+
+    /**
+     * The jOOQ codegen configuration for one run. `<jdbc>` belongs at the
+     * configuration level in the 3.19 schema; the database element carries
+     * the Flyway bookkeeping table and the pgvector extension's function
+     * overload set as exclusions, so the generated package models the
+     * application's two tables and nothing else.
+     */
+    private fun codegenXml(jdbcUrl: String, targetDirectory: String): String =
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <configuration>
+            <jdbc>
+                <url>$jdbcUrl</url>
+                <user>phrasematch</user>
+                <password>phrasematch</password>
+            </jdbc>
+            <generator>
+                <database>
+                    <name>org.jooq.meta.postgres.PostgresDatabase</name>
+                    <inputSchema>public</inputSchema>
+                    <outputSchemaToDefault>true</outputSchemaToDefault>
+                    <excludes>flyway_schema_history</excludes>
+                    <includeRoutines>false</includeRoutines>
+                </database>
+                <target>
+                    <packageName>app.phrasematch.storage.jooq</packageName>
+                    <directory>$targetDirectory</directory>
+                </target>
+            </generator>
+        </configuration>
+        """.trimIndent() + "\n"
+}
+
+val generateJooq: TaskProvider<GenerateJooqTask> = tasks.register("generateJooq", GenerateJooqTask::class.java) {
+    group = "build"
+    description = "Generates app.phrasematch.storage.jooq from a disposable migrated PostgreSQL (#147)."
+    generatorClasspath.from(jooqGenerator)
+    migrationsDir.set(project.layout.projectDirectory.dir("src/main/resources/db/migration"))
+    composeFile.set(rootDir.parentFile.resolve("compose.yaml"))
+    outputDir.set(project.layout.buildDirectory.dir("generated-src/jooq"))
+    codegenConfigFile.set(project.layout.buildDirectory.file("tmp/generateJooq/jooq-codegen.xml"))
+}
+
+// The generated sources are part of the main source set, so the first build
+// path that compiles a generated-model consumer — the Kotlin and Java
+// compilations of the main source set — regenerates them first. Runtime
+// datasource properties stay out of this: only the disposable instance's
+// URL reaches the generator.
+sourceSets.named("main") {
+    java.srcDir(project.layout.buildDirectory.dir("generated-src/jooq"))
+}
+tasks.named("compileKotlin") { dependsOn(generateJooq) }
+tasks.named("compileJava") { dependsOn(generateJooq) }
 
 // The shared contract lives at the repository root, one level above this
 // Gradle root (backend/). Package the content schema and the fixtures under

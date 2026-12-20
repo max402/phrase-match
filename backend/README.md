@@ -22,6 +22,30 @@ moves the compose service's published port. Flyway migrates the schema at
 startup (`src/main/resources/db/migration`), so every start either migrates a
 blank database or finds its schema current.
 
+### jOOQ model generation
+
+`./gradlew generateJooq` regenerates the jOOQ models of the migrated schema —
+package `app.phrasematch.storage.jooq` under `build/generated-src/jooq` —
+from a disposable database:
+
+- **Prerequisite: a running Docker daemon.** The task starts the same
+  `pgvector/pgvector:1.0.0-pg18` image that `compose.yaml` names, on a random
+  loopback port, applies the Flyway migrations from
+  `src/main/resources/db/migration` to it, generates the sources, and removes
+  the container again — all within the one invocation, on success or failure.
+- The generator configuration is separate from the runtime datasource
+  properties: it always connects to its own disposable instance's JDBC URL
+  and never reads `PHRASEMATCH_DB_URL`, so the environment cannot redirect
+  generation at the long-running database.
+- The generated root is a main source root, so `compileKotlin`/`compileJava`
+  — and everything built on them, `test` included — regenerate the models
+  first whenever they are out of date. A clean checkout therefore only needs
+  Docker to build.
+- The jOOQ and Flyway versions come from the Spring Boot bill of materials
+  like every other dependency here; the generator's tool jars live on their
+  own `jooqGenerator` configuration and never change with the runtime
+  classpath.
+
 ### The web slice's separate database
 
 The browser companion slice runs this same backend in reviewed-only mode
