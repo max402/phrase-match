@@ -41,19 +41,18 @@ import org.springframework.web.util.pattern.PathPattern
  * consequence of the guard's documented position as the chain's first reader of a
  * body.
  *
- * **The ID.** [HEADER_NAME] is set on the response before the chain runs, so it
- * is a header and not a body-write and it is in place before any handler can
- * commit the response. The same value is stored under [REQUEST_ID_ATTRIBUTE] for
- * the rest of the exchange, and request attributes survive MVC's async dispatches
- * because the container keeps one request object across them. The ID is minted
- * here unless the request already claimed one it could defend: exactly one
- * [HEADER_NAME] header whose value is 1–64 characters of `[A-Za-z0-9._-]`. That
- * is the whole incoming-ID rule — a claim is honored when it is unambiguous and
- * carries nothing that could distort a log line or a grep (a repeated or
- * conflicting header, an empty value, a space, a quote, a brace, or an over-long
- * value all fail it), and an ID this service minted is a random UUID. The
- * response header is written from the value the record will carry, so a rejected
- * claim never survives in the response as a second story about the same request.
+ * **The ID.** Every served request gets an ID this service minted itself — a
+ * random UUID — which is the approved incoming-ID rule: the service generates
+ * every ID, so [HEADER_NAME] arriving on a request is caller-supplied text that
+ * is neither honored nor logged, and a caller that wants to correlate with this
+ * service reads the ID out of the response instead of supplying one. That value
+ * is set on the response before the chain runs, so it is a header and not a
+ * body-write and it is in place before any handler can commit the response. The
+ * same value is stored under [REQUEST_ID_ATTRIBUTE] for the rest of the exchange,
+ * and request attributes survive MVC's async dispatches because the container
+ * keeps one request object across them. The response header is overwritten with
+ * the minted value, so it carries the one ID the record will name and never a
+ * second story about the same request.
  *
  * **One record, whenever the exchange ends.** A stream's initial dispatch returns
  * while its answer is still being produced, so recording when
@@ -113,7 +112,7 @@ class RequestTelemetryFilter : OncePerRequestFilter() {
     }
 
     /**
-     * The exchange's first act: mint or accept the ID, keep it where the rest of
+     * The exchange's first act: mint the ID, keep it where the rest of
      * the exchange can reach it ([REQUEST_ID_ATTRIBUTE] for the value itself,
      * [EXCHANGE_ATTRIBUTE] for the record-once guard and the clock), and state it
      * on the response before anything downstream can commit it. The method and the
@@ -123,7 +122,7 @@ class RequestTelemetryFilter : OncePerRequestFilter() {
      * on.
      */
     private fun startExchange(request: HttpServletRequest, response: HttpServletResponse): TelemetryExchange {
-        val requestId = incomingRequestId(request) ?: UUID.randomUUID().toString()
+        val requestId = UUID.randomUUID().toString()
         request.setAttribute(REQUEST_ID_ATTRIBUTE, requestId)
         response.setHeader(HEADER_NAME, requestId)
         val exchange = TelemetryExchange(requestId, request.method, System.nanoTime())
@@ -220,25 +219,6 @@ class RequestTelemetryFilter : OncePerRequestFilter() {
         }
 
     /**
-     * The ID the request claimed, or null when it claimed none this service would
-     * honor: two `X-Request-Id` headers are two claims and no rule picks between
-     * them, and a value outside `[A-Za-z0-9._-]` or longer than 64 characters is
-     * caller-supplied text of unknown shape. Neither is logged, and the response
-     * header is written from the ID this service settled on either way.
-     */
-    private fun incomingRequestId(request: HttpServletRequest): String? {
-        val claimed = request.getHeaders(HEADER_NAME)
-        if (!claimed.hasMoreElements()) {
-            return null
-        }
-        val value = claimed.nextElement()
-        if (claimed.hasMoreElements()) {
-            return null
-        }
-        return value.takeIf { INCOMING_ID.matches(it) }
-    }
-
-    /**
      * The route MVC chose for this request, as its pattern template. MVC stores a
      * [String] or a [PathPattern] depending on its matching strategy, and
      * [PathPattern] prints its own template text, so both forms arrive here as the
@@ -266,7 +246,7 @@ class RequestTelemetryFilter : OncePerRequestFilter() {
         }
 
     companion object {
-        /** The response header the correlation ID travels on, and the header an upstream may claim. */
+        /** The response header the correlation ID travels on; a caller's own value for it is overwritten, not adopted. */
         const val HEADER_NAME: String = "X-Request-Id"
 
         /** The name of the one completion event this filter writes. */
@@ -294,9 +274,6 @@ class RequestTelemetryFilter : OncePerRequestFilter() {
         /** First application filter after the §2/§4 guard, which holds the one top slot. */
         const val TELEMETRY_ORDER: Int = Ordered.HIGHEST_PRECEDENCE + 1
 
-        /** What a claimed [HEADER_NAME] must be to be honored: 1–64 characters of `[A-Za-z0-9._-]`. */
-        private val INCOMING_ID: Regex = Regex("[A-Za-z0-9._-]{1,64}")
-
         /** The name the completion events are marked with, so they are selectable as events. */
         private val COMPLETION_MARKER: Marker = MarkerFactory.getMarker(EVENT_NAME)
 
@@ -308,7 +285,7 @@ class RequestTelemetryFilter : OncePerRequestFilter() {
 }
 
 /**
- * One request's telemetry exchange: the ID it settled on, the method and route the
+ * One request's telemetry exchange: the ID this filter minted for it, the method and route the
  * record will carry, the instant its dispatch started, and the flag that says the
  * one completion record has been written.
  *
