@@ -13,5 +13,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "PhraseMatchAndroid"
+rootProject.name = "PhraseMatch"
 include(":app")
