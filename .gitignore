@@ -26,3 +26,5 @@ DerivedData/
 xcuserdata/
 /ios/**/*.mobileprovision
 /ios/**/*.provisionprofile
+__pycache__/
+*.pyc
