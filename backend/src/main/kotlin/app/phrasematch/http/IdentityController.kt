@@ -25,10 +25,12 @@ import org.springframework.web.bind.annotation.RestController
  *   session all answer 401 `unauthorized` with one identical envelope, so a
  *   refused caller cannot tell which failure it hit.
  *
- * These routes sit outside the `/api/v1` request guard on purpose: the
- * loopback Host/Origin check is the v1 network boundary and stays exactly
- * where it is (the ticket keeps it "a separate network boundary"), while
- * session authentication is the credential this controller checks.
+ * The `/api/v2` tree sits behind the same [ApiRequestGuard] as `/api/v1`:
+ * the loopback Host/Origin check and the request-body cap stay a network
+ * boundary of their own (the ticket keeps the loopback check "a separate
+ * network boundary"), so a disallowed origin is refused before a session is
+ * issued or resolved. Session authentication is the credential this
+ * controller checks on top of that boundary, not a replacement for it.
  */
 @RestController
 @RequestMapping("/api/v2/sessions")
@@ -44,12 +46,18 @@ class IdentityController(private val sessions: SessionService) {
             .body(wireBody(IssuedSessionWire(issued.principalId, issued.credential, issued.expiresAt)))
     }
 
-    /** Resolves the presented `Authorization: Bearer` credential, or 401. */
+    /**
+     * Resolves the presented `Authorization: Bearer` credential, or 401. The
+     * `Bearer` scheme is required: a credential presented bare, or under any
+     * other scheme, gets the same 401 envelope as an unknown or expired one —
+     * there is exactly one authentication convention at this boundary.
+     */
     @GetMapping("/current")
     fun currentSession(
         @RequestHeader(name = "Authorization", required = false) authorization: String?,
     ): ResponseEntity<String> {
         val credential = authorization
+            ?.takeIf { it.startsWith(BEARER_PREFIX) }
             ?.removePrefix(BEARER_PREFIX)
             ?.trim()
             ?.takeIf { it.isNotEmpty() }

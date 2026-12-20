@@ -14,9 +14,9 @@ import org.springframework.stereotype.Service
 
 /**
  * GH-155: anonymous sessions — the MVP's server-recognized principals for
- * installations that have not signed in (wiki: identity-community-safety,
- * "Anonymous installations receive a server-recognized identifier ... not
- * represented as a permanent account").
+ * installations that have not signed in. Each anonymous installation gets a
+ * server-recognized identifier that scopes its lookups and preferences, and
+ * the identifier is never presented as a permanent account.
  *
  * The defaults this service settles on, recorded as the ticket's open
  * questions (owner decision 2026-12-20, "all defaults"):

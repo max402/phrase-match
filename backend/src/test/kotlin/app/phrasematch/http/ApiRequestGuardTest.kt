@@ -186,7 +186,8 @@ class ApiRequestGuardTest {
         assertTrue(filter(forwardedTwice).allowed) { "a proxy that duplicated one value changed nothing" }
     }
 
-    // --- registry (§4: API paths start at /api/v1; /health is plain liveness)
+    // --- registry (§4: API paths start at /api/v1, and GH-155 puts the v2
+    // session routes behind the same guard; /health is plain liveness)
     //
     // The guard itself answers every request the container maps to it — on a
     // live server [LookupControllerTest] shows `/health` unswept and an
@@ -198,8 +199,12 @@ class ApiRequestGuardTest {
     @Test
     fun `the registration puts the guard on the api tree, async-supported, ahead of every application filter`() {
         val registration = StreamingHttpConfiguration().apiRequestGuard()
-        assertEquals(setOf(StreamingHttpConfiguration.API_URL_PATTERN), registration.urlPatterns) {
-            "the guard must be registered for the API tree and nothing else"
+        assertEquals(
+            setOf(StreamingHttpConfiguration.API_URL_PATTERN, StreamingHttpConfiguration.API_V2_URL_PATTERN),
+            registration.urlPatterns,
+        ) {
+            "the guard must be registered for the /api/v1 and /api/v2 trees (GH-155 keeps the " +
+                "loopback Host/Origin boundary on the v2 routes) and nothing else"
         }
         assertTrue(registration.isAsyncSupported) {
             "the lookup route starts MVC async request processing, which a non-async-supported filter would block"
