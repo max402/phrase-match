@@ -215,6 +215,28 @@ class PrincipalDataIntegrationTest {
         val afterA = storedPreferenceOwners()
         assertEquals(listOf(a.principalId).sorted(), afterA, "A's update created only A's preferences row")
 
+        // A saves a different document. The upsert must rewrite A's existing
+        // row rather than insert a second one.
+        val rewritten = putPreferences(app.port, a.credential, """{"targetLanguages":["de"],"uiLanguage":"en"}""")
+        assertEquals(200, rewritten.status.value())
+        assertEquals(
+            """{"targetLanguages":["de"],"uiLanguage":"en"}""",
+            rewritten.body.toString(),
+            "A's rewrite answers with the stored result",
+        )
+        val aRewritten = getPreferences(app.port, a.credential)
+        assertEquals(200, aRewritten.status.value())
+        assertEquals(
+            """{"targetLanguages":["de"],"uiLanguage":"en"}""",
+            aRewritten.body.toString(),
+            "A reads back the second document it saved",
+        )
+        assertEquals(
+            listOf(a.principalId).sorted(),
+            storedPreferenceOwners(),
+            "A's rewrite left exactly one preferences row, still A's",
+        )
+
         putPreferences(app.port, b.credential, """{"targetLanguages":["de"],"uiLanguage":"de"}""")
         assertEquals(
             listOf(a.principalId, b.principalId).sorted(),
@@ -223,9 +245,9 @@ class PrincipalDataIntegrationTest {
         )
         val aStill = getPreferences(app.port, a.credential)
         assertEquals(
-            """{"targetLanguages":["en"],"uiLanguage":"fr"}""",
+            """{"targetLanguages":["de"],"uiLanguage":"en"}""",
             aStill.body.toString(),
-            "B's update left A's row untouched",
+            "B's update left A's rewritten row untouched",
         )
     }
 
