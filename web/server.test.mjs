@@ -653,6 +653,24 @@ if (process.argv.includes("--serve-mock")) {
     });
   });
 
+  describe("companion server: default listener binding", () => {
+    it("binds the default companion listener to IPv4 loopback", async () => {
+      // #195 AC1: the local boundary. Started with no host override, the
+      // companion listens on the IPv4 loopback only — never a wildcard, an
+      // IPv6-only address, or anything a remote caller could reach without
+      // the account and sign-in work (docs/plan/hosting-deployment.md §1).
+      const proxy = await startProxy({ port: 0 });
+      try {
+        const address = proxy.server.address();
+        assert.notEqual(address, null, "the proxy is listening");
+        assert.equal(address.address, "127.0.0.1");
+        assert.equal(address.port, proxy.port);
+      } finally {
+        await proxy.close();
+      }
+    });
+  });
+
   describe("companion proxy: routes", () => {
     it("serves every allowlisted static route and nothing else", async () => {
       await withProxy(async ({ mock, proxyPort }) => {

@@ -30,6 +30,8 @@ The local macOS PoC can start now with SwiftPM, loopback services and the determ
 
 **Recommendation.** Accept the PoC on your Mac first. Ask named writers to validate the workflow after the local exit gates. Commit to hosted OCI and distribution work once a shared pilot justifies the operational and identity work.
 
+**Hosting and deployment plan (#195).** The hosting and deployment specification for the first remote web release — the current local topology, the proposed Oracle Cloud hosted topology, the deployment lifecycle, remote access, account authentication, and the five release criteria — is documented in [hosting-deployment.md](hosting-deployment.md). The pilot decision above is unchanged: web access stays local on your Mac until all five release conditions in that plan hold.
+
 **Blocked until decided.** Deploying a shared service, remote tester onboarding, and a Mac distribution commitment. If global registration or packaging fails with Command Line Tools, use the measured failure to decide between a revised SwiftPM approach, installing full Xcode, or changing the interaction requirement. Xcode is unnecessary for the planned first wave.
 
 ## D3. First web product slice and language breadth
