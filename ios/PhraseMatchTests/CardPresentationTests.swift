@@ -141,6 +141,18 @@ struct CardPresentationTests {
                     #expect(sectionDump.contains(field),
                             "\(fixture)/\(target.language): section is missing \(field.prefix(60))")
                 }
+
+                // RankedVariant is ForEach data, so the section dump can still
+                // hold a variant field that VariantView stopped drawing.
+                // Each VariantView body is the rendered surface of those fields.
+                for (index, variant) in target.variants.enumerated() {
+                    let variantDump = rendered(VariantView(variant: variant, rank: index + 1))
+                    for field in [variant.phrase, variant.register,
+                                  variant.closenessNote, variant.example] {
+                        #expect(variantDump.contains(field),
+                                "\(fixture)/\(target.language): VariantView is missing \(field.prefix(60))")
+                    }
+                }
             }
         }
     }
@@ -191,6 +203,19 @@ struct CardPresentationTests {
                     .contains("2. to crack down"))
         #expect(rendered(VariantView(variant: english.variants[2], rank: 3))
                     .contains("3. to tighten the reins"))
+
+        // ForEach closure content is invisible to reflection, so the section
+        // dump cannot show which rank VariantView received. The section source
+        // is the wiring that passes each row's one-based rank through.
+        let sectionSource = try String(
+            contentsOf: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Shared/Views/TargetSectionView.swift"),
+            encoding: .utf8
+        )
+        #expect(sectionSource.contains("VariantView(variant: row.variant, rank: row.rank)"),
+                "TargetSectionView must pass each ranked row's rank into VariantView")
     }
 
     // MARK: - AC3: both keeps German before English
@@ -236,7 +261,7 @@ struct CardPresentationTests {
     func visibilityLeavesTheOriginalContentUnchanged() throws {
         for fixture in Self.seedFixtures + [Self.fakeFixture] {
             let content = try Self.decodeContent(fixture)
-            let original = content
+            let before = try WireCoding.makeEncoder().encode(content)
 
             let both = CardPresentation.visibleTargets(content, visibility: .both)
             #expect(both.map(\.language) == ["de", "en"])
@@ -249,9 +274,11 @@ struct CardPresentationTests {
             #expect(english.map(\.language) == ["en"])
             #expect(english == content.targets.filter { $0.language == "en" })
 
-            // The filter touched display only: the decoded model is equal to
-            // itself after every call above.
-            #expect(content == original, "\(fixture): the source model changed")
+            // CardContent is a struct, so a value copy would stay equal even if
+            // a future filter mutated that copy. The encoded bytes are the
+            // decoded model's own snapshot before and after every visibility.
+            let after = try WireCoding.makeEncoder().encode(content)
+            #expect(before == after, "\(fixture): the source model changed")
         }
     }
 
