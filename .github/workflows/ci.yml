@@ -2,7 +2,7 @@ name: Component tests
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, edited]
