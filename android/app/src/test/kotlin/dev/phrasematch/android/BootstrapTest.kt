@@ -10,8 +10,12 @@ import org.junit.Test
 class BootstrapTest {
 
     @Test
-    fun debugApplicationIdCarriesDebugSuffix() {
-        assertEquals("dev.phrasematch.android.debug", BuildConfig.APPLICATION_ID)
+    fun applicationIdMatchesBuildType() {
+        // The shared JVM test source set runs against both build types: only
+        // Debug carries the applicationIdSuffix.
+        val expected =
+            if (BuildConfig.DEBUG) "dev.phrasematch.android.debug" else "dev.phrasematch.android"
+        assertEquals(expected, BuildConfig.APPLICATION_ID)
     }
 
     @Test

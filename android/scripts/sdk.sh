@@ -4,10 +4,15 @@
 #   sdk.sh install  - ensure command-line tools, licenses and SDK packages
 #   sdk.sh avd      - create the PhraseMatch_API_36 avd
 #
-# Requires ANDROID_HOME. Selects JDK 21 explicitly. Repeatable: an existing,
-# compatible installation is preserved and reused.
+# Requires ANDROID_HOME. Selects JDK 21 explicitly (on macOS through
+# /usr/libexec/java_home -v 21, which is exported as JAVA_HOME). Repeatable:
+# an existing, complete command-line tools installation - versioned, unversioned
+# or already normalized - is reused instead of downloaded.
 #
-# License acceptance is interactive locally and noninteractive when CI=true.
+# License acceptance is a visible confirmation locally, and package installation
+# keeps the user's own terminal for any package-specific prompt. Only CI=true
+# answers automatically, and only for the package install; the sdkmanager
+# tooling writes the license records under $ANDROID_HOME/licenses itself.
 set -euo pipefail
 
 # Pinned command-line tools build and its published SHA-1 checksums
@@ -45,31 +50,40 @@ require_android_home() {
     [ -w "$ANDROID_HOME" ] || die "ANDROID_HOME=$ANDROID_HOME is not writable"
 }
 
+# Major version reported by a java binary or a JDK home (empty when unusable).
+java_major() {
+    local binary="$1"
+    [ -n "$binary" ] || return 0
+    if [ ! -x "$binary" ]; then
+        binary="$binary/bin/java"
+    fi
+    [ -x "$binary" ] || return 0
+    "$binary" -version 2>&1 | sed -ne 's/.*version "\([0-9][0-9]*\).*/\1/p' | head -n 1
+}
+
 select_jdk21() {
-    local candidate="" major=""
+    local candidate="" major="" path_java="" path_major=""
     if [ "$(uname -s)" = "Darwin" ]; then
         candidate="$(/usr/libexec/java_home -v 21 2>/dev/null || true)"
         [ -n "$candidate" ] || die "JDK 21 not found (java_home -v 21 returned nothing). Install JDK 21 (e.g. brew install --cask temurin@21); the default JDK on this machine may be newer."
     else
         candidate="${JAVA_HOME:-}"
-        if [ -n "$candidate" ]; then
-            major="$("$candidate/bin/java" -version 2>&1 | sed -ne 's/.*version "\([0-9][0-9]*\).*/\1/p' | head -n 1)"
-            if [ "$major" = "21" ]; then
-                export JAVA_HOME="$candidate"
-                return 0
-            fi
-        fi
-        # No usable JAVA_HOME: probe the PATH java.
-        if command -v java >/dev/null 2>&1; then
-            major="$(java -version 2>&1 | sed -ne 's/.*version "\([0-9][0-9]*\).*/\1/p' | head -n 1)"
-            if [ "$major" = "21" ]; then
-                candidate="$(cd "$(dirname "$(command -v java)")/.." && pwd)"
+        major="$(java_major "$candidate")"
+        if [ "$major" != "21" ] && command -v java >/dev/null 2>&1; then
+            # No usable JAVA_HOME: fall back to a JDK 21 on PATH.
+            path_java="$(command -v java)"
+            path_major="$(java_major "$path_java")"
+            if [ "$path_major" = "21" ]; then
+                candidate="$(cd "$(dirname "$path_java")/.." && pwd)"
+                major="$path_major"
             fi
         fi
         [ -n "$candidate" ] || die "JDK 21 not found. Set JAVA_HOME to a JDK 21 (detected major version: ${major:-none}); on CI use actions/setup-java with java-version: 21."
-        export JAVA_HOME="$candidate"
     fi
-    major="$("$JAVA_HOME/bin/java" -version 2>&1 | sed -ne 's/.*version "\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    # Export the selected home before checking it: on macOS JAVA_HOME is usually
+    # unset or points at the newer machine default.
+    export JAVA_HOME="$candidate"
+    major="$(java_major "$JAVA_HOME/bin/java")"
     [ "$major" = "21" ] || die "JAVA_HOME=$JAVA_HOME reports Java major version '${major:-unknown}', but JDK 21 is required."
     export PATH="$JAVA_HOME/bin:$PATH"
     log "using JDK 21 at $JAVA_HOME"
@@ -133,32 +147,33 @@ sha1_of() {
     fi
 }
 
-ensure_cmdline_tools() {
-    local latest="$ANDROID_HOME/cmdline-tools/latest"
-    if [ -x "$latest/bin/sdkmanager" ]; then
-        log "reusing existing command-line tools at $latest"
-        return 0
-    fi
-    if [ -x "$ANDROID_HOME/cmdline-tools/bin/sdkmanager" ]; then
-        log "relocating existing unversioned cmdline-tools to cmdline-tools/latest"
-        mkdir -p "$(dirname "$latest")"
-        mv "$ANDROID_HOME/cmdline-tools" "$latest" || die "cannot move cmdline-tools to $latest"
-        return 0
-    fi
+CMDLINE_HOME=""
+SDKMANAGER=""
+AVDMANAGER=""
 
-    local key archive sha url tmp
+# Complete means both tools the build and the AVD setup need are executable;
+# sdkmanager alone is not enough (avdmanager comes with the same release).
+cmdline_tools_are_complete() {
+    local dir="$1"
+    [ -x "$dir/bin/sdkmanager" ] && [ -x "$dir/bin/avdmanager" ]
+}
+
+# Downloads the pinned archive and installs it as $ANDROID_HOME/cmdline-tools/latest.
+download_cmdline_tools() {
+    local parent="$ANDROID_HOME/cmdline-tools"
+    local latest="$parent/latest"
+    local key archive sha url tmp actual
     key="$(host_key)"
     archive="$(cmdline_archive_name "$key")"
     sha="$(cmdline_expected_sha1 "$key")"
     url="https://dl.google.com/android/repository/$archive"
-    tmp="$(mktemp -d)"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/phrasematch-cmdline-tools.XXXXXX")"
     # shellcheck disable=SC2064
     trap "rm -rf '$tmp'" EXIT
 
     log "downloading $url"
     curl -fL --retry 3 --retry-delay 2 -o "$tmp/cmdline-tools.zip" "$url" || die "download failed: $url"
 
-    local actual
     actual="$(sha1_of "$tmp/cmdline-tools.zip")"
     [ "$actual" = "$sha" ] || die "checksum mismatch for $archive: published SHA-1 $sha, downloaded $actual"
     log "checksum verified for $archive"
@@ -166,85 +181,194 @@ ensure_cmdline_tools() {
     unzip -q "$tmp/cmdline-tools.zip" -d "$tmp/extracted" || die "cannot extract $archive"
     [ -d "$tmp/extracted/cmdline-tools" ] || die "unexpected archive layout in $archive"
 
-    mkdir -p "$ANDROID_HOME/cmdline-tools"
+    mkdir -p "$parent"
     if [ -e "$latest" ]; then
         log "replacing incomplete cmdline-tools installation at $latest"
         rm -rf "$latest"
     fi
     mv "$tmp/extracted/cmdline-tools" "$latest" || die "cannot install to $latest"
     chmod +x "$latest/bin/"* 2>/dev/null || true
+    cmdline_tools_are_complete "$latest" || die "command-line tools at $latest lack an executable sdkmanager or avdmanager"
     log "installed command-line tools build $CMDLINE_BUILD into $latest"
 
     trap - EXIT
     rm -rf "$tmp"
+    CMDLINE_HOME="$latest"
 }
 
-accept_licenses() {
-    # Recent command-line tools deprecate `sdkmanager --licenses` ("no longer
-    # needed"), so acceptance is recorded here: the canonical license hashes
-    # are written under $ANDROID_HOME/licenses, which older toolchains honor
-    # and newer ones ignore. Locally this requires an explicit yes; in CI
-    # (CI=true) it is noninteractive.
-    local licenses_dir="$ANDROID_HOME/licenses"
-    if [ -f "$licenses_dir/android-sdk-license" ]; then
-        log "SDK licenses already accepted"
+# The unversioned layout puts bin/, lib/ and source.properties directly in
+# cmdline-tools/. Stage only that distribution - never a sibling version
+# directory, and never the parent directory (which contains latest/) - so a
+# failed move can restore the tree exactly as it was.
+relocate_unversioned_cmdline_tools() {
+    local parent="$ANDROID_HOME/cmdline-tools"
+    local latest="$parent/latest"
+    local stage entry moved entry_path
+    local -a moved=()
+
+    log "relocating the validated unversioned cmdline-tools to $latest"
+    stage="$(mktemp -d "$ANDROID_HOME/.cmdline-tools-relocate.XXXXXX")" ||
+        die "cannot create a staging directory inside $ANDROID_HOME"
+    mkdir "$stage/distribution" || die "cannot create $stage/distribution"
+
+    for entry_path in "$parent"/*; do
+        [ -e "$entry_path" ] || continue
+        entry="${entry_path##*/}"
+        [ "$entry" = latest ] && continue
+        # A sibling version directory (cmdline-tools/<version>/bin/sdkmanager)
+        # belongs to another release and stays where it is.
+        if [ -e "$entry_path/bin/sdkmanager" ]; then
+            log "leaving sibling directory $parent/$entry in place"
+            continue
+        fi
+        if ! mv "$entry_path" "$stage/distribution/$entry"; then
+            log "could not move $entry_path; restoring the entries already staged"
+            relocate_failed "$parent" "$latest" "$stage" ${moved[@]+"${moved[@]}"}
+            die "cannot relocate the unversioned cmdline-tools to $latest"
+        fi
+        moved+=("$entry")
+    done
+
+    if [ -e "$latest" ] || [ -L "$latest" ]; then
+        if ! mv "$latest" "$stage/previous-latest"; then
+            log "could not move the existing $latest; restoring the staged entries"
+            relocate_failed "$parent" "$latest" "$stage" ${moved[@]+"${moved[@]}"}
+            die "cannot relocate the unversioned cmdline-tools to $latest"
+        fi
+    fi
+
+    if mv "$stage/distribution" "$latest"; then
+        rm -rf "$stage"
+        log "relocated the unversioned cmdline-tools to $latest"
+        CMDLINE_HOME="$latest"
         return 0
     fi
-    if [ "${CI:-false}" = "true" ]; then
-        log "CI mode: accepting SDK licenses noninteractively"
+
+    log "could not publish $latest; restoring the staged entries"
+    relocate_failed "$parent" "$latest" "$stage" ${moved[@]+"${moved[@]}"}
+    die "cannot relocate the unversioned cmdline-tools to $latest"
+}
+
+# Puts back everything relocate_unversioned_cmdline_tools staged, plus a
+# previous latest if it had been moved aside. Sibling version directories were
+# never touched.
+relocate_failed() {
+    local parent="$1" latest="$2" stage="$3" entry
+    shift 3
+    for entry in "$@"; do
+        mv "$stage/distribution/$entry" "$parent/$entry" ||
+            log "could not restore $parent/$entry; it is still in $stage/distribution"
+    done
+    if [ -e "$stage/previous-latest" ] || [ -L "$stage/previous-latest" ]; then
+        mv "$stage/previous-latest" "$latest" ||
+            log "could not restore $latest; it is still in $stage/previous-latest"
+    fi
+    rmdir "$stage/distribution" "$stage" 2>/dev/null || true
+}
+
+ensure_cmdline_tools() {
+    local parent="$ANDROID_HOME/cmdline-tools"
+    local latest="$parent/latest"
+    local dir
+
+    # Normalized layout first, then the standard versioned releases (newest
+    # complete release is usable as is, so no download is needed), then the
+    # unversioned layout, and finally the pinned download.
+    if cmdline_tools_are_complete "$latest"; then
+        log "reusing existing command-line tools at $latest"
+        CMDLINE_HOME="$latest"
     else
-        log "local provisioning requires explicit license acceptance"
-        printf 'Accept the Terms of Service and License Agreement for the Android SDK (https://developer.android.com/studio/terms)? [y/N] '
-        local reply=""
-        read -r reply || reply=""
-        case "$reply" in
-            [yY]|[yY]es|YES|Yes) ;;
-            *) die "license acceptance declined; set CI=true for explicit noninteractive acceptance" ;;
-        esac
+        while IFS= read -r dir; do
+            dir="${dir%/}"
+            cmdline_tools_are_complete "$dir" || continue
+            log "reusing existing versioned command-line tools at $dir"
+            CMDLINE_HOME="$dir"
+            break
+        done < <(find "$parent" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -Vr)
+        if [ -z "$CMDLINE_HOME" ] && cmdline_tools_are_complete "$parent"; then
+            relocate_unversioned_cmdline_tools
+        fi
+        if [ -z "$CMDLINE_HOME" ]; then
+            download_cmdline_tools
+        fi
     fi
-    mkdir -p "$licenses_dir"
-    cat >"$licenses_dir/android-sdk-license" <<'LICENSE'
 
-24333f8a63b6825ea9c5514f83c2829b004d1fee
-d56f5187479451eabf01fb78af6dfcb131a6481e
-LICENSE
-    [ -f "$licenses_dir/android-sdk-license" ] || die "license file was not written"
-    log "SDK licenses accepted"
-
-    # Best effort for toolchains that still process licenses themselves.
-    if ! yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1; then
-        log "sdkmanager --licenses not required on this toolchain; license file recorded instead"
-    fi
+    SDKMANAGER="$CMDLINE_HOME/bin/sdkmanager"
+    AVDMANAGER="$CMDLINE_HOME/bin/avdmanager"
+    [ -x "$SDKMANAGER" ] || die "sdkmanager missing from $CMDLINE_HOME; run ./android/scripts/sdk.sh install"
+    [ -x "$AVDMANAGER" ] || die "avdmanager missing from $CMDLINE_HOME; run ./android/scripts/sdk.sh install"
+    log "command-line tools: $CMDLINE_HOME"
 }
 
 # sdkmanager --list_installed reports local packages as slash-separated
 # directory paths ("platforms/android-36"); install coordinates use
 # semicolons ("platforms;android-36"). Normalise so the comparison works.
 installed_components() {
-    "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list_installed 2>/dev/null |
+    "$SDKMANAGER" --list_installed 2>/dev/null |
         tr -d '\r' | awk 'NR>1 && NF {gsub("/", ";", $1); print $1}'
 }
 
-install_packages() {
-    local sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-    local packages=("${SDK_PACKAGE_LIST[@]}" "system-images;android-36;google_apis;$ABI")
+PENDING_PACKAGES=()
 
-    local installed missing=()
+plan_packages() {
+    local packages=("${SDK_PACKAGE_LIST[@]}" "system-images;android-36;google_apis;$ABI")
+    local installed pkg
     installed="$(installed_components)"
-    local pkg
+    PENDING_PACKAGES=()
     for pkg in "${packages[@]}"; do
         if printf '%s\n' "$installed" | grep -Fxq "$pkg"; then
             log "already installed: $pkg"
         else
-            missing+=("$pkg")
+            PENDING_PACKAGES+=("$pkg")
         fi
     done
+}
 
-    if [ "${#missing[@]}" -gt 0 ]; then
-        log "installing: ${missing[*]}"
-        "${sdkmanager}" "${missing[@]}" || die "sdkmanager install failed"
-    else
+# Locally the confirmation is visible and nothing is auto-answered afterwards,
+# so a package-specific sdkmanager prompt stays on the user's terminal. In CI
+# there is no terminal to answer, so the automatic answers are given to the
+# package install itself and sdkmanager writes the license records. Nothing is
+# asked when everything is already installed, which keeps repeat runs quiet.
+confirm_licenses() {
+    [ "${#PENDING_PACKAGES[@]}" -gt 0 ] || {
+        log "no packages to install; license state unchanged"
+        return 0
+    }
+    if [ "${CI:-false}" = "true" ]; then
+        log "CI mode: package installation answers license prompts automatically"
+        return 0
+    fi
+    log "local provisioning requires explicit license acceptance"
+    printf 'Accept the Android SDK Terms of Service (https://developer.android.com/studio/terms) in order to install: %s [y/N] ' "${PENDING_PACKAGES[*]}"
+    local reply=""
+    read -r reply || reply=""
+    printf '\n' # the prompt has no newline of its own; close it before logging
+    case "$reply" in
+        [yY] | [yY]es | YES | Yes) ;;
+        *) die "license acceptance declined; re-run with CI=true for explicit noninteractive acceptance" ;;
+    esac
+}
+
+install_packages() {
+    if [ "${#PENDING_PACKAGES[@]}" -eq 0 ]; then
         log "all required SDK packages are already installed"
+    else
+        log "installing: ${PENDING_PACKAGES[*]}"
+        if [ "${CI:-false}" = "true" ]; then
+            # Only CI auto-answers. `yes` also keeps a prompt that appears late
+            # (for example the system-image license) from blocking on a closed
+            # stdin; because `yes` dies of SIGPIPE after the final answer, only
+            # sdkmanager's own status must count.
+            set +o pipefail
+            yes | "$SDKMANAGER" "${PENDING_PACKAGES[@]}"
+            local rc=$?
+            set -o pipefail
+            [ "$rc" -eq 0 ] || die "sdkmanager install failed (exit $rc)"
+        else
+            # Inherited stdin: local prompts stay interactive.
+            "$SDKMANAGER" "${PENDING_PACKAGES[@]}" ||
+                die "sdkmanager install failed (a prompt was refused or reached end of input; run this in a terminal or set CI=true)"
+        fi
     fi
 
     # Fail fast on any component the build and test scripts rely on.
@@ -255,10 +379,10 @@ install_packages() {
         "$ANDROID_HOME/emulator/emulator|emulator missing - rerun sdk.sh install"
         "$ANDROID_HOME/system-images/android-36/google_apis/$ABI|system image for $ABI missing - rerun sdk.sh install"
     )
-    local entry
+    local entry path message
     for entry in "${checks[@]}"; do
-        local path="${entry%%|*}"
-        local message="${entry##*|}"
+        path="${entry%%|*}"
+        message="${entry##*|}"
         [ -e "$path" ] || die "$message"
     done
     log "required SDK components present"
@@ -273,15 +397,13 @@ create_avd() {
     if [ ! -d "$ANDROID_HOME/system-images/android-36/google_apis/$ABI" ]; then
         die "system image system-images;android-36;google_apis;$ABI is not installed; run ./android/scripts/sdk.sh install first"
     fi
-    local avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
-    [ -x "$avdmanager" ] || die "avdmanager not found; run ./android/scripts/sdk.sh install first"
     local package="system-images;android-36;google_apis;$ABI"
     log "creating AVD $AVD_NAME from $package"
     mkdir -p "$avd_home"
     # "no" declines the optional custom hardware profile prompt.
-    if ! echo no | "$avdmanager" create avd --name "$AVD_NAME" --package "$package" --device generic; then
+    if ! echo no | "$AVDMANAGER" create avd --name "$AVD_NAME" --package "$package" --device generic; then
         log "generic device id rejected; retrying with the default device definition"
-        echo no | "$avdmanager" create avd --name "$AVD_NAME" --package "$package" ||
+        echo no | "$AVDMANAGER" create avd --name "$AVD_NAME" --package "$package" ||
             die "avdmanager could not create AVD $AVD_NAME"
     fi
     [ -f "$avd_home/$AVD_NAME.ini" ] || die "avdmanager reported success but $avd_home/$AVD_NAME.ini is missing"
@@ -295,7 +417,8 @@ main() {
             select_jdk21
             detect_abi
             ensure_cmdline_tools
-            accept_licenses
+            plan_packages
+            confirm_licenses
             install_packages
             log "SDK install complete. Next: ./android/scripts/sdk.sh avd"
             ;;
