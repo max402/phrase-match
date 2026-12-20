@@ -106,9 +106,11 @@ must send it as `Authorization: Bearer <ownerToken>`.
 order and stop at the first match; §6 and the §8 table state the same rule:
 
 1. Missing `Authorization` → `401 {"code":"job_unauthorized","message":"Provide the job's owner token.","retryable":false}`.
-2. The token does not match this job — a token from another job, a mistyped token, or an ID that
-   is unknown or already purged → `403`, the wrong-owner example in §8. A mismatch is `403`
-   whether or not the ID exists, so the check never leaks existence to a stranger.
+2. The token does not match this job — a token from another job, a mistyped token, any token
+   against an unknown ID, or a purged tombstone whose stored token does not match → `403`, the
+   wrong-owner example in §8. A mismatch is `403` even when the job ID is unknown or purged, so
+   the check never leaks existence to a stranger. This step does not fire when the presented
+   token matches a live job or a purged tombstone.
 3. The token matches and the job is purged → `410`, §6.
 4. The token matches and the job is live → `200`.
 
@@ -210,7 +212,8 @@ never see a gap: the log is intact for the whole life of the job, and a cursor i
 history means the job itself is gone. It keeps only a tombstone — the job ID and its owner token,
 nothing else — for 24 hours after that purge, so the former owner can still prove ownership and
 learn that its replay data is gone. Once even the tombstone is gone the ID is indistinguishable
-from one that never existed, and §4's ordered check gives `403`.
+from one that never existed: §4's ordered check answers `401` when the token is missing and
+`403` for any presented token, because no stored token can match.
 
 - Status and replay on a purged job whose token matches the tombstone → `410 {"code":"job_expired","message":"This job's replay data has been removed. Look up the phrase again.","retryable":false}`. On a purged job under any other token — or no token at all, for a caller who never owned it — §4's ordered check answers first: `403` (`401` when the header is missing). Existence is never leaked either way.
 - The lookup result itself is not lost: the card (if the job completed) stays in the catalog and
@@ -264,7 +267,7 @@ their statuses:
 | `idempotency_conflict` | 409 | false | Key reuse with a changed request. |
 | `forbidden_origin` | 403 | false | Host or Origin refused by the existing loopback guard, as v1. Runs before the owner-token checks. |
 | `job_unauthorized` | 401 | false | Missing owner token on status or replay; first access check after the guard (§4). |
-| `job_forbidden` | 403 | false | Owner token that does not match this job — a token from another job, a mistyped token, or any token against an unknown or already-purged ID. The only answer for those cases, so the routes leak no existence and never use `404`. |
+| `job_forbidden` | 403 | false | Owner token that does not match this job — a token from another job, a mistyped token, any token against an unknown ID, or a token that does not match a purged tombstone. The only answer for those cases, so the routes leak no existence and never use `404`. A matching token on a purged job is `job_expired` (`410`). |
 | `job_expired` | 410 | false | Purged job whose owner token matched (§6). |
 | `busy` | 503 | true | Overload, as v1. |
 | `storage_failure` | 503 | true | Storage failure, as v1. |
@@ -278,8 +281,10 @@ durable store, not at a mid-stream collision.
 The two conflicts the contract must state exactly:
 
 **Wrong-owner access** — a caller uses job `0f6c1c2b-…`'s URL with a token issued for another
-job (or with no token at all → `401` instead). The same body answers a mistyped job ID and a
-token against a purged ID, because those cases are indistinguishable by design (§4):
+job (or with no token at all → `401` instead). The same body answers a mistyped job ID, any
+token against an unknown ID, and a mismatched token against a purged ID, because those cases
+are indistinguishable by design (§4). A matching owner token on a purged job is `410`, not this
+body (§6):
 
 ```json
 { "code": "job_forbidden", "message": "This caller does not own the job.", "retryable": false }
