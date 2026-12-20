@@ -102,7 +102,7 @@ class StreamingHttpConfiguration : WebMvcConfigurer {
     @Bean
     fun apiRequestGuard(): FilterRegistrationBean<ApiRequestGuard> =
         FilterRegistrationBean(ApiRequestGuard()).apply {
-            addUrlPatterns(API_URL_PATTERN)
+            addUrlPatterns(API_URL_PATTERN, API_V2_URL_PATTERN)
             setAsyncSupported(true)
             setOrder(API_GUARD_ORDER)
         }
@@ -140,8 +140,19 @@ class StreamingHttpConfiguration : WebMvcConfigurer {
         /** §6: the server keeps an open stream for at most ten seconds. */
         val STREAM_TIMEOUT: Duration = Duration.ofSeconds(10)
 
-        /** The route tree [ApiRequestGuard] is registered for: all of `/api/v1`. */
+        /** The v1 route tree [ApiRequestGuard] is registered for: all of `/api/v1`. */
         const val API_URL_PATTERN: String = "/api/v1/*"
+
+        /**
+         * The v2 route tree, registered for the same guard alongside v1:
+         * GH-155 keeps the loopback Host/Origin check and the §4 body cap as
+         * a network boundary of their own, so every `/api/v2` route — the
+         * unauthenticated session creation included — passes the same guard
+         * before its controller runs. Session authentication is an
+         * additional check on top of this boundary, never a replacement for
+         * it.
+         */
+        const val API_V2_URL_PATTERN: String = "/api/v2/*"
 
         /**
          * First in the filter chain: ahead of Boot's ordered filters — so §4's cap

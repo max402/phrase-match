@@ -49,6 +49,13 @@ import org.testcontainers.junit.jupiter.Testcontainers
  * - AC4: one application restart against the same database — the first
  *   context is closed and a second one started — and the session created
  *   before the restart still resolves to the same principal.
+ *
+ * Two further cases come from the PR #201 review and pin the boundaries the
+ * session routes must not blur: the `/api/v2` tree sits behind the same
+ * [app.phrasematch.http.ApiRequestGuard] as `/api/v1`, so a disallowed origin
+ * is refused before a session is issued or resolved; and the `Bearer` scheme
+ * is required, so a valid credential presented bare or under another scheme
+ * gets the same 401 as an unknown one.
  */
 @Testcontainers
 class AnonymousSessionIntegrationTest {
@@ -209,6 +216,72 @@ class AnonymousSessionIntegrationTest {
         assertEquals(expiresAt, current.body.path("expiresAt").asText(), "with its original expiry")
     }
 
+    // ── Review (PR #201): the v2 routes sit behind the request guard ─────────
+
+    @Test
+    fun disallowedOriginIsRefusedBeforeSessionIssuanceAndResolution() {
+        val app = startApp()
+        val issued = create(app.port)
+        val credential = issued.body.path("credential").asText()
+        val rowsBefore = countStoredSessions()
+
+        val refusedCreate = http.send(
+            HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v2/sessions/anonymous"))
+                .header("Origin", "http://example.com")
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build(),
+            HttpResponse.BodyHandlers.ofString(),
+        )
+        assertEquals(403, refusedCreate.statusCode(), "a disallowed Origin on the creation route must be refused")
+        assertEquals("forbidden_origin", readJson(refusedCreate.body()).path("code").asText())
+        assertEquals(
+            rowsBefore,
+            countStoredSessions(),
+            "the refused creation must not issue a session: the guard answers before the controller runs",
+        )
+
+        val refusedCurrent = http.send(
+            HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v2/sessions/current"))
+                .header("Origin", "http://example.com")
+                .header("Authorization", "Bearer $credential")
+                .GET()
+                .build(),
+            HttpResponse.BodyHandlers.ofString(),
+        )
+        assertEquals(403, refusedCurrent.statusCode(), "a disallowed Origin is refused even with a valid credential")
+        assertEquals("forbidden_origin", readJson(refusedCurrent.body()).path("code").asText())
+
+        // The positive control: this service's own origin passes the same guard.
+        val ownOrigin = HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v2/sessions/anonymous"))
+            .header("Origin", "http://127.0.0.1:${app.port}")
+            .POST(HttpRequest.BodyPublishers.noBody())
+            .build()
+        val created = http.send(ownOrigin, HttpResponse.BodyHandlers.ofString())
+        assertEquals(201, created.statusCode(), "a request from this service's own origin must be accepted")
+    }
+
+    // ── Review (PR #201): the Bearer scheme is required ──────────────────────
+
+    @Test
+    fun aCredentialWithoutTheBearerSchemeOrWithAnotherSchemeIsRefused() {
+        val app = startApp()
+        val credential = create(app.port).body.path("credential").asText()
+
+        val variants = listOf(
+            credential, // a valid credential presented bare
+            "Basic $credential", // a valid credential under an unsupported scheme
+            "Bearer", // the scheme word with no separator or value
+            "Bearer   ", // the scheme with a blank value
+        )
+        for (authorization in variants) {
+            val refused = currentWithHeader(app.port, authorization)
+            assertEquals(401, refused.status.value(), "Authorization \"$authorization\" must be refused")
+            assertEquals("unauthorized", refused.body.path("code").asText(), "the refusal is the unauthorized envelope")
+        }
+
+        assertEquals(200, current(app.port, credential).status.value(), "the scheme-correct header still resolves")
+    }
+
     // ── harness ──────────────────────────────────────────────────────────────
 
     /**
@@ -258,6 +331,25 @@ class AnonymousSessionIntegrationTest {
             .build()
         return send(request)
     }
+
+    private fun currentWithHeader(port: Int, authorization: String): HttpResult {
+        val request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/sessions/current"))
+            .header("Authorization", authorization)
+            .GET()
+            .build()
+        return send(request)
+    }
+
+    /** How many session rows the shared container database holds right now. */
+    private fun countStoredSessions(): Int =
+        DriverManager.getConnection(postgres.jdbcUrl, postgres.username, postgres.password).use { connection ->
+            connection.createStatement().use { statement ->
+                statement.executeQuery("SELECT COUNT(*) FROM anonymous_sessions").use { result ->
+                    assertTrue(result.next(), "the session count query must answer")
+                    result.getInt(1)
+                }
+            }
+        }
 
     private fun send(request: HttpRequest): HttpResult {
         val response = http.send(request, HttpResponse.BodyHandlers.ofString())

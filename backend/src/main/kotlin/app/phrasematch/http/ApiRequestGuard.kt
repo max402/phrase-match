@@ -16,8 +16,8 @@ import org.springframework.web.filter.OncePerRequestFilter
 /**
  * The loopback access rule of poc-plan §2 and the pre-decode body cap of §4 for
  * every API route. [StreamingHttpConfiguration] registers it as a servlet filter
- * mapped to the `/api/v1` route tree, and this class adds no path check of its
- * own: the filter mapping is defined on the container's decoded, normalized
+ * mapped to the `/api/v1` and `/api/v2` route trees, and this class adds no path
+ * check of its own: the filter mapping is defined on the container's decoded, normalized
  * request path, so the guard runs for every spelling of an API route the
  * container and
  * MVC recognize — including spellings like `/api/%76%31/lookups` whose raw
@@ -133,7 +133,7 @@ class ApiRequestGuard : OncePerRequestFilter() {
 
 /**
  * §4's cap on request bodies, in bytes: [ApiRequestGuard] applies it to every
- * route under `/api/v1` before anything decodes it.
+ * route under `/api/v1` and `/api/v2` before anything decodes it.
  */
 internal const val API_MAX_BODY_BYTES: Int = 32 * 1024
 

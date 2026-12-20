@@ -11,14 +11,16 @@ import kotlin.test.assertTrue
 /**
  * Enforces the package-boundary policy for the production code (#144).
  *
- * The five package trees — http, domain, lookup, provider, storage — may
- * depend on each other only along the edges in [ALLOWED_CROSS_TREE_EDGES];
- * same-tree dependencies are always allowed. Three of the edges are further
- * restricted to named interface types (including their nested types) in
+ * The six package trees — http, domain, identity, lookup, provider, storage —
+ * may depend on each other only along the edges in [ALLOWED_CROSS_TREE_EDGES];
+ * same-tree dependencies are always allowed. Four of the edges are further
+ * restricted to named types (including their nested types) in
  * [RESTRICTED_EDGES], and the http and lookup trees may not reach into the
- * live provider implementation at all. The root composition package
- * (`app.phrasematch` itself) sits outside the five-tree matrix: its
- * dependencies neither count towards nor away from the policy.
+ * live provider implementation at all. The identity tree has no outgoing
+ * cross-tree edge: the session domain may not import a concrete storage or
+ * HTTP implementation. The root composition package (`app.phrasematch`
+ * itself) sits outside the six-tree matrix: its dependencies neither count
+ * towards nor away from the policy.
  *
  * Only direct dependencies between project classes are checked; framework
  * and JDK imports are outside this rule.
@@ -33,17 +35,18 @@ class ModuleDependenciesTest {
             .withImportOption(DoNotIncludeTests())
             .importPackages(ROOT_PACKAGE)
 
-        private val TREES = listOf("http", "domain", "lookup", "provider", "storage")
+        private val TREES = listOf("http", "domain", "identity", "lookup", "provider", "storage")
 
         /**
          * The allowed cross-tree edges. Any edge not listed here — including
-         * every edge out of domain — is a violation.
+         * every edge out of domain and out of identity — is a violation.
          */
         private val ALLOWED_CROSS_TREE_EDGES: Map<String, Set<String>> = mapOf(
-            "http" to setOf("domain", "lookup", "storage"),
+            "http" to setOf("domain", "lookup", "storage", "identity"),
             "lookup" to setOf("domain", "provider", "storage"),
             "provider" to setOf("domain"),
-            "storage" to setOf("domain"),
+            "storage" to setOf("domain", "identity"),
+            "identity" to emptySet(),
             "domain" to emptySet(),
         )
 
@@ -68,6 +71,13 @@ class ModuleDependenciesTest {
                 "app.phrasematch.provider.ProviderResult",
                 "app.phrasematch.provider.ProviderFailure",
                 "app.phrasematch.provider.PreviewSink",
+            ),
+            // GH-155: the storage tree implements the session persistence seam
+            // and reads back only what that seam defines; nothing else in
+            // storage may depend on the identity tree.
+            ("storage" to "identity") to listOf(
+                "app.phrasematch.identity.SessionStore",
+                "app.phrasematch.identity.StoredSession",
             ),
         )
 
@@ -201,6 +211,38 @@ class ModuleDependenciesTest {
                 "app.phrasematch.provider.live.DraftConfig",
                 "app.phrasematch.domain.LookupRequest",
                 allowed = true,
+            ),
+            Example(
+                "IdentityController may depend on the SessionService it routes to",
+                "app.phrasematch.http.IdentityController",
+                "app.phrasematch.identity.SessionService",
+                allowed = true,
+            ),
+            Example(
+                "JooqSessionStore may depend on the SessionStore interface it implements",
+                "app.phrasematch.storage.JooqSessionStore",
+                "app.phrasematch.identity.SessionStore",
+                allowed = true,
+            ),
+            Example(
+                "JooqSessionStore may not depend on IssuedSession: storage-to-identity is " +
+                    "restricted to SessionStore and StoredSession",
+                "app.phrasematch.storage.JooqSessionStore",
+                "app.phrasematch.identity.IssuedSession",
+                allowed = false,
+            ),
+            Example(
+                "SessionService may not depend on the JooqSessionStore implementation",
+                "app.phrasematch.identity.SessionService",
+                "app.phrasematch.storage.JooqSessionStore",
+                allowed = false,
+            ),
+            Example(
+                "SessionService may not depend on an HTTP controller: identity has no " +
+                    "outgoing cross-tree edge",
+                "app.phrasematch.identity.SessionService",
+                "app.phrasematch.http.IdentityController",
+                allowed = false,
             ),
         )
         for (example in examples) {
