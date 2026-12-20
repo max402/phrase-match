@@ -550,9 +550,12 @@ struct LookupCoordinatorTests {
             harness.coordinator.submit(phrase: submittedPhrase)
             if !offlineRun { try await harness.awaitStream() }
             // ADR 0001 item 11 puts the cache read first and the refresh behind it,
-            // so let the read answer before the first frame is handed over: the stream
-            // task is parked on the gate meanwhile, which is what makes the order the
-            // run scores on reproducible rather than a race.
+            // so let the read answer before the first frame is handed over: nothing
+            // is yielded until the snapshot is up, which is what makes the order the
+            // run scores on reproducible rather than a race. The run therefore
+            // scores snapshot retention on the cache-first ordering only — the
+            // reverse order, a refusal that lands while the read is still parked, is
+            // `snapshotArrivingAfterAFailedRefreshIsPublished`.
             if let seeded {
                 try await waitUntil("the snapshot to reach the screen, \(scenario.id)") {
                     harness.state.cachedCard == seeded
@@ -1063,9 +1066,56 @@ struct LookupCoordinatorTests {
         #expect(harness.client.streamCount == 2, "lookups were not started one per submission")
     }
 
+    /// AC7 and AC9: the row a completion earned outlives the request that saw it.
+    /// A replacement lands while that request's claimed save is still on its way to
+    /// the store, and it takes the save's right to repaint — not its row: the write
+    /// reaches the store, records the lookup that completed, and says nothing on the
+    /// screen that has taken its place.
+    @Test("A claimed save survives its request being retired before the store is reached")
+    func claimedWriteSurvivesRetirementBeforeTheStoreIsReached() async throws {
+        let harness = Harness()
+        let replacement = "второй  раз"
+        let stored = try events(fromFixture: "stored.sse")
+        let persisted = try #require(completeCard(in: stored))
+
+        harness.coordinator.submit(phrase: submittedPhrase)
+        try await harness.awaitStream(0)
+        for event in stored { harness.client.yield(event) }
+        try await waitUntil("the first lookup to complete on screen") {
+            harness.state.lookup != .submitting
+        }
+        // Retire the request that just completed: its save was claimed, and this
+        // submission is what it races.
+        harness.coordinator.submit(phrase: replacement)
+        try await harness.awaitStream(1)
+        harness.client.finish(toStream: 0)
+
+        try await waitUntil("the claimed save to reach the store") {
+            harness.store.writeAttempts == 1
+        }
+        await settle()
+
+        #expect(harness.store.completions.count == 1,
+                "the claimed save landed \(harness.store.completions.count) times")
+        let row = try #require(harness.store.completions.first)
+        #expect(row.phrase == submittedPhrase, "the claimed save recorded \(row.phrase)")
+        #expect(row.card == persisted, "the claimed save recorded another lookup's card")
+        #expect(harness.store.cacheWrites == 1, "the claimed save wrote \(harness.store.cacheWrites) snapshots")
+        #expect(harness.store.historyWrites == 1, "the claimed save appended \(harness.store.historyWrites) rows")
+
+        // What retirement does take away is the save's right to report.
+        #expect(harness.state.lookup == .submitting, "the retired request's save repainted the newer screen")
+        #expect(harness.state.cachedCard == nil, "the retired request's save put a card on the newer screen")
+        #expect(harness.state.failure == nil, "the retired request's save reported a failure on the newer screen")
+        #expect(harness.client.submittedPhrases == [submittedPhrase, replacement],
+                "the replacement sent \(harness.client.submittedPhrases)")
+    }
+
     /// AC9: a snapshot that arrives after its own request already completed — or after
-    /// its card was corrected — cannot put the older card back on screen.
-    @Test("Cache data arriving after a terminal event or a correction is ignored")
+    /// its card was corrected — cannot put the older card back on screen. A lookup
+    /// that only *failed* is the other half of the rule, and it is the test below this
+    /// one: there the late read is the content the screen keeps.
+    @Test("Cache data arriving after a completion or a correction is ignored")
     func lateCacheDataIsIgnored() async throws {
         let snapshot = cachedSnapshot()
         let harness = Harness(snapshot: snapshot)
@@ -1109,6 +1159,140 @@ struct LookupCoordinatorTests {
         #expect(harness.state.lookup == .complete(secondWanted),
                 "a late read after the second completion repainted the screen")
         #expect(harness.state.cachedCard == persisted, "a late read replaced the second completion's card")
+    }
+
+    /// AC1 and item 11: a read that is still running when the refresh breaks is not
+    /// a late arrival. The failure cleared the preview and left the screen with
+    /// nothing of its own, and the snapshot is exactly the content a failed lookup
+    /// keeps — so a read that answers after the refusal goes up beside that refusal
+    /// and changes nothing else about it.
+    @Test("A snapshot that arrives after a failed refresh is shown beside the failure")
+    func snapshotArrivingAfterAFailedRefreshIsPublished() async throws {
+        let snapshot = cachedSnapshot()
+        let harness = Harness(snapshot: snapshot)
+        harness.store.readGate = Gate()
+        let errors = try events(fromFixture: "error.sse")
+
+        harness.coordinator.submit(phrase: submittedPhrase)
+        try await harness.awaitStream(0)
+        #expect(harness.state.cachedCard == nil, "the gated read published a snapshot early")
+
+        // The refusal arrives first, while the read is still parked on the gate:
+        // this is the ordering the scenario run scores on cache-first cannot reach.
+        for event in errors { harness.client.yield(event) }
+        harness.client.finish()
+        try await waitUntil("the unsupported_phrase refusal") { harness.state.failure != nil }
+        await settle()
+
+        let refusal = MobileFailure.generation(code: "unsupported_phrase", retryable: false)
+        #expect(harness.state.failure == refusal, "reported \(String(describing: harness.state.failure))")
+        #expect(harness.state.cachedCard == nil, "the snapshot landed before its read was opened")
+        #expect(harness.store.reads == 1, "the snapshot read did not start")
+
+        harness.store.readGate?.openNow()
+        await settle()
+
+        #expect(harness.state.cachedCard == snapshot,
+                "a snapshot that arrived after a failed refresh was dropped")
+        #expect(harness.state.failure == refusal, "the late snapshot changed the failure")
+        #expect(harness.state.isRefreshing == false, "a lookup the stream ended claims a refresh")
+        if case let .failed(lookupFailure) = harness.state.lookup {
+            #expect(lookupFailure.code == "unsupported_phrase" && lookupFailure.retryable == false,
+                    "the delivery state moved with the late snapshot: \(lookupFailure.code)")
+        } else {
+            Issue.record("the late snapshot moved the delivery state off the refusal")
+        }
+        #expect(harness.states == ["submitting", "failed"], "reported \(harness.states)")
+        #expect(harness.store.cacheWrites == 0, "a failed lookup wrote a cache snapshot")
+        #expect(harness.store.historyWrites == 0, "a failed lookup wrote device history")
+        #expect(harness.client.streamCount == 1, "the late snapshot started another lookup")
+
+        // The refusal still decides what a tap does: an unsupported phrase is not
+        // worth resending, snapshot or not.
+        harness.coordinator.retry()
+        await settle()
+        #expect(harness.client.streamCount == 1, "a non-retryable failure with a snapshot was resent")
+    }
+
+    // MARK: - A cache read that cannot answer
+
+    /// AC1 and AC3: a scope whose cache cannot answer is still a scope worth looking
+    /// up. The refused read is not the lookup's failure: the one request still goes
+    /// out, no snapshot is invented for the gap, and the delivered card completes
+    /// and becomes the snapshot the way a completion's card always does.
+    @Test("A cache read that fails online still sends its one request and completes")
+    func onlineCacheReadFailureStillCompletes() async throws {
+        let harness = Harness(snapshot: cachedSnapshot())
+        harness.store.readFailure = CardStoreFailure.sql(
+            operation: "SELECT card_json FROM card WHERE phrase_key = ?1",
+            result: SQLITE_READONLY, message: "the read-only database refused the lookup")
+        let stored = try events(fromFixture: "stored.sse")
+        let persisted = try #require(completeCard(in: stored))
+
+        harness.coordinator.submit(phrase: submittedPhrase)
+        try await harness.awaitStream(0)
+        try await waitUntil("the refused cache read to answer") { harness.store.reads == 1 }
+        await settle()
+
+        #expect(harness.client.streamCount == 1, "a refused cache read held the request back or sent another")
+        #expect(harness.state.cachedCard == nil, "a refused cache read invented a snapshot")
+        #expect(harness.state.lookup == .submitting, "a refused cache read ended the lookup early")
+        #expect(harness.state.failure == nil, "a refused cache read was reported as the lookup's failure")
+        #expect(harness.state.isRefreshing, "a refused cache read stopped claiming a refresh")
+
+        for event in stored { harness.client.yield(event) }
+        harness.client.finish()
+        try await waitUntil("the completion to be recorded") { harness.store.writeAttempts == 1 }
+        await settle()
+
+        let wanted = CompleteEvent(card: persisted, servedFrom: .stored)
+        #expect(harness.state.lookup == .complete(wanted), "the delivered card is not what the screen shows")
+        #expect(harness.state.cachedCard == persisted, "the completed card did not become the snapshot")
+        #expect(harness.state.failure == nil, "a completed lookup reported a failure")
+        #expect(harness.state.isRefreshing == false, "a completed lookup still claims a refresh")
+        #expect(harness.store.cacheWrites == 1, "the completion wrote \(harness.store.cacheWrites) snapshots")
+        #expect(harness.store.historyWrites == 1, "the completion wrote \(harness.store.historyWrites) rows")
+        #expect(harness.states == ["submitting", "complete"], "reported \(harness.states)")
+    }
+
+    /// The same refusal where the snapshot was the only possible answer: a device
+    /// known offline whose cache also cannot answer has nothing to show, so it says
+    /// offline beside no snapshot, sends nothing, and still waits for an explicit
+    /// tap once the connection is back.
+    @Test("A known-offline submission whose cache read fails says offline with no snapshot")
+    func offlineCacheReadFailureSaysOfflineWithNoSnapshot() async throws {
+        let harness = Harness(snapshot: cachedSnapshot(), offline: true)
+        harness.store.readFailure = CardStoreFailure.sql(
+            operation: "SELECT card_json FROM card WHERE phrase_key = ?1",
+            result: SQLITE_READONLY, message: "the read-only database refused the lookup")
+
+        harness.coordinator.submit(phrase: submittedPhrase)
+        try await waitUntil("the offline failure") { harness.state.failure == .offline }
+        await settle()
+
+        #expect(harness.store.reads == 1, "an offline submission did not read the cache")
+        #expect(harness.client.streamCount == 0, "a known-offline submission sent a request")
+        #expect(harness.state.cachedCard == nil, "a refused cache read invented a snapshot for an offline lookup")
+        #expect(harness.state.failure == .offline, "reported \(String(describing: harness.state.failure))")
+        #expect(harness.state.failure?.isRetryable == true, "the offline verdict is not retryable")
+        #expect(harness.state.lookup != .submitting, "the offline lookup never ended")
+        #expect(harness.state.isRefreshing == false, "an offline lookup claims a refresh")
+        #expect(harness.store.cacheWrites == 0, "an offline read wrote a cache snapshot")
+        #expect(harness.store.historyWrites == 0, "an offline read wrote device history")
+        #expect(harness.states == ["submitting", "failed"], "reported \(harness.states)")
+
+        // Recovery is still not a submission, and the tap that follows one re-sends
+        // the text as typed.
+        harness.connectivity.isOffline = false
+        harness.store.readFailure = nil
+        await settle()
+        #expect(harness.client.streamCount == 0, "connectivity recovery replayed the lookup")
+        harness.coordinator.retry()
+        try await harness.awaitStream(0)
+        #expect(harness.client.submittedPhrases == [submittedPhrase],
+                "retry sent \(harness.client.submittedPhrases)")
+        harness.client.finish()
+        await settle()
     }
 
     // MARK: - Cancellation and the surface coming and going
