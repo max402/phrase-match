@@ -34,9 +34,12 @@ private let lookupLogSubsystem = "dev.phrasematch.ios"
 /// comes back after the user has already submitted something else. So this type
 /// keeps its **own** request identity, bumped on every submission and cleared on
 /// every retirement, and every asynchronous effect — the cache read, the offline
-/// verdict, the completion write and its outcome — is checked against it, before
-/// it starts and again after every `await` it takes (AC9). A retired request
-/// therefore neither repaints the newer one's screen nor starts a write for it.
+/// verdict, and the outcome of the completion write — is checked against it before
+/// it lands, and the write's outcome again after every `await` it takes (AC9). A
+/// retired request therefore neither repaints the newer one's screen nor reports a
+/// save into it. The one thing retirement does not take away is a completion write
+/// this request already earned: that row belongs to the lookup, not to whichever
+/// request is on screen (AC7), so it commits as itself and stays quiet.
 ///
 /// # How the state arrives
 ///
@@ -55,8 +58,12 @@ private let lookupLogSubsystem = "dev.phrasematch.ios"
 ///
 /// # Write counts
 ///
-/// Nothing here writes for a failed, cancelled, retired or offline lookup, and
-/// nothing here writes twice: the completion effect is claimed once per request
+/// Nothing here writes for a failed, cancelled or offline lookup, and nothing here
+/// writes for a lookup whose `complete` never arrived — retirement closes the
+/// mirror, so a terminal event that lands afterwards is not seen at all. What a
+/// request did see it keeps: a claimed write runs to the store even if the next
+/// submission retires the request before the save is reached. And nothing here
+/// writes twice: the completion effect is claimed once per request
 /// (`completionRecorded`) before it starts, so neither a duplicate callback nor a
 /// correction re-claims it (AC7, AC12). A preview is content, not a completion,
 /// and it never reaches storage (AC6). If the save itself fails, the delivered
@@ -78,7 +85,12 @@ final class LookupCoordinator {
     /// offline verdict that follows it). Cancelled when the request is retired.
     private var cacheTask: Task<Void, Never>?
 
-    /// The in-flight completion write. Cancelled when the request is retired.
+    /// The in-flight completion write.
+    ///
+    /// Not cancelled when the request is retired: a write this request already
+    /// claimed is that lookup's own, and it commits as itself even after a newer
+    /// submission took the screen away (AC9). Dropping the reference is enough to
+    /// stop caring about it.
     private var completionTask: Task<Void, Never>?
 
     /// The coordinator's own request identity: the id of the submission whose
@@ -102,9 +114,15 @@ final class LookupCoordinator {
     /// network completion that owes another history entry.
     private var isApplyingCorrection = false
 
-    /// Whether the current request has already reached a terminal state. Late
-    /// cache data arriving after it is ignored (AC9): the snapshot was overtaken
-    /// by an answer, or by a correction to that answer.
+    /// Whether the current request has already put its own answer on screen: a
+    /// terminal completion, a correction to that completion, or the offline
+    /// verdict. Late cache data arriving after it is ignored (AC9) — the snapshot
+    /// was overtaken by an answer.
+    ///
+    /// A *failed* lookup is deliberately not in this set. A failed refresh has no
+    /// answer of its own to protect: the snapshot the submission read is what the
+    /// screen keeps beside the failure (item 11), so a read that finishes after
+    /// the stream broke still lands, beside that failure and changing nothing else.
     private var terminalSeen = false
 
     /// Whether the current request has already claimed its completion write.
@@ -298,20 +316,29 @@ final class LookupCoordinator {
         return nextRequestID
     }
 
-    /// Retire the current request: its id goes, its tasks are cancelled, and the
-    /// view model is told to stop before its states are mirrored any further.
+    /// Retire the current request: its id goes, its cache read is cancelled, and
+    /// the view model is told to stop before its states are mirrored any further.
     ///
     /// The mirror closes *before* `viewModel.cancel()`, because the reset the view
     /// model reports on its own way out is the view model's rule about its own
     /// states; `cancel()` and `submit()` decide what the *screen* keeps, with the
     /// snapshot and the failure in the balance.
+    ///
+    /// The completion write is the one effect that is **not** cancelled here. A
+    /// write was claimed only by a completion this request actually saw, so the row
+    /// it writes belongs to this lookup whether or not the user is still watching
+    /// it (AC7), and cancelling the task could drop a claimed write before the
+    /// store was even reached — losing the history entry for a lookup that did
+    /// complete. What retirement takes away is the write's right to report: the id
+    /// check after its `await` keeps a retired request's outcome off the newer
+    /// screen (AC9). A write nobody claimed yet is claimed by nobody, because the
+    /// mirror closed and `recordCompletion` is reached only through it.
     private func retireActiveRequest() {
         isStreamMirrored = false
         activeRequestID = nil
         terminalSeen = false
         cacheTask?.cancel()
         cacheTask = nil
-        completionTask?.cancel()
         completionTask = nil
         viewModel.cancel()
     }
@@ -327,6 +354,11 @@ final class LookupCoordinator {
     /// landing on a newer screen, the second stops a read that arrives after its
     /// own request already completed (or was corrected) from putting the older
     /// snapshot back over the answer the user is looking at.
+    ///
+    /// A lookup that *failed* is not in that second group. It produced no answer
+    /// to overtake, and the snapshot is the content a failed refresh keeps (item
+    /// 11), so a read that finishes after the stream broke still lands — beside
+    /// the failure, changing nothing about it.
     private func readCache(requestID id: Int, knownOffline: Bool, phrase: String) async {
         let snapshot: CardEnvelope?
         do {
@@ -341,6 +373,10 @@ final class LookupCoordinator {
             return
         }
 
+        // `terminalSeen` is set by a completion, by a correction to it and by the
+        // offline verdict — never by a failed refresh — so this guard ignores a
+        // late snapshot only where a newer answer is already on screen. After a
+        // failure the read still lands, beside the failure it does not change.
         guard activeRequestID == id, !Task.isCancelled, !terminalSeen else {
             if snapshot != nil { emitLog("cache snapshot ignored -> late") }
             return
@@ -378,12 +414,18 @@ final class LookupCoordinator {
     /// transaction the store keeps them in.
     ///
     /// The claim happens here, synchronously, so a duplicate `complete` callback
-    /// or the `complete` a correction emits cannot start a second write. The two
+    /// or the `complete` a correction emits cannot start a second write. The
     /// guards *after* the `await` are what AC9 asks for: the delivered card is
-    /// already on screen and stays there, but a save that comes back after the
+    /// already on screen and stays there, and a save that comes back after the
     /// request was retired or superseded reports into a screen that is no longer
-    /// this request's, and a retired request must not have its write initiated at
-    /// all.
+    /// this request's, so it reports nothing there.
+    ///
+    /// There is deliberately no identity guard *before* the `await`. Reaching this
+    /// function at all means the request saw its own completion, and the row that
+    /// completion earns is the lookup's, not the screen's: a submission that
+    /// retires this request one turn later removes its right to repaint, not its
+    /// history entry (AC7). So the claimed write runs to the store whatever
+    /// happens to the request meanwhile, and commits as itself.
     private func recordCompletion(_ complete: CompleteEvent, requestID id: Int) {
         guard !completionRecorded else { return }
         completionRecorded = true
@@ -391,12 +433,15 @@ final class LookupCoordinator {
         let card = complete.card
 
         completionTask = Task { @MainActor [weak self] in
-            guard let self, self.activeRequestID == id, !Task.isCancelled else { return }
+            guard let self else { return }
             do {
                 try await self.store.recordCompletion(card: card, submittedPhrase: phrase,
                                                       completedAt: Date())
             } catch {
-                guard self.activeRequestID == id, !Task.isCancelled else { return }
+                guard self.activeRequestID == id, !Task.isCancelled else {
+                    self.emitLog("completion save failed -> late")
+                    return
+                }
                 // The lookup succeeded: the card the backend delivered stays
                 // readable and the device says its copy did not land (AC8).
                 self.emitLog("completion save failed -> storage")
@@ -455,7 +500,10 @@ final class LookupCoordinator {
                 recordCompletion(complete, requestID: id)
             }
         case let .failed(lookupFailure):
-            terminalSeen = true
+            // Not `terminalSeen`: a failure is the end of the stream, but it is not
+            // an answer. The snapshot this request read is what the screen keeps
+            // beside it, so a cache read that is still in flight when the stream
+            // breaks may finish and put that snapshot up (item 11).
             isStreamMirrored = false
             // A failed refresh clears provisional content — the state itself says
             // so — and keeps the snapshot (item 11), so only the delivery half of
