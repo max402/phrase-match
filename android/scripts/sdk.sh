@@ -3,6 +3,7 @@
 #
 #   sdk.sh install  - ensure command-line tools, licenses and SDK packages
 #   sdk.sh avd      - create the PhraseMatch_API_36 avd
+#   sdk.sh selftest - offline regression check for the JDK selection helper
 #
 # Requires ANDROID_HOME. Selects JDK 21 explicitly (on macOS through
 # /usr/libexec/java_home -v 21, which is exported as JAVA_HOME). Repeatable:
@@ -34,7 +35,7 @@ AVD_NAME="PhraseMatch_API_36"
 
 log() { printf 'sdk.sh: %s\n' "$*"; }
 die() { printf 'sdk.sh: error: %s\n' "$*" >&2; exit 1; }
-usage() { printf 'usage: sdk.sh install | avd\n' >&2; exit 2; }
+usage() { printf 'usage: sdk.sh install | avd | selftest\n' >&2; exit 2; }
 
 ACTION="${1:-}"
 
@@ -51,14 +52,19 @@ require_android_home() {
 }
 
 # Major version reported by a java binary or a JDK home (empty when unusable).
+# Directories are searchable, so -x succeeds on a JDK home directory on every
+# POSIX host; a directory argument therefore resolves to its bin/java
+# executable and only a regular executable file is ever run.
 java_major() {
     local binary="$1"
     [ -n "$binary" ] || return 0
-    if [ ! -x "$binary" ]; then
+    if [ -d "$binary" ]; then
         binary="$binary/bin/java"
     fi
-    [ -x "$binary" ] || return 0
-    "$binary" -version 2>&1 | sed -ne 's/.*version "\([0-9][0-9]*\).*/\1/p' | head -n 1
+    if [ ! -f "$binary" ] || [ ! -x "$binary" ]; then
+        return 0
+    fi
+    "$binary" -version 2>&1 | sed -ne 's/.*version "\([0-9][0-9]*\).*/\1/p' | head -n 1 || true
 }
 
 select_jdk21() {
@@ -87,6 +93,52 @@ select_jdk21() {
     [ "$major" = "21" ] || die "JAVA_HOME=$JAVA_HOME reports Java major version '${major:-unknown}', but JDK 21 is required."
     export PATH="$JAVA_HOME/bin:$PATH"
     log "using JDK 21 at $JAVA_HOME"
+}
+
+# Regression check for the JDK selection helper. A valid JDK 21 JAVA_HOME
+# directory is what actions/setup-java supplies on Linux CI, so java_major must
+# accept the directory itself (not treat it as an executable) and must return
+# an empty result, never a nonzero exit, for unusable candidates. Runs offline
+# with stub java executables, so it exercises the same code on any host OS.
+selftest_java_major() {
+    local tmp major
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/phrasematch-sdk-selftest.XXXXXX")" || die "cannot create a temp directory"
+    # shellcheck disable=SC2064
+    trap "rm -rf '$tmp'" EXIT
+
+    mkdir -p "$tmp/jdk21/bin" "$tmp/jdk17/bin" "$tmp/notajdk"
+    cat > "$tmp/jdk21/bin/java" <<'EOF'
+#!/bin/sh
+echo 'openjdk version "21.0.5"' >&2
+EOF
+    cat > "$tmp/jdk17/bin/java" <<'EOF'
+#!/bin/sh
+echo 'openjdk version "17.0.12"' >&2
+EOF
+    chmod +x "$tmp/jdk21/bin/java" "$tmp/jdk17/bin/java"
+    : > "$tmp/notajdk/README"
+    chmod 644 "$tmp/notajdk/README"
+
+    # A directory must resolve to bin/java and report its major version.
+    major="$(java_major "$tmp/jdk21")" || die "selftest: JDK home directory candidate failed instead of reporting a version"
+    [ "$major" = "21" ] || die "selftest: JDK home directory candidate reported '${major:-none}', expected 21"
+    # The same home addressed through its bin/java path keeps working.
+    major="$(java_major "$tmp/jdk21/bin/java")" || die "selftest: bin/java candidate failed"
+    [ "$major" = "21" ] || die "selftest: bin/java candidate reported '${major:-none}', expected 21"
+    # A wrong-version home reports its own major instead of failing.
+    major="$(java_major "$tmp/jdk17")" || die "selftest: wrong-version JDK home candidate failed"
+    [ "$major" = "17" ] || die "selftest: wrong-version JDK home candidate reported '${major:-none}', expected 17"
+    # Unusable candidates yield an empty result and status 0 under errexit.
+    major="$(java_major "")" || die "selftest: empty candidate failed instead of reporting nothing"
+    [ -z "$major" ] || die "selftest: empty candidate reported '$major'"
+    major="$(java_major "$tmp/notajdk")" || die "selftest: directory without bin/java failed instead of reporting nothing"
+    [ -z "$major" ] || die "selftest: directory without bin/java reported '$major'"
+    major="$(java_major "$tmp/notajdk/README")" || die "selftest: non-executable file candidate failed instead of reporting nothing"
+    [ -z "$major" ] || die "selftest: non-executable file candidate reported '$major'"
+
+    trap - EXIT
+    rm -rf "$tmp"
+    log "selftest: java_major passed (directory, bin/java, wrong-version, empty, missing and non-executable candidates)"
 }
 
 detect_abi() {
@@ -429,6 +481,9 @@ main() {
             ensure_cmdline_tools
             create_avd
             log "AVD setup complete. Next: ./android/scripts/emulator.sh start"
+            ;;
+        selftest)
+            selftest_java_major
             ;;
         *) usage ;;
     esac

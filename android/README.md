@@ -46,6 +46,12 @@ pinned AGP/SDK combination:
    this; the scripts call `/usr/libexec/java_home -v 21`). On this Mac:
    `brew install --cask temurin@21`. On CI, set up JDK 21 first
    (e.g. `actions/setup-java` with `java-version: 21`) and export `JAVA_HOME`.
+   `./android/scripts/sdk.sh selftest` is an offline regression check for the
+   JDK selection helper: it proves the helper accepts a JDK home **directory**
+   (a Linux `JAVA_HOME` from `actions/setup-java` is a directory, and a
+   directory is searchable, so it must not be executed as if it were a binary)
+   and reports nothing for unusable candidates. It stubs `java` itself, so it
+   runs on any host OS without network or a real SDK.
 2. **ANDROID_HOME.** Create the SDK directory and export it:
    ```sh
    export ANDROID_HOME="$HOME/Library/Android/sdk"   # macOS default location
@@ -231,6 +237,7 @@ Every command below was executed on that machine; all listed runs exited 0.
 | SDK install repeat | same command again | reused command-line tools, licenses already accepted, **all five packages reported "already installed"** |
 | AVD | `./android/scripts/sdk.sh avd` | `PhraseMatch_API_36` created in `~/.android/avd` |
 | AVD repeat | same command again | "AVD PhraseMatch_API_36 already exists … preserving it" |
+| JDK selection selftest | `./android/scripts/sdk.sh selftest` | passed: a JDK home **directory** candidate reports 21 (the Linux CI `JAVA_HOME` shape), wrong-version and unusable candidates report their major version or nothing without failing. The Linux `JAVA_HOME`-directory selection path was additionally exercised on this host by stubbing `uname -s` to `Linux` with `JAVA_HOME` set to the Temurin 21 home — "using JDK 21 at …" logged and provisioning continued |
 | Build | `./android/scripts/test.sh build` | BUILD SUCCESSFUL in 5 s (warm cache); debug APK under `app/build/outputs/apk/debug` |
 | Unit | `./android/scripts/test.sh unit` | BUILD SUCCESSFUL in 49 s; **3 JVM unit tests executed** (fresh XML check) |
 | UI | `./android/scripts/test.sh ui` | headless emulator-5554 booted in 40 s; BUILD SUCCESSFUL in 1 m 4 s; **2 instrumentation tests executed** on `PhraseMatch_API_36(AVD) - 16`; runner-owned emulator stopped afterwards |
