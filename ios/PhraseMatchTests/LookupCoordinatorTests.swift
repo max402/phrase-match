@@ -1414,6 +1414,79 @@ struct LookupCoordinatorTests {
         #expect(idle.state.lookup == .idle, "a correction invented a result for an idle screen")
     }
 
+    /// AC7 and ADR 0001 item 9: a completion can re-deliver a card this scope already
+    /// holds a newer revision of — the snapshot the submission read is a corrected copy
+    /// of the card the lookup then resolves to. The store settles that clash by keeping
+    /// the higher revision, so the screen keeps it too rather than falling back to the
+    /// revision the cache has moved past, and the clash changes nothing about the write:
+    /// the lookup still completed once, on the text as typed.
+    @Test("A completion older than the snapshot shown keeps the newer card and still writes once")
+    func olderCompletionKeepsTheNewerSnapshotAndWritesHistoryOnce() async throws {
+        let generated = try events(fromFixture: "generated.sse")
+        let delivered = try #require(completeCard(in: generated))
+        // The same card, one revision on: what an editor's save left in this scope.
+        let newer = corrected(delivered, meaning: "Более новая правка этой карточки.")
+        let harness = Harness(snapshot: newer)
+        harness.store.readGate = Gate()
+
+        harness.coordinator.submit(phrase: submittedPhrase)
+        try await harness.awaitStream(0)
+
+        // The read answers first, while the refresh is still mid-delivery, so the newer
+        // revision is what the screen holds when the older completion lands.
+        harness.store.readGate?.openNow()
+        try await waitUntil("the newer snapshot to reach the screen") {
+            harness.state.cachedCard == newer
+        }
+        #expect(harness.state.lookup == .submitting, "the gated read moved the delivery state")
+
+        for event in generated { harness.client.yield(event) }
+        harness.client.finish()
+        try await waitUntil("the completion to be recorded") { harness.store.writeAttempts == 1 }
+        await settle()
+
+        // The newer revision stays in view, in both halves of the screen, so the surface
+        // and the scope it reads agree.
+        let wanted = CompleteEvent(card: newer, servedFrom: .generated)
+        #expect(harness.state.lookup == .complete(wanted),
+                "an older completion displayed its own revision instead of the newer one shown before it")
+        #expect(harness.state.cachedCard == newer,
+                "an older completion replaced the newer snapshot beside it")
+        #expect(harness.state.failure == nil, "a completion that only updated nothing reported a failure")
+        #expect(harness.state.isRefreshing == false, "a completed lookup claims a refresh")
+
+        // One history row, for the text as typed, recording the card the backend sent.
+        #expect(harness.store.completions.count == 1, "an older completion wrote device history twice")
+        #expect(harness.store.historyWrites == 1, "an older completion appended device history twice")
+        #expect(harness.store.cacheWrites == 1, "an older completion wrote two cache snapshots")
+        let recorded = try #require(harness.store.completions.first)
+        #expect(recorded.card == delivered,
+                "the completion write recorded \(recorded.card.revision) instead of the delivered card")
+        #expect(recorded.phrase == submittedPhrase, "the completion recorded \(recorded.phrase)")
+
+        #expect(harness.states == ["submitting", "provisional", "complete"],
+                "reported \(harness.states)")
+        #expect(harness.client.streamCount == 1, "an older completion started another lookup")
+        #expect(harness.store.reads == 1, "an older completion read the cache twice")
+
+        // The newer revision is now what a later callback has to beat: the revision the
+        // backend just re-delivered is older than the screen, so it changes nothing.
+        harness.coordinator.applyCorrection(delivered)
+        await settle()
+        #expect(harness.state.lookup == .complete(wanted),
+                "a correction older than the shown revision replaced it")
+        #expect(harness.store.completions.count == 1, "a rejected correction wrote device history")
+
+        // The next revision does beat it, and still without a history entry.
+        let newest = corrected(newer, meaning: "Самая новая правка этой карточки.")
+        harness.coordinator.applyCorrection(newest)
+        await settle()
+        #expect(harness.state.lookup == .complete(CompleteEvent(card: newest, servedFrom: .stored)),
+                "a newer correction did not replace the revision it corrected")
+        #expect(harness.state.cachedCard == newest, "a newer correction did not update the snapshot")
+        #expect(harness.store.completions.count == 1, "a correction wrote device history")
+    }
+
     // MARK: - AC10 and AC11: offline, retry, and recovery
 
     /// AC2, AC10 and AC11 together: a known-offline submission sends nothing and shows
@@ -1614,9 +1687,12 @@ struct LookupCoordinatorTests {
             }
         }
         for event in errors {
-            if case let .lookupError(envelope) = event { forbidden.append(envelope.message) }
+            if case let .lookupError(envelope) = event {
+                forbidden += [envelope.message, envelope.code]
+            }
         }
-        // Raw response and request shapes: nothing on this surface quotes JSON.
+        // Raw response and request shapes: nothing on this surface quotes JSON, and
+        // nothing echoes a string out of a body — including the server's own code.
         forbidden += ["{", "}", "requestId", "card_json", "\"code\"", "servedFrom\":"]
         forbidden = forbidden.filter { !$0.isEmpty }
 
@@ -1634,8 +1710,54 @@ struct LookupCoordinatorTests {
                 "no transition to provisional was logged")
         #expect(lines.contains { $0.contains("lookup state -> complete") },
                 "no transition to complete was logged")
-        #expect(lines.contains { $0.contains("failure=unsupported_phrase") },
-                "the refusal logged no code")
+        #expect(lines.contains { $0.contains("lookup state -> failed failure=generation retryable=false") },
+                "the refusal logged no generation token with the server's flag")
+    }
+
+    /// AC13: a server code is a string off the wire, not a fixed vocabulary. The screen
+    /// keeps whatever arrived — that is the only way an unknown code can still be told
+    /// apart from a known one — but the log gets the situation and the flag, never the
+    /// code itself, because a malformed envelope can put the submitted phrase in the
+    /// code field and the coordinator cannot tell that case from any other.
+    @Test("An unknown server code stays on the screen and never reaches the log")
+    func unknownServerCodeIsKeptOnScreenAndNotLogged() async throws {
+        let marker = "чувствительная-метка-9f2c1a"
+        let envelope = ErrorEnvelope(code: "неизвестная_ошибка_\(marker)",
+                                     message: "Неизвестный код \(marker).", retryable: true)
+        let harness = Harness()
+
+        harness.coordinator.submit(phrase: submittedPhrase)
+        try await harness.awaitStream(0)
+        harness.client.yield(.lookupError(envelope))
+        harness.client.finish()
+        try await waitUntil("the unknown-code failure") { harness.state.failure != nil }
+        await settle()
+
+        // The screen still has the code verbatim, with the server's own flag: it is the
+        // only copy left, and a screen decision may depend on it.
+        let wanted = MobileFailure.generation(code: envelope.code, retryable: true)
+        #expect(harness.state.failure == wanted,
+                "the screen lost or rewrote the server's code: \(String(describing: harness.state.failure))")
+        #expect(harness.state.failure?.isRetryable == true,
+                "a server-flagged retryable refusal was not offered for retry")
+
+        let lines = harness.log.lines
+        #expect(!lines.isEmpty, "the refusal logged nothing, so the absence check proves nothing")
+        for line in lines {
+            let lowered = line.lowercased()
+            #expect(!lowered.contains(marker.lowercased()),
+                    "log line \(line) carries the code field's text")
+            #expect(!lowered.contains(envelope.code.lowercased()),
+                    "log line \(line) echoes the server's code")
+        }
+        #expect(lines.contains { $0.contains("lookup state -> failed failure=generation retryable=true") },
+                "the unknown failure logged no generation token with the server's flag")
+
+        // The refusal still decides what a tap does, code or no code.
+        harness.coordinator.retry()
+        try await harness.awaitStream(1)
+        #expect(harness.client.submittedPhrases == [submittedPhrase, submittedPhrase],
+                "retrying the unknown code resent \(harness.client.submittedPhrases)")
     }
 
     // MARK: - The seam against the real client and the real store
