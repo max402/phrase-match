@@ -124,6 +124,29 @@ Run on Maxim's Mac on 2026-12-19. Hardware as the scenario recorded it: `macOS-2
 
   First-useful p95 is 9.5 ms stored and 5.2 ms cold against the 1,000 ms gate: **pass** in both cohorts. Every stored sample carried `accepted → complete` under `servedFrom: "stored"`; every cold sample carried `accepted → preview → complete` under `servedFrom: "generated"`, which is also the standing proof that each reset left the phrase cold. Teardown removed only the project this run claimed, verified by `no container, network or volume remains for project phrasematch-smoke-1797692855-77242`. The run's logs are in the temporary directory the harness printed (`poc-smoke.rup89v`); the per-sample durations are in that run's captured scenario log, and the whole outcome is reproducible with the command above.
 
+Re-run on 2026-12-20 on this branch, with every command's exit code and result lines recorded below. Hardware as the scenario recorded it: `macOS-27.2.1-arm64-arm-64bit-Mach-O on arm64, 10 CPUs, Python 3.15.2`; the backend built with Temurin JDK 21.0.11 (the `java` on the PATH; `BUILD SUCCESSFUL in 1s`, the boot JAR up to date from the earlier build), Docker 29.9.2 with Compose v5.7.0. The unrelated `ssh` tunnel (pid 76523) still holds 55432, 55433, 5432 and 55443 on this machine, so the two default database ports and the 2026-12-19 override were all refused by the port preflight, and the passing run passed `PHRASEMATCH_DB_PORT=55444`.
+
+- `python3 -m unittest discover -s scripts/tests -p 'test_poc_latency.py'`: **exit 0** — `Ran 36 tests in 0.114s` and `OK`.
+- `./scripts/poc-smoke.sh scripts/poc-latency.py` (the command the ticket states, without an override): **exit 1**, before the build and before anything was started — `poc-smoke: error: port 55433 is already served by ssh (pid 76523); this run wants it free and leaves that listener alone`, after claiming and preflighting `phrasematch-smoke-1797731317-2925`. An environment conflict on the default DB port, not a failure of this ticket's files; the same `ssh` listener was untouched.
+- `PHRASEMATCH_DB_PORT=55443 ./scripts/poc-smoke.sh scripts/poc-latency.py`: **exit 1** the same way — `poc-smoke: error: port 55443 is already served by ssh (pid 76523)`, the 2026-12-19 override now held by the same tunnel.
+- `PHRASEMATCH_DB_PORT=55444 ./scripts/poc-smoke.sh scripts/poc-latency.py`: **exit 0**, all 8 checks `pass`, 0 errors, under its own fresh project `phrasematch-smoke-1797731398-4091` (`GET /health answered 200 after 3s over 6 probes`). The result lines:
+
+  ```console
+  poc-latency: note hardware: macOS-27.2.1-arm64-arm-64bit-Mach-O on arm64, 10 CPUs, Python 3.15.2
+  poc-latency: note stored cohort: 5 warm-up submissions and 30 measured submissions
+  poc-latency: note stored first useful: p50 8.0 ms, p95 12.3 ms over 30 measured samples
+  poc-latency: note stored complete: p50 8.0 ms, p95 12.3 ms over 30 measured samples
+  poc-latency: note stored gate: pass
+  poc-latency: note cold cohort: 5 warm-up submissions and 30 measured submissions
+  poc-latency: note cold first useful: p50 4.9 ms, p95 5.3 ms over 30 measured samples
+  poc-latency: note cold complete: p50 165.4 ms, p95 175.9 ms over 30 measured samples
+  poc-latency: note cold gate: pass
+  poc-latency: check cold-reset outcome=pass — 35/35 fixture resets, each before one cold submission and outside its timed interval; 0 errors
+  evidence: consistent with the scenario's exit status 0
+  ```
+
+  Nearest-rank percentiles over the 30 measured samples of each cohort, first-useful p95 12.3 ms stored and 5.3 ms cold against the 1,000 ms gate: **pass** in both cohorts, 0 sample errors. Both cohorts' event order, `servedFrom` and terminal event were checked per sample (the `stored-measured-samples` and `cold-measured-samples` checks, 30/30 each, 0 errors). Teardown removed only the project this run claimed, verified by `no container, network or volume remains for project phrasematch-smoke-1797731398-4091`. The run's logs are in the temporary directory the harness printed (`poc-smoke.mjJMPt`).
+
 ### GUI spot check (app timer) — pending
 
 §6 records the GUI spot checks separately from this automated record: the macOS app's own timer on a warmed stack, checked in the editor flows rather than by the harness. That record is **pending** with the manual acceptance work tracked in GH-37; the automated numbers above do not stand in for it.
