@@ -471,8 +471,10 @@ final class LookupCoordinator {
     /// cancelled stream reports nothing at all here — the view model retires its
     /// own identity first, exactly as this type retires its own — so a state
     /// arriving through this function always belongs to the request the screen is
-    /// showing, and the delivery states themselves stay exactly as the shared
-    /// client produced them.
+    /// showing, and the delivery states themselves stay as the shared client
+    /// produced them. The one thing this type may replace is a `complete`'s card,
+    /// and only when this scope already shows a newer revision of that same card
+    /// (see `presentedCard`).
     private func mirror(_ lookupState: LookupState) {
         guard isStreamMirrored else { return }
         switch lookupState {
@@ -492,10 +494,16 @@ final class LookupCoordinator {
         case let .complete(complete):
             terminalSeen = true
             isStreamMirrored = false
-            // The persisted card is now this scope's snapshot for the phrase, so
-            // the two halves of the screen agree from here on.
-            publish(LookupScreenState(lookup: .complete(complete), cachedCard: complete.card,
-                                      failure: nil, isRefreshing: false))
+            // The persisted card is this scope's snapshot for the phrase from here
+            // on, so the two halves of the screen agree — unless this scope already
+            // shows a newer revision of that very card, in which case the newer one
+            // stays in view: the store keeps the higher revision of a card a
+            // completion re-delivers (item 9), and a screen that displayed the
+            // older one would then disagree with the cache it is reading.
+            let shown = Self.presentedCard(delivered: complete.card, held: state.cachedCard)
+            publish(LookupScreenState(
+                lookup: .complete(CompleteEvent(card: shown, servedFrom: complete.servedFrom)),
+                cachedCard: shown, failure: nil, isRefreshing: false))
             if !isApplyingCorrection, let id = activeRequestID {
                 recordCompletion(complete, requestID: id)
             }
@@ -515,12 +523,31 @@ final class LookupCoordinator {
         }
     }
 
+    /// The card a completion puts on screen: the one the backend delivered, unless
+    /// this scope already holds a newer revision of that same card.
+    ///
+    /// A completion re-delivers a card the device may know a later revision of — the
+    /// snapshot the submission read can be a corrected copy of the card the lookup
+    /// then resolves to. The store settles that clash by keeping the higher revision
+    /// (ADR 0001 item 9), so the screen settles it the same way instead of showing an
+    /// older revision the cache has already moved past. A *different* card is not a
+    /// clash at all: the phrase's lookup resolved to it, so it is what the screen
+    /// shows, and it becomes this phrase's snapshot.
+    private static func presentedCard(delivered: CardEnvelope,
+                                      held: CardEnvelope?) -> CardEnvelope {
+        guard let held, held.id == delivered.id, held.revision > delivered.revision
+        else { return delivered }
+        return held
+    }
+
     /// Publish one whole screen state, logging the transition when the delivery
     /// state changed name.
     ///
     /// The line carries the state name and — for a failure — its token: a client
-    /// case name, or the server's own code and flag. Never the phrase, never a
-    /// card body, never a response body (AC13).
+    /// case name, or the fixed `generation` token with the server's retryable
+    /// flag. Never the phrase, never a card body, never a response body (AC13) —
+    /// and a backend code is response content, so it goes in the log as nothing
+    /// but that token.
     private func publish(_ next: LookupScreenState) {
         let previous = state.lookup.screenName
         state = next
@@ -542,8 +569,9 @@ final class LookupCoordinator {
         code: "offline", message: "You appear to be offline. Reconnect, then try again.",
         retryable: true)
 
-    /// The failure part of a transition line: a client case name, or the server's
-    /// code and flag. Empty when the state carries no failure.
+    /// The failure part of a transition line: a client case name, or the fixed
+    /// `generation` token with the server's retryable flag. Empty when the state
+    /// carries no failure.
     private static func failureToken(_ failure: MobileFailure?) -> String {
         switch failure {
         case nil: return ""
@@ -555,8 +583,14 @@ final class LookupCoordinator {
         case .interrupted: return " failure=interrupted"
         case .invalidResponse: return " failure=invalidResponse"
         case .storage: return " failure=storage"
-        case let .generation(code, retryable):
-            return " failure=\(code) retryable=\(retryable)"
+        case let .generation(_, retryable):
+            // The server's own code is deliberately absent: `ErrorEnvelope.code` is
+            // an unrestricted string off the wire, and a malformed or unexpected
+            // envelope can put anything in it — including the very text the lookup
+            // was about. The screen still has the code for its own decisions; the
+            // log gets the situation ("generation failed") and the one flag it needs
+            // to say whether a retry is on the table (AC13).
+            return " failure=generation retryable=\(retryable)"
         }
     }
 }
