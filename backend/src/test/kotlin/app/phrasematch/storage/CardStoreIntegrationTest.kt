@@ -185,6 +185,8 @@ class CardStoreIntegrationTest {
                 // GH-155: the anonymous-session migration is part of a fresh
                 // database's history like any other shipped migration.
                 listOf("3", "anonymous sessions", true),
+                // GH-156: the scoped history and preferences migration too.
+                listOf("4", "scoped history preferences", true),
             ),
             history,
         ) { "a clean database must be migrated by every shipped migration, all successful" }

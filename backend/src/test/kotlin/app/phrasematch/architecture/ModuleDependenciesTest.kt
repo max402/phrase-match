@@ -16,11 +16,12 @@ import kotlin.test.assertTrue
  * same-tree dependencies are always allowed. Four of the edges are further
  * restricted to named types (including their nested types) in
  * [RESTRICTED_EDGES], and the http and lookup trees may not reach into the
- * live provider implementation at all. The identity tree has no outgoing
- * cross-tree edge: the session domain may not import a concrete storage or
- * HTTP implementation. The root composition package (`app.phrasematch`
- * itself) sits outside the six-tree matrix: its dependencies neither count
- * towards nor away from the policy.
+ * live provider implementation at all. The identity tree's only outgoing
+ * cross-tree edge is towards domain (GH-156: the principal-data value types
+ * are typed with the contract's own domain types); it still may not import a
+ * concrete storage or HTTP implementation. The root composition package
+ * (`app.phrasematch` itself) sits outside the six-tree matrix: its
+ * dependencies neither count towards nor away from the policy.
  *
  * Only direct dependencies between project classes are checked; framework
  * and JDK imports are outside this rule.
@@ -39,14 +40,18 @@ class ModuleDependenciesTest {
 
         /**
          * The allowed cross-tree edges. Any edge not listed here — including
-         * every edge out of domain and out of identity — is a violation.
+         * every edge out of domain — is a violation.
          */
         private val ALLOWED_CROSS_TREE_EDGES: Map<String, Set<String>> = mapOf(
             "http" to setOf("domain", "lookup", "storage", "identity"),
             "lookup" to setOf("domain", "provider", "storage"),
             "provider" to setOf("domain"),
             "storage" to setOf("domain", "identity"),
-            "identity" to emptySet(),
+            // GH-156: the identity tree's principal-data value types
+            // (UserPreferences and the PrincipalDataStore seam) are typed
+            // with the contract's own domain types; identity still has no
+            // edge towards storage or http.
+            "identity" to setOf("domain"),
             "domain" to emptySet(),
         )
 
@@ -74,10 +79,18 @@ class ModuleDependenciesTest {
             ),
             // GH-155: the storage tree implements the session persistence seam
             // and reads back only what that seam defines; nothing else in
-            // storage may depend on the identity tree.
+            // storage may depend on the identity tree. GH-156 extends the
+            // same pattern to the principal-data seam: JooqPrincipalDataStore
+            // implements PrincipalDataStore and touches only the seam, its
+            // owner identifier, the resolved principal, and the typed
+            // preferences value.
             ("storage" to "identity") to listOf(
                 "app.phrasematch.identity.SessionStore",
                 "app.phrasematch.identity.StoredSession",
+                "app.phrasematch.identity.PrincipalDataStore",
+                "app.phrasematch.identity.LookupOwnerId",
+                "app.phrasematch.identity.SessionPrincipal",
+                "app.phrasematch.identity.UserPreferences",
             ),
         )
 
@@ -238,11 +251,39 @@ class ModuleDependenciesTest {
                 allowed = false,
             ),
             Example(
-                "SessionService may not depend on an HTTP controller: identity has no " +
-                    "outgoing cross-tree edge",
+                "SessionService may not depend on an HTTP controller: identity's only " +
+                    "outgoing cross-tree edge is towards domain",
                 "app.phrasematch.identity.SessionService",
                 "app.phrasematch.http.IdentityController",
                 allowed = false,
+            ),
+            Example(
+                "GH-156: UserPreferences may depend on the domain TargetLanguage it is typed with",
+                "app.phrasematch.identity.UserPreferences",
+                "app.phrasematch.domain.TargetLanguage",
+                allowed = true,
+            ),
+            Example(
+                "GH-156: JooqPrincipalDataStore may depend on the PrincipalDataStore seam " +
+                    "and the identity value types it implements with",
+                "app.phrasematch.storage.JooqPrincipalDataStore",
+                "app.phrasematch.identity.UserPreferences",
+                allowed = true,
+            ),
+            Example(
+                "GH-156: JooqPrincipalDataStore may not depend on the SessionService it does " +
+                    "not implement: storage-to-identity stays restricted to the named seam " +
+                    "types",
+                "app.phrasematch.storage.JooqPrincipalDataStore",
+                "app.phrasematch.identity.SessionService",
+                allowed = false,
+            ),
+            Example(
+                "GH-156: PrincipalDataController may depend on the PrincipalDataStore seam " +
+                    "it routes to",
+                "app.phrasematch.http.PrincipalDataController",
+                "app.phrasematch.identity.PrincipalDataStore",
+                allowed = true,
             ),
         )
         for (example in examples) {
