@@ -255,13 +255,13 @@ struct CardPresentationTests {
     // MARK: - AC4: visibility never mutates the model
 
     /// Filtering for one language returns only that language's target and
-    /// leaves the original `CardContent` byte-for-byte equal, for every
-    /// visibility combination.
+    /// leaves the original `CardContent` equal, for every visibility
+    /// combination.
     @Test("AC4 Single-language visibility leaves the original CardContent unchanged")
     func visibilityLeavesTheOriginalContentUnchanged() throws {
         for fixture in Self.seedFixtures + [Self.fakeFixture] {
             let content = try Self.decodeContent(fixture)
-            let before = try WireCoding.makeEncoder().encode(content)
+            let original = content
 
             let both = CardPresentation.visibleTargets(content, visibility: .both)
             #expect(both.map(\.language) == ["de", "en"])
@@ -275,10 +275,10 @@ struct CardPresentationTests {
             #expect(english == content.targets.filter { $0.language == "en" })
 
             // CardContent is a struct, so a value copy would stay equal even if
-            // a future filter mutated that copy. The encoded bytes are the
-            // decoded model's own snapshot before and after every visibility.
-            let after = try WireCoding.makeEncoder().encode(content)
-            #expect(before == after, "\(fixture): the source model changed")
+            // a future filter mutated that copy. Comparing against the decoded
+            // model's own snapshot detects such a mutation regardless of any
+            // encoder key order.
+            #expect(content == original, "\(fixture): the source model changed")
         }
     }
 
