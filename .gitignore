@@ -1,6 +1,23 @@
 /.idea/
 .DS_Store
 
+# Android: local SDK location, Gradle caches, generated outputs, IDE and
+# signing material stay outside Git (see android/README.md).
+local.properties
+.gradle/
+.kotlin/
+android/**/build/
+android/.idea/
+*.iml
+*.apk
+*.aab
+*.keystore
+*.jks
+# An SDK / AVD home placed inside the repository (optional setup variant).
+/android-sdk/
+/android-sdks/
+/android-avd/
+/android/phrasematch-runner/
 # iOS: build output (ios/.build holds DerivedData and the per-mode test result
 # bundles), Xcode's per-user state, and provisioning files a developer drops in
 # locally while trying a real device.
