@@ -927,6 +927,8 @@ class MalformedSuccessTests(EvaluateTest):
             ("empty object", "{}"),
             ("not an object", "[1,2,3]"),
             ("schemaVersion 2", contract_artifact(schemaVersion=2)),
+            ("schemaVersion true", contract_artifact(schemaVersion=True)),
+            ("schemaVersion 1.0", contract_artifact(schemaVersion=1.0)),
             ("draftId differs from the success line", contract_artifact(draftId=DECOY_DRAFT_ID)),
             ("draftId is not a UUID", contract_artifact(draftId="draft-1")),
             ("createdAt is not canonical UTC", contract_artifact(createdAt="2026-12-14 00:00:00")),
@@ -950,6 +952,68 @@ class MalformedSuccessTests(EvaluateTest):
                     case_artifact["rawDraftText"], artifact,
                     "the wrong artifact keeps its raw text in the private case record",
                 )
+
+    def test_a_non_utf8_pending_artifact_is_invalid_output_and_later_cases_still_run(self):
+        # UnicodeDecodeError is a ValueError, not an OSError: an invalid UTF-8
+        # pending file must classify that case invalid-output and leave the
+        # rest of the run going, instead of aborting with a traceback.
+        bad_bytes = b"\xff\xfe not utf-8"
+
+        def respond(index, phrase, queue_dir):
+            draft_id = uuid_for_index(index)
+            (queue_dir / "pending").mkdir(parents=True, exist_ok=True)
+            artifact = queue_dir / "pending" / f"{draft_id}.json"
+            if index == 0:
+                artifact.write_bytes(bad_bytes)
+            else:
+                artifact.write_text(artifact_text(draft_id), encoding="utf-8")
+            return evaluate.ChildResult(0, success_line(draft_id), "")
+
+        runner = FakeChild(respond)
+        holdouts = self.write_holdouts([make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(3)])
+        code, _ = self.run_main(
+            self.base_argv(max_calls=2),
+            runner=runner,
+            holdouts_path=holdouts,
+            clock=SteppedClock([float(i) for i in range(10)]),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(runner.calls), 2, "the bad artifact must not abort the run")
+        run_directory = sorted((self.queue_dir / "evaluations").iterdir())[0]
+        first = json.loads((run_directory / "h-00.json").read_text(encoding="utf-8"))
+        second = json.loads((run_directory / "h-01.json").read_text(encoding="utf-8"))
+        self.assertEqual(first["outcome"], "invalid-output")
+        self.assertEqual(first["rawDraftText"], bad_bytes.decode("latin-1"))
+        self.assertEqual(second["outcome"], "completed")
+        summary = json.loads((run_directory / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["outcomes"], {"invalid-output": 1, "completed": 1, "unattempted": 1})
+
+    def test_a_symlinked_pending_artifact_is_invalid_output_and_is_not_followed(self):
+        # A leftover pending/<uuid>.json symlink must not be read through: the
+        # named path has to be a regular file inside pending/.
+        target = self.tmp / "outside-artifact.json"
+        target.write_text(artifact_text(DRAFT_ID), encoding="utf-8")
+
+        def respond(index, phrase, queue_dir):
+            (queue_dir / "pending").mkdir(parents=True, exist_ok=True)
+            (queue_dir / "pending" / f"{DRAFT_ID}.json").symlink_to(target)
+            return evaluate.ChildResult(0, success_line(DRAFT_ID), "")
+
+        runner = FakeChild(respond)
+        holdouts = self.write_holdouts([make_record(f"h-{i:02d}", f"идиома-{i}") for i in range(3)])
+        code, _ = self.run_main(
+            self.base_argv(max_calls=1),
+            runner=runner,
+            holdouts_path=holdouts,
+            clock=SteppedClock([0.0, 1.0]),
+        )
+        self.assertEqual(code, 0)
+        case_artifact = json.loads(
+            (sorted((self.queue_dir / "evaluations").iterdir())[0] / "h-00.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(case_artifact["outcome"], "invalid-output")
+        self.assertIsNone(case_artifact["rawDraftText"])
+        self.assertEqual(target.read_text(encoding="utf-8"), artifact_text(DRAFT_ID))
 
     def test_the_matching_contract_artifact_is_the_only_way_to_complete(self):
         # The positive half of the same rule: the artifact #118 writes for the
