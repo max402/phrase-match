@@ -1,5 +1,6 @@
 package app.phrasematch.http
 
+import app.phrasematch.storage.POSTGRES_TEST_IMAGE
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -14,11 +15,11 @@ import org.springframework.test.context.DynamicPropertySource
 import org.testcontainers.containers.PostgreSQLContainer
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
-import org.testcontainers.utility.DockerImageName
 
 /**
  * #145's database-aware readiness, over a real loopback socket against the
- * production application on a dedicated postgres:18 Testcontainer.
+ * production application on a dedicated PostgreSQL 18 + pgvector
+ * Testcontainer ([POSTGRES_TEST_IMAGE], the image compose.yaml also runs).
  *
  * The whole production context starts before the test method runs: the real
  * Flyway configuration migrates the container's database at startup, and the
@@ -62,7 +63,7 @@ class ReadinessIntegrationTest {
 
         @JvmField
         @Container
-        val postgres: PostgreSQLContainer<*> = PostgreSQLContainer(DockerImageName.parse("postgres:18"))
+        val postgres: PostgreSQLContainer<*> = PostgreSQLContainer(POSTGRES_TEST_IMAGE)
             .withDatabaseName("phrasematch")
             .withUsername("phrasematch")
             .withPassword("phrasematch")

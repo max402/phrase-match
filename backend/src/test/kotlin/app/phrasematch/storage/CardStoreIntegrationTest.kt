@@ -9,6 +9,7 @@ import app.phrasematch.domain.LookupKey
 import app.phrasematch.domain.SeedProvenance
 import com.fasterxml.jackson.databind.node.ObjectNode
 import java.nio.charset.StandardCharsets
+import java.sql.DriverManager
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.sql.ResultSet
@@ -30,17 +31,18 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.flywaydb.core.Flyway
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.dao.DataAccessException
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.jdbc.core.RowMapper
+import org.springframework.jdbc.datasource.DriverManagerDataSource
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.testcontainers.containers.PostgreSQLContainer
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
-import org.testcontainers.utility.DockerImageName
 
 /**
  * T-005's storage suite on real PostgreSQL (poc-plan §8: "Run migrations,
@@ -63,9 +65,12 @@ import org.testcontainers.utility.DockerImageName
  * database — before truncating or reseeding — and fails the suite if the
  * fixtures are not already there: see [resetToSeededState].
  *
- * The container's image is pinned to compose.yaml's PostgreSQL image —
- * `the compose database image is the image this suite runs` asserts the two
- * match rather than trusting them to be edited in step.
+ * The container's image is the one pinned constant of #146,
+ * [POSTGRES_TEST_IMAGE]: `the compose database image is the image this suite
+ * runs` asserts compose.yaml names that exact reference rather than trusting
+ * the two to be edited in step. `cleanDatabaseInstallsVector` and
+ * `vectorMigrationPreservesExistingCardsAndHistory` cover the V2 vector
+ * migration's clean-install and upgrade cases on that image.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
 @Testcontainers
@@ -83,7 +88,7 @@ class CardStoreIntegrationTest {
 
         @JvmField
         @Container
-        val postgres: PostgreSQLContainer<*> = PostgreSQLContainer(DockerImageName.parse("postgres:18"))
+        val postgres: PostgreSQLContainer<*> = PostgreSQLContainer(POSTGRES_TEST_IMAGE)
             .withDatabaseName("phrasematch")
             .withUsername("phrasematch")
             .withPassword("phrasematch")
@@ -155,16 +160,27 @@ class CardStoreIntegrationTest {
         val composeText = Files.readString(composePath)
         val composeImage = Regex("image:\\s*(\\S+)").find(composeText)?.groupValues?.get(1)
         assertNotNull(composeImage) { "no service image found in $composePath" }
-        assertEquals(postgres.getDockerImageName(), composeImage)
+        // The exact reference, not a normalized form: compose.yaml and the
+        // pinned constant must name the same image string, and the container
+        // this suite runs must be that pinned image.
+        assertEquals(POSTGRES_TEST_IMAGE_TAG, composeImage) { "compose.yaml does not name POSTGRES_TEST_IMAGE" }
+        assertEquals(POSTGRES_TEST_IMAGE_TAG, postgres.getDockerImageName()) { "the container is not the pinned image" }
     }
 
+    /**
+     * #146's clean-install case: this suite's Testcontainers database is
+     * created blank for the run, so the Flyway history below is the history a
+     * fresh database gets — V1 and V2, both successful, and nothing else.
+     * V2 must have registered the vector extension, and the extension must
+     * actually work: a vector literal casts on the migrated database.
+     */
     @Test
-    fun `flyway migrated the blank database with exactly version 1`() {
-        // The Testcontainers database is created blank for this run, so one
-        // applied migration in the history is proof the migration ran on a
-        // blank database and that nothing else touched the schema.
+    fun cleanDatabaseInstallsVector() {
         val history = jdbc.query("SELECT version, description, success FROM flyway_schema_history ORDER BY installed_rank", MigrationRowMapper)
-        assertEquals(listOf(listOf("1", "cards and history", true)), history)
+        assertEquals(
+            listOf(listOf("1", "cards and history", true), listOf("2", "enable vector", true)),
+            history,
+        ) { "a clean database must be migrated by V1 and V2, both successful" }
 
         assertEquals(
             true,
@@ -174,6 +190,105 @@ class CardStoreIntegrationTest {
             true,
             jdbc.queryForObject("SELECT to_regclass('public.lookup_history') IS NOT NULL", java.lang.Boolean::class.java),
         ) { "V1 did not create lookup_history" }
+
+        assertVectorInstalledAndCastable(jdbc)
+    }
+
+    /**
+     * #146's upgrade case: a database that exists at V1 only — what a
+     * pre-vector deployment looks like — keeps its rows when V2 is applied
+     * beneath the existing Flyway path. One card at revision 2 (the state
+     * after one user correction) and one linked history row must survive V2
+     * byte-identically, while V2 registers the vector extension.
+     */
+    @Test
+    fun vectorMigrationPreservesExistingCardsAndHistory() {
+        val host = postgres.host
+        val port = postgres.getMappedPort(POSTGRES_SERVICE_PORT)
+        val probeDatabase = "phrasematch_vector_upgrade"
+        val probeUrl = "jdbc:postgresql://$host:$port/$probeDatabase"
+        val maintenanceUrl = "jdbc:postgresql://$host:$port/postgres"
+
+        // A fresh database in the same container, created through the image's
+        // default maintenance database.
+        DriverManager.getConnection(maintenanceUrl, postgres.username, postgres.password).use { admin ->
+            admin.createStatement().use { statement ->
+                statement.execute("DROP DATABASE IF EXISTS $probeDatabase")
+                statement.execute("CREATE DATABASE $probeDatabase")
+            }
+        }
+
+        val probe = JdbcTemplate(DriverManagerDataSource(probeUrl, postgres.username, postgres.password))
+        try {
+            // Initialize only V1 — the state a database created before V2
+            // existed is in — then fill it the way the V1 schema does.
+            Flyway.configure()
+                .dataSource(probeUrl, postgres.username, postgres.password)
+                .target("1")
+                .load()
+                .migrate()
+            assertEquals(
+                listOf(listOf("1", "cards and history", true)),
+                probe.query("SELECT version, description, success FROM flyway_schema_history ORDER BY installed_rank", MigrationRowMapper),
+            ) { "the upgrade probe must start at V1 only" }
+
+            val cardId = UUID.randomUUID()
+            val at = "2026-12-20T09:00:00Z"
+            probe.update(
+                "INSERT INTO card_documents (id, source_language, normalized_phrase, content, revision, origin, provider, model, prompt_version, updated_at) " +
+                    "VALUES (?, 'en', 'warm up the engines', '{\"meaning\": \"prepare\"}'::jsonb, 2, 'generated', 'fixture', 'deterministic-fake-1', 'prompt-v1', ?::timestamptz)",
+                cardId,
+                at,
+            )
+            probe.update(
+                "INSERT INTO lookup_history (card_id, phrase, source_language, looked_up_at) VALUES (?, 'warm up the engines', 'en', ?::timestamptz)",
+                cardId,
+                at,
+            )
+
+            // Apply V2 on top: the default target migrates to the latest
+            // version, which is exactly the V2-beneath-the-existing-path step.
+            Flyway.configure().dataSource(probeUrl, postgres.username, postgres.password).load().migrate()
+
+            // The card survives V2 with its UUID and revision intact...
+            val survivingCard = probe.query(
+                "SELECT id, revision, origin, provider, model, prompt_version, updated_at FROM card_documents",
+            ) { rs, _ ->
+                listOf(rs.getObject("id", UUID::class.java), rs.getLong("revision"), rs.getString("origin"), rs.getString("provider"), rs.getString("model"), rs.getString("prompt_version"), rs.getObject("updated_at", OffsetDateTime::class.java).toInstant())
+            }.single()
+            assertEquals(cardId, survivingCard[0]) { "the upgrade must keep the card's UUID" }
+            assertEquals(2L, survivingCard[1]) { "the upgrade must keep the card's revision" }
+            assertEquals(listOf("generated", "fixture", "deterministic-fake-1", "prompt-v1", Instant.parse(at)), survivingCard.subList(2, 7)) { "the upgrade must not touch the rest of the row" }
+
+            // ...and so does the linked history row, still linked, id 1.
+            val survivingHistory = probe.query(
+                "SELECT id, card_id, phrase FROM lookup_history",
+            ) { rs, _ -> listOf(rs.getLong("id"), rs.getObject("card_id", UUID::class.java), rs.getString("phrase")) }.single()
+            assertEquals(listOf(1L, cardId, "warm up the engines"), survivingHistory) { "the upgrade must keep the history row and its link" }
+
+            // V2 registered the extension, and it works on the upgraded database.
+            assertVectorInstalledAndCastable(probe)
+        } finally {
+            DriverManager.getConnection(maintenanceUrl, postgres.username, postgres.password).use { admin ->
+                admin.createStatement().use { it.execute("DROP DATABASE IF EXISTS $probeDatabase") }
+            }
+        }
+    }
+
+    /**
+     * The extension is registered in [template]'s database (pg_extension is
+     * the registry CREATE EXTENSION writes to) and the type is usable: a
+     * vector literal casts to it.
+     */
+    private fun assertVectorInstalledAndCastable(template: JdbcTemplate) {
+        assertEquals(
+            1,
+            checkNotNull(template.queryForObject("SELECT count(*) FROM pg_extension WHERE extname = 'vector'", Int::class.java)),
+        ) { "V2 did not register the vector extension" }
+        assertEquals(
+            "[1,2]",
+            checkNotNull(template.queryForObject("SELECT ('[1,2]'::vector)::text", String::class.java)),
+        ) { "a vector literal must cast on the migrated database" }
     }
 
     /**

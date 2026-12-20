@@ -1,9 +1,13 @@
 # Local PostgreSQL for PhraseMatch (poc-plan §2, §7). Loopback-only, single
 # workspace, disposable. The image tag must stay equal to the image the backend
-# integration tests run (CardStoreIntegrationTest asserts this from this file).
+# integration tests run (POSTGRES_TEST_IMAGE in PostgresTestImage.kt;
+# CardStoreIntegrationTest asserts this from this file). The image is the
+# official pgvector image on PostgreSQL 18 (#146) so V2__enable_vector.sql's
+# CREATE EXTENSION works here exactly as in the tests; both architectures the
+# owner's Mac (arm64) and CI (amd64) need are published.
 services:
   db:
-    image: postgres:18
+    image: pgvector/pgvector:1.0.0-pg18
     environment:
       POSTGRES_DB: phrasematch
       POSTGRES_USER: phrasematch

@@ -28,7 +28,6 @@ import org.springframework.test.context.DynamicPropertySource
 import org.testcontainers.containers.PostgreSQLContainer
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
-import org.testcontainers.utility.DockerImageName
 
 /**
  * T-009's storage suite on real PostgreSQL: card-by-ID reads, cursor-paged
@@ -61,7 +60,7 @@ class CardLibraryIntegrationTest {
 
         @JvmField
         @Container
-        val postgres: PostgreSQLContainer<*> = PostgreSQLContainer(DockerImageName.parse("postgres:18"))
+        val postgres: PostgreSQLContainer<*> = PostgreSQLContainer(POSTGRES_TEST_IMAGE)
             .withDatabaseName("phrasematch")
             .withUsername("phrasematch")
             .withPassword("phrasematch")
