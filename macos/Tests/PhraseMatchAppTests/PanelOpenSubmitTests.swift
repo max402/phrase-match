@@ -58,7 +58,6 @@ import Testing
         // already key).
         controller.show()
         await Self.settleRunloop()
-        controller.dismiss()
 
         #expect(rootView.phraseField.stringValue == "делать из мухи слона",
                 "re-opening lost the typed text")
@@ -70,6 +69,8 @@ import Testing
         let selectedLength = selection.map { NSMaxRange($0) - $0.location } ?? -1
         #expect(selectedLength == "делать из мухи слона".count,
                 "the retained text is not selected on re-open: \(String(describing: selection))")
+
+        controller.dismiss()
     }
 
     /// AC2: the explicit submit path still validates an empty field —
@@ -84,6 +85,8 @@ import Testing
 
         controller.show()
         await Self.settleRunloop()
+        #expect(viewModel.state == .idle,
+                "opening the panel submitted the empty phrase: \(viewModel.state)")
         rootView.phraseField.stringValue = "   "
         // The Look up button's configured action, dispatched the way
         // `CardEditorAppTests` does it: `sendAction(_:to:)` rather than an
@@ -116,6 +119,8 @@ import Testing
 
         controller.show()
         await Self.settleRunloop()
+        #expect(viewModel.state == .idle,
+                "opening the panel submitted the empty phrase: \(viewModel.state)")
         let action = try #require(rootView.phraseField.action)
         rootView.phraseField.sendAction(action, to: rootView.phraseField.target)
         await Self.settleRunloop()
@@ -141,6 +146,8 @@ import Testing
 
         controller.show()
         await Self.settleRunloop()
+        #expect(viewModel.state == .idle,
+                "opening the panel submitted the empty phrase: \(viewModel.state)")
         // The Return key (`kVK_Return`, key code 36) delivered to the
         // panel; the window routes it to the focused field editor, whose
         // `insertNewline:` sends the field's action.
