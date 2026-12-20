@@ -34,8 +34,8 @@ versa.
 | Method and path | Result |
 |---|---|
 | `POST /api/v2/lookup-jobs` | `201` a new job, `200` an idempotent replay of an existing job, or a pre-stream error (§3). |
-| `GET /api/v2/lookup-jobs/{jobId}` | `200` the job's current status document, `401`/`403`/`404`/`410` (§4). |
-| `GET /api/v2/lookup-jobs/{jobId}/events` | `200 text/event-stream` the events after the cursor, then live tail, or `400`/`401`/`403`/`404`/`410` before the body (§5). |
+| `GET /api/v2/lookup-jobs/{jobId}` | `200` the job's current status document, or `401`/`403`/`410` (§4). |
+| `GET /api/v2/lookup-jobs/{jobId}/events` | `200 text/event-stream` the events after the cursor, then live tail, or `400`/`401`/`403`/`410` before the body (§5). |
 
 All paths sit under `/api/v2`, served by the same loopback backend. Job IDs and event IDs are
 decimal or UUID strings that a JSON client can keep intact: `jobId` is a UUID; event IDs are
@@ -54,7 +54,9 @@ Target order is fixed in requests and responses, as in v1. Validation errors are
 v1's pre-stream codes.
 
 Required header: `Idempotency-Key`, a non-empty caller-chosen string of at most 200 characters
-(UUIDv4 recommended, compared byte-exact). Missing it is `400` with
+(UUIDv4 recommended, compared byte-exact). The key is a **caller secret**: it must be unguessable
+and must not be derived from the phrase, because any caller that replays another caller's exact
+key gets that job's document and its `ownerToken` (Statuses table below). Missing it is `400` with
 `{"code":"missing_idempotency_key","message":"Idempotency-Key header is required.","retryable":false}`.
 
 ### Idempotency scope
@@ -100,10 +102,18 @@ The `201`/`200` submit body carries `ownerToken`: an opaque random value of at l
 issued once per job and returned again on every idempotent replay. Status and replay requests
 must send it as `Authorization: Bearer <ownerToken>`.
 
-- Missing header → `401 {"code":"job_unauthorized","message":"Provide the job's owner token.","retryable":false}`.
-- Wrong token → `403`, the wrong-owner example in §8. The response does not reveal whether the
-  job exists; both cases are `403` so the check never leaks existence to a stranger. (A
-  nonexistent ID with a *correct* token cannot occur; ownership is per job.)
+**One ordered check, shared by this status route and the replay route (§5).** Evaluate in this
+order and stop at the first match; §6 and the §8 table state the same rule:
+
+1. Missing `Authorization` → `401 {"code":"job_unauthorized","message":"Provide the job's owner token.","retryable":false}`.
+2. The token does not match this job — a token from another job, a mistyped token, or an ID that
+   is unknown or already purged → `403`, the wrong-owner example in §8. A mismatch is `403`
+   whether or not the ID exists, so the check never leaks existence to a stranger.
+3. The token matches and the job is purged → `410`, §6.
+4. The token matches and the job is live → `200`.
+
+Neither route ever answers `404` for a job ID: a mistyped UUID and a stranger's token look
+exactly alike (`403`), and `410` is only reached after the caller has proved ownership.
 
 Status document, `200`:
 
@@ -127,7 +137,8 @@ Status document, `200`:
   field stays `null`. `terminalAt` is the UTC time of the terminal event.
 - Timestamps are canonical UTC (`Z`, no forced fractional digits), as in v1.
 
-`404 {"code":"not_found",…,"retryable":false}` for an unknown ID; `410`, §6, for a purged one.
+Non-`200` results are exactly the four steps above: `410`, §6, for a purged job whose token
+matches, and `403` for a purged or unknown ID under any other token.
 
 ## 5. Replay — `GET /api/v2/lookup-jobs/{jobId}/events`
 
@@ -135,6 +146,11 @@ Status document, `200`:
 `data:` JSON object, blank line, flushed), plus the SSE `id:` line: every event frame carries
 `id: <n>` with that event's number. Heartbeats are SSE comments (`:` lines) and carry no id.
 Unknown event names may be ignored, as in v1.
+
+**Ownership** uses §4's ordered check unchanged, and it runs first: missing token → `401`,
+mismatched token → `403` even when the job ID is unknown or already purged, purged job with a
+matching token → `410` (§6), matching token on a live job → `200`. This route never answers `404`
+for a job ID. The `400` invalid-cursor error below is only reached after ownership passes.
 
 **Sequence numbering.** Events are persisted before they are flushed. Each append assigns the
 job's next number — decimal, starting at 1, no gaps — inside the same short transaction that
@@ -166,7 +182,7 @@ contract; concrete frames appear in §9.
 | Generation | `progress` — `{"phase":"generating","attempt":1}`. Generated hit only. |
 | Validation | `progress` — `{"phase":"validating","attempt":1}`. Generated hit only. |
 | Persistence | `progress` — `{"phase":"persisting","attempt":1}`. Generated hit only: the one transaction that commits the winning card, the job's history entry, and the terminal event (§7). On a stored hit the stage has no event: its only write, the history entry, commits in the stored-match transaction, and the card already exists. |
-| Ranking | `progress` — `{"phase":"ranking","attempt":1}`. Generated hit only: orders the validated variants (at most five per target) before the card projection. |
+| Ranking | `progress` — `{"phase":"ranking","attempt":1}`. Generated hit only: orders the validated variants (at most three per target, matching the current v1 card schema in `contract/card-content.schema.json`) before the card projection. |
 | Optional partial card | `preview` — `{"meaning":"…","language":"de","variant":{"phrase":"…","register":"…","closenessNote":"…","example":"…"}}`, the exact v1 preview shape. At most once, generated hit only, never before the job's `generating` event and never after the terminal event. The fields already satisfy the v1 §3 field rules, but the client still labels it provisional. |
 | Completion | `complete` — `{"card":{"id":"…","revision":1,"updatedAt":"…","provenance":{"origin":"generated","provider":"…","model":"…","promptVersion":"…"},"content":{…}},"servedFrom":"generated"}`, the exact v1 complete payload. Terminal. |
 | Typed failure | `lookup_error` — `{"code":"provider_timeout","message":"…","retryable":true}`. Terminal; the code set is §8. |
@@ -191,14 +207,17 @@ A job row and its complete event log live 24 hours past the terminal event; an a
 non-terminal job is driven terminal by the lease sweep (§7) and then follows the same clock.
 The sweep purges the job row, the event log, and the idempotency key together, so replay can
 never see a gap: the log is intact for the whole life of the job, and a cursor into purged
-history means the job itself is gone.
+history means the job itself is gone. It keeps only a tombstone — the job ID and its owner token,
+nothing else — for 24 hours after that purge, so the former owner can still prove ownership and
+learn that its replay data is gone. Once even the tombstone is gone the ID is indistinguishable
+from one that never existed, and §4's ordered check gives `403`.
 
-- Status and replay on a purged job → `410 {"code":"job_expired","message":"This job's replay data has been removed. Look up the phrase again.","retryable":false}`.
+- Status and replay on a purged job whose token matches the tombstone → `410 {"code":"job_expired","message":"This job's replay data has been removed. Look up the phrase again.","retryable":false}`. On a purged job under any other token — or no token at all, for a caller who never owned it — §4's ordered check answers first: `403` (`401` when the header is missing). Existence is never leaked either way.
 - The lookup result itself is not lost: the card (if the job completed) stays in the catalog and
   history. Recovery from `410` is a normal lookup — v1 or a new v2 job with a new key — which is
   cheap because the stored card answers it.
-- A `Last-Event-ID` from a purged job is also `410`; the client drops the cursor and starts
-  fresh on its next lookup.
+- A `Last-Event-ID` from a purged job is also `410` once the token matches; the client drops the
+  cursor and starts fresh on its next lookup.
 
 ## 7. Claim, lease, and the crash matrix
 
@@ -218,9 +237,9 @@ provider again. This is what makes the matrix below decidable from stored state 
 | # | Crash point | What the database says | Recovery action | Provider calls permitted during recovery | Provider idempotency guarantee required? |
 |---|---|---|---|---|---|
 | 1 | Before claim | `queued`, `attempt` unchanged, no lease. | Lease sweep leaves it `queued`; the next worker claims it and proceeds normally. | 1 (that claim's single dispatch). | No. |
-| 2 | Claimed, before provider dispatch | `running`, lease expired, `attempt` incremented, **no dispatch record**. | Sweep re-queues within the 2-claim budget (`running → queued`); the new claim finds no dispatch record and dispatches exactly once. If the budget is spent, the job fails with `{"code":"provider_uncertain","retryable":true}` even though no call was made — safer than risking two paid calls. | 1 (the new claim's dispatch). | No. |
+| 2 | Claimed, before provider dispatch | `running`, lease expired, `attempt` incremented, **no dispatch record**. | Sweep re-queues within the 2-claim budget (`running → queued`); the new claim finds no dispatch record and dispatches exactly once. If the budget is spent, the job fails with `{"code":"provider_uncertain","retryable":true}` even though no call was made — safer than risking two paid calls. | 1 if a claim remains, otherwise 0. | No. |
 | 3 | Dispatch with unknown outcome | `running` (lease expired), **dispatch record present, no outcome**. | Cannot know whether the provider answered or billed. Sweep drives the job terminal: `failed` with `lookup_error {"code":"provider_uncertain","message":"The lookup provider's outcome is unknown. Resubmit the lookup with a new Idempotency-Key.","retryable":true}`. The client resubmits a new job with a new key. No automatic redispatch. | 0. | This is the one point where a provider that contractually deduplicates calls would be required — an automatic second dispatch is the only other option. MVP1 chooses terminal failure instead, so MVP1 requires **no** provider deduplication guarantee; the guarantee is a precondition for upgrading this row to automatic retry. |
-| 4 | After validated output, before the database commit | Outcome record present and validated; job still `running` or `queued` again. | Sweep re-queues; the new claim reads the stored, already-validated outcome, skips admission through validation (no provider call), re-runs ranking and the persistence transaction, and commits. A card that another job meanwhile committed for the same canonical key wins the insert, and this job completes with that winning card — its terminal event records the winner and says `servedFrom:"stored"`. | 0. | No. |
+| 4 | After validated output, before the database commit | Outcome record present and validated; job still `running` or `queued` again. | Sweep re-queues; the new claim reads the stored, already-validated outcome, skips admission through validation (no provider call), re-runs ranking and the persistence transaction, and commits. A card that another job meanwhile committed for the same canonical key wins the insert, and this job completes with that winning card — its terminal event records the winner and says `servedFrom:"stored"`. Recovery appends a `progress` event only when that phase is not already in the job's event log; it never appends a second `preview` or a second terminal frame. | 0. | No. |
 | 5 | After the database commit | Job already `completed`/`failed` with its terminal event: the commit wrote card, history, terminal event, and status as one unit. | Nothing to repair. The worker may have died before acking; the sweep sees a terminal job and does nothing. Connected subscribers reconnect with their cursor and read the terminal frame from the log. | 0. | No. |
 
 Exactly one history entry is written per job that completes (and per stored hit, via the
@@ -230,7 +249,9 @@ transactions, not submits. A crashed attempt that never committed writes none.
 ## 8. Error envelope and the two named conflicts
 
 Pre-stream and status errors use the v1 envelope `{code,message,retryable}` — never SQL, stack
-traces, or provider responses in the message. Codes, with their statuses:
+traces, or provider responses in the message. On status and replay the host/Origin guard runs
+before the §4 ownership check, which runs before the cursor and retention rules. Codes, with
+their statuses:
 
 | Code | Status | Retryable | Where |
 |---|---|---|---|
@@ -241,10 +262,10 @@ traces, or provider responses in the message. Codes, with their statuses:
 | `unsupported_media_type` | 415 | false | Non-JSON submit, as v1. |
 | `lookup_in_progress` | 409 | true | Submit for a key that already has an active job; body gains one extra member, `jobId`, naming the active job. |
 | `idempotency_conflict` | 409 | false | Key reuse with a changed request. |
-| `job_unauthorized` | 401 | false | Missing owner token. |
-| `job_forbidden` | 403 | false | Wrong owner token. |
-| `not_found` | 404 | false | Unknown job ID. |
-| `job_expired` | 410 | false | Purged job (§6). |
+| `forbidden_origin` | 403 | false | Host or Origin refused by the existing loopback guard, as v1. Runs before the owner-token checks. |
+| `job_unauthorized` | 401 | false | Missing owner token on status or replay; first access check after the guard (§4). |
+| `job_forbidden` | 403 | false | Owner token that does not match this job — a token from another job, a mistyped token, or any token against an unknown or already-purged ID. The only answer for those cases, so the routes leak no existence and never use `404`. |
+| `job_expired` | 410 | false | Purged job whose owner token matched (§6). |
 | `busy` | 503 | true | Overload, as v1. |
 | `storage_failure` | 503 | true | Storage failure, as v1. |
 
@@ -257,7 +278,8 @@ durable store, not at a mid-stream collision.
 The two conflicts the contract must state exactly:
 
 **Wrong-owner access** — a caller uses job `0f6c1c2b-…`'s URL with a token issued for another
-job (or with no token at all → `401` instead):
+job (or with no token at all → `401` instead). The same body answers a mistyped job ID and a
+token against a purged ID, because those cases are indistinguishable by design (§4):
 
 ```json
 { "code": "job_forbidden", "message": "This caller does not own the job.", "retryable": false }
@@ -290,8 +312,10 @@ Content-Type: application/json
  "createdAt":"2026-12-20T12:00:00Z"}
 ```
 
-```
-GET /api/v2/lookup-jobs/0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4/events HTTP/1.1  →  200
+```http
+GET /api/v2/lookup-jobs/0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4/events HTTP/1.1  →  200 text/event-stream
+Authorization: Bearer b1af4d…
+Accept: text/event-stream
 
 id: 1
 event: accepted
@@ -303,18 +327,19 @@ data: {"phase":"stored_match","attempt":1}
 
 id: 3
 event: complete
-data: {"card":{"id":"2d9e…","revision":3,"updatedAt":"2026-12-19T09:14:02Z",
-  "provenance":{"origin":"seed"},"content":{"meaning":"to exaggerate enormously",
-  "targets":[{"language":"de","variants":[{"phrase":"aus einer Mücke einen Elefanten machen",
-  "register":"neutral","closenessNote":"same image and sense","example":"…"}]},
-  {"language":"en","variants":[{"phrase":"to make a mountain out of a molehill", …}]}]}},
-  "servedFrom":"stored"}
+data: {"card":{"id":"2d9e…","revision":3,"updatedAt":"2026-12-19T09:14:02Z","provenance":{"origin":"seed"},"content":{"meaning":"to exaggerate enormously","targets":[{"language":"de","variants":[{"phrase":"aus einer Mücke einen Elefanten machen","register":"neutral","closenessNote":"same image and sense","example":"…"}]},{"language":"en","variants":[{"phrase":"to make a mountain out of a molehill","register":"neutral","closenessNote":"same sense","example":"…"}]}]}},"servedFrom":"stored"}
 ```
 
 Three events: admission, stored match, completion — §5's stored-hit order. The worker's
 stored-match transaction wrote this job's history entry.
 
 ### Generated hit
+
+```http
+GET /api/v2/lookup-jobs/0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4/events HTTP/1.1  →  200 text/event-stream
+Authorization: Bearer b1af4d…
+Accept: text/event-stream
+```
 
 ```
 id: 1
@@ -419,5 +444,5 @@ anything — no provider call happens on reconnect.
 ## 10. Pointers
 
 - v1 stream contract this version adds to: poc-plan §4–§5 (`docs/plan/poc-plan.md`).
-- Durable-job and streaming decisions (D21, same-deployable worker boundary) and the confirmed
-  pipeline stage list: the project wiki's backend-architecture and lookup-pipeline pages.
+- The deferred durable-job note this contract answers: poc-plan §9
+  (`docs/plan/poc-plan.md`), the "Durable jobs with SSE reconnect" row.
