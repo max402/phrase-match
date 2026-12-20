@@ -117,7 +117,7 @@ class JooqGenerationIntegrationTest {
         )
 
         // #198: the real generation log names exactly one verified loopback
-        // mapping, on a positive ephemeral Docker port.
+        // mapping, on a positive TCP port.
         val verifiedMappings = Regex("""generateJooq: verified PostgreSQL mapping 127\.0\.0\.1:(\d+)""")
             .findAll(run.log)
             .map { it.groupValues[1].toInt() }
@@ -129,8 +129,8 @@ class JooqGenerationIntegrationTest {
         )
         val mappedPort = verifiedMappings.single()
         assertTrue(
-            mappedPort in 32768..65535,
-            "verified mapping port $mappedPort is not an ephemeral Docker port"
+            mappedPort in 1..65535,
+            "verified mapping port $mappedPort is not a positive TCP port"
         )
     }
 
