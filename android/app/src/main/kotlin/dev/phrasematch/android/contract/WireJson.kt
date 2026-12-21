@@ -83,7 +83,14 @@ object WireJson {
             if (!JSON_NUMBER_REGEX.matches(content)) {
                 WireValidation.fail("expected a JSON number, was: $content")
             }
-            val value = BigDecimal(content)
+            val value = try {
+                BigDecimal(content)
+            } catch (e: NumberFormatException) {
+                // A syntactically valid JSON number token whose exponent is
+                // outside the range BigDecimal can represent (e.g.
+                // 1e2147483649) is still far outside the Long range.
+                WireValidation.fail("JSON number out of range, was: $content")
+            }
             if (value < LONG_MIN || value > LONG_MAX) {
                 WireValidation.fail("JSON number out of Long range, was: $content")
             }
