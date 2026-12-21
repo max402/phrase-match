@@ -187,6 +187,8 @@ class CardStoreIntegrationTest {
                 listOf("3", "anonymous sessions", true),
                 // GH-156: the scoped history and preferences migration too.
                 listOf("4", "scoped history preferences", true),
+                // GH-159: and the Google-account migration.
+                listOf("5", "google accounts", true),
             ),
             history,
         ) { "a clean database must be migrated by every shipped migration, all successful" }

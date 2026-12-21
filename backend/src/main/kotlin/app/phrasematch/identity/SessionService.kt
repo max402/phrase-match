@@ -111,7 +111,13 @@ class SessionService(
                 .digest(credential.toByteArray(Charsets.UTF_8))
                 .joinToString("") { "%02x".format(it) }
 
-        private fun newCredential(): String =
+        /**
+         * One new opaque credential (GH-159, `GoogleAccountExchange`): an
+         * account session is issued with exactly the anonymous session's
+         * credential format, and minting it stays here so the two session
+         * kinds cannot drift apart.
+         */
+        internal fun newCredential(): String =
             Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(ByteArray(CREDENTIAL_BYTES).also { RANDOM.nextBytes(it) })
     }

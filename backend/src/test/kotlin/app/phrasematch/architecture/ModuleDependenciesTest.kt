@@ -83,7 +83,10 @@ class ModuleDependenciesTest {
             // same pattern to the principal-data seam: JooqPrincipalDataStore
             // implements PrincipalDataStore and touches only the seam, its
             // owner identifier, the resolved principal, and the typed
-            // preferences value.
+            // preferences value. GH-159 adds the account-link seam the sign-in
+            // exchange works through, which JooqSessionStore implements in the
+            // same unit of work as the session rows, and the verified identity
+            // value that seam is typed with.
             ("storage" to "identity") to listOf(
                 "app.phrasematch.identity.SessionStore",
                 "app.phrasematch.identity.StoredSession",
@@ -91,6 +94,8 @@ class ModuleDependenciesTest {
                 "app.phrasematch.identity.LookupOwnerId",
                 "app.phrasematch.identity.SessionPrincipal",
                 "app.phrasematch.identity.UserPreferences",
+                "app.phrasematch.identity.GoogleAccountStore",
+                "app.phrasematch.identity.VerifiedGoogleIdentity",
             ),
         )
 
@@ -284,6 +289,39 @@ class ModuleDependenciesTest {
                 "app.phrasematch.http.PrincipalDataController",
                 "app.phrasematch.identity.PrincipalDataStore",
                 allowed = true,
+            ),
+            Example(
+                "GH-159: JooqSessionStore may depend on the GoogleAccountStore seam it " +
+                    "implements and the verified identity it is typed with",
+                "app.phrasematch.storage.JooqSessionStore",
+                "app.phrasematch.identity.GoogleAccountStore",
+                allowed = true,
+            ),
+            Example(
+                "GH-159: JooqSessionStore may depend on VerifiedGoogleIdentity",
+                "app.phrasematch.storage.JooqSessionStore",
+                "app.phrasematch.identity.VerifiedGoogleIdentity",
+                allowed = true,
+            ),
+            Example(
+                "GH-159: JooqSessionStore may not depend on GoogleAccountExchange: " +
+                    "storage-to-identity stays restricted to the named seam types",
+                "app.phrasematch.storage.JooqSessionStore",
+                "app.phrasematch.identity.GoogleAccountExchange",
+                allowed = false,
+            ),
+            Example(
+                "GH-159: IdentityController may depend on the exchange service it routes to",
+                "app.phrasematch.http.IdentityController",
+                "app.phrasematch.identity.GoogleAccountExchange",
+                allowed = true,
+            ),
+            Example(
+                "GH-159: GoogleAccountExchange may not depend on the JooqSessionStore that " +
+                    "implements its seam: identity's only outgoing cross-tree edge is towards domain",
+                "app.phrasematch.identity.GoogleAccountExchange",
+                "app.phrasematch.storage.JooqSessionStore",
+                allowed = false,
             ),
         )
         for (example in examples) {
