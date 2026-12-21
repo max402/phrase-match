@@ -11,8 +11,30 @@ permissions:
   contents: read
 
 jobs:
+  scope:
+    name: CI / Scope
+    runs-on: ubuntu-24.04
+    outputs:
+      web: ${{ steps.select.outputs.web }}
+      contract: ${{ steps.select.outputs.contract }}
+      backend: ${{ steps.select.outputs.backend }}
+      macos: ${{ steps.select.outputs.macos }}
+      ios: ${{ steps.select.outputs.ios }}
+      smoke: ${{ steps.select.outputs.smoke }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # Full history: the changed files are read from where the branch left main.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the jobs this change needs
+        id: select
+        run: python3 .github/scripts/ci_scope.py select
+
   web:
     name: CI / Web
+    needs: scope
+    if: needs.scope.outputs.web == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -31,6 +53,8 @@ jobs:
 
   contract:
     name: CI / Contract
+    needs: scope
+    if: needs.scope.outputs.contract == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -49,6 +73,8 @@ jobs:
 
   backend:
     name: CI / Backend
+    needs: scope
+    if: needs.scope.outputs.backend == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -82,6 +108,8 @@ jobs:
 
   macos:
     name: CI / macOS
+    needs: scope
+    if: needs.scope.outputs.macos == 'true'
     # macos-15 (macOS 15.x host) failed two display-metric-dependent panel
     # layout tests and two URLSession cancellation tests in the first hosted
     # runs; the suites are written against macOS 26 control metrics, so the
@@ -134,6 +162,8 @@ jobs:
 
   ios:
     name: CI / iOS
+    needs: scope
+    if: needs.scope.outputs.ios == 'true'
     runs-on: macos-26
     timeout-minutes: 15
     env:
@@ -208,3 +238,51 @@ jobs:
         # (<elapsed>ms), all files checked even after a finding, failure
         # when any file has findings or the inventory is empty.
         run: python3 .github/scripts/lint-workflows.py "$RUNNER_TEMP/actionlint/actionlint" .
+      - name: Test the job selection and the gate
+        run: python3 -m unittest discover -s .github/scripts -p test_ci_scope.py -v
+
+  smoke:
+    name: CI / Smoke
+    needs: scope
+    if: needs.scope.outputs.smoke == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          # CI / Backend owns the shared Gradle cache; this job only reads it.
+          cache-read-only: true
+      - name: Run the end-to-end smoke
+        # The real Boot JAR against a fresh PostgreSQL, with a backend restart in the middle.
+        shell: bash
+        run: |
+          set -o pipefail
+          ./scripts/poc-smoke.sh 2>&1 | tee "$RUNNER_TEMP/smoke.log"
+      - name: Report smoke results
+        # One "✔/✖ smoke <check>" line per check; fails when the log records none.
+        if: always()
+        run: python3 .github/scripts/report-smoke.py "$RUNNER_TEMP/smoke.log"
+
+  gate:
+    # The one check the main ruleset requires. It always reports, so a job this change did
+    # not need can be skipped without blocking the merge.
+    name: CI Gate
+    needs: [scope, web, contract, backend, macos, ios, workflows, smoke]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check every selected job passed
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 .github/scripts/ci_scope.py gate
