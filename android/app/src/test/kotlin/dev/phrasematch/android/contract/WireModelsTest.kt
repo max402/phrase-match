@@ -230,6 +230,8 @@ class WireModelsTest {
             "revision fractional" to Mutation(listOf("revision"), JsonPrimitive(1.5)),
             "revision too wide for Long" to
                 Mutation(listOf("revision"), Json.parseToJsonElement("9223372036854775808")),
+            "revision exponent beyond BigDecimal range" to
+                Mutation(listOf("revision"), Json.parseToJsonElement("1e2147483649")),
             "updatedAt month 13" to Mutation(listOf("updatedAt"), JsonPrimitive("2026-13-01T00:00:00Z")),
             "updatedAt February 30" to Mutation(listOf("updatedAt"), JsonPrimitive("2026-02-30T00:00:00Z")),
             "updatedAt lowercase t and z" to
