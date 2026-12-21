@@ -297,6 +297,7 @@ private final class InstrumentedCardStore: CardStore, @unchecked Sendable {
     private let underlying: any CardStore
     private let lock = NSLock()
     private var gates: [StoreCall: Gate] = [:]
+    private var resultHolds: [StoreCall: [Gate]] = [:]
     private var refusals: [StoreCall: any Error] = [:]
     private var counts: [StoreCall: Int] = [:]
     private var keptPages: [HistoryPage] = []
@@ -314,10 +315,31 @@ private final class InstrumentedCardStore: CardStore, @unchecked Sendable {
         return gate
     }
 
+    /// Hold the *answer* of the next call of `call` open until the returned gate is opened.
+    ///
+    /// `arm` stops a call from starting; this lets it start, run and be answered, and then
+    /// holds the answer back — which is what a slow hop back onto the main actor looks like
+    /// from the outside, and the only way to hand the coordinator a store snapshot taken
+    /// *before* something else changed the store. Holds go to the calls in the order they
+    /// arrive, so arming one hold pins the first call of that kind and lets every later one
+    /// through.
+    func holdResult(_ call: StoreCall) -> Gate {
+        lock.lock(); defer { lock.unlock() }
+        let gate = Gate()
+        resultHolds[call, default: []].append(gate)
+        return gate
+    }
+
     /// Make every later call of `call` throw `error`.
     func refuse(_ call: StoreCall, with error: any Error) {
         lock.lock(); defer { lock.unlock() }
         refusals[call] = error
+    }
+
+    /// Let every later call of `call` reach the store again after a `refuse`.
+    func allow(_ call: StoreCall) {
+        lock.lock(); defer { lock.unlock() }
+        refusals[call] = nil
     }
 
     /// How many times the coordinator asked for `call`.
@@ -345,21 +367,27 @@ private final class InstrumentedCardStore: CardStore, @unchecked Sendable {
         let policy = begin(.cardByID)
         if let gate = policy.gate { try await gate.wait() }
         if let refusal = policy.refusal { throw refusal }
-        return try await underlying.card(id: id)
+        let found = try await underlying.card(id: id)
+        try await holdAnswer(.cardByID)
+        return found
     }
 
     func deviceHistory() async throws -> [DeviceHistoryEntry] {
         let policy = begin(.deviceRows)
         if let gate = policy.gate { try await gate.wait() }
         if let refusal = policy.refusal { throw refusal }
-        return try await underlying.deviceHistory()
+        let entries = try await underlying.deviceHistory()
+        try await holdAnswer(.deviceRows)
+        return entries
     }
 
     func serverHistory() async throws -> [HistoryItem] {
         let policy = begin(.serverRows)
         if let gate = policy.gate { try await gate.wait() }
         if let refusal = policy.refusal { throw refusal }
-        return try await underlying.serverHistory()
+        let items = try await underlying.serverHistory()
+        try await holdAnswer(.serverRows)
+        return items
     }
 
     func upsert(_ card: CardEnvelope) async throws {
@@ -367,6 +395,7 @@ private final class InstrumentedCardStore: CardStore, @unchecked Sendable {
         if let gate = policy.gate { try await gate.wait() }
         if let refusal = policy.refusal { throw refusal }
         try await underlying.upsert(card)
+        try await holdAnswer(.upsert)
         remember(card)
     }
 
@@ -375,6 +404,7 @@ private final class InstrumentedCardStore: CardStore, @unchecked Sendable {
         if let gate = policy.gate { try await gate.wait() }
         if let refusal = policy.refusal { throw refusal }
         try await underlying.mergeServerHistory(page)
+        try await holdAnswer(.mergePage)
         remember(page)
     }
 
@@ -434,6 +464,26 @@ private final class InstrumentedCardStore: CardStore, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         counts[call, default: 0] += 1
         return (gates[call], refusals[call])
+    }
+
+    /// Hold this call's answer if `holdResult` armed a hold for it, and say nothing when it
+    /// did not: the store call has already run by the time this is reached, so the value the
+    /// caller returns is the store's own answer to *this* call, and only its publication is
+    /// late. A call that threw never gets here, so arm a hold only for a call expected to
+    /// reach the store.
+    private func holdAnswer(_ call: StoreCall) async throws {
+        guard let gate = takeResultHold(call) else { return }
+        try await gate.wait()
+    }
+
+    /// The next armed answer-hold for `call`, in the order the holds were armed, or nil when
+    /// none is waiting.
+    private func takeResultHold(_ call: StoreCall) -> Gate? {
+        lock.lock(); defer { lock.unlock() }
+        guard var holds = resultHolds[call], !holds.isEmpty else { return nil }
+        let gate = holds.removeFirst()
+        resultHolds[call] = holds.isEmpty ? nil : holds
+        return gate
     }
 
     private func remember(_ page: HistoryPage) {
@@ -914,6 +964,56 @@ struct HistoryCoordinatorTests {
         }
     }
 
+    /// A refresh the cache answered never reached the reused view model, so the cursor that
+    /// model holds is the one an earlier online session left behind — and a retry that pages
+    /// from it asks for a page the writer is not waiting for, or, when that cursor was the end
+    /// of history, asks for nothing at all. The writer who reopens the backend's history
+    /// offline and then reconnects is asking for that reopen to finish: page one.
+    @Test("AC2 A retry after an offline server refresh asks for the first page")
+    func retryAfterOfflineServerRefreshAsksForFirstPage() async throws {
+        try await withHarness { harness in
+            // An online session that paged: page one leaves a cursor behind.
+            harness.coordinator.refresh(scope: .server)
+            try await harness.awaitHistoryCall(1)
+            harness.client.completeHistory(wirePage([wireItem(id: "42", cardID: cardIDA,
+                                                              phrase: "делать из мухи слона")],
+                                                    nextBefore: "41"))
+            try await waitUntilPageLands(harness.coordinator, rows: 1)
+            #expect(harness.coordinator.listState.hasMore, "page one carried a nextBefore")
+
+            // The connection goes, the writer reopens the list, and the store answers it.
+            // Nothing reached the reused view model, so its cursor is still "41".
+            harness.connectivity.isOnline = false
+            harness.coordinator.refresh(scope: .server)
+            try await waitUntil("the offline refresh to report the cached rows") {
+                harness.coordinator.listState.failure?.code == "offline"
+                    && !harness.coordinator.listState.isLoading
+            }
+            #expect(harness.client.historyCallCount == 1, "an offline refresh sent a request")
+            #expect(rowIDs(harness.coordinator.serverRows) == ["42"],
+                    "an offline refresh must still show the rows the device has")
+
+            // Reconnect and ask again: the page to fetch is the one that refresh was reaching
+            // for, not the page after a cursor from before the writer lost the connection.
+            harness.connectivity.isOnline = true
+            harness.coordinator.retry()
+            try await harness.awaitHistoryCall(2)
+            let retryCall = try #require(recordedCall(harness.client.historyCalls, at: 1))
+            #expect(retryCall.before == nil,
+                    "a retry of an offline refresh must ask for the first page again")
+
+            // And the page it brings back lands on the list the writer is looking at.
+            harness.client.completeHistory(wirePage([
+                wireItem(id: "42", cardID: cardIDA, phrase: "делать из мухи слона"),
+                wireItem(id: "41", cardID: cardIDB, phrase: "закручивание гаек"),
+            ], nextBefore: "40"), call: 1)
+            try await waitUntilPageLands(harness.coordinator, rows: 2)
+            #expect(rowIDs(harness.coordinator.serverRows) == ["42", "41"])
+            #expect(harness.coordinator.listState.failure == nil)
+            #expect(harness.store.acceptedPages.count == 2, "one merge per accepted page")
+        }
+    }
+
     /// A refresh does not blank the surface: the rows the device has are on screen while
     /// page one is in flight, the card the writer left open stays open through it, and
     /// reopening the app — a fresh coordinator over the same file — finds both.
@@ -972,6 +1072,55 @@ struct HistoryCoordinatorTests {
             }
             #expect(relaunched.coordinator.selectedCard?.revision == 3)
             #expect(relaunched.coordinator.serverRows.count == 1)
+        }
+    }
+
+    /// The cached-row read a refresh starts beside page one must not undo that page.
+    ///
+    /// The read is submitted first, but the store answers on its own executor and the rows
+    /// are published from a later hop back onto the main actor, so a page can be merged,
+    /// published and reported while the priming read is still on its way. What that read
+    /// holds is the store's rows from *before* the merge, so publishing it would leave the
+    /// writer looking at the pre-page list after a page they successfully fetched. The gate
+    /// here holds the read's *answer*, not its start: the store really did answer it, with
+    /// the rows it had before the page arrived.
+    @Test("A refresh's priming read cannot replace the rows its own page published")
+    func primingReadCannotReplaceRowsItsPagePublished() async throws {
+        try await withHarness { harness in
+            try await harness.store.seed(wirePage([wireItem(id: "10", cardID: cardIDA,
+                                                            phrase: "делать из мухи слона")],
+                                                  nextBefore: "9"))
+            let priming = harness.store.holdResult(.serverRows)
+
+            harness.coordinator.refresh(scope: .server)
+            try await waitUntil("the priming cached-row read to arrive") {
+                harness.store.count(of: .serverRows) == 1
+            }
+            // Let that read reach the store and take its answer, so the page below really is
+            // merged after it rather than instead of it.
+            await settle()
+            try await harness.awaitHistoryCall(1)
+
+            harness.client.completeHistory(wirePage([wireItem(id: "42", cardID: cardIDA,
+                                                              phrase: "делать из мухи слона")],
+                                                    nextBefore: "41"))
+            try await waitUntilPageLands(harness.coordinator, rows: 2)
+            #expect(rowIDs(harness.coordinator.serverRows) == ["42", "10"],
+                    "a merged page must publish the rows the store holds")
+            // The merge's own re-read is the second call and it finished; the priming read is
+            // the one still parked, holding the rows from before the page.
+            #expect(harness.store.count(of: .serverRows) == 2)
+
+            priming.openNow()
+            await settle()
+
+            #expect(rowIDs(harness.coordinator.serverRows) == ["42", "10"],
+                    "a priming read must not replace the rows a successful page published")
+            #expect(harness.coordinator.listState.items == harness.coordinator.serverRows)
+            #expect(!harness.coordinator.listState.isLoading)
+            #expect(!harness.coordinator.listState.isLoadingMore)
+            #expect(harness.coordinator.listState.hasMore, "the page carried a nextBefore")
+            #expect(harness.coordinator.listState.failure == nil)
         }
     }
 
@@ -1266,28 +1415,56 @@ struct HistoryCoordinatorTests {
         }
     }
 
-    /// A page the store refused is not shown: the device displays what its store last
-    /// reported, and a response it could not keep does not become a row.
-    @Test("A page the store refused is not shown as a row")
+    /// A page the store refused is not shown, and the writer is told why: the device displays
+    /// what its store last reported, a response it could not keep does not become a row, and
+    /// the storage refusal is reported even though the request itself succeeded — a list that
+    /// quietly stopped growing looks the same as the end of history.
+    @Test("A page the store refused is not shown as a row and is reported as a storage failure")
     func refusedMergeIsNotShownAsARow() async throws {
         try await withHarness { harness in
+            // A row the device already has, so "what the store last reported" is a row rather
+            // than nothing.
+            try await harness.store.seed(wirePage([wireItem(id: "10", cardID: cardIDA,
+                                                            phrase: "делать из мухи слона")],
+                                                  nextBefore: "9"))
             harness.store.refuse(.mergePage, with: refusedRead)
             harness.coordinator.refresh(scope: .server)
             try await harness.awaitHistoryCall(1)
             harness.client.completeHistory(wirePage([wireItem(id: "42", cardID: cardIDA,
                                                               phrase: "делать из мухи слона")],
                                                     nextBefore: "41"))
-            try await waitUntilPageLands(harness.coordinator, rows: 0)
+            try await waitUntilPageLands(harness.coordinator, rows: 1)
 
             #expect(harness.client.historyCallCount == 1)
             #expect(harness.store.count(of: .mergePage) == 1,
                     "the accepted page must still be offered to the store, once")
             #expect(harness.store.acceptedPages.isEmpty, "a refused page was kept anyway")
-            #expect(harness.coordinator.serverRows.isEmpty,
+            #expect(rowIDs(harness.coordinator.serverRows) == ["10"],
                     "a page the device could not store must not be displayed as a row")
-            #expect(harness.coordinator.listState.items.isEmpty)
+            #expect(harness.coordinator.listState.items == harness.coordinator.serverRows,
+                    "the state must describe the rows the writer is looking at")
+            // The request succeeded on the wire, so nothing else says why the rows did not
+            // change: the refused merge is the failure, and it is retryable.
+            #expect(harness.coordinator.listState.failure == refusedStoreFailure)
+            #expect(harness.coordinator.listState.failure?.retryable == true)
             let storedRowsAfterRefusal = try await harness.store.peekServerHistory()
-            #expect(storedRowsAfterRefusal.isEmpty)
+            #expect(rowIDs(storedRowsAfterRefusal) == ["10"])
+
+            // The next page the store *does* keep ends the complaint: the writer is reading a
+            // growing list again, and a refusal the device already got past must not stay on
+            // screen under the new rows.
+            harness.store.allow(.mergePage)
+            harness.coordinator.loadMore()
+            try await harness.awaitHistoryCall(2)
+            harness.client.completeHistory(wirePage([wireItem(id: "41", cardID: cardIDB,
+                                                              phrase: "закручивание гаек")],
+                                                    nextBefore: nil),
+                                           call: 1)
+            try await waitUntilPageLands(harness.coordinator, rows: 2)
+            #expect(rowIDs(harness.coordinator.serverRows) == ["41", "10"],
+                    "an accepted page must publish the rows the store holds")
+            #expect(harness.coordinator.listState.failure == nil)
+            #expect(!harness.coordinator.listState.hasMore, "nextBefore was null")
         }
     }
 
@@ -1323,7 +1500,8 @@ struct HistoryCoordinatorTests {
             harness.store.refuse(.cardByID, with: refusedRead)
             harness.coordinator.select(cardID: cardIDA)
             try await waitUntil("the refused card read to be reported") {
-                harness.coordinator.cardState == .failed(cardID: cardIDA, failure: refusedCardFailure)
+                harness.coordinator.cardState == .failed(cardID: cardIDA,
+                                                         failure: refusedStoreFailure)
             }
             #expect(harness.coordinator.selectedCard == nil)
             #expect(harness.client.cardCallCount == 0, "a device-scope selection fetched a card")
@@ -1395,8 +1573,8 @@ private let missingCardFailure = LookupFailure(
     retryable: true
 )
 
-/// The failure a selection ends on when the store refused the read.
-private let refusedCardFailure = LookupFailure(
+/// The failure a read the store refused ends on — the list's or a selection's.
+private let refusedStoreFailure = LookupFailure(
     code: "storage",
     message: "This device's saved history could not be read. Try again.",
     retryable: true

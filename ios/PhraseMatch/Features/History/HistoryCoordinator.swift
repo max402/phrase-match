@@ -191,6 +191,33 @@ final class HistoryCoordinator {
     /// the cache answers takes the list over.
     private var isListMirrored = false
 
+    /// Whether the list operation the writer is on was started through the reused view
+    /// model, rather than answered from the store.
+    ///
+    /// The view model remembers the cursor of the last page *it* fetched, and `retry()`
+    /// pages from it — a decision that is right for a request and wrong for a read the
+    /// cache answered, because a cache-only refresh never reached the view model and left
+    /// its previous session's cursor in place. `retry()` reads this to decide which of the
+    /// view model's two operations the writer is actually asking for.
+    private var listOperationWentToViewModel = false
+
+    /// A monotonic count of the store snapshots this type has published as server rows.
+    ///
+    /// `cache(page:)` bumps it with every set of rows it publishes after a merge, and
+    /// `readCachedRows` captures it before its read: a refresh's priming read is submitted
+    /// before the page but answered on the store's executor and published back on the main
+    /// actor, so it can come back holding the rows from *before* the page it started beside.
+    /// A changed epoch says this read's answer has already been superseded by the merge.
+    private var serverRowsEpoch = 0
+
+    /// A merge the store refused, held until the request whose page it was reports its own
+    /// state.
+    ///
+    /// The page arrives here *before* the view model reduces it, so the failure has to wait
+    /// for that report rather than be published first and overwritten by it — see
+    /// `takeMergeFailure`.
+    private var pendingMergeFailure: LookupFailure?
+
     /// The in-flight store-only card read, cancelled when its selection is retired.
     private var cardReadTask: Task<Void, Never>?
 
@@ -271,12 +298,16 @@ final class HistoryCoordinator {
     /// A refresh replaces the cursor, not the rows on screen: the reused view model drops
     /// the `before` value it held (so a retry from here starts at the newest page) and
     /// keeps its loaded rows until the new page arrives, and the rows the writer is
-    /// looking at come from the store either way.
+    /// looking at come from the store either way. An *offline* refresh is the one refresh
+    /// the view model does not take part in, and so the one that leaves its cursor where an
+    /// earlier online session left it — which is why `retry()` checks
+    /// `listOperationWentToViewModel` before asking the view model to page from it.
     func refresh(scope newScope: HistoryScope) {
         scope = newScope
         retireListWork()
         let generation = listGeneration
         let wantsPage = newScope == .server && isOnline()
+        listOperationWentToViewModel = wantsPage
 
         publishListFlags(isLoading: true, isLoadingMore: false,
                          hasMore: newScope == .device ? false : listState.hasMore,
@@ -303,23 +334,35 @@ final class HistoryCoordinator {
               listState.hasMore, !listState.isLoading, !listState.isLoadingMore
         else { return }
         isListMirrored = true
+        listOperationWentToViewModel = true
         viewModel.loadMore()
     }
 
     /// Ask again for what the last list operation failed to deliver.
     ///
-    /// Online in server scope this is the reused view model's own decision: the first
-    /// page when no cursor survived, the same cursor again when one did. In device scope,
-    /// and offline, there is no request to repeat, so a retry re-reads the store and puts
-    /// nothing on the wire — which is the right answer when what failed was a disk read,
-    /// and the wrong thing to do to a device that cannot reach its backend.
+    /// Online in server scope this is the reused view model's own decision, with one
+    /// correction: the view model's `retry()` pages from the cursor the last page *it*
+    /// fetched, which is only the page the writer is waiting for when the operation they are
+    /// on really went through the view model. A refresh the cache answered never did, so the
+    /// cursor still in the view model is the one an earlier online session left behind — and
+    /// asking it to page from there would skip the page the writer is asking for. So a retry
+    /// of a cache-only refresh is a `refresh()`: page one, with no cursor, which is what that
+    /// refresh was reaching for before the device lost its connection. In device scope, and
+    /// offline, there is no request to repeat, so a retry re-reads the store and puts nothing
+    /// on the wire — which is the right answer when what failed was a disk read, and the
+    /// wrong thing to do to a device that cannot reach its backend.
     ///
     /// Nothing here retries by itself: a failed page, an offline refresh and a refused
     /// read all wait for the writer to ask again.
     func retry() {
         if scope == .server, isOnline() {
             isListMirrored = true
-            viewModel.retry()
+            if listOperationWentToViewModel {
+                viewModel.retry()
+            } else {
+                listOperationWentToViewModel = true
+                viewModel.refresh()
+            }
             return
         }
         refresh(scope: scope)
@@ -393,11 +436,15 @@ final class HistoryCoordinator {
     /// too. The request itself is left running: `HistoryViewModel` has no separate cancel
     /// for a list operation, and a page the backend already accepted is worth caching
     /// whatever the writer has opened in the meantime.
+    ///
+    /// A merge complaint recorded for that retired request goes with it: the writer has moved
+    /// on to a new operation, and a page the new one never asked for is not its news.
     private func retireListWork() {
         isListMirrored = false
         rowsTask?.cancel()
         rowsTask = nil
         listGeneration += 1
+        pendingMergeFailure = nil
     }
 
     /// Retire the open selection in both halves: the local read is cancelled and its
@@ -427,7 +474,15 @@ final class HistoryCoordinator {
     ///   the rows it found, and it still reports a read the store refused, because a disk
     ///   the device cannot read is worth telling the writer about whether or not a page is
     ///   on its way.
+    ///
+    /// A server read carries the store epoch it started under as well as the generation. The
+    /// read is submitted before the page a live refresh asks for, but the store answers on its
+    /// own executor and the rows are published from a later hop back onto the main actor, so
+    /// the page can be merged and published first. What this read holds is then the store's
+    /// rows from *before* that merge, so it lands only while nothing has published a newer
+    /// snapshot — otherwise a successful page would be shown as the list it replaced.
     private func readCachedRows(generation: Int, ownsFlags: Bool) async {
+        let epoch = serverRowsEpoch
         do {
             if scope == .device {
                 // Newest first for display; the store's order is the order the
@@ -438,7 +493,10 @@ final class HistoryCoordinator {
             } else {
                 let items = try await store.serverHistory()
                 guard listGeneration == generation, !Task.isCancelled else { return }
-                serverRows = items
+                // Only the rows are guarded by the epoch, never the flags: a read that
+                // primed a request still owns nothing, and a read that owns the operation
+                // still has to end it, whichever rows are on screen.
+                if epoch == serverRowsEpoch { serverRows = items }
             }
         } catch {
             guard listGeneration == generation, !Task.isCancelled else { return }
@@ -491,16 +549,25 @@ final class HistoryCoordinator {
     ///
     /// A merge the store refused leaves the display showing what the store last reported:
     /// the page was not stored, so it is not shown, and nothing here invents a row from a
-    /// response the device could not keep.
+    /// response the device could not keep. The refusal is still reported — as the storage
+    /// failure it is, once the request that brought the page reports (see
+    /// `takeMergeFailure`) — because a page the device could not keep is a page it will be
+    /// asked for again, and silence would leave the writer with a list that quietly stopped
+    /// growing.
     private func cache(page: HistoryPage) async {
         do {
             try await store.mergeServerHistory(page)
+            pendingMergeFailure = nil
         } catch {
-            // Deliberately not surfaced as a list failure: the request itself succeeded,
-            // and the flags the writer is reading belong to it.
+            pendingMergeFailure = Self.storageFailure
         }
         do {
-            serverRows = try await store.serverHistory()
+            let items = try await store.serverHistory()
+            // These are the store's rows as of now, published as a snapshot with its own
+            // epoch: a priming read that started before this merge carries an older answer,
+            // and the epoch is what keeps it from landing on top of it.
+            serverRowsEpoch += 1
+            serverRows = items
         } catch {
             return
         }
@@ -540,11 +607,28 @@ final class HistoryCoordinator {
     /// coordinator started may still land, so a state arriving here always belongs to the
     /// operation the writer is waiting for — the view model retires its own generation
     /// first, exactly as this type retires its own.
+    ///
+    /// A report says nothing about the cache, so a merge this coordinator refused while the
+    /// request was still open is added here: the request that page came in on *succeeded*, so
+    /// its own state has no failure to explain why the rows did not change.
     private func absorbListState(_ state: HistoryListState) {
         guard isListMirrored else { return }
         var next = state
         next.items = displayedRows
+        let mergeFailure = takeMergeFailure()
+        next.failure = state.failure ?? mergeFailure
         listState = next
+    }
+
+    /// Take the merge failure recorded since the last list report, if there is one.
+    ///
+    /// It is taken rather than kept because the report it waited for has now arrived: the
+    /// page is either stored or it is not, and saying it twice would keep a finished
+    /// complaint on screen after a later page had been cached. A request that failed for its
+    /// own reason keeps that reason — the wire's failure is the one the writer needs.
+    private func takeMergeFailure() -> LookupFailure? {
+        defer { pendingMergeFailure = nil }
+        return pendingMergeFailure
     }
 
     /// Project one card state the reused view model reported onto the screen.
