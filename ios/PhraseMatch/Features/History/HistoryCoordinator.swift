@@ -197,8 +197,9 @@ final class HistoryCoordinator {
     /// The view model remembers the cursor of the last page *it* fetched, and `retry()`
     /// pages from it — a decision that is right for a request and wrong for a read the
     /// cache answered, because a cache-only refresh never reached the view model and left
-    /// its previous session's cursor in place. `retry()` reads this to decide which of the
-    /// view model's two operations the writer is actually asking for.
+    /// its previous session's cursor in place. `retry()` and `loadMore()` both read this:
+    /// a cache-only refresh must not page from that leftover cursor, and a retry of it
+    /// asks for page one.
     private var listOperationWentToViewModel = false
 
     /// A monotonic count of the store snapshots this type has published as server rows.
@@ -329,8 +330,18 @@ final class HistoryCoordinator {
     /// reused view model's, with the cursor it kept — which is why a failed page and its
     /// retry are the same request, and why a page that arrives after a retry appends to
     /// the rows on screen instead of starting the list over.
+    ///
+    /// Two further guards keep that cursor honest. A cache-only refresh never reached
+    /// the view model, so its leftover cursor is not the page after the list the writer
+    /// is looking at — paging from it would skip the page-one reopen that refresh
+    /// started, and reconnecting uses Retry, which asks for that first page. A storage
+    /// failure after a list request means the core already treated the page as success
+    /// and advanced past a page the store never kept, so paging on would skip the
+    /// refused page; Retry reopens from page one until that failure is cleared.
     func loadMore() {
         guard scope == .server, isOnline(),
+              listOperationWentToViewModel,
+              listState.failure?.code != "storage",
               listState.hasMore, !listState.isLoading, !listState.isLoadingMore
         else { return }
         isListMirrored = true
@@ -347,7 +358,10 @@ final class HistoryCoordinator {
     /// cursor still in the view model is the one an earlier online session left behind — and
     /// asking it to page from there would skip the page the writer is asking for. So a retry
     /// of a cache-only refresh is a `refresh()`: page one, with no cursor, which is what that
-    /// refresh was reaching for before the device lost its connection. In device scope, and
+    /// refresh was reaching for before the device lost its connection. The same `refresh()`
+    /// is the retry of a storage failure after a list request: the core treated the refused
+    /// page as success and advanced its cursor, so `retry()` would page from that new
+    /// cursor and never ask for the page the store refused. In device scope, and
     /// offline, there is no request to repeat, so a retry re-reads the store and puts nothing
     /// on the wire — which is the right answer when what failed was a disk read, and the
     /// wrong thing to do to a device that cannot reach its backend.
@@ -357,7 +371,7 @@ final class HistoryCoordinator {
     func retry() {
         if scope == .server, isOnline() {
             isListMirrored = true
-            if listOperationWentToViewModel {
+            if listOperationWentToViewModel, listState.failure?.code != "storage" {
                 viewModel.retry()
             } else {
                 listOperationWentToViewModel = true
@@ -710,12 +724,12 @@ final class HistoryCoordinator {
         retryable: true
     )
 
-    /// The failure of a read this device's own store refused — a database the process
-    /// cannot open, or a statement SQLite refused. Retrying is a real option; the
-    /// writer's history is still on screen while they do.
+    /// The failure of a store operation this device refused — a read the process
+    /// cannot complete, or a merge or snapshot the store would not keep. Retrying is
+    /// a real option; the writer's history is still on screen while they do.
     private static let storageFailure = LookupFailure(
         code: "storage",
-        message: "This device's saved history could not be read. Try again.",
+        message: "This device's saved history could not be read or saved. Try again.",
         retryable: true
     )
 
