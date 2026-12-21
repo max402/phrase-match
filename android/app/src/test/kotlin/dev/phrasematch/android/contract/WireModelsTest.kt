@@ -228,6 +228,8 @@ class WireModelsTest {
             "revision zero" to Mutation(listOf("revision"), JsonPrimitive(0)),
             "revision negative" to Mutation(listOf("revision"), JsonPrimitive(-1)),
             "revision fractional" to Mutation(listOf("revision"), JsonPrimitive(1.5)),
+            "revision too wide for Long" to
+                Mutation(listOf("revision"), Json.parseToJsonElement("9223372036854775808")),
             "updatedAt month 13" to Mutation(listOf("updatedAt"), JsonPrimitive("2026-13-01T00:00:00Z")),
             "updatedAt February 30" to Mutation(listOf("updatedAt"), JsonPrimitive("2026-02-30T00:00:00Z")),
             "updatedAt lowercase t and z" to
@@ -283,6 +285,76 @@ class WireModelsTest {
             val applied = cardJson().replacing(mutation.path, mutation.value)
             assertRejected("card: $name", applied.toString()) { WireJson.decodeCard(applied.toString()) }
         }
+    }
+
+    @Test
+    fun wholeSecondAndNineDigitFractionTimestampsDecodeAndStayExactStrings() {
+        // CanonicalUtc emits whole-second values with no fraction, and the
+        // schema's fraction is 1–9 digits; both are valid and must decode
+        // while the exact wire strings are preserved.
+        val wholeSecond = "2026-12-11T10:05:00Z"
+        val cardWholeSecond = cardJson().replacing(listOf("updatedAt"), JsonPrimitive(wholeSecond))
+        assertEquals(wholeSecond, WireJson.decodeCard(cardWholeSecond.toString()).updatedAt)
+
+        val nineDigit = "2026-12-11T10:05:00.123456789Z"
+        val cardNineDigit = cardJson().replacing(listOf("updatedAt"), JsonPrimitive(nineDigit))
+        assertEquals(nineDigit, WireJson.decodeCard(cardNineDigit.toString()).updatedAt)
+
+        val historyBase = Json.parseToJsonElement(FixtureLoader.text("wire/history-page.json"))
+        val historyWholeSecond =
+            historyBase.replacing(listOf("items", "0", "lookedUpAt"), JsonPrimitive(wholeSecond))
+        assertEquals(wholeSecond, WireJson.decodeHistory(historyWholeSecond.toString()).items[0].lookedUpAt)
+
+        val historyNineDigit =
+            historyBase.replacing(listOf("items", "0", "lookedUpAt"), JsonPrimitive("2026-12-11T10:06:12.089154321Z"))
+        assertEquals(
+            "2026-12-11T10:06:12.089154321Z",
+            WireJson.decodeHistory(historyNineDigit.toString()).items[0].lookedUpAt,
+        )
+    }
+
+    @Test
+    fun schemaLengthLimitsCountUnicodeCodePointsNotUtf16Units() {
+        // 158 BMP characters plus two emoji: exactly 160 code points, which
+        // occupy 162 UTF-16 units — a UTF-16 length check would reject this
+        // schema-valid phrase at the 160-code-point limit.
+        val phrase160 = "ф".repeat(158) + "😀😀"
+        assertEquals(160, phrase160.codePointCount(0, phrase160.length))
+        assertEquals(162, phrase160.length)
+
+        // The lookup request accepts it and encodeLookup writes it.
+        val lookupBase = Json.parseToJsonElement(FixtureLoader.text("wire/lookup-request.json"))
+        val lookupOk = lookupBase.replacing(listOf("phrase"), JsonPrimitive(phrase160))
+        assertEquals(phrase160, WireJson.decodeLookup(lookupOk.toString()).phrase)
+        val reencoded = WireJson.encodeLookup(LookupRequest(phrase = phrase160))
+        assertEquals(
+            phrase160,
+            WireJson.decodeLookup(reencoded.toString(Charsets.UTF_8)).phrase,
+        )
+
+        // The card fixture's variant phrase decodes at 160 code points and is
+        // rejected at 161.
+        val variantPhrasePath = listOf("content", "targets", "0", "variants", "0", "phrase")
+        val cardOk = cardJson().replacing(variantPhrasePath, JsonPrimitive(phrase160))
+        assertEquals(
+            phrase160,
+            WireJson.decodeCard(cardOk.toString()).content.targets[0].variants[0].phrase,
+        )
+        val cardTooLong =
+            cardJson().replacing(variantPhrasePath, JsonPrimitive(phrase160 + "😀"))
+        assertRejected("card: variant phrase at 161 code points", cardTooLong.toString()) {
+            WireJson.decodeCard(it)
+        }
+    }
+
+    @Test
+    fun integralNumberSpellingsDecodeToTheSameLong() {
+        // card.schema.json types revision "integer", which accepts any number
+        // with a zero fractional part: 1.0 is the integer 1 and 2e1 is 20.
+        val oneZero = cardJson().replacing(listOf("revision"), Json.parseToJsonElement("1.0"))
+        assertEquals(1L, WireJson.decodeCard(oneZero.toString()).revision)
+        val twoE1 = cardJson().replacing(listOf("revision"), Json.parseToJsonElement("2e1"))
+        assertEquals(20L, WireJson.decodeCard(twoE1.toString()).revision)
     }
 
     @Test
@@ -510,11 +582,15 @@ class WireModelsTest {
         assertRejected("lookup request: unknown property", base.withExtra(emptyList(), "extra", JsonPrimitive(1)).toString()) {
             WireJson.decodeLookup(it)
         }
-        // The ticket's interface gives sourceLanguage and targetLanguages
-        // contract-value defaults, so an omitted key decodes to the default
-        // rather than failing; encoding always writes all three fields (AC1).
-        val missingTargets = WireJson.decodeLookup(base.without(listOf("targetLanguages")).toString())
-        assertEquals(LookupRequest("делать из мухи слона", "ru", listOf("de", "en")), missingTargets)
+        // The authoritative lookupRequest schema requires both language keys
+        // on the wire; the constructor defaults serve Kotlin construction
+        // only, so omitting either key fails strict decoding.
+        assertRejected("lookup request: missing sourceLanguage", base.without(listOf("sourceLanguage")).toString()) {
+            WireJson.decodeLookup(it)
+        }
+        assertRejected("lookup request: missing targetLanguages", base.without(listOf("targetLanguages")).toString()) {
+            WireJson.decodeLookup(it)
+        }
     }
 
     @Test

@@ -11,6 +11,7 @@ import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonDecoder
+import java.math.BigDecimal
 
 // The single strict JSON surface for the typed wire models (GH-58/2).
 //
@@ -49,9 +50,22 @@ object WireJson {
     // contract types these fields strictly, so a quoted primitive is a type
     // error; the two serializers below restore that strictness.
 
-    private val INTEGRAL_REGEX = Regex("-?[0-9]+")
+    // Standard JSON number syntax (no leading plus, no leading-zero
+    // integers, at least one fraction or exponent digit when present).
+    private val JSON_NUMBER_REGEX =
+        Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
 
-    /** Long that must arrive as an unquoted integral JSON number. */
+    private val LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE)
+    private val LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE)
+
+    /** Long that must arrive as an unquoted integral JSON number. card.schema.json
+     *  types revision "integer", which accepts any number with a zero fractional
+     *  part — 1.0 and 2e1 included — so the digit-only token check that would
+     *  reject them is replaced by exact decimal-to-Long conversion, following
+     *  the backend's contract decoder: the magnitude is compared against the
+     *  Long bounds before conversion (a BigDecimal comparison reads the
+     *  precision and scale without writing the digits out), and
+     *  longValueExact() then refuses a nonzero fraction in one step. */
     internal object StrictLongSerializer : KSerializer<Long> {
         override val descriptor: SerialDescriptor =
             PrimitiveSerialDescriptor("dev.phrasematch.android.contract.StrictLong", PrimitiveKind.LONG)
@@ -66,13 +80,17 @@ object WireJson {
                 WireValidation.fail("expected an unquoted JSON number, was the string \"${primitive.content}\"")
             }
             val content = primitive.content
-            if (!INTEGRAL_REGEX.matches(content)) {
-                WireValidation.fail("expected an integral JSON number, was: $content")
+            if (!JSON_NUMBER_REGEX.matches(content)) {
+                WireValidation.fail("expected a JSON number, was: $content")
+            }
+            val value = BigDecimal(content)
+            if (value < LONG_MIN || value > LONG_MAX) {
+                WireValidation.fail("JSON number out of Long range, was: $content")
             }
             return try {
-                content.toLong()
-            } catch (e: NumberFormatException) {
-                WireValidation.fail("JSON number out of Long range, was: $content")
+                value.longValueExact()
+            } catch (e: ArithmeticException) {
+                WireValidation.fail("$content is not an integer: the contract's integer type never truncates a fraction")
             }
         }
 
