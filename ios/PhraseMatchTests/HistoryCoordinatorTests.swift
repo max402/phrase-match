@@ -1450,21 +1450,90 @@ struct HistoryCoordinatorTests {
             let storedRowsAfterRefusal = try await harness.store.peekServerHistory()
             #expect(rowIDs(storedRowsAfterRefusal) == ["10"])
 
-            // The next page the store *does* keep ends the complaint: the writer is reading a
-            // growing list again, and a refusal the device already got past must not stay on
-            // screen under the new rows.
+            // The core already treated the refused page as success and advanced its
+            // cursor, so paging on would skip the page the store never kept. Load more
+            // waits until Retry has reopened from page one and the store has kept it.
             harness.store.allow(.mergePage)
             harness.coordinator.loadMore()
+            await settle()
+            #expect(harness.client.historyCallCount == 1,
+                    "load more must not page past a refused merge")
+            #expect(rowIDs(harness.coordinator.serverRows) == ["10"])
+            #expect(harness.coordinator.listState.failure == refusedStoreFailure)
+        }
+    }
+
+    /// A refused merge leaves the core's cursor past a page the store never kept, so
+    /// Retry cannot page from that cursor: it reopens from page one, and the row the
+    /// store refused is asked for again and shown once the merge is allowed.
+    @Test("A retry after a refused merge asks for the first page and shows the recovered row")
+    func retryAfterRefusedMergeAsksForFirstPage() async throws {
+        try await withHarness { harness in
+            try await harness.store.seed(wirePage([wireItem(id: "10", cardID: cardIDA,
+                                                            phrase: "делать из мухи слона")],
+                                                  nextBefore: "9"))
+            harness.store.refuse(.mergePage, with: refusedRead)
+            harness.coordinator.refresh(scope: .server)
+            try await harness.awaitHistoryCall(1)
+            harness.client.completeHistory(wirePage([wireItem(id: "42", cardID: cardIDA,
+                                                              phrase: "делать из мухи слона")],
+                                                    nextBefore: "41"))
+            try await waitUntilPageLands(harness.coordinator, rows: 1)
+            #expect(rowIDs(harness.coordinator.serverRows) == ["10"])
+            #expect(harness.coordinator.listState.failure == refusedStoreFailure)
+            #expect(harness.coordinator.listState.hasMore,
+                    "the core treated the refused page as success and kept its nextBefore")
+
+            harness.store.allow(.mergePage)
+            harness.coordinator.retry()
             try await harness.awaitHistoryCall(2)
-            harness.client.completeHistory(wirePage([wireItem(id: "41", cardID: cardIDB,
-                                                              phrase: "закручивание гаек")],
-                                                    nextBefore: nil),
+            let retryCall = try #require(recordedCall(harness.client.historyCalls, at: 1))
+            #expect(retryCall.before == nil,
+                    "a retry after a refused merge must ask for the first page, got \(retryCall.before ?? "nil")")
+
+            harness.client.completeHistory(wirePage([wireItem(id: "42", cardID: cardIDA,
+                                                              phrase: "делать из мухи слона")],
+                                                    nextBefore: "41"),
                                            call: 1)
             try await waitUntilPageLands(harness.coordinator, rows: 2)
-            #expect(rowIDs(harness.coordinator.serverRows) == ["41", "10"],
-                    "an accepted page must publish the rows the store holds")
+            #expect(rowIDs(harness.coordinator.serverRows) == ["42", "10"],
+                    "the refused row must appear once the store keeps the recovered page")
             #expect(harness.coordinator.listState.failure == nil)
-            #expect(!harness.coordinator.listState.hasMore, "nextBefore was null")
+            #expect(harness.store.acceptedPages.count == 1)
+        }
+    }
+
+    /// An offline server refresh never reaches the reused view model, so its leftover
+    /// cursor and `hasMore` stay in place. After the writer reconnects, load more must
+    /// not page from that cursor: the reopen the refresh started is page one, and Retry
+    /// is what asks for it.
+    @Test("A load more after an offline server refresh does not page from the leftover cursor")
+    func loadMoreAfterOfflineServerRefreshSendsNoRequest() async throws {
+        try await withHarness { harness in
+            harness.coordinator.refresh(scope: .server)
+            try await harness.awaitHistoryCall(1)
+            harness.client.completeHistory(wirePage([wireItem(id: "42", cardID: cardIDA,
+                                                              phrase: "делать из мухи слона")],
+                                                    nextBefore: "41"))
+            try await waitUntilPageLands(harness.coordinator, rows: 1)
+            #expect(harness.coordinator.listState.hasMore, "page one carried a nextBefore")
+
+            harness.connectivity.isOnline = false
+            harness.coordinator.refresh(scope: .server)
+            try await waitUntil("the offline refresh to report the cached rows") {
+                harness.coordinator.listState.failure?.code == "offline"
+                    && !harness.coordinator.listState.isLoading
+            }
+            #expect(harness.client.historyCallCount == 1, "an offline refresh sent a request")
+            #expect(harness.coordinator.listState.hasMore,
+                    "an offline refresh must leave the previous hasMore in place")
+
+            harness.connectivity.isOnline = true
+            harness.coordinator.loadMore()
+            await settle()
+            #expect(harness.client.historyCallCount == 1,
+                    "load more must not page from a cursor the cache-only refresh never replaced")
+            #expect(rowIDs(harness.coordinator.serverRows) == ["42"])
         }
     }
 
@@ -1573,9 +1642,10 @@ private let missingCardFailure = LookupFailure(
     retryable: true
 )
 
-/// The failure a read the store refused ends on — the list's or a selection's.
+/// The failure a store operation the device refused ends on — a list read, a
+/// selection read, or a merge the store would not keep.
 private let refusedStoreFailure = LookupFailure(
     code: "storage",
-    message: "This device's saved history could not be read. Try again.",
+    message: "This device's saved history could not be read or saved. Try again.",
     retryable: true
 )
