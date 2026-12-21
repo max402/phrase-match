@@ -55,6 +55,16 @@ dependencies {
     // comes from the Boot bill of materials (the same 3.19.x line the
     // platform ships), keeping runtime and generator on one jOOQ version.
     implementation("org.jooq:jooq")
+    // GH-159: Google ID-token verification. Only the JOSE primitives are used
+    // — parse a signed JWT, pin RS256, verify the signature against Google's
+    // published RSA key for the token's `kid` — so the plain JOSE library is
+    // the whole dependency: no Spring Security, no OAuth2 client stack, no
+    // authorization-code exchange, and therefore no client secret to keep.
+    // RSASSAVerifier's RSA path is pure JCA, so this jar's only required
+    // dependency is itself. The Boot bill of materials does not manage this
+    // artifact, so the version is pinned here — like archunit and the contract
+    // validator — and an upgrade goes through its own change.
+    implementation("com.nimbusds:nimbus-jose-jwt:10.0.1")
 
     runtimeOnly("org.postgresql:postgresql")
 
