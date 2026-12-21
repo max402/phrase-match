@@ -524,11 +524,25 @@ private final class Harness {
     let client: GatedHistoryClient
     let store: InstrumentedCardStore
     let connectivity: Connectivity
+
+    /// The backend session the coordinator is registered to retire with, when the test asked
+    /// for one.
+    ///
+    /// `cancel` on it is how a test ends the backend in the middle of an operation, which is
+    /// what `AppModel` does when the writer changes backend. It carries this harness's store,
+    /// because that is the pair the coordinator under test is built on; its own client is never
+    /// asked, since the gated client is the one under test and the session is here for its
+    /// retirement alone.
+    let session: BackendSession?
     let coordinator: HistoryCoordinator
 
     /// Build a second harness over `databaseURL` to see what the first one left in the
     /// file, which is what a relaunch does.
-    init(databaseURL: URL, offline: Bool = false) throws {
+    ///
+    /// - Parameter retiringSession: build the coordinator the way the app does, retired with
+    ///   a `BackendSession` the test can cancel. Without it the coordinator is the isolated
+    ///   one, driven through scope changes and selections instead of a backend change.
+    init(databaseURL: URL, offline: Bool = false, retiringSession: Bool = false) throws {
         let url = databaseURL
         let client = GatedHistoryClient()
         let store = InstrumentedCardStore(
@@ -536,12 +550,29 @@ private final class Harness {
         // A local rather than `self.connectivity`: the closure captures this value, not the
         // harness, so it can be handed over before the initializer is finished.
         let connectivity = Connectivity(online: !offline)
+        let session: BackendSession? = retiringSession
+            ? BackendSession(backendKey: pilotBackend, client: try Self.dormantClient(), store: store)
+            : nil
         self.databaseURL = url
         self.client = client
         self.store = store
         self.connectivity = connectivity
-        self.coordinator = HistoryCoordinator(client: client, store: store,
-                                              isOnline: { connectivity.isOnline })
+        self.session = session
+        if let session {
+            self.coordinator = HistoryCoordinator(client: client, store: store,
+                                                  isOnline: { connectivity.isOnline },
+                                                  retiredBy: session)
+        } else {
+            self.coordinator = HistoryCoordinator(client: client, store: store,
+                                                  isOnline: { connectivity.isOnline })
+        }
+    }
+
+    /// A client for the half of a session no history test ever reaches: a validated endpoint's
+    /// typed client, over a transport nothing is asked to run. `BackendSession` requires one,
+    /// and the gated client is what the coordinator under test actually calls.
+    private static func dormantClient() throws -> PhraseMatchClient {
+        try PhraseMatchClient(configuration: BackendSession.productionConfiguration(pilotBackend))
     }
 
     /// Wait until the coordinator has actually asked the client for history page number
@@ -656,12 +687,12 @@ private func newContainer() -> URL {
 /// Runs `body` with a coordinator over a database in a container created for this test and
 /// deleted afterwards, so no two tests share a file and no test leaves one.
 @MainActor
-private func withHarness(offline: Bool = false,
+private func withHarness(offline: Bool = false, retiringSession: Bool = false,
                          _ body: (Harness) async throws -> Void) async throws {
     let container = newContainer()
     defer { try? FileManager.default.removeItem(at: container) }
     try await body(try Harness(databaseURL: DatabaseLocation.databaseURL(containerURL: container),
-                               offline: offline))
+                               offline: offline, retiringSession: retiringSession))
 }
 
 /// Poll `condition` on the main actor until it holds or the rounds run out.
@@ -1503,6 +1534,78 @@ struct HistoryCoordinatorTests {
         }
     }
 
+    /// A page the store *kept* but could not read back is the device's own news, not none: the
+    /// merge succeeded, so the request that brought the page has no failure of its own to
+    /// report, while the rows the surface can name are still the ones the last read reported.
+    /// Reporting nothing would read as the end of a history the device had merely failed to
+    /// re-read, so the same storage failure is what the writer sees, the kept row stays in the
+    /// file, and Retry — the one path that does not page past a storage failure — reads it out
+    /// again from page one.
+    @Test("A merged page the store could not read back is reported, and retry reads it out")
+    func mergedPageWithRefusedReadBackIsReportedAndRetried() async throws {
+        try await withHarness { harness in
+            harness.coordinator.refresh(scope: .server)
+            try await harness.awaitHistoryCall(1)
+            harness.client.completeHistory(wirePage([wireItem(id: "42", cardID: cardIDA,
+                                                              phrase: phraseA)],
+                                                    nextBefore: "41"))
+            try await waitUntilPageLands(harness.coordinator, rows: 1)
+
+            // The second page is merged, and the read-back that publishes it is refused.
+            harness.store.refuse(.serverRows, with: refusedRead)
+            harness.coordinator.loadMore()
+            try await harness.awaitHistoryCall(2)
+            let secondCall = try #require(recordedCall(harness.client.historyCalls, at: 1))
+            #expect(secondCall.before == "41", "load more pages with the exact cursor")
+            harness.client.completeHistory(wirePage([wireItem(id: "41", cardID: cardIDA,
+                                                              phrase: phraseA)],
+                                                    nextBefore: "40"),
+                                           call: 1)
+            try await waitUntil("the refused read-back to be reported") {
+                harness.coordinator.listState.failure?.code == "storage"
+                    && !harness.coordinator.listState.isLoading
+                    && !harness.coordinator.listState.isLoadingMore
+            }
+
+            // The row is the device's, and the surface says it cannot read what it has rather
+            // than showing the older list as though that were all there was.
+            let storedRows = try await harness.store.peekServerHistory()
+            #expect(harness.store.acceptedPages.count == 2,
+                    "a merged page must reach the store even when the read-back fails")
+            #expect(rowIDs(storedRows) == ["42", "41"])
+            #expect(rowIDs(harness.coordinator.serverRows) == ["42"],
+                    "a read the store refused must not publish rows it could not read")
+            #expect(harness.coordinator.listState.items == harness.coordinator.serverRows)
+            #expect(harness.coordinator.listState.failure == refusedStoreFailure)
+            #expect(harness.coordinator.listState.failure?.retryable == true)
+            #expect(harness.coordinator.listState.hasMore,
+                    "the wire did offer a next page, so the list has not ended")
+
+            // Paging on would ask for the page *after* the one the device cannot re-read, so
+            // Load more waits, and Retry reopens from page one where the kept row is read out.
+            harness.coordinator.loadMore()
+            await settle()
+            #expect(harness.client.historyCallCount == 2,
+                    "load more must not page past a refused read-back")
+
+            harness.store.allow(.serverRows)
+            harness.coordinator.retry()
+            try await harness.awaitHistoryCall(3)
+            let retryCall = try #require(recordedCall(harness.client.historyCalls, at: 2))
+            let askedBefore = retryCall.before ?? "no cursor"
+            #expect(retryCall.before == nil,
+                    "a retry after a refused read-back must reopen page one, before=\(askedBefore)")
+            harness.client.completeHistory(wirePage([wireItem(id: "42", cardID: cardIDA,
+                                                              phrase: phraseA)],
+                                                    nextBefore: "41"),
+                                           call: 2)
+            try await waitUntilPageLands(harness.coordinator, rows: 2)
+            #expect(rowIDs(harness.coordinator.serverRows) == ["42", "41"],
+                    "the row the store kept must appear once the read-back works again")
+            #expect(harness.coordinator.listState.failure == nil)
+        }
+    }
+
     /// An offline server refresh never reaches the reused view model, so its leftover
     /// cursor and `hasMore` stay in place. After the writer reconnects, load more must
     /// not page from that cursor: the reopen the refresh started is page one, and Retry
@@ -1625,6 +1728,141 @@ struct HistoryCoordinatorTests {
             #expect(harness.coordinator.cardState == .idle)
             #expect(harness.coordinator.selectedCard == nil)
         }
+    }
+
+    // MARK: - A backend session that ends
+
+    /// The writer points the app at another backend while a page is in flight. `AppModel`
+    /// cancels the session the writer left, and a coordinator built on that session registered
+    /// its retirement with it — which is the only thing that can stop the one request this
+    /// surface cannot cancel, since the reused view model offers no cancellation for a list
+    /// operation. So the page does arrive, and is dropped where it lands: not merged into the
+    /// retired backend's store, not shown, and nothing further is asked of that backend.
+    @Test("A page that arrives after its session is retired is neither cached nor shown")
+    func latePageAfterSessionRetirementIsDiscarded() async throws {
+        try await withHarness(retiringSession: true) { harness in
+            let session = try #require(harness.session)
+            harness.coordinator.refresh(scope: .server)
+            try await harness.awaitHistoryCall(1)
+            let stateAtRetirement = harness.coordinator.listState
+
+            session.cancel()
+            harness.client.completeHistory(wirePage([wireItem(id: "42", cardID: cardIDA,
+                                                              phrase: phraseA)],
+                                                    nextBefore: "41"))
+            await settle()
+
+            #expect(session.isRetired)
+            #expect(harness.coordinator.isRetired,
+                    "cancelling the session must retire the coordinator built on it")
+            #expect(harness.store.count(of: .mergePage) == 0,
+                    "a retired backend's page must not be written to a store")
+            #expect(harness.store.acceptedPages.isEmpty)
+            #expect(harness.coordinator.serverRows.isEmpty,
+                    "a retired backend's page became a row on the new backend's screen")
+            #expect(harness.coordinator.listState == stateAtRetirement,
+                    "a retired backend repainted the list")
+
+            // A retired backend asks for nothing more: not a page, not a retry, not a card.
+            harness.coordinator.loadMore()
+            harness.coordinator.retry()
+            harness.coordinator.select(cardID: cardIDA)
+            await settle()
+            #expect(harness.client.historyCallCount == 1,
+                    "a retired backend asked for another page")
+            #expect(harness.client.cardCallCount == 0, "a retired backend opened a card")
+            #expect(harness.coordinator.listState == stateAtRetirement,
+                    "a later act of the writer moved a retired backend's list")
+        }
+    }
+
+    /// A card fetch that lands after its session was retired. Retirement stops the fetch through
+    /// the reused view model, and the adapter's cache callback — the only place a fetched card is
+    /// written — refuses it as well, so the retired backend's revision is neither cached nor
+    /// shown and the selection the writer was watching stays exactly as they left it.
+    @Test("A card that arrives after its session is retired is neither cached nor shown")
+    func lateCardAfterSessionRetirementIsDiscarded() async throws {
+        try await withHarness(retiringSession: true) { harness in
+            let session = try #require(harness.session)
+            harness.coordinator.refresh(scope: .server)
+            try await harness.awaitHistoryCall(1)
+            harness.client.completeHistory(wirePage([wireItem(id: "42", cardID: cardIDA,
+                                                              phrase: phraseA)],
+                                                    nextBefore: "41"))
+            try await waitUntilPageLands(harness.coordinator, rows: 1)
+
+            // The revision the entry was opened on, so "the retired backend wrote nothing" is a
+            // check against a cached card rather than against an absent one.
+            try await harness.store.seed(cardEnvelope(id: cardIDA, revision: 3, phrase: phraseA))
+            harness.coordinator.select(cardID: cardIDA)
+            try await harness.awaitCardCall(1)
+            // The answer is on its way in when the writer changes backend: nothing runs on this
+            // task's turn between the two calls, so the card reaches the coordinator after the
+            // retirement rather than before it.
+            harness.client.completeCard(delivered(deliveredCard(5)))
+            session.cancel()
+            await settle()
+
+            #expect(harness.coordinator.isRetired,
+                    "cancelling the session must retire the coordinator built on it")
+            #expect(harness.store.count(of: .upsert) == 0,
+                    "a retired backend's card must not be written to a store")
+            #expect(harness.store.acceptedSnapshots.isEmpty)
+            let storedCard = try await #require(harness.store.peekCard(id: cardIDA))
+            #expect(storedCard.revision == 3,
+                    "the revision a retired backend delivered must not replace the cached one")
+            #expect(harness.coordinator.cardState == .loading(cardIDA),
+                    "a retired backend painted the selection")
+            #expect(harness.coordinator.selectedCard == nil)
+            #expect(rowIDs(harness.coordinator.serverRows) == ["42"],
+                    "rows cached before the retirement must stay on screen")
+            #expect(harness.coordinator.listState.failure == nil)
+
+            // Nothing a retired backend is asked to do reaches its surface either: a saved
+            // correction, stepping back from the open entry, and opening another one.
+            harness.coordinator.applyCorrection(cardEnvelope(id: cardIDA, revision: 9,
+                                                             phrase: phraseA))
+            harness.coordinator.clearSelection()
+            harness.coordinator.select(cardID: cardIDB)
+            await settle()
+            #expect(harness.coordinator.cardState == .loading(cardIDA),
+                    "a retired backend's selection was repainted or cleared")
+            #expect(harness.client.cardCallCount == 1, "a retired backend opened another card")
+        }
+    }
+
+    /// The seam the history views build on takes the session itself, so the client, the store and
+    /// the retirement all come from one backend. The device is offline here on purpose: nothing
+    /// this test does can reach a network, and the writer's own rows are answered by the
+    /// session's store — and end with it.
+    @Test("A coordinator built from a session reads that session's store and ends with it")
+    func sessionBuiltCoordinatorUsesThatStoreAndEndsWithTheSession() async throws {
+        let container = newContainer()
+        defer { try? FileManager.default.removeItem(at: container) }
+        let session = try BackendSession.make(
+            rawEndpoint: pilotBackend,
+            databaseURL: DatabaseLocation.databaseURL(containerURL: container))
+        let coordinator = HistoryCoordinator(session: session, isOnline: { false })
+
+        let shown = cardEnvelope(id: cardIDA, revision: 3, phrase: phraseA)
+        try await session.store.recordCompletion(card: shown, submittedPhrase: "делать из мухи слона",
+                                                 completedAt: epoch)
+        coordinator.refresh(scope: .device)
+        try await waitUntilDeviceRowsLand(coordinator, rows: 1)
+        #expect(coordinator.deviceRows.map(\.cardID) == [cardIDA],
+                "the coordinator must read the store of the session it was built on")
+        #expect(coordinator.listState.failure == nil)
+        #expect(coordinator.cardState == .idle)
+
+        session.cancel()
+        #expect(coordinator.isRetired, "cancelling the session must retire its coordinator")
+        coordinator.refresh(scope: .server)
+        coordinator.select(cardID: cardIDB)
+        await settle()
+        #expect(coordinator.scope == .device, "a retired coordinator reopened a scope")
+        #expect(coordinator.deviceRows.map(\.cardID) == [cardIDA],
+                "a retired coordinator dropped the rows it had")
+        #expect(coordinator.cardState == .idle, "a retired coordinator opened a card")
     }
 }
 
