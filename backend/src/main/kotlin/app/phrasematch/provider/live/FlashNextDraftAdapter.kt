@@ -7,10 +7,12 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
+import java.util.concurrent.Callable
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
@@ -39,7 +41,10 @@ import java.util.concurrent.TimeoutException
  * 3. **Read the clock once, after admission and before encoding**, then encode
  *    the body — under the lease, which the ticket holds across encoding,
  *    transport, decoding, and cleanup. An encoder refusal is
- *    [DraftFailureCode.REQUEST_TOO_LARGE] with zero POSTs.
+ *    [DraftFailureCode.REQUEST_TOO_LARGE] with zero POSTs, and a caller already
+ *    interrupted or a budget already spent at the gate before the send is
+ *    [DraftFailureCode.INTERRUPTED] or [DraftFailureCode.TIMEOUT] with nothing
+ *    ever handed to the transport.
  * 4. **Send exactly one POST** through a JDK [HttpClient] built with redirects
  *    disabled, a direct connection, and no authenticator, so nothing in the
  *    transport can resend, and no application-level retry exists here either
@@ -62,11 +67,13 @@ import java.util.concurrent.TimeoutException
  * deadline wrap far into the past while the budget was still full; a difference
  * is the same small positive number on both sides of the wrap. The same
  * difference bounds response receipt — through the wait's own timeout — and the
- * decoder's work, whose result is discarded if the budget closed or the caller
- * was interrupted while it ran.
+ * decoder's work, which runs on a cancellable task of its own: the wait is only
+ * for what the budget leaves, and a decoder that outlasts it, or whose caller is
+ * interrupted while it runs, is cancelled with an interrupt and stopped inside
+ * the lease, its result discarded.
  *
- * On expiry or interruption the exchange and the body subscriber are both
- * cancelled, whatever stage they are at: the subscriber's
+ * On expiry or interruption the exchange, the body subscriber and a running
+ * decoder task are all cancelled, whatever stage they are at: the subscriber's
  * [cancel][BoundedDraftResponseSubscriber.cancel] reaches a subscription that
  * has not registered yet, and cancelling a future that has already completed
  * changes nothing, so no ordering leaves a live subscription or a pending
@@ -104,12 +111,23 @@ internal class FlashNextDraftAdapter(
         }
     }
 
-    /** One attempt, made while the lease is held: encode, send once, decode, settle. */
+    /** One attempt, made while the lease is held: encode, gate, send once, decode, settle. */
     private fun attempt(request: LookupRequest): DraftResult {
         // The budget's single start reading: after admission, before encoding.
         val startNanos = nanoTime()
         val body = DraftRequestEncoder.encode(config, request)
             ?: return settle(startNanos, DraftResult.Failed(DraftFailureCode.REQUEST_TOO_LARGE))
+
+        // The gate before the send: a caller who has already gone away, or a
+        // budget that encoding has already spent, ends the attempt here, so an
+        // exchange is never handed to the transport and no work is ever
+        // submitted to the model.
+        if (Thread.currentThread().isInterrupted) {
+            return settle(startNanos, DraftResult.Failed(DraftFailureCode.INTERRUPTED))
+        }
+        if (nanoTime() - startNanos >= timeout.toNanos()) {
+            return settle(startNanos, DraftResult.Failed(DraftFailureCode.TIMEOUT))
+        }
 
         val subscriber = BoundedDraftResponseSubscriber(MAX_RESPONSE_BYTES)
         // A fresh client per attempt: nothing here reuses a pooled exchange or a
@@ -189,7 +207,7 @@ internal class FlashNextDraftAdapter(
             return DraftResult.Failed(DraftFailureCode.TIMEOUT)
         }
         return try {
-            verdictFor(future.get(remainingNanos, TimeUnit.NANOSECONDS), subscriber)
+            verdictFor(future.get(remainingNanos, TimeUnit.NANOSECONDS), subscriber, startNanos)
         } catch (@Suppress("SwallowedException") expired: TimeoutException) {
             DraftResult.Failed(DraftFailureCode.TIMEOUT)
         } catch (@Suppress("SwallowedException") interrupted: InterruptedException) {
@@ -210,22 +228,66 @@ internal class FlashNextDraftAdapter(
      * request's own source language and the D1 token cap. The subscriber never
      * runs for a non-2xx, so its future can only carry the cap refusal here.
      */
-    private fun verdictFor(response: HttpResponse<ByteArray>, subscriber: BoundedDraftResponseSubscriber): DraftResult =
+    private fun verdictFor(
+        response: HttpResponse<ByteArray>,
+        subscriber: BoundedDraftResponseSubscriber,
+        startNanos: Long,
+    ): DraftResult =
         when {
             responseOverflowed(subscriber) -> DraftResult.Failed(DraftFailureCode.RESPONSE_TOO_LARGE)
             response.statusCode() == STATUS_RATE_LIMITED -> DraftResult.Failed(DraftFailureCode.RATE_LIMITED)
             response.statusCode() !in 200..299 -> DraftResult.Failed(DraftFailureCode.UNAVAILABLE)
-            else -> decodeVerdict(response.body())
+            else -> decodeVerdict(response.body(), startNanos)
         }
 
-    /** The decoder's four verdicts as the four codes they mean. */
-    private fun decodeVerdict(body: ByteArray): DraftResult =
-        when (val decoded = decodeResponse(body, DraftLanguage.RUSSIAN, TOKEN_CAP)) {
-            is DraftDecodeResult.Card -> DraftResult.Success(decoded.cardJson, provenance())
-            DraftDecodeResult.UnsupportedPhrase -> DraftResult.Failed(DraftFailureCode.UNSUPPORTED_PHRASE)
-            DraftDecodeResult.OutputLimit -> DraftResult.Failed(DraftFailureCode.OUTPUT_LIMIT)
-            DraftDecodeResult.InvalidOutput -> DraftResult.Failed(DraftFailureCode.INVALID_OUTPUT)
+    /**
+     * The decoder's four verdicts as the four codes they mean, produced on a
+     * cancellable task: validation runs on a daemon thread of its own so a
+     * decoder that stalls cannot hold the attempt, or the lease, open past the
+     * budget. The wait is only for the time the single start reading leaves;
+     * a wait that ends first — by expiry, or by the caller's interrupt, which
+     * is put back before it is reported — ends the attempt as
+     * [DraftFailureCode.TIMEOUT] or [DraftFailureCode.INTERRUPTED] and cancels
+     * the task with an interrupt, cancelling a finished task changing nothing.
+     * The task is cancelled and its thread stopped before returning, so the
+     * cleanup stays inside the lease, and a decoder that throws behaves exactly
+     * as it did when it ran on the caller: the cause is what the attempt
+     * propagates.
+     */
+    private fun decodeVerdict(body: ByteArray, startNanos: Long): DraftResult {
+        val remainingNanos = timeout.toNanos() - (nanoTime() - startNanos)
+        if (remainingNanos <= 0L) {
+            return DraftResult.Failed(DraftFailureCode.TIMEOUT)
         }
+        val decoderPool = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "draft-decode").apply { isDaemon = true }
+        }
+        val task = decoderPool.submit(Callable { decodeResponse(body, DraftLanguage.RUSSIAN, TOKEN_CAP) })
+        return try {
+            try {
+                when (val decoded = task.get(remainingNanos, TimeUnit.NANOSECONDS)) {
+                    is DraftDecodeResult.Card -> DraftResult.Success(decoded.cardJson, provenance())
+                    DraftDecodeResult.UnsupportedPhrase -> DraftResult.Failed(DraftFailureCode.UNSUPPORTED_PHRASE)
+                    DraftDecodeResult.OutputLimit -> DraftResult.Failed(DraftFailureCode.OUTPUT_LIMIT)
+                    DraftDecodeResult.InvalidOutput -> DraftResult.Failed(DraftFailureCode.INVALID_OUTPUT)
+                }
+            } catch (@Suppress("SwallowedException") expired: TimeoutException) {
+                DraftResult.Failed(DraftFailureCode.TIMEOUT)
+            } catch (@Suppress("SwallowedException") interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                DraftResult.Failed(DraftFailureCode.INTERRUPTED)
+            } catch (failed: ExecutionException) {
+                throw failed.cause ?: failed
+            }
+        } finally {
+            // Cancelling a finished task interrupts nothing and changes nothing;
+            // on every other outcome this is what stops a decoder that outstayed
+            // the budget or its caller, and shutdownNow covers one that ignores
+            // the interrupt — its thread is a daemon, so it cannot outlive the run.
+            task.cancel(true)
+            decoderPool.shutdownNow()
+        }
+    }
 
     /**
      * What a failed exchange means: an oversized response the subscriber already
