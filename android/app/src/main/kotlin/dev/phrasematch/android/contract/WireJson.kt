@@ -1,0 +1,193 @@
+package dev.phrasematch.android.contract
+
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonDecoder
+
+// The single strict JSON surface for the typed wire models (GH-58/2).
+//
+// Strictness comes from the configuration below plus WireValidation: unknown
+// properties are rejected, a missing required property — including a required
+// nullable one such as HistoryPage.nextBefore — is rejected, and every
+// structural rule from contract/wire-schemas.mjs and the two card schema
+// documents is enforced after decoding. encodeDefaults makes encoded requests
+// carry all three lookup fields explicitly instead of relying on Kotlin
+// defaults at the receiver. Timestamps are never parsed into instant types:
+// they travel and are stored as the exact strings the contract sends.
+
+/** Encode/decode boundary for the shared contract wire objects. */
+object WireJson {
+
+    private val json = Json {
+        // Unknown properties are contract violations, not forward-compatible
+        // extras inside known objects (forward compatibility is reserved for
+        // unknown SSE event *names*, handled by decodeEvent).
+        ignoreUnknownKeys = false
+        // A required nullable property must be present; only an explicit null
+        // satisfies it.
+        explicitNulls = true
+        // No quotes around numbers, no lenient escapes, no single quotes.
+        isLenient = false
+        // Every property is written, even when it equals its Kotlin default,
+        // so encoded requests explicitly carry all three fields.
+        encodeDefaults = true
+    }
+
+    @Serializable
+    internal data class AcceptedPayload(val requestId: String)
+
+    // kotlinx.serialization's Json decoders accept string-quoted numbers and
+    // booleans for primitive fields, and no Json {} flag disables that. The
+    // contract types these fields strictly, so a quoted primitive is a type
+    // error; the two serializers below restore that strictness.
+
+    private val INTEGRAL_REGEX = Regex("-?[0-9]+")
+
+    /** Long that must arrive as an unquoted integral JSON number. */
+    internal object StrictLongSerializer : KSerializer<Long> {
+        override val descriptor: SerialDescriptor =
+            PrimitiveSerialDescriptor("dev.phrasematch.android.contract.StrictLong", PrimitiveKind.LONG)
+
+        @OptIn(ExperimentalSerializationApi::class)
+        override fun deserialize(decoder: Decoder): Long {
+            val element = (decoder as? JsonDecoder ?: WireValidation.fail("expected a JSON decoder"))
+                .decodeJsonElement()
+            val primitive = element as? JsonPrimitive
+                ?: WireValidation.fail("expected a JSON number, was: $element")
+            if (primitive.isString) {
+                WireValidation.fail("expected an unquoted JSON number, was the string \"${primitive.content}\"")
+            }
+            val content = primitive.content
+            if (!INTEGRAL_REGEX.matches(content)) {
+                WireValidation.fail("expected an integral JSON number, was: $content")
+            }
+            return try {
+                content.toLong()
+            } catch (e: NumberFormatException) {
+                WireValidation.fail("JSON number out of Long range, was: $content")
+            }
+        }
+
+        override fun serialize(encoder: Encoder, value: Long) {
+            encoder.encodeLong(value)
+        }
+    }
+
+    /** Boolean that must arrive as an unquoted JSON true or false. */
+    internal object StrictBooleanSerializer : KSerializer<Boolean> {
+        override val descriptor: SerialDescriptor =
+            PrimitiveSerialDescriptor("dev.phrasematch.android.contract.StrictBoolean", PrimitiveKind.BOOLEAN)
+
+        @OptIn(ExperimentalSerializationApi::class)
+        override fun deserialize(decoder: Decoder): Boolean {
+            val element = (decoder as? JsonDecoder ?: WireValidation.fail("expected a JSON decoder"))
+                .decodeJsonElement()
+            val primitive = element as? JsonPrimitive
+                ?: WireValidation.fail("expected a JSON boolean, was: $element")
+            if (primitive.isString) {
+                WireValidation.fail("expected an unquoted JSON boolean, was the string \"${primitive.content}\"")
+            }
+            return when (primitive.content) {
+                "true" -> true
+                "false" -> false
+                else -> WireValidation.fail("expected a JSON boolean, was: ${primitive.content}")
+            }
+        }
+
+        override fun serialize(encoder: Encoder, value: Boolean) {
+            encoder.encodeBoolean(value)
+        }
+    }
+
+    // ---- Encoding ----------------------------------------------------------
+
+    /** Encodes a lookup request as UTF-8 JSON carrying phrase,
+     *  sourceLanguage and targetLanguages explicitly. */
+    fun encodeLookup(request: LookupRequest): ByteArray {
+        WireValidation.validateLookupRequest(request)
+        return json.encodeToString(LookupRequest.serializer(), request).toByteArray(Charsets.UTF_8)
+    }
+
+    fun encodeContent(content: CardContent): ByteArray {
+        WireValidation.validateContent(content)
+        return json.encodeToString(CardContent.serializer(), content).toByteArray(Charsets.UTF_8)
+    }
+
+    fun encodeCard(card: CardEnvelope): String {
+        WireValidation.validateCard(card)
+        return json.encodeToString(CardEnvelope.serializer(), card)
+    }
+
+    // ---- Decoding ----------------------------------------------------------
+
+    fun decodeLookup(text: String): LookupRequest {
+        val request = json.decodeFromString(LookupRequest.serializer(), text)
+        WireValidation.validateLookupRequest(request)
+        return request
+    }
+
+    fun decodeCard(text: String): CardEnvelope {
+        val card = json.decodeFromString(CardEnvelope.serializer(), text)
+        WireValidation.validateCard(card)
+        return card
+    }
+
+    fun decodeContent(text: String): CardContent {
+        val content = json.decodeFromString(CardContent.serializer(), text)
+        WireValidation.validateContent(content)
+        return content
+    }
+
+    fun decodeHistory(text: String): HistoryPage {
+        val page = json.decodeFromString(HistoryPage.serializer(), text)
+        WireValidation.validateHistoryPage(page)
+        return page
+    }
+
+    /** Decodes one SSE frame payload under its event name. Unknown event
+     *  names yield null — forward compatibility for events this client does
+     *  not know; a known name with a malformed payload still fails. */
+    fun decodeEvent(name: String, data: String): LookupEvent? =
+        when (name) {
+            "accepted" -> {
+                val payload = json.decodeFromString(AcceptedPayload.serializer(), data)
+                WireValidation.validateRequestId(payload.requestId)
+                LookupEvent.Accepted(payload.requestId)
+            }
+
+            "preview" -> {
+                val preview = json.decodeFromString(PreviewEvent.serializer(), data)
+                WireValidation.validatePreviewEvent(preview)
+                LookupEvent.Preview(preview)
+            }
+
+            "complete" -> {
+                val complete = json.decodeFromString(CompleteEvent.serializer(), data)
+                WireValidation.validateCompleteEvent(complete)
+                LookupEvent.Complete(complete)
+            }
+
+            "lookup_error" -> {
+                val error = json.decodeFromString(ApiError.serializer(), data)
+                WireValidation.validateApiError(error, WireValidation.LOOKUP_ERROR_CODES)
+                LookupEvent.LookupError(error)
+            }
+
+            else -> null
+        }
+
+    /** Decodes an HTTP API error object (the envelopeError code set). */
+    fun decodeError(text: String): ApiError {
+        val error = json.decodeFromString(ApiError.serializer(), text)
+        WireValidation.validateApiError(error, WireValidation.ENVELOPE_ERROR_CODES)
+        return error
+    }
+}
