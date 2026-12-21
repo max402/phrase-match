@@ -165,7 +165,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.ios == 'true'
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     steps:
@@ -195,21 +195,32 @@ jobs:
           # shared Swift sources, and the local Swift package the project
           # references (../macos) — its manifest, pins, and sources.
           key: ios-deriveddata-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.version }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('ios/PhraseMatch.xcodeproj/project.pbxproj', 'ios/PhraseMatch/**/*.swift', 'ios/PhraseMatchTests/**/*.swift', 'ios/PhraseMatchUITests/**/*.swift', 'ios/Shared/**/*.swift', 'macos/Package.swift', 'macos/Package.resolved', 'macos/Sources/**/*.swift') }}
-      - name: Run iOS unit tests
-        # The existing driver, unit mode only: its simulator selection and
-        # its exit status are preserved as-is; a failed case fails this
+      - name: Run iOS unit and UI tests
+        # The existing driver: its simulator selection and its exit status
+        # are preserved as-is; a failed case in either target fails this
         # step and therefore this job.
         shell: bash
-        run: bash ios/scripts/test.sh unit
-      - name: Report iOS unit test results
+        run: bash ios/scripts/test.sh all
+      - name: Report iOS test results
         # Runs even when the test step failed, so a failing case is still
         # named in the log. The driver's unsuccessful exit keeps failing
         # this job through the step above even when every case in the
         # bundle passed; the reporter rejects a missing or unreadable
-        # bundle, zero executed cases, and any failed case.
+        # bundle, a target with zero executed cases, and any failed case.
         if: always()
         shell: bash
-        run: python3 .github/scripts/report-ios-tests.py ios/.build/TestResults/unit.xcresult
+        run: >-
+          python3 .github/scripts/report-ios-tests.py ios/.build/TestResults/all.xcresult
+          PhraseMatchTests PhraseMatchUITests
+      - name: Upload the result bundle of a failed run
+        # Holds the screenshots and logs a failed UI test leaves behind.
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-test-results
+          path: ios/.build/TestResults/all.xcresult
+          retention-days: 7
+          if-no-files-found: ignore
 
   workflows:
     name: CI / Workflows

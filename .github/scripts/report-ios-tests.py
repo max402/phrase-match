@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Report the individual results of a fresh iOS unit result bundle (#208).
+"""Report the individual results of a fresh iOS result bundle (#208).
 
 Usage (repository root):
 
-    python3 .github/scripts/report-ios-tests.py ios/.build/TestResults/unit.xcresult
+    python3 .github/scripts/report-ios-tests.py ios/.build/TestResults/all.xcresult \\
+        PhraseMatchTests PhraseMatchUITests
+
+The names after the bundle are the test targets that must have run; without
+any, only PhraseMatchTests is reported.
 
 Reads the result bundle through Xcode's xcresulttool ``test-results tests``
 JSON interface, walks its test hierarchy, and prints one XCTest-format
-outcome line per executed PhraseMatchTests case, carrying the source suite
+outcome line per executed case of those targets, carrying the source suite
 and method identifiers rather than a Swift Testing display label:
 
     Test Case '-[PhraseMatchTests.SQLiteCardStoreTests reopeningPreservesCachedCardAndSubmissionOrder]' passed (0.044 seconds).
@@ -16,12 +20,12 @@ The native xcodebuild output for Swift Testing names only display labels
 ("✔ Test "LookupRequest encodes …" passed"), so these lines are the single
 canonical result per case: no case is printed twice in two formats.
 
-Exit status: 0 when the bundle holds at least one executed PhraseMatchTests
-case and none of them failed; 1 for a failed case, a bundle with zero
-executed cases, or any extraction error (missing or unreadable bundle,
-xcresulttool failure, undecodable JSON). Suite nodes and skipped cases are
-never counted as executed; cases of any other test bundle (PhraseMatchUITests)
-are neither reported nor counted.
+Exit status: 0 when every named target has at least one executed case and none
+failed; 1 for a failed case, a target with zero executed cases, or any
+extraction error (missing or unreadable bundle, xcresulttool failure,
+undecodable JSON). Suite nodes and skipped cases are never counted as
+executed; cases of a target that was not named are neither reported nor
+counted.
 """
 
 import json
@@ -29,7 +33,8 @@ import pathlib
 import subprocess
 import sys
 
-UNIT_TARGET = "PhraseMatchTests"
+DEFAULT_TARGETS = ("PhraseMatchTests",)
+_BUNDLE_TYPES = ("Unit test bundle", "UI test bundle")
 
 # xcresulttool result words mapped to the XCTest outcome words, in the
 # order the mapping is consulted. Anything not Passed or Skipped (Failed,
@@ -74,25 +79,25 @@ def _source_identifiers(node: dict, ancestors: list) -> tuple:
     return suite, method.removesuffix("()")
 
 
-def _iter_cases(nodes, bundle_name, ancestors):
+def _iter_cases(nodes, bundle_name, ancestors, targets):
     """Walk the hierarchy, yielding (case node, bundle name, ancestors) for
-    Test Case leaves that belong to the PhraseMatchTests bundle.
+    Test Case leaves that belong to one of the target bundles.
 
     Suite nodes ("Test Plan", "Unit test bundle", "Test Suite") are containers,
-    never cases: they are walked, not yielded. A bundle node other than
-    PhraseMatchTests drops its whole subtree from the report.
+    never cases: they are walked, not yielded. A bundle node that is not a
+    target drops its whole subtree from the report.
     """
     for node in nodes or []:
         if not isinstance(node, dict):
             continue
         node_type = node.get("nodeType")
-        if node_type == "Unit test bundle":
-            yield from _iter_cases(node.get("children"), node.get("name"), ancestors + [node])
-        elif bundle_name == UNIT_TARGET and node_type == "Test Case":
+        if node_type in _BUNDLE_TYPES:
+            yield from _iter_cases(node.get("children"), node.get("name"), ancestors + [node], targets)
+        elif bundle_name in targets and node_type == "Test Case":
             yield node, bundle_name, ancestors + [node]
-            yield from _iter_cases(node.get("children"), bundle_name, ancestors + [node])
+            yield from _iter_cases(node.get("children"), bundle_name, ancestors + [node], targets)
         else:
-            yield from _iter_cases(node.get("children"), bundle_name, ancestors + [node])
+            yield from _iter_cases(node.get("children"), bundle_name, ancestors + [node], targets)
 
 
 def _format_line(bundle_name: str, suite: str, method: str, outcome: str, node: dict) -> str:
@@ -103,19 +108,19 @@ def _format_line(bundle_name: str, suite: str, method: str, outcome: str, node: 
     return line + "."
 
 
-def report_tests(document: dict) -> int:
-    """Report every executed PhraseMatchTests case in ``document``.
+def report_tests(document: dict, targets=DEFAULT_TARGETS) -> int:
+    """Report every executed case of ``targets`` in ``document``.
 
-    Returns 0 for at least one executed case with no failures, 1 for a failed
-    case or an empty result.
+    Returns 0 when every target executed at least one case with no failures, 1
+    for a failed case or a target without results.
     """
     nodes = document.get("testNodes") if isinstance(document, dict) else None
     if not isinstance(nodes, list):
         print("error: the extracted document carries no testNodes list", file=sys.stderr)
         return 1
 
-    executed = passed = failed = skipped = 0
-    for case, bundle_name, ancestors in _iter_cases(nodes, None, []):
+    counts = {target: {"passed": 0, "failed": 0, "skipped": 0} for target in targets}
+    for case, bundle_name, ancestors in _iter_cases(nodes, None, [], targets):
         outcome = _outcome_of(case)
         suite, method = _source_identifiers(case, ancestors)
         if not method or method == "<unnamed>" or " " in method:
@@ -123,21 +128,18 @@ def report_tests(document: dict) -> int:
                   file=sys.stderr)
             return 1
         print(_format_line(bundle_name, suite, method, outcome, case))
-        if outcome == "skipped":
-            skipped += 1
-        else:
-            executed += 1
-            if outcome == "failed":
-                failed += 1
-            else:
-                passed += 1
+        counts[bundle_name][outcome] += 1
 
-    print("Executed %d %s cases: %d passed, %d failed, %d skipped"
-          % (executed, UNIT_TARGET, passed, failed, skipped))
-    if executed == 0:
-        print("error: the result bundle holds no executed %s case" % UNIT_TARGET, file=sys.stderr)
-        return 1
-    return 1 if failed else 0
+    status = 0
+    for target, count in counts.items():
+        executed = count["passed"] + count["failed"]
+        print("Executed %d %s cases: %d passed, %d failed, %d skipped"
+              % (executed, target, count["passed"], count["failed"], count["skipped"]))
+        if executed == 0:
+            print("error: the result bundle holds no executed %s case" % target, file=sys.stderr)
+        if executed == 0 or count["failed"]:
+            status = 1
+    return status
 
 
 # Both spellings of the same interface across Xcode releases: the direct
@@ -181,14 +183,14 @@ def _extract(bundle: pathlib.Path):
 
 
 def main(argv) -> int:
-    if len(argv) != 2:
-        print("usage: %s <result bundle path (.xcresult)>" % pathlib.Path(argv[0]).name,
+    if len(argv) < 2:
+        print("usage: %s <result bundle path (.xcresult)> [test target ...]" % pathlib.Path(argv[0]).name,
               file=sys.stderr)
         return 1
     document = _extract(pathlib.Path(argv[1]))
     if document is None:
         return 1
-    return report_tests(document)
+    return report_tests(document, tuple(argv[2:]) or DEFAULT_TARGETS)
 
 
 if __name__ == "__main__":
