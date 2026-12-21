@@ -112,14 +112,20 @@ private final class HistoryClientAdapter: HistoryClient, @unchecked Sendable {
 /// generation or the selection generation it started under, before and after every
 /// `await` it takes.
 ///
-/// # One session's data
+/// # One session's data, and that session's end
 ///
 /// Everything this type merges or displays belongs to the `(client, store)` pair it was
 /// built with, which is one backend's pair: `CardStore` partitions both of its collections
 /// by the normalized backend key, and `AppModel` builds a fresh session — and with it the
 /// resources that read it — when the writer changes backend. A response this coordinator
-/// never asked for cannot arrive here at all, and a late response from the session this
-/// coordinator replaced is silenced by that session's own retirement (`deliverIfCurrent`).
+/// never asked for cannot arrive here at all, and a response that arrives after the session
+/// it was built on was retired is refused here as well as silenced by the app's own
+/// `deliverIfCurrent`: `init(client:store:isOnline:retiredBy:)` registers this type's
+/// retirement with `BackendSession.registerCancellation`, so retiring the backend invalidates
+/// both operation identities, closes both mirrors and sets `isRetired`. Nothing after that
+/// point is cached, sent or published (ADR 0001 item 8) — which matters most for the one
+/// request this type cannot cancel, the page the reused view model is still waiting on, whose
+/// `HistoryViewModel` offers no cancellation for a list operation.
 @MainActor
 @Observable
 final class HistoryCoordinator {
@@ -177,6 +183,14 @@ final class HistoryCoordinator {
     private let adapter: HistoryClientAdapter
     private let viewModel: HistoryViewModel
 
+    /// Whether the backend session this coordinator was built on has been retired.
+    ///
+    /// Set once, by `retire()`, and never cleared. From that point this type is finished:
+    /// every operation the writer could still start is refused, and every callback the
+    /// retired backend may still deliver is dropped before it reaches the store or the
+    /// screen, so the state the surface last read is the state it keeps.
+    private(set) var isRetired = false
+
     /// The in-flight store-only list read: the device's own submissions, or the cached
     /// rows that are on screen before a page is asked for. Cancelled when the list
     /// operation it belongs to is retired.
@@ -228,7 +242,8 @@ final class HistoryCoordinator {
     /// Whether the card states the reused view model reports may still repaint.
     private var isCardMirrored = false
 
-    /// Build the coordinator over one backend session's client and that session's store.
+    /// Build the coordinator over one backend's client and that backend's store, optionally
+    /// tied to the session both came from.
     ///
     /// - Parameters:
     ///   - client: the session's typed client. Never nil here: a device with no backend
@@ -240,8 +255,16 @@ final class HistoryCoordinator {
     ///     which the reused view model maps to a retryable message. The app injects its
     ///     reachability monitor; the default is a device with a connection, so every
     ///     valid request a configured session makes goes to the network.
+    ///   - retiredBy: the backend session this coordinator belongs to, whose retirement
+    ///     retires this one. Passing it is what ties this type to one session's life: the
+    ///     registration below runs `retire()` when `AppModel` cancels the session the writer
+    ///     left, so a page or card that arrives afterwards is neither cached nor shown. nil
+    ///     is a coordinator nobody retires — the seam the isolated tests use, which drives
+    ///     supersession through scope changes and selections instead. `init(session:isOnline:)`
+    ///     is how the app passes a session, since it holds both the client and the store.
     init(client: any HistoryClient, store: any CardStore,
-         isOnline: @escaping @MainActor () -> Bool) {
+         isOnline: @escaping @MainActor () -> Bool,
+         retiredBy session: BackendSession?) {
         self.store = store
         self.isOnline = isOnline
         let adapter = HistoryClientAdapter(client: client)
@@ -268,12 +291,40 @@ final class HistoryCoordinator {
         viewModel.onCardStateChange = { [weak self] state in
             MainActor.assumeIsolated { self?.absorbCardState(state) }
         }
+        // The session outliving this coordinator is the one case a response can arrive for a
+        // surface that no longer belongs to it, so the retirement is registered here rather
+        // than left to the caller: `AppModel` cancels the session the writer replaced, this
+        // type's identities go with it, and the registration runs at once if the session is
+        // already retired. The reference is weak — a session must not keep a retired
+        // coordinator's screen alive.
+        session?.registerCancellation { [weak self] in
+            self?.retire()
+        }
     }
 
-    /// The coordinator over one session's client and store, on a device whose connection
+    /// The coordinator over one session's client and store, on a device whose reachability
+    /// the app's own monitor reports, retired with that session.
+    ///
+    /// This is the seam the history views build on: one session's client, one session's
+    /// store, and `BackendSession.cancel` as the single act that stops everything this
+    /// coordinator has in flight on that backend.
+    convenience init(session: BackendSession,
+                      isOnline: @escaping @MainActor () -> Bool) {
+        self.init(client: session.client, store: session.store,
+                  isOnline: isOnline, retiredBy: session)
+    }
+
+    /// The coordinator over one backend's client and store with an injected connectivity
+    /// answer, and no session to retire it: the seam the isolated tests use.
+    convenience init(client: any HistoryClient, store: any CardStore,
+                     isOnline: @escaping @MainActor () -> Bool) {
+        self.init(client: client, store: store, isOnline: isOnline, retiredBy: nil)
+    }
+
+    /// The coordinator over one backend's client and store, on a device whose connection
     /// nothing has said anything about: every request a configured session makes goes out.
     convenience init(client: any HistoryClient, store: any CardStore) {
-        self.init(client: client, store: store, isOnline: Self.alwaysOnline)
+        self.init(client: client, store: store, isOnline: Self.alwaysOnline, retiredBy: nil)
     }
 
     /// The connectivity the app's own monitor has not contradicted yet.
@@ -304,6 +355,7 @@ final class HistoryCoordinator {
     /// earlier online session left it — which is why `retry()` checks
     /// `listOperationWentToViewModel` before asking the view model to page from it.
     func refresh(scope newScope: HistoryScope) {
+        guard !isRetired else { return }
         scope = newScope
         retireListWork()
         let generation = listGeneration
@@ -338,8 +390,12 @@ final class HistoryCoordinator {
     /// failure after a list request means the core already treated the page as success
     /// and advanced past a page the store never kept, so paging on would skip the
     /// refused page; Retry reopens from page one until that failure is cleared.
+    ///
+    /// A retired backend has no next page to ask for either, so this sends nothing once
+    /// `isRetired` is set.
+    ///
     func loadMore() {
-        guard scope == .server, isOnline(),
+        guard !isRetired, scope == .server, isOnline(),
               listOperationWentToViewModel,
               listState.failure?.code != "storage",
               listState.hasMore, !listState.isLoading, !listState.isLoadingMore
@@ -369,6 +425,7 @@ final class HistoryCoordinator {
     /// Nothing here retries by itself: a failed page, an offline refresh and a refused
     /// read all wait for the writer to ask again.
     func retry() {
+        guard !isRetired else { return }
         if scope == .server, isOnline() {
             isListMirrored = true
             if listOperationWentToViewModel, listState.failure?.code != "storage" {
@@ -398,6 +455,7 @@ final class HistoryCoordinator {
     /// a faster answer for the card they chose next, and a card read from the store is
     /// checked against this type's own selection identity for the same reason.
     func select(cardID: UUID) {
+        guard !isRetired else { return }
         retireSelection()
         let generation = cardGeneration
         publishCardState(.loading(cardID))
@@ -417,6 +475,7 @@ final class HistoryCoordinator {
     /// The rows are untouched — closing a card is a change of what the writer is looking
     /// at, not a deletion of what the device knows.
     func clearSelection() {
+        guard !isRetired else { return }
         retireSelection()
         publishCardState(.idle)
     }
@@ -433,7 +492,8 @@ final class HistoryCoordinator {
     /// It works for a card read from the store as well as a fetched one, because the rule
     /// is read off the surface's own state rather than off the view model's.
     func applyCorrection(_ card: CardEnvelope) {
-        guard case let .loaded(selectedID, shown) = cardState,
+        guard !isRetired,
+              case let .loaded(selectedID, shown) = cardState,
               selectedID == card.id,
               card.revision >= shown.revision
         else { return }
@@ -442,6 +502,30 @@ final class HistoryCoordinator {
 
     // MARK: - Retirement
 
+    /// Retire this coordinator along with the backend session it was built on.
+    ///
+    /// The writer has moved to another backend, so this surface is gone and everything still
+    /// in flight on the old one is somebody else's news. Both operation identities go, exactly
+    /// as a scope change retires one: the local reads are cancelled, both mirrors close, and
+    /// the reused view model's card fetch is stopped with the selection. `isRetired` then
+    /// refuses every operation the writer could still start, and the two cache callbacks
+    /// refuse it before the store is touched. That last check is what the identities cannot
+    /// do: `HistoryViewModel` offers no cancellation for a list operation, so the page it is
+    /// still waiting on does arrive, lands in `cache(page:)`, and is dropped there rather than
+    /// merged into the retired backend's store and republished over the new session's screen.
+    ///
+    /// Nothing here publishes, so the state the surface last read is the state it keeps —
+    /// including a list still marked loading. The writer is looking at the new session's
+    /// coordinator by the time this runs, and an old backend's last act has no business
+    /// repainting it.
+    ///
+    private func retire() {
+        guard !isRetired else { return }
+        isRetired = true
+        retireListWork()
+        retireSelection()
+    }
+
     /// Retire the current list operation: cancel the local read, take its identity away,
     /// and close the mirror on the reused view model's list states.
     ///
@@ -449,7 +533,9 @@ final class HistoryCoordinator {
     /// "a retired operation cannot repaint" true for the state it reports on its way out
     /// too. The request itself is left running: `HistoryViewModel` has no separate cancel
     /// for a list operation, and a page the backend already accepted is worth caching
-    /// whatever the writer has opened in the meantime.
+    /// whatever the writer has opened in the meantime — as long as the session it belongs to
+    /// is still live, which is the case `retire()` ends and the check inside `cache(page:)`
+    /// then enforces.
     ///
     /// A merge complaint recorded for that retired request goes with it: the writer has moved
     /// on to a new operation, and a page the new one never asked for is not its news.
@@ -568,21 +654,39 @@ final class HistoryCoordinator {
     /// `takeMergeFailure`) — because a page the device could not keep is a page it will be
     /// asked for again, and silence would leave the writer with a list that quietly stopped
     /// growing.
+    ///
+    /// The read-back that follows the merge is held to the same rule, and it is the read that
+    /// fails more often in practice: when it does, the page *is* stored, so the request that
+    /// brought it has no failure of its own to report while the rows the surface can name are
+    /// the ones the store last reported. Recording the same storage failure here is what keeps
+    /// the two honest — the writer is told the list did not move, `loadMore()` refuses to page
+    /// past that failure, and `retry()` reopens from page one, where the rows the store kept
+    /// are read back out. Silencing it would leave the writer at what looks like the end of a
+    /// history the device had merely failed to re-read.
+    ///
+    /// A page from a retired backend is dropped before any of it: `retire()` has said this
+    /// surface no longer keeps or shows that session's data, and the store it would write is
+    /// that session's store.
+    ///
     private func cache(page: HistoryPage) async {
+        guard !isRetired else { return }
         do {
             try await store.mergeServerHistory(page)
             pendingMergeFailure = nil
         } catch {
             pendingMergeFailure = Self.storageFailure
         }
+        guard !isRetired else { return }
         do {
             let items = try await store.serverHistory()
+            guard !isRetired else { return }
             // These are the store's rows as of now, published as a snapshot with its own
             // epoch: a priming read that started before this merge carries an older answer,
             // and the epoch is what keeps it from landing on top of it.
             serverRowsEpoch += 1
             serverRows = items
         } catch {
+            pendingMergeFailure = Self.storageFailure
             return
         }
         republishList()
@@ -597,7 +701,13 @@ final class HistoryCoordinator {
     /// keeps the open card and the snapshot beside it from disagreeing — the display rule
     /// is the storage rule — and it is what makes two history rows that name one card
     /// return the same newest revision whichever one the writer opens.
+    ///
+    /// A card from a retired backend is answered with what the wire brought and written
+    /// nowhere: `retire()` has said this surface no longer keeps that session's data, and the
+    /// state the fetch would have painted into is closed with it.
+    ///
     private func cache(snapshot fetched: FetchedCard) async -> CardEnvelope {
+        guard !isRetired else { return fetched.card }
         do {
             try await store.upsert(fetched.card)
         } catch {
@@ -605,6 +715,7 @@ final class HistoryCoordinator {
             // card this scope already caches under another source phrase. The read below
             // answers for both.
         }
+        guard !isRetired else { return fetched.card }
         do {
             if let cached = try await store.card(id: fetched.card.id) { return cached }
         } catch {
