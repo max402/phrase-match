@@ -663,6 +663,66 @@ class LiveLookupProviderTest {
         }
     }
 
+    @Test
+    @Timeout(120)
+    fun `a budget that closes after decoder submission is a timeout at the pre-wait reading and gives the lease back`() {
+        val name = "spent-after-submit"
+        val budget = Duration.ofMinutes(10)
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val decoderInterrupted = CountDownLatch(1)
+        val blockingDecode: (ByteArray, DraftLanguage, Int) -> DraftDecodeResult = { _, _, _ ->
+            started.countDown()
+            try {
+                release.await()
+            } catch (interrupted: InterruptedException) {
+                decoderInterrupted.countDown()
+                throw interrupted
+            }
+            DraftDecodeResult.Card("""{"marker":"released-too-late"}""")
+        }
+        LoopbackEndpoint { exchange, _ -> respond(exchange, 200, envelopeBytes(russianDraftInner)) }.use { endpoint ->
+            try {
+                // A deterministic fake clock, 175,000,000,000 ns per reading,
+                // against the 600,000,000,000 ns budget. The reading before the
+                // decoder is handed off is 525,000,000,000 ns spent — still
+                // 75,000,000,000 ns short, so the decoder is submitted. The very
+                // next reading, the one decodeVerdict takes immediately before it
+                // would wait on the task, is 700,000,000,000 ns: 100,000,000,000
+                // ns past the budget. The recheck inside the cancellation cleanup
+                // reports TIMEOUT without ever starting the wait, and its finally
+                // cancels a decoder that already began.
+                val clock = FakeClock(startNanos = 1_000_000L, stepNanos = 175_000_000_000L)
+                val result = adapter(
+                    endpoint,
+                    name,
+                    nanoTime = { clock.read() },
+                    timeout = budget,
+                    decodeResponse = blockingDecode,
+                ).generate(request)
+                assertEquals(
+                    DraftResult.Failed(DraftFailureCode.TIMEOUT),
+                    result,
+                    "a budget that closed during the decoder hand-off is a timeout",
+                )
+                assertEquals(1, endpoint.requests.size, "the pre-wait timeout does not resend")
+                // Cancellation must reach any decoder that got running: whichever
+                // side of the hand-off the cancel lands on, none is left blocked.
+                // A decoder that reached the wait was interrupted by the cleanup;
+                // one cancelled before it ran is already gone and never reports.
+                if (started.await(30, TimeUnit.SECONDS)) {
+                    assertTrue(
+                        decoderInterrupted.await(30, TimeUnit.SECONDS),
+                        "cancellation interrupts a decoder that was already running",
+                    )
+                }
+                assertLeaseFree(name)
+            } finally {
+                release.countDown()
+            }
+        }
+    }
+
     // ── AC4: interruption ────────────────────────────────────────────────────
 
     @Test

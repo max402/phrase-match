@@ -242,9 +242,13 @@ internal class FlashNextDraftAdapter(
      * The decoder's four verdicts as the four codes they mean, produced on a
      * cancellable task: validation runs on a daemon thread of its own so a
      * decoder that stalls cannot hold the attempt, or the lease, open past the
-     * budget. The wait is only for the time the single start reading leaves;
-     * a wait that ends first — by expiry, or by the caller's interrupt, which
-     * is put back before it is reported — ends the attempt as
+     * budget. A reading before the task is handed off keeps a spent budget from
+     * submitting it at all. The task is then waited on only for what a fresh
+     * reading, taken immediately before the wait and inside the cancellation
+     * cleanup, still leaves; a budget that closed during the hand-off is spent
+     * before any wait begins, and the cleanup cancels a decoder that already
+     * started. A wait that ends first — by expiry, or by the caller's interrupt,
+     * which is put back before it is reported — ends the attempt as
      * [DraftFailureCode.TIMEOUT] or [DraftFailureCode.INTERRUPTED] and cancels
      * the task with an interrupt, cancelling a finished task changing nothing.
      * Cancellation is requested under the lease. A running decoder can continue
@@ -262,7 +266,15 @@ internal class FlashNextDraftAdapter(
         val task = decoderPool.submit(Callable { decodeResponse(body, DraftLanguage.RUSSIAN, TOKEN_CAP) })
         return try {
             try {
-                when (val decoded = task.get(remainingNanos, TimeUnit.NANOSECONDS)) {
+                // Re-measure the budget with a fresh reading now that the task
+                // is handed off: the wait is for what the single start reading
+                // still leaves, so a budget that closed during the hand-off is
+                // spent before any wait begins, and the finally below cancels a
+                // decoder that already started rather than waiting on it.
+                val waitNanos = timeout.toNanos() - (nanoTime() - startNanos)
+                if (waitNanos <= 0L) {
+                    DraftResult.Failed(DraftFailureCode.TIMEOUT)
+                } else when (val decoded = task.get(waitNanos, TimeUnit.NANOSECONDS)) {
                     is DraftDecodeResult.Card -> DraftResult.Success(decoded.cardJson, provenance())
                     DraftDecodeResult.UnsupportedPhrase -> DraftResult.Failed(DraftFailureCode.UNSUPPORTED_PHRASE)
                     DraftDecodeResult.OutputLimit -> DraftResult.Failed(DraftFailureCode.OUTPUT_LIMIT)
