@@ -638,23 +638,28 @@ class LiveLookupProviderTest {
         val name = "decoder-stall-timeout"
         val started = CountDownLatch(1)
         val release = CountDownLatch(1)
-        val returned = AtomicReference(false)
-        // Nothing counts this latch down: the only way out of the blocking
-        // decoder is the interrupt that cancellation delivers, so `returned`
-        // records a voluntary exit that must never happen.
+        val decoderInterrupted = CountDownLatch(1)
         val blockingDecode: (ByteArray, DraftLanguage, Int) -> DraftDecodeResult = { _, _, _ ->
             started.countDown()
-            release.await()
-            returned.set(true)
+            try {
+                release.await()
+            } catch (interrupted: InterruptedException) {
+                decoderInterrupted.countDown()
+                throw interrupted
+            }
             DraftDecodeResult.Card("""{"marker":"released-too-late"}""")
         }
         LoopbackEndpoint { exchange, _ -> respond(exchange, 200, envelopeBytes(russianDraftInner)) }.use { endpoint ->
-            val result = adapter(endpoint, name, timeout = Duration.ofSeconds(2), decodeResponse = blockingDecode).generate(request)
-            assertEquals(DraftResult.Failed(DraftFailureCode.TIMEOUT), result, "a validation that outlasts the budget")
-            assertTrue(started.await(30, TimeUnit.SECONDS), "the budget is applied to validation, not only to receipt")
-            assertEquals(1, endpoint.requests.size, "a stalled validation does not resend")
-            assertFalse(returned.get(), "the stalled decoder was cancelled mid-decode, never released")
-            assertLeaseFree(name)
+            try {
+                val result = adapter(endpoint, name, timeout = Duration.ofSeconds(2), decodeResponse = blockingDecode).generate(request)
+                assertEquals(DraftResult.Failed(DraftFailureCode.TIMEOUT), result, "a validation that outlasts the budget")
+                assertTrue(started.await(30, TimeUnit.SECONDS), "the budget is applied to validation, not only to receipt")
+                assertEquals(1, endpoint.requests.size, "a stalled validation does not resend")
+                assertTrue(decoderInterrupted.await(30, TimeUnit.SECONDS), "cancellation interrupts the stalled decoder")
+                assertLeaseFree(name)
+            } finally {
+                release.countDown()
+            }
         }
     }
 
@@ -759,30 +764,35 @@ class LiveLookupProviderTest {
         val name = "decoder-stall-interrupt"
         val started = CountDownLatch(1)
         val release = CountDownLatch(1)
-        val returned = AtomicReference(false)
-        // The same never-released decoder as the budget case: the caller's
-        // interrupt must cancel it, and `returned` records the voluntary exit
-        // that cancellation must prevent.
+        val decoderInterrupted = CountDownLatch(1)
         val blockingDecode: (ByteArray, DraftLanguage, Int) -> DraftDecodeResult = { _, _, _ ->
             started.countDown()
-            release.await()
-            returned.set(true)
+            try {
+                release.await()
+            } catch (interrupted: InterruptedException) {
+                decoderInterrupted.countDown()
+                throw interrupted
+            }
             DraftDecodeResult.Card("""{"marker":"released-too-late"}""")
         }
         LoopbackEndpoint { exchange, _ -> respond(exchange, 200, envelopeBytes(russianDraftInner)) }.use { endpoint ->
-            val (result, flagAfter) = onThread(
-                during = { worker ->
-                    assertTrue(awaitRequests(endpoint, 1), "the endpoint must see the POST before the caller is interrupted")
-                    assertTrue(started.await(30, TimeUnit.SECONDS), "validation must be running when the caller interrupts")
-                    worker.interrupt()
-                },
-                body = { adapter(endpoint, name, decodeResponse = blockingDecode).generate(request) },
-            )
-            assertEquals(DraftResult.Failed(DraftFailureCode.INTERRUPTED), result, "the caller stopped a stalled validation")
-            assertTrue(flagAfter, "the interrupt the wait consumed is back on the caller")
-            assertEquals(1, endpoint.requests.size, "the interrupted attempt sent its one POST and no more")
-            assertFalse(returned.get(), "the stalled decoder was cancelled mid-decode, never released")
-            assertLeaseFree(name)
+            try {
+                val (result, flagAfter) = onThread(
+                    during = { worker ->
+                        assertTrue(awaitRequests(endpoint, 1), "the endpoint must see the POST before the caller is interrupted")
+                        assertTrue(started.await(30, TimeUnit.SECONDS), "validation must be running when the caller interrupts")
+                        worker.interrupt()
+                    },
+                    body = { adapter(endpoint, name, decodeResponse = blockingDecode).generate(request) },
+                )
+                assertEquals(DraftResult.Failed(DraftFailureCode.INTERRUPTED), result, "the caller stopped a stalled validation")
+                assertTrue(flagAfter, "the interrupt the wait consumed is back on the caller")
+                assertEquals(1, endpoint.requests.size, "the interrupted attempt sent its one POST and no more")
+                assertTrue(decoderInterrupted.await(30, TimeUnit.SECONDS), "cancellation interrupts the stalled decoder")
+                assertLeaseFree(name)
+            } finally {
+                release.countDown()
+            }
         }
     }
 
@@ -796,10 +806,16 @@ class LiveLookupProviderTest {
             // would compare a huge positive reading against a deadline that wrapped
             // far into the past and call a brand-new budget spent. A subtraction sees
             // the same few thousand nanoseconds on both sides of the wrap.
-            val clock = FakeClock(startNanos = Long.MAX_VALUE - 500L)
-            assertTrue(clock.read() < 0L, "the fixture's first reading wraps into the negatives")
-            val result = adapter(endpoint, "clock-wrap", nanoTime = { clock.read() }).generate(request)
-            assertTrue(result is DraftResult.Success, "a wrapped start is not an expiry, got $result")
+            val clock = FakeClock(startNanos = Long.MAX_VALUE - 2_500L)
+            val readings = mutableListOf<Long>()
+            val result = adapter(
+                endpoint,
+                "clock-wrap",
+                nanoTime = { clock.read().also { readings.add(it) } },
+            ).generate(request)
+            assertTrue(readings.first() > 0L, "the attempt starts before the signed wrap")
+            assertTrue(readings.any { it < 0L }, "the clock wraps during the attempt")
+            assertTrue(result is DraftResult.Success, "the attempt succeeds across the signed wrap, got $result")
             assertEquals(provenance, (result as DraftResult.Success).provenance)
             assertEquals(1, endpoint.requests.size, "and still only one POST")
             assertLeaseFree("clock-wrap")

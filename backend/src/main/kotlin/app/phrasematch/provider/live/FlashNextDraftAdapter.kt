@@ -69,8 +69,8 @@ import java.util.concurrent.TimeoutException
  * difference bounds response receipt — through the wait's own timeout — and the
  * decoder's work, which runs on a cancellable task of its own: the wait is only
  * for what the budget leaves, and a decoder that outlasts it, or whose caller is
- * interrupted while it runs, is cancelled with an interrupt and stopped inside
- * the lease, its result discarded.
+ * interrupted while it runs, receives a cancellation request under the lease.
+ * Its result is discarded, and the decoder stops cooperatively.
  *
  * On expiry or interruption the exchange, the body subscriber and a running
  * decoder task are all cancelled, whatever stage they are at: the subscriber's
@@ -118,17 +118,6 @@ internal class FlashNextDraftAdapter(
         val body = DraftRequestEncoder.encode(config, request)
             ?: return settle(startNanos, DraftResult.Failed(DraftFailureCode.REQUEST_TOO_LARGE))
 
-        // The gate before the send: a caller who has already gone away, or a
-        // budget that encoding has already spent, ends the attempt here, so an
-        // exchange is never handed to the transport and no work is ever
-        // submitted to the model.
-        if (Thread.currentThread().isInterrupted) {
-            return settle(startNanos, DraftResult.Failed(DraftFailureCode.INTERRUPTED))
-        }
-        if (nanoTime() - startNanos >= timeout.toNanos()) {
-            return settle(startNanos, DraftResult.Failed(DraftFailureCode.TIMEOUT))
-        }
-
         val subscriber = BoundedDraftResponseSubscriber(MAX_RESPONSE_BYTES)
         // A fresh client per attempt: nothing here reuses a pooled exchange or a
         // connection across attempts, and the shutdown below releases the
@@ -136,7 +125,16 @@ internal class FlashNextDraftAdapter(
         val client = newClient()
         var exchange: CompletableFuture<HttpResponse<ByteArray>>? = null
         return try {
-            val future = client.sendAsync(postRequest(body), bodyHandler(subscriber))
+            val post = postRequest(body)
+            val handler = bodyHandler(subscriber)
+            // Count transport setup in the budget before submitting any work.
+            if (Thread.currentThread().isInterrupted) {
+                return settle(startNanos, DraftResult.Failed(DraftFailureCode.INTERRUPTED))
+            }
+            if (nanoTime() - startNanos >= timeout.toNanos()) {
+                return settle(startNanos, DraftResult.Failed(DraftFailureCode.TIMEOUT))
+            }
+            val future = client.sendAsync(post, handler)
             exchange = future
             settle(startNanos, await(future, subscriber, startNanos))
         } finally {
@@ -249,10 +247,9 @@ internal class FlashNextDraftAdapter(
      * is put back before it is reported — ends the attempt as
      * [DraftFailureCode.TIMEOUT] or [DraftFailureCode.INTERRUPTED] and cancels
      * the task with an interrupt, cancelling a finished task changing nothing.
-     * The task is cancelled and its thread stopped before returning, so the
-     * cleanup stays inside the lease, and a decoder that throws behaves exactly
-     * as it did when it ran on the caller: the cause is what the attempt
-     * propagates.
+     * Cancellation is requested under the lease. A running decoder can continue
+     * until it observes the interrupt or finishes. If decoding throws before
+     * settlement, the attempt propagates the cause.
      */
     private fun decodeVerdict(body: ByteArray, startNanos: Long): DraftResult {
         val remainingNanos = timeout.toNanos() - (nanoTime() - startNanos)
@@ -280,10 +277,8 @@ internal class FlashNextDraftAdapter(
                 throw failed.cause ?: failed
             }
         } finally {
-            // Cancelling a finished task interrupts nothing and changes nothing;
-            // on every other outcome this is what stops a decoder that outstayed
-            // the budget or its caller, and shutdownNow covers one that ignores
-            // the interrupt — its thread is a daemon, so it cannot outlive the run.
+            // Request interruption and executor shutdown while holding the lease.
+            // A running decoder must cooperate with interruption to stop early.
             task.cancel(true)
             decoderPool.shutdownNow()
         }
