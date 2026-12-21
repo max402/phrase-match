@@ -1808,7 +1808,8 @@ struct HistoryCoordinatorTests {
             #expect(harness.store.count(of: .upsert) == 0,
                     "a retired backend's card must not be written to a store")
             #expect(harness.store.acceptedSnapshots.isEmpty)
-            let storedCard = try await #require(harness.store.peekCard(id: cardIDA))
+            let cachedCard = try await harness.store.peekCard(id: cardIDA)
+            let storedCard = try #require(cachedCard)
             #expect(storedCard.revision == 3,
                     "the revision a retired backend delivered must not replace the cached one")
             #expect(harness.coordinator.cardState == .loading(cardIDA),
