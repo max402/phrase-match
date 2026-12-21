@@ -1,6 +1,7 @@
 package dev.phrasematch.android.contract
 
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.Required
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.descriptors.SerialDescriptor
@@ -17,12 +18,15 @@ import kotlinx.serialization.encoding.Encoder
 // WireJson validates their shape at the decode boundary instead.
 
 /** POST /lookups body and the shared lookup shape: phrase plus the fixed
- *  ru -> de, en language pair. Defaults mirror the contract's const values. */
+ *  ru -> de, en language pair. The defaults mirror the contract's const values
+ *  for Kotlin construction, but the authoritative lookupRequest schema
+ *  requires both keys on the wire — @Required makes their omission a decode
+ *  error rather than silently filling the default. */
 @Serializable
 data class LookupRequest(
     val phrase: String,
-    val sourceLanguage: String = "ru",
-    val targetLanguages: List<String> = listOf("de", "en"),
+    @Required val sourceLanguage: String = "ru",
+    @Required val targetLanguages: List<String> = listOf("de", "en"),
 )
 
 /** Card wire envelope: GET /cards/{id}, a successful PUT /cards/{id}, and the

@@ -36,11 +36,15 @@ object WireValidation {
 
     // Calendar validity on top of the pattern: the format keyword in the
     // schemas. STRICT resolution with a proleptic year rejects impossible
-    // dates such as 2026-02-30 that the pattern alone lets through.
+    // dates such as 2026-02-30 that the pattern alone lets through. The
+    // fraction segment is optional exactly as the pattern's, so canonical
+    // whole-second timestamps parse like the backend's CanonicalUtc does.
     private val UTC_TIMESTAMP_FORMATTER: DateTimeFormatter =
         DateTimeFormatterBuilder()
             .appendPattern("uuuu-MM-dd'T'HH:mm:ss")
+            .optionalStart()
             .appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
+            .optionalEnd()
             .appendLiteral('Z')
             .toFormatter()
             .withResolverStyle(ResolverStyle.STRICT)
@@ -124,8 +128,12 @@ object WireValidation {
         if (value.isEmpty()) {
             fail("$field must contain at least one character")
         }
-        if (value.length > maxLength) {
-            fail("$field must be at most $maxLength characters, was ${value.length}")
+        // The schemas count Unicode code points (maxLength in their
+        // definitions), not UTF-16 units: String.length would reject a
+        // schema-valid value whose characters include supplementary ones.
+        val codePoints = value.codePointCount(0, value.length)
+        if (codePoints > maxLength) {
+            fail("$field must be at most $maxLength characters, was $codePoints")
         }
     }
 
