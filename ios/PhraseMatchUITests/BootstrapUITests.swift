@@ -207,13 +207,13 @@ final class BootstrapUITests: XCTestCase {
 
     /// Replaces a text field's contents.
     ///
-    /// Triple-tapping selects what a text field already holds — a prefilled address as well as
-    /// text typed earlier — so typing replaces it instead of appending, and a single space is a
-    /// usable way to type "nothing": the save trims it and retires the backend. Were the selection
-    /// ever to fail, the typed text would land inside the old text and the save would be refused,
-    /// which these assertions report rather than hide.
+    /// Deletes what the field holds from its end, then types. Selecting it with a triple tap is
+    /// not reliable: on iOS 27 the tap selects nothing in a URL field, the text is appended, and
+    /// a typed space is trimmed away on save, so the old address stays. A single space is still a
+    /// usable way to type "nothing": the save trims it and retires the backend.
     private func enter(_ text: String, in field: XCUIElement) {
-        field.tap(withNumberOfTaps: 3, numberOfTouches: 1)
-        field.typeText(text)
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
+        let held = field.value as? String ?? ""
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: held.count) + text)
     }
 }
