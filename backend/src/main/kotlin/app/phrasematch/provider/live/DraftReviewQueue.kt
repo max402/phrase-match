@@ -198,7 +198,16 @@ internal class DraftReviewQueue internal constructor(
      * nor a regular file (a symlink, a directory) or an id whose artifact
      * exists nowhere throws [DraftQueueException].
      */
-    fun approve(id: UUID) {
+    fun approve(id: UUID) = approve(id) {}
+
+    /**
+     * [approve] with a test hook at the race boundary: the callback runs
+     * after this invocation has observed the pending file as a regular
+     * managed file and before [moveApproved] checks the destination, so a
+     * test can move the artifact in between exactly as a racing approval
+     * would. Production passes the no-op above.
+     */
+    internal fun approve(id: UUID, betweenPendingObservationAndMove: () -> Unit) {
         validate()
         val name = artifactName(id)
         val pendingArtifact = pendingDirectory().resolve(name)
@@ -209,7 +218,10 @@ internal class DraftReviewQueue internal constructor(
                     throw DraftQueueException()
                 }
             PendingArtifactState.UNMANAGED -> throw DraftQueueException()
-            PendingArtifactState.REGULAR -> moveApproved(pendingArtifact, approvedArtifact)
+            PendingArtifactState.REGULAR -> {
+                betweenPendingObservationAndMove()
+                moveApproved(pendingArtifact, approvedArtifact)
+            }
         }
     }
 
@@ -283,9 +295,14 @@ internal class DraftReviewQueue internal constructor(
         // approved, never both. A destination that already holds the id
         // while the pending file is present is a conflicting state, not a
         // repeat approval — reject it rather than let the move decide whose
-        // bytes survive. A symlink standing in for the destination is
-        // unmanaged, so it conflicts too.
-        if (existsNoFollow(approvedArtifact)) throw DraftQueueException()
+        // bytes survive. A destination that already holds the id while the
+        // pending file has gone is the winning side of a race this
+        // invocation observed a moment ago: success (AC4). A symlink
+        // standing in for the destination is unmanaged, so it conflicts.
+        if (existsNoFollow(approvedArtifact)) {
+            if (repeatApprovalSucceeded(pendingArtifact, approvedArtifact)) return
+            throw DraftQueueException()
+        }
         try {
             Files.move(pendingArtifact, approvedArtifact, StandardCopyOption.ATOMIC_MOVE, LinkOption.NOFOLLOW_LINKS)
         } catch (@Suppress("SwallowedException") alreadyApproved: FileAlreadyExistsException) {
