@@ -431,12 +431,13 @@ class PhraseMatchClientTest {
 
     @Test
     fun aBodyThatGoesSilentExpiresUnderTheLookupDeadline() {
-        // The first throttle period carries exactly the accepted frame, and then
-        // nothing arrives for 4 s: no byte wakes the reader, so only a timeout on
-        // the blocked read can end the lookup at its 1 s budget.
+        // The first throttle period carries the accepted frame plus enough filler to
+        // overflow okio's 8192-byte segment buffer, so those bytes really reach the
+        // socket before the pause. Then nothing arrives for 4 s: no byte wakes the
+        // reader, so only a timeout on the blocked read can end the lookup at its
+        // 1 s budget.
         val accepted = streamFrames("wire/generated.sse")[0]
-        val frameBytes = accepted.toByteArray(Charsets.UTF_8).size.toLong()
-        server.enqueue(trickling(accepted + keepAlive(100), frameBytes, 4.seconds))
+        server.enqueue(trickling(accepted + keepAlive(20000), 16384L, 4.seconds))
 
         val started = TimeSource.Monotonic.markNow()
         val outcome = drain(client(lookupDeadline = 1.seconds), budget = 20.seconds)
