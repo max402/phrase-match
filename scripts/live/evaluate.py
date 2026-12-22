@@ -528,8 +528,10 @@ def parse_pending_artifact(text: str, expected_draft_id: str) -> dict:
     missing = sorted(ARTIFACT_KEYS - set(document))
     if missing:
         raise ValueError(f"pending artifact lacks {missing}")
-    if document["schemaVersion"] != 1:
-        raise ValueError(f"pending artifact schemaVersion must be 1, got {document['schemaVersion']!r}")
+    # `!= 1` alone would accept `true` and `1.0` because True == 1 and
+    # 1.0 == 1 in Python; the envelope requires the integer 1.
+    if type(document["schemaVersion"]) is not int or document["schemaVersion"] != 1:
+        raise ValueError(f"pending artifact schemaVersion must be the integer 1, got {document['schemaVersion']!r}")
     draft_id = document["draftId"]
     if not isinstance(draft_id, str) or not UUID_RE.match(draft_id):
         raise ValueError(f"pending artifact draftId is not a canonical lowercase UUID: {draft_id!r}")
@@ -599,8 +601,18 @@ def classify_child_result(result: ChildResult, queue_dir: Path) -> CaseClassific
         )
     artifact_path = queue_dir / "pending" / f"{draft_id}.json"
     raw_draft_text: str | None = None
+    # A leftover symlink must not be read through: the named path has to be a
+    # regular file inside pending/, like the queue directories themselves.
+    if artifact_path.is_symlink():
+        return CaseClassification(
+            outcome=INVALID_OUTPUT,
+            child_stderr_code=stderr_code,
+            raw_response=result.stdout,
+            raw_draft_text=None,
+            reason=f"pending artifact {artifact_path.name} is a symlink and was not followed",
+        )
     try:
-        raw_draft_text = artifact_path.read_text(encoding="utf-8")
+        raw_bytes = artifact_path.read_bytes()
     except FileNotFoundError:
         return CaseClassification(
             outcome=INVALID_OUTPUT,
@@ -616,6 +628,19 @@ def classify_child_result(result: ChildResult, queue_dir: Path) -> CaseClassific
             raw_response=result.stdout,
             raw_draft_text=None,
             reason=f"pending artifact is unreadable: {error}",
+        )
+    try:
+        raw_draft_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as error:
+        # UnicodeDecodeError is a ValueError, not an OSError: a non-UTF-8
+        # pending file must classify this case invalid-output — keeping the
+        # raw bytes as latin-1 text — instead of aborting the whole run.
+        return CaseClassification(
+            outcome=INVALID_OUTPUT,
+            child_stderr_code=stderr_code,
+            raw_response=result.stdout,
+            raw_draft_text=raw_bytes.decode("latin-1"),
+            reason=f"pending artifact is not valid UTF-8: {error}",
         )
     try:
         parse_pending_artifact(raw_draft_text, draft_id)
