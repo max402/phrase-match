@@ -121,6 +121,42 @@ class DraftReviewQueueTest {
     }
 
     @Test
+    fun aQueueInsideTheCheckoutIsRejectedWhenOnlyTheWorkingDirectoryLocatesIt() {
+        assumePosix()
+        assumeTrue(checkoutAboveWorkingDir() != null, "the test needs to run inside a checkout")
+        val checkout = checkNotNull(checkoutAboveWorkingDir()).toRealPath()
+        // An installed jar outside any checkout: a valid code-source path
+        // whose ancestry holds no .git, as a packaged jar installed away
+        // from the repository does. The working directory — the test JVM's,
+        // inside the checkout — must carry the boundary on its own (AC5).
+        val install = Files.createDirectories(tempDir.resolve("install"))
+        Files.setPosixFilePermissions(install, PosixFilePermissions.fromString("rwx------"))
+        val installedJar = install.resolve("phrase-match-draft.jar")
+        Files.write(installedJar, byteArrayOf(0xCA.toByte(), 0xFE.toByte(), 0xBA.toByte(), 0xBE.toByte()))
+
+        val buildDir = checkout.resolve("backend").resolve("build")
+        Files.createDirectories(buildDir)
+        val inside = Files.createTempDirectory(buildDir, "queue-jar-inside")
+        val missingQueue = inside.resolve("not-created-yet")
+        try {
+            // An existing queue root inside the checkout is rejected before
+            // the layout is touched.
+            val existing = Files.createDirectory(inside.resolve("queue"))
+            Files.setPosixFilePermissions(existing, PosixFilePermissions.fromString("rwx------"))
+            assertThrows(DraftQueueException::class.java) { DraftReviewQueue(existing, installedJar).validate() }
+            assertEquals(emptyList<String>(), entryNames(existing))
+
+            // A queue root that does not exist yet is rejected before it is
+            // created.
+            assertThrows(DraftQueueException::class.java) { DraftReviewQueue(missingQueue, installedJar).validate() }
+            assertFalse(Files.exists(missingQueue, LinkOption.NOFOLLOW_LINKS))
+        } finally {
+            Files.deleteIfExists(inside.resolve("queue"))
+            Files.deleteIfExists(inside)
+        }
+    }
+
+    @Test
     fun aMissingQueueUnderAnAliasAboveItsParentIsRejectedBeforeCreation() {
         assumePosix()
         assumeTrue(checkoutAboveWorkingDir() != null, "the test needs to run inside a checkout")
@@ -531,6 +567,56 @@ class DraftReviewQueueTest {
 
         assertEquals(listOf("$id.json"), approvedEntries(queue))
         assertEquals(emptyList<String>(), pendingEntries(queue))
+    }
+
+    @Test
+    fun aConflictingDestinationIsRejectedAndLeavesBothArtifactsUnchanged() {
+        assumePosix()
+        val queue = newValidatedQueue()
+        val store = queueAt(queue)
+        val id = store.enqueue(request, syntheticSuccess())
+
+        // The conflicting state: the same id in both directories. The
+        // approved side carries different bytes, so a move that silently
+        // replaced it — POSIX rename would — would be visible.
+        val pendingArtifact = queue.resolve("pending").resolve("$id.json")
+        val approvedArtifact = queue.resolve("approved").resolve("$id.json")
+        val pendingBytes = Files.readAllBytes(pendingArtifact)
+        val approvedBytes = """{"schemaVersion":1,"draftId":"conflicting"}""".toByteArray()
+        Files.write(approvedArtifact, approvedBytes)
+
+        assertThrows(DraftQueueException::class.java) { store.approve(id) }
+
+        // Both originals remain exactly as they were: the queue's two-state
+        // model refused the conflict instead of picking a winner by rename.
+        assertArrayEquals(pendingBytes, Files.readAllBytes(pendingArtifact))
+        assertArrayEquals(approvedBytes, Files.readAllBytes(approvedArtifact))
+        assertEquals(listOf("$id.json"), pendingEntries(queue))
+        assertEquals(listOf("$id.json"), approvedEntries(queue))
+    }
+
+    @Test
+    fun aConflictingSymlinkDestinationIsRejected() {
+        assumePosix()
+        val queue = newValidatedQueue()
+        val store = queueAt(queue)
+        val id = store.enqueue(request, syntheticSuccess())
+
+        // A symlink standing in for the approved destination is not the
+        // winner's artifact: with the pending file still present, it is a
+        // conflicting destination, not a repeat approval.
+        val pendingArtifact = queue.resolve("pending").resolve("$id.json")
+        val approvedArtifact = queue.resolve("approved").resolve("$id.json")
+        val elsewhere = Files.createFile(tempDir.resolve("outside.json"))
+        Files.createSymbolicLink(approvedArtifact, elsewhere)
+        val pendingBytes = Files.readAllBytes(pendingArtifact)
+
+        assertThrows(DraftQueueException::class.java) { store.approve(id) }
+
+        assertArrayEquals(pendingBytes, Files.readAllBytes(pendingArtifact))
+        assertTrue(Files.isSymbolicLink(approvedArtifact))
+        assertEquals(elsewhere, Files.readSymbolicLink(approvedArtifact))
+        assertEquals(listOf("$id.json"), pendingEntries(queue))
     }
 
     // ── unknown and unmanaged ids ───────────────────────────────────────────

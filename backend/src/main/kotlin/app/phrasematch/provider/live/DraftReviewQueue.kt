@@ -48,11 +48,13 @@ internal class DraftQueueException : Exception("Invalid draft review queue.")
  * ## What [validate] requires
  *
  * - The configured [root] is an **absolute** path (AC5).
- * - The queue sits **outside the checkout**: the checkout is located by
- *   walking up from this class's own code source to the nearest directory
- *   containing a `.git` entry (falling back to the process working
- *   directory), and the queue's real path may neither equal nor sit inside
- *   it (AC5).
+ * - The queue sits **outside the checkout**: the checkouts are located by
+ *   walking up from this class's own code source *and* from the process
+ *   working directory, each ancestry searched independently to the nearest
+ *   directory containing a `.git` entry — an installed jar carries a valid
+ *   code source with no enclosing checkout, so neither search alone keeps
+ *   the boundary when the jar runs from inside a checkout — and the
+ *   queue's real path may neither equal nor sit inside any of them (AC5).
  * - The queue is **under the invoking account's control**: an existing root
  *   must be owned by the invoking user, and every existing ancestor holding
  *   the queue's directory entries must be owned by the invoking user or by
@@ -95,7 +97,17 @@ internal class DraftQueueException : Exception("Invalid draft review queue.")
  * Every failure — validation, serialization, the temporary write, the moves,
  * and an unknown id — surfaces as the fixed [DraftQueueException].
  */
-internal class DraftReviewQueue(private val root: Path) {
+internal class DraftReviewQueue internal constructor(
+    private val root: Path,
+    /**
+     * The code source the checkout boundary is enforced against: this
+     * class's own code-source location by default, or a caller-presented
+     * location — a test presents the path of a jar installed outside the
+     * repository, so the working-directory ancestry carries the boundary
+     * on its own (AC5).
+     */
+    private val codeSource: Path? = null,
+) {
 
     /**
      * Validates the configured queue and brings its layout into existence, so
@@ -179,9 +191,12 @@ internal class DraftReviewQueue(private val root: Path) {
      * A repeat or racing approval — one that finds the final file already
      * present and the pending file absent — returns success (AC4): the
      * artifact the winner placed is the very artifact this call would have
-     * moved. A pending file that is neither absent nor a regular file (a
-     * symlink, a directory) or an id whose artifact exists nowhere throws
-     * [DraftQueueException].
+     * moved. A destination that already holds the id while the pending file
+     * is still present is a conflicting state, not a repeat approval, and
+     * is rejected with both artifacts unchanged — a symlink standing in for
+     * the destination conflicts too. A pending file that is neither absent
+     * nor a regular file (a symlink, a directory) or an id whose artifact
+     * exists nowhere throws [DraftQueueException].
      */
     fun approve(id: UUID) {
         validate()
@@ -264,20 +279,37 @@ internal class DraftReviewQueue(private val root: Path) {
     // ── approval moves ──────────────────────────────────────────────────────
 
     private fun moveApproved(pendingArtifact: Path, approvedArtifact: Path) {
+        // The queue is a two-state model: an artifact is pending *or*
+        // approved, never both. A destination that already holds the id
+        // while the pending file is present is a conflicting state, not a
+        // repeat approval — reject it rather than let the move decide whose
+        // bytes survive. A symlink standing in for the destination is
+        // unmanaged, so it conflicts too.
+        if (existsNoFollow(approvedArtifact)) throw DraftQueueException()
         try {
             Files.move(pendingArtifact, approvedArtifact, StandardCopyOption.ATOMIC_MOVE, LinkOption.NOFOLLOW_LINKS)
         } catch (@Suppress("SwallowedException") alreadyApproved: FileAlreadyExistsException) {
-            // A racing approval won the rename and the final file is there:
-            // the very artifact this call would have moved (AC4).
-            if (!Files.isRegularFile(approvedArtifact, LinkOption.NOFOLLOW_LINKS)) throw DraftQueueException()
+            // A racing approval won the rename between the check above and
+            // this move: success only when the pending file has gone and
+            // the final file is the managed artifact (AC4).
+            if (!repeatApprovalSucceeded(pendingArtifact, approvedArtifact)) throw DraftQueueException()
         } catch (@Suppress("SwallowedException") alreadyMoved: NoSuchFileException) {
             // The pending file vanished under this call — the same race seen
-            // from the other side. Success only when the final file is there.
-            if (!Files.isRegularFile(approvedArtifact, LinkOption.NOFOLLOW_LINKS)) throw DraftQueueException()
+            // from the other side. Success on the same two conditions.
+            if (!repeatApprovalSucceeded(pendingArtifact, approvedArtifact)) throw DraftQueueException()
         } catch (@Suppress("SwallowedException") failed: IOException) {
             throw DraftQueueException()
         }
     }
+
+    /**
+     * The condition under which a lost approval race still counts as a
+     * repeat approval (AC4): the pending file is absent and the final file
+     * is present as a regular, non-symlink artifact.
+     */
+    private fun repeatApprovalSucceeded(pendingArtifact: Path, approvedArtifact: Path): Boolean =
+        stateOf(pendingArtifact) == PendingArtifactState.ABSENT &&
+            Files.isRegularFile(approvedArtifact, LinkOption.NOFOLLOW_LINKS)
 
     /** The state of a queue-managed file path, decided without following symlinks. */
     private enum class PendingArtifactState {
@@ -404,14 +436,15 @@ internal class DraftReviewQueue(private val root: Path) {
     }
 
     /**
-     * True when the queue's resolved location sits inside the checkout: it
-     * is compared against the *real* checkout root for equality or
-     * containment (AC5).
+     * True when the queue's resolved location sits inside any checkout this
+     * process could belong to: it is compared against each discovered
+     * checkout's *real* root for equality or containment (AC5).
      */
-    private fun isInsideCheckout(resolved: Path): Boolean {
-        val checkout = checkoutRoot()?.let { realPath(it) } ?: return false
-        return resolved == checkout || resolved.startsWith(checkout)
-    }
+    private fun isInsideCheckout(resolved: Path): Boolean =
+        checkoutRoots().any { checkout ->
+            val real = realPath(checkout)
+            resolved == real || resolved.startsWith(real)
+        }
 
     /**
      * Checks the configured parent path in traversal order (AC5). A peer
@@ -488,27 +521,48 @@ internal class DraftReviewQueue(private val root: Path) {
     }
 
     /**
-     * The checkout root: the nearest ancestor — at most [MAX_CHECKOUT_HOPS]
-     * up — of this class's own code source directory (its parent when the
-     * code source is a file, as in a packaged jar) that contains a `.git`
-     * entry. Falls back to the process working directory when the code
-     * source carries no location, and to no answer when neither locates a
-     * checkout, in which case the containment check simply passes.
+     * Every checkout this process could place the queue inside: the
+     * ancestries of this class's code-source directory and of the process
+     * working directory, each searched independently for the nearest
+     * directory containing a `.git` entry. An installed jar has a valid
+     * code source with no enclosing checkout, so a single-ancestry search
+     * would disable the containment check when that jar runs from inside a
+     * checkout (AC5). When neither ancestry locates a checkout, the
+     * containment check simply passes.
      */
-    private fun checkoutRoot(): Path? {
-        var candidate =
-            runCatching {
-                val location = DraftReviewQueue::class.java.protectionDomain?.codeSource?.location
-                if (location == null) null else Paths.get(location.toURI())
-            }.getOrNull()
-        candidate =
-            runCatching {
-                if (candidate != null && Files.isRegularFile(candidate)) candidate.parent else candidate
-            }.getOrNull()
-        if (candidate == null) {
-            candidate = runCatching { Paths.get("").toAbsolutePath().normalize() }.getOrNull()
-        }
-        var current = candidate
+    private fun checkoutRoots(): List<Path> =
+        listOfNotNull(codeSourceDirectory(), workingDirectory())
+            .distinct()
+            .mapNotNull { checkoutRootAbove(it) }
+            .distinct()
+
+    /**
+     * The code-source search start: this class's own code-source location —
+     * or the caller-presented [codeSource] — whose directory is taken when
+     * the location is a file, as in a packaged jar. A location that carries
+     * none, or cannot be read as a path, contributes no start.
+     */
+    private fun codeSourceDirectory(): Path? {
+        val start =
+            codeSource
+                ?: runCatching {
+                    DraftReviewQueue::class.java.protectionDomain?.codeSource?.location?.let { Paths.get(it.toURI()) }
+                }.getOrNull()
+                ?: return null
+        return runCatching {
+            if (Files.isRegularFile(start)) start.parent else start
+        }.getOrNull()
+    }
+
+    private fun workingDirectory(): Path? =
+        runCatching { Paths.get("").toAbsolutePath().normalize() }.getOrNull()
+
+    /**
+     * The nearest ancestor — at most [MAX_CHECKOUT_HOPS] up — of [start]
+     * that contains a `.git` entry, or null when the ancestry holds none.
+     */
+    private fun checkoutRootAbove(start: Path): Path? {
+        var current: Path? = start
         var hops = 0
         while (current != null && hops < MAX_CHECKOUT_HOPS) {
             if (existsNoFollow(current.resolve(GIT_MARKER))) return current
