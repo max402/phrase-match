@@ -195,6 +195,14 @@ jobs:
           # shared Swift sources, and the local Swift package the project
           # references (../macos) — its manifest, pins, and sources.
           key: ios-deriveddata-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.version }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('ios/PhraseMatch.xcodeproj/project.pbxproj', 'ios/PhraseMatch/**/*.swift', 'ios/PhraseMatchTests/**/*.swift', 'ios/PhraseMatchUITests/**/*.swift', 'ios/Shared/**/*.swift', 'macos/Package.swift', 'macos/Package.resolved', 'macos/Sources/**/*.swift') }}
+      - name: Report the synthetic reporter cases
+        # The reporter's offline cases in verbose mode: unittest -v prints
+        # one "... ok" / "... FAIL" line per case with its full name, so the
+        # job log names each required synthetic scenario — source identity,
+        # absent targets, a skipped-only target, a failed case and a
+        # missing bundle — before the simulator run.
+        shell: bash
+        run: python3 -m unittest discover -s .github/scripts -p test_report_ios_tests.py -v
       - name: Run iOS unit and UI tests
         # The existing driver: its simulator selection and its exit status
         # are preserved as-is; a failed case in either target fails this
