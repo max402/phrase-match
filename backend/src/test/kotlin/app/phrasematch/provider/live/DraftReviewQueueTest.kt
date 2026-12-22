@@ -570,6 +570,35 @@ class DraftReviewQueueTest {
     }
 
     @Test
+    fun anApprovalWhoseArtifactIsMovedByTheWinnerAfterThePendingObservationSucceeds() {
+        assumePosix()
+        val queue = newValidatedQueue()
+        val store = queueAt(queue)
+        val id = store.enqueue(request, syntheticSuccess())
+
+        val pendingArtifact = queue.resolve("pending").resolve("$id.json")
+        val approvedArtifact = queue.resolve("approved").resolve("$id.json")
+        val bytes = Files.readAllBytes(pendingArtifact)
+
+        // The racing winner moves the artifact between this approval's
+        // observation of the pending file as a regular managed file and
+        // its check of the destination — the stale-observation race (AC4).
+        var winnerMovedTheArtifact = false
+        store.approve(id) {
+            Files.move(pendingArtifact, approvedArtifact, StandardCopyOption.ATOMIC_MOVE)
+            winnerMovedTheArtifact = true
+        }
+
+        // The injected race ran at the boundary, and the losing invocation
+        // found the approved file at the destination check with pending
+        // absent: it returned success instead of throwing.
+        assertTrue(winnerMovedTheArtifact, "the injected winner move must run before the destination check")
+        assertEquals(emptyList<String>(), pendingEntries(queue))
+        assertEquals(listOf("$id.json"), approvedEntries(queue))
+        assertArrayEquals(bytes, Files.readAllBytes(approvedArtifact))
+    }
+
+    @Test
     fun aConflictingDestinationIsRejectedAndLeavesBothArtifactsUnchanged() {
         assumePosix()
         val queue = newValidatedQueue()
