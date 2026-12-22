@@ -132,9 +132,10 @@ class OkHttpPhraseMatchClient(
      *  network I/O at all, and this coroutine parks in [awaitClose], whose
      *  handler is the teardown of the transfer. [awaitClose] runs its handler
      *  when the channel closes — the collector going away, the terminal event, a
-     *  typed failure, a deadline — on whichever thread closed it, which is what
-     *  reaches a reader parked in a socket read as soon as its collector is
-     *  gone: cancelling the call closes the response body, and that read. */
+     *  typed failure, a deadline — when the producer coroutine resumes, on the
+     *  collector's dispatcher, which is what reaches a reader parked in a socket
+     *  read once its collector is gone: cancelling the call closes the response
+     *  body, and that read. */
     private suspend fun ProducerScope<LookupEvent>.streamLookup(request: Request) {
         val started = TimeSource.Monotonic.markNow()
         val call = streamClient.newCall(request)
