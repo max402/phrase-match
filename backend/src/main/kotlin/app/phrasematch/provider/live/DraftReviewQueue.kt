@@ -1,0 +1,511 @@
+package app.phrasematch.provider.live
+
+import app.phrasematch.domain.CanonicalUtc
+import app.phrasematch.domain.DomainJson
+import app.phrasematch.domain.LookupRequest
+import com.fasterxml.jackson.core.JacksonException
+import com.fasterxml.jackson.databind.JsonNode
+import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileAttribute
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
+import java.time.Instant
+import java.util.UUID
+
+/**
+ * The one failure of the private review queue (#118): an unsafe or unusable
+ * queue path, a failed write, or an unknown draft id all surface as this
+ * exception, so the `draft` command can map every queue failure to
+ * `queue_error` without learning *which* check failed or *why*. The message
+ * is fixed and the cause is deliberately absent, exactly as
+ * [DraftConfigurationException] does for configuration: wrapping the
+ * underlying [IOException] or Jackson exception would carry the offending
+ * path or content back out through the exception chain.
+ */
+internal class DraftQueueException : Exception("Invalid draft review queue.")
+
+/**
+ * The private local review queue of the draft path (#118): one directory the
+ * invoking account controls, holding every draft as one complete JSON
+ * artifact under `pending/` and every approved draft under `approved/`.
+ *
+ * The queue is the filesystem half of the review-only draft path: the
+ * `draft` command validates it with [validate] *before* the model is
+ * invoked, so an unsafe or unusable queue fails before any generation can
+ * start (AC5), then persists each [DraftResult.Success] with [enqueue] and
+ * promotes an artifact with [approve].
+ *
+ * ## What [validate] requires
+ *
+ * - The configured [root] is an **absolute** path (AC5).
+ * - The queue sits **outside the checkout**: the checkout is located by
+ *   walking up from this class's own code source to the nearest directory
+ *   containing a `.git` entry (falling back to the process working
+ *   directory), and the queue's real path may neither equal nor sit inside
+ *   it (AC5).
+ * - The queue is **under the invoking account's control**: an existing root
+ *   must be owned by the invoking user, and a root about to be created must
+ *   have a nearest existing ancestor owned by the invoking user or by root
+ *   (the system temporary areas of the supported hosts are root-owned but
+ *   account-writable).
+ * - The layout uses **private directories and files** on the supported POSIX
+ *   hosts: every queue directory the queue owns or verifies is created and
+ *   required to carry owner-only permission bits, and every artifact file is
+ *   written `rw-------`. A filesystem without POSIX attribute views cannot
+ *   provide this and is refused.
+ * - **Managed symlink paths are refused**: the root, `pending/`,
+ *   `approved/`, and each pending artifact are all checked with
+ *   `NOFOLLOW_LINKS`, so a symlink standing in for any of them — including
+ *   the nearest existing ancestor of a root that does not exist yet — is a
+ *   failure, never a silently redirected queue.
+ * - The layout can support **atomic moves**: a probe write creates a
+ *   temporary file in the queue root and moves it atomically into each of
+ *   `pending/` and `approved/`, which proves the three sit on one storage
+ *   pool, that the pool performs atomic moves, and that the account can
+ *   write the queue.
+ *
+ * Symlinks *above* the nearest existing ancestor are not managed by the
+ * queue and are not refused: on macOS the system temporary area itself sits
+ * behind a symlink (`/var` → `/private/var`), and the queue resolves its
+ * root to a real path before managing anything below it.
+ *
+ * ## What [enqueue] and [approve] do
+ *
+ * [enqueue] serializes the complete artifact — `{schemaVersion:1,
+ * draftId, createdAt, request, card, provenance}` with [createdAt] in
+ * [CanonicalUtc] form and [card] the validated card object — writes it to a
+ * temporary file *within the queue*, then moves it atomically to
+ * `pending/<uuid>.json`. A failure at any point leaves the temporary file
+ * cleaned up and no new review artifact behind (AC1). [approve] moves the
+ * original bytes atomically to `approved/<uuid>.json`, byte for byte (AC3);
+ * a repeat or racing approval that finds the final file already present and
+ * the pending file absent returns success (AC4).
+ *
+ * Every failure — validation, serialization, the temporary write, the moves,
+ * and an unknown id — surfaces as the fixed [DraftQueueException].
+ */
+internal class DraftReviewQueue(private val root: Path) {
+
+    /**
+     * Validates the configured queue and brings its layout into existence, so
+     * a caller can run this before any generation and trust that a return
+     * means the queue is absolute, outside the checkout, under the invoking
+     * account's control, symlink-free, private, and able to support the
+     * atomic moves [enqueue] and [approve] perform. Anything else throws
+     * [DraftQueueException]; a validation that fails partway may have
+     * created the queue directories above the failing check, but never an
+     * artifact.
+     */
+    fun validate() {
+        if (!root.isAbsolute) throw DraftQueueException()
+        if (isInsideCheckout()) throw DraftQueueException()
+
+        val invokingUser = System.getProperty("user.name")
+
+        if (existsNoFollow(root)) {
+            rejectSymlink(root)
+            requirePosixSupport(root)
+            val real = realPath(root)
+            if (!isDirectoryNoFollow(real)) throw DraftQueueException()
+            if (ownerName(real) != invokingUser) throw DraftQueueException()
+            requirePrivateDirectory(real)
+        } else {
+            val ancestor = nearestExistingAncestor(root) ?: throw DraftQueueException()
+            rejectSymlink(ancestor)
+            requirePosixSupport(ancestor)
+            if (!isDirectoryNoFollow(ancestor)) throw DraftQueueException()
+            val owner = ownerName(ancestor)
+            if (owner != invokingUser && owner != SUPERUSER) throw DraftQueueException()
+            createPrivateDirectory(root)
+        }
+
+        requirePrivateSubdirectory(root.resolve(PENDING_DIRECTORY), invokingUser)
+        requirePrivateSubdirectory(root.resolve(APPROVED_DIRECTORY), invokingUser)
+
+        probeAtomicMoveSupport()
+    }
+
+    /**
+     * Persists one draft as a single complete artifact and returns its id:
+     * the artifact is serialized first — a card that is not one JSON object
+     * fails here, before any file exists — written to a temporary file
+     * within the queue, and moved atomically to `pending/<uuid>.json`. A
+     * failure anywhere after the temporary file exists removes it, so a
+     * failed enqueue leaves no new review artifact behind (AC1).
+     */
+    fun enqueue(request: LookupRequest, draft: DraftResult.Success): UUID {
+        validate()
+        val id = UUID.randomUUID()
+        val artifact = serializeArtifact(id, request, draft)
+        val temporary = createTemporaryFile()
+        storeArtifact(temporary, pendingDirectory().resolve(artifactName(id)), artifact)
+        return id
+    }
+
+    /**
+     * Promotes the pending artifact `pending/<id>.json` to
+     * `approved/<id>.json` with one atomic move of the original bytes (AC3).
+     *
+     * A repeat or racing approval — one that finds the final file already
+     * present and the pending file absent — returns success (AC4): the
+     * artifact the winner placed is the very artifact this call would have
+     * moved. A pending file that is neither absent nor a regular file (a
+     * symlink, a directory) or an id whose artifact exists nowhere throws
+     * [DraftQueueException].
+     */
+    fun approve(id: UUID) {
+        validate()
+        val name = artifactName(id)
+        val pendingArtifact = pendingDirectory().resolve(name)
+        val approvedArtifact = approvedDirectory().resolve(name)
+        when (stateOf(pendingArtifact)) {
+            PendingArtifactState.ABSENT ->
+                if (!Files.isRegularFile(approvedArtifact, LinkOption.NOFOLLOW_LINKS)) {
+                    throw DraftQueueException()
+                }
+            PendingArtifactState.UNMANAGED -> throw DraftQueueException()
+            PendingArtifactState.REGULAR -> moveApproved(pendingArtifact, approvedArtifact)
+        }
+    }
+
+    // ── artifact serialization ──────────────────────────────────────────────
+
+    /**
+     * The complete artifact as one compact JSON document: schema version,
+     * the draft id the file will carry, the canonical-UTC creation instant,
+     * the [LookupRequest] as submitted, the validated card as the *object*
+     * [DraftResult.Success.cardJson] spells — a card that is not one JSON
+     * object fails here, before any file exists — and the [DraftProvenance]
+     * of the run that produced it (AC2).
+     */
+    private fun serializeArtifact(id: UUID, request: LookupRequest, draft: DraftResult.Success): ByteArray {
+        val card = try {
+            DomainJson.readDocument(draft.cardJson)
+        } catch (@Suppress("SwallowedException") malformed: JacksonException) {
+            null
+        }
+        if (card == null || !card.isObject) throw DraftQueueException()
+        val artifact = DomainJson.mapper.createObjectNode()
+        artifact.put(FIELD_SCHEMA_VERSION, SCHEMA_VERSION)
+        artifact.put(FIELD_DRAFT_ID, id.toString())
+        artifact.put(FIELD_CREATED_AT, CanonicalUtc.format(Instant.now()))
+        artifact.set<JsonNode>(FIELD_REQUEST, DomainJson.mapper.valueToTree(request))
+        artifact.set<JsonNode>(FIELD_CARD, card)
+        artifact.set<JsonNode>(FIELD_PROVENANCE, DomainJson.mapper.valueToTree(draft.provenance))
+        return DomainJson.mapper.writeValueAsBytes(artifact)
+    }
+
+    // ── the atomic write ────────────────────────────────────────────────────
+
+    /**
+     * Writes [artifact] to [temporary], then moves it atomically onto
+     * [target]. Every failure after the temporary file exists removes it,
+     * so no failed write leaves a stray temporary behind in the queue (AC1).
+     */
+    private fun storeArtifact(temporary: Path, target: Path, artifact: ByteArray) {
+        try {
+            Files.write(temporary, artifact)
+            if (existsNoFollow(target)) {
+                // A uuid collision, effectively impossible: refuse rather
+                // than overwrite an artifact the queue already holds.
+                deleteQuietly(temporary)
+                throw DraftQueueException()
+            }
+            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, LinkOption.NOFOLLOW_LINKS)
+        } catch (@Suppress("SwallowedException") failed: IOException) {
+            deleteQuietly(temporary)
+            throw DraftQueueException()
+        }
+    }
+
+    /**
+     * A fresh temporary file within the queue root, private from creation:
+     * creating it is also the probe that proves the invoking account can
+     * write the queue at all.
+     */
+    private fun createTemporaryFile(): Path =
+        try {
+            Files.createTempFile(root, TEMPORARY_FILE_PREFIX, TEMPORARY_FILE_SUFFIX, PRIVATE_FILE_ATTRIBUTES)
+        } catch (@Suppress("SwallowedException") unwritable: IOException) {
+            throw DraftQueueException()
+        }
+
+    // ── approval moves ──────────────────────────────────────────────────────
+
+    private fun moveApproved(pendingArtifact: Path, approvedArtifact: Path) {
+        try {
+            Files.move(pendingArtifact, approvedArtifact, StandardCopyOption.ATOMIC_MOVE, LinkOption.NOFOLLOW_LINKS)
+        } catch (@Suppress("SwallowedException") alreadyApproved: FileAlreadyExistsException) {
+            // A racing approval won the rename and the final file is there:
+            // the very artifact this call would have moved (AC4).
+            if (!Files.isRegularFile(approvedArtifact, LinkOption.NOFOLLOW_LINKS)) throw DraftQueueException()
+        } catch (@Suppress("SwallowedException") alreadyMoved: NoSuchFileException) {
+            // The pending file vanished under this call — the same race seen
+            // from the other side. Success only when the final file is there.
+            if (!Files.isRegularFile(approvedArtifact, LinkOption.NOFOLLOW_LINKS)) throw DraftQueueException()
+        } catch (@Suppress("SwallowedException") failed: IOException) {
+            throw DraftQueueException()
+        }
+    }
+
+    /** The state of a queue-managed file path, decided without following symlinks. */
+    private enum class PendingArtifactState {
+        /** Nothing at the path: an unknown id unless the approved file is there. */
+        ABSENT,
+
+        /** A regular file: the artifact this queue manages. */
+        REGULAR,
+
+        /** Anything else at the path — a symlink, a directory: unmanaged. */
+        UNMANAGED,
+    }
+
+    private fun stateOf(path: Path): PendingArtifactState =
+        try {
+            val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            if (attributes.isRegularFile) PendingArtifactState.REGULAR else PendingArtifactState.UNMANAGED
+        } catch (@Suppress("SwallowedException") missing: NoSuchFileException) {
+            PendingArtifactState.ABSENT
+        } catch (@Suppress("SwallowedException") unusable: IOException) {
+            throw DraftQueueException()
+        }
+
+    // ── validation helpers ──────────────────────────────────────────────────
+
+    /**
+     * Verifies or creates one of the two queue subdirectories: it must be a
+     * real, account-owned, private directory — a symlink, a file, a foreign
+     * owner, or group/other permission bits all fail (AC5) — and a queue
+     * that does not have it yet gets it created private.
+     */
+    private fun requirePrivateSubdirectory(path: Path, invokingUser: String) {
+        if (existsNoFollow(path)) {
+            rejectSymlink(path)
+            if (!isDirectoryNoFollow(path)) throw DraftQueueException()
+            if (ownerName(path) != invokingUser) throw DraftQueueException()
+            requirePrivateDirectory(path)
+            return
+        }
+        try {
+            Files.createDirectory(path, PRIVATE_DIRECTORY_ATTRIBUTES)
+        } catch (@Suppress("SwallowedException") alreadyThere: FileAlreadyExistsException) {
+            // A concurrent validate created it; the checks below verify it.
+        } catch (@Suppress("SwallowedException") failed: IOException) {
+            throw DraftQueueException()
+        }
+        rejectSymlink(path)
+        if (!isDirectoryNoFollow(path)) throw DraftQueueException()
+        if (ownerName(path) != invokingUser) throw DraftQueueException()
+        requirePrivateDirectory(path)
+    }
+
+    private fun createPrivateDirectory(path: Path) {
+        try {
+            Files.createDirectory(path, PRIVATE_DIRECTORY_ATTRIBUTES)
+        } catch (@Suppress("SwallowedException") failed: IOException) {
+            throw DraftQueueException()
+        }
+    }
+
+    /**
+     * A directory carries the queue's privacy exactly when its POSIX
+     * permissions hold owner bits only: a filesystem without POSIX attribute
+     * views cannot provide that privacy and is refused, and so is any
+     * directory whose group or other bits let anyone else in (AC5).
+     */
+    private fun requirePrivateDirectory(path: Path) {
+        requirePosixSupport(path)
+        val permissions =
+            try {
+                Files.getPosixFilePermissions(path)
+            } catch (@Suppress("SwallowedException") unreadable: IOException) {
+                throw DraftQueueException()
+            }
+        if (permissions.any { it != PosixFilePermission.OWNER_READ && it != PosixFilePermission.OWNER_WRITE && it != PosixFilePermission.OWNER_EXECUTE }) {
+            throw DraftQueueException()
+        }
+    }
+
+    /**
+     * Proves the layout supports the atomic moves [enqueue] and [approve]
+     * perform: an atomic move only ever crosses one storage pool, so each
+     * probe creates a temporary file within the queue root — which also
+     * proves the invoking account can write the queue — and moves it
+     * atomically into the target directory. A split layout, a pool without
+     * atomic moves, or an unwritable directory all fail here (AC5). Both
+     * probe files are removed whatever the outcome, so the probe leaves no
+     * artifact behind (AC1).
+     */
+    private fun probeAtomicMoveSupport() {
+        probeMoveInto(pendingDirectory())
+        probeMoveInto(approvedDirectory())
+    }
+
+    private fun probeMoveInto(directory: Path) {
+        val temporary = createTemporaryFile()
+        val probe = directory.resolve(temporary.fileName.toString())
+        try {
+            Files.move(temporary, probe, StandardCopyOption.ATOMIC_MOVE, LinkOption.NOFOLLOW_LINKS)
+        } catch (@Suppress("SwallowedException") unsupported: IOException) {
+            throw DraftQueueException()
+        } finally {
+            deleteQuietly(probe)
+            deleteQuietly(temporary)
+        }
+    }
+
+    /**
+     * True when the queue's path sits inside the checkout: the real path
+     * when it exists, the absolute normalized path otherwise, compared
+     * against the checkout root for equality or containment (AC5).
+     */
+    private fun isInsideCheckout(): Boolean {
+        val checkout = checkoutRoot() ?: return false
+        val probe =
+            try {
+                if (existsNoFollow(root)) root.toRealPath() else root.toAbsolutePath().normalize()
+            } catch (@Suppress("SwallowedException") unreadable: IOException) {
+                root.toAbsolutePath().normalize()
+            }
+        return probe == checkout || probe.startsWith(checkout)
+    }
+
+    /**
+     * The checkout root: the nearest ancestor — at most [MAX_CHECKOUT_HOPS]
+     * up — of this class's own code source directory (its parent when the
+     * code source is a file, as in a packaged jar) that contains a `.git`
+     * entry. Falls back to the process working directory when the code
+     * source carries no location, and to no answer when neither locates a
+     * checkout, in which case the containment check simply passes.
+     */
+    private fun checkoutRoot(): Path? {
+        var candidate =
+            runCatching {
+                val location = DraftReviewQueue::class.java.protectionDomain?.codeSource?.location
+                if (location == null) null else Paths.get(location.toURI())
+            }.getOrNull()
+        candidate =
+            runCatching {
+                if (candidate != null && Files.isRegularFile(candidate)) candidate.parent else candidate
+            }.getOrNull()
+        if (candidate == null) {
+            candidate = runCatching { Paths.get("").toAbsolutePath().normalize() }.getOrNull()
+        }
+        var current = candidate
+        var hops = 0
+        while (current != null && hops < MAX_CHECKOUT_HOPS) {
+            if (existsNoFollow(current.resolve(GIT_MARKER))) return current
+            current = current.parent
+            hops++
+        }
+        return null
+    }
+
+    // ── filesystem primitives ───────────────────────────────────────────────
+
+    /**
+     * The queue's privacy rests on POSIX permission bits, so a path whose
+     * provider offers no POSIX attribute view cannot host the queue and is
+     * refused before anything is created (AC5).
+     */
+    private fun requirePosixSupport(path: Path) {
+        if (Files.getFileAttributeView(path, PosixFileAttributeView::class.java) == null) {
+            throw DraftQueueException()
+        }
+    }
+
+    private fun existsNoFollow(path: Path): Boolean = Files.exists(path, LinkOption.NOFOLLOW_LINKS)
+
+    private fun rejectSymlink(path: Path) {
+        if (Files.isSymbolicLink(path)) throw DraftQueueException()
+    }
+
+    private fun realPath(path: Path): Path =
+        try {
+            path.toRealPath()
+        } catch (@Suppress("SwallowedException") gone: IOException) {
+            throw DraftQueueException()
+        }
+
+    private fun isDirectoryNoFollow(path: Path): Boolean =
+        try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).isDirectory
+        } catch (@Suppress("SwallowedException") gone: IOException) {
+            false
+        }
+
+    private fun ownerName(path: Path): String? =
+        try {
+            Files.getOwner(path).name
+        } catch (@Suppress("SwallowedException") unknown: IOException) {
+            null
+        } catch (@Suppress("SwallowedException") unsupported: UnsupportedOperationException) {
+            null
+        }
+
+    private fun nearestExistingAncestor(path: Path): Path? {
+        var candidate = path.parent
+        while (candidate != null) {
+            if (existsNoFollow(candidate)) return candidate
+            candidate = candidate.parent
+        }
+        return null
+    }
+
+    private fun deleteQuietly(path: Path) {
+        try {
+            Files.deleteIfExists(path)
+        } catch (@Suppress("SwallowedException") stuck: IOException) {
+            Unit
+        }
+    }
+
+    private fun pendingDirectory(): Path = root.resolve(PENDING_DIRECTORY)
+
+    private fun approvedDirectory(): Path = root.resolve(APPROVED_DIRECTORY)
+
+    private fun artifactName(id: UUID): String = "$id.json"
+
+    private companion object {
+        private const val PENDING_DIRECTORY = "pending"
+        private const val APPROVED_DIRECTORY = "approved"
+        private const val TEMPORARY_FILE_PREFIX = ".draft-"
+        private const val TEMPORARY_FILE_SUFFIX = ".tmp"
+        private const val SCHEMA_VERSION = 1
+        private const val SUPERUSER = "root"
+        private const val GIT_MARKER = ".git"
+        private const val MAX_CHECKOUT_HOPS = 64
+
+        private const val FIELD_SCHEMA_VERSION = "schemaVersion"
+        private const val FIELD_DRAFT_ID = "draftId"
+        private const val FIELD_CREATED_AT = "createdAt"
+        private const val FIELD_REQUEST = "request"
+        private const val FIELD_CARD = "card"
+        private const val FIELD_PROVENANCE = "provenance"
+
+        private val PRIVATE_DIRECTORY_PERMISSIONS: Set<PosixFilePermission> =
+            PosixFilePermissions.fromString("rwx------")
+
+        private val PRIVATE_FILE_PERMISSIONS: Set<PosixFilePermission> = PosixFilePermissions.fromString("rw-------")
+
+        /**
+         * The create attributes that make a new directory `rwx------` and a
+         * new file `rw-------` at creation, so the umask never gets the
+         * chance to widen them first.
+         */
+        private val PRIVATE_DIRECTORY_ATTRIBUTES: FileAttribute<Set<PosixFilePermission>> =
+            PosixFilePermissions.asFileAttribute(PRIVATE_DIRECTORY_PERMISSIONS)
+
+        private val PRIVATE_FILE_ATTRIBUTES: FileAttribute<Set<PosixFilePermission>> =
+            PosixFilePermissions.asFileAttribute(PRIVATE_FILE_PERMISSIONS)
+    }
+}
