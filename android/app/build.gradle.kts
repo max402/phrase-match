@@ -5,6 +5,7 @@ plugins {
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
+    alias(libs.plugins.ksp)
 }
 
 // The repository's shared contract fixtures, referenced directly (read-only)
@@ -61,6 +62,14 @@ kotlin {
     }
 }
 
+// Room's schema exporter writes the versioned database description next to
+// the sources (android/app/schemas/<database class>/1.json), where the
+// migration tooling and reviewers can diff it. The file is committed; an
+// unregistered schema change then fails the build instead of drifting.
+ksp {
+    arg("room.schemaLocation", projectDir.resolve("schemas").toString())
+}
+
 dependencies {
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
@@ -72,6 +81,11 @@ dependencies {
     implementation(libs.coroutines.core)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
+    // Room 2.7 merged the Flow/suspend KTX surface into room-runtime, and
+    // 2.8.5 is the newest line whose AAR metadata stays below this project's
+    // compileSdk 36 (room-runtime declares minCompileSdk 34).
+    implementation(libs.room.runtime)
+    ksp(libs.room.compiler)
 
     debugImplementation(libs.compose.ui.tooling)
     debugImplementation(libs.compose.ui.test.manifest)
@@ -85,4 +99,8 @@ dependencies {
     androidTestImplementation(libs.androidx.test.ext.junit)
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.espresso.core)
+    // The persistence tests run on-device: Room's migration test helpers and
+    // runTest/UnconfinedTestDispatcher for the Flow-shaped CardStore reads.
+    androidTestImplementation(libs.room.testing)
+    androidTestImplementation(libs.coroutines.test)
 }
