@@ -378,6 +378,20 @@ class JsonCardTransportTest {
         assertEquals(1, server.requestCount)
     }
 
+    @Test
+    fun saveIsNotRetransmittedOnAnImmediateRetryAfter() = runBlocking {
+        server.enqueue(
+            errorResponse(503, """{"code":"busy","message":"slow down","retryable":true}""")
+                .addHeader("Retry-After", "0")
+        )
+        val failure = runCatching {
+            transport().saveCard(cardId, seedContent(), 3)
+        }.exceptionOrNull()
+
+        assertEquals(ClientFailure.Http(503, ApiError("busy", "slow down", true)), failure)
+        assertEquals(1, server.requestCount)
+    }
+
     // ---- the deadline ---------------------------------------------------------------
 
     @Test
@@ -436,10 +450,16 @@ class JsonCardTransportTest {
         assertNull(client.cache)
         // The JSON client's call timeout is its request deadline …
         assertEquals(15_000, client.callTimeoutMillis)
+        assertEquals(15_000, client.connectTimeoutMillis)
+        assertEquals(15_000, client.readTimeoutMillis)
+        assertEquals(15_000, client.writeTimeoutMillis)
         // … and the streaming client built from the same configuration takes
         // the independent lookup deadline instead.
         val streaming = newHttpClient(configuration, configuration.lookupDeadline)
         assertEquals(120_000, streaming.callTimeoutMillis)
+        assertEquals(120_000, streaming.connectTimeoutMillis)
+        assertEquals(120_000, streaming.readTimeoutMillis)
+        assertEquals(120_000, streaming.writeTimeoutMillis)
     }
 
     @Test

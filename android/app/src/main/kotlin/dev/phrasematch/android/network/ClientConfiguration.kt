@@ -34,7 +34,9 @@ data class ClientConfiguration(
  *  no longer stored), and no connection retries (the one-shot PUT body must
  *  not be retransmitted behind the caller's back).
  *
- *  [deadline] is the call timeout the client enforces — the JSON transport
+ *  [deadline] is the call timeout the client enforces, and also its connect,
+ *  read, and write timeouts so OkHttp's 10 s defaults cannot cut an operation
+ *  short of it — the JSON transport
  *  passes its [ClientConfiguration.requestDeadline] by default; the streaming
  *  transport passes [ClientConfiguration.lookupDeadline]. The transport also
  *  enforces its own deadline in coroutines, so this is the network-layer
@@ -47,4 +49,7 @@ fun newHttpClient(
     .followSslRedirects(false)
     .retryOnConnectionFailure(false)
     .callTimeout(deadline)
+    .connectTimeout(deadline)
+    .readTimeout(deadline)
+    .writeTimeout(deadline)
     .build()

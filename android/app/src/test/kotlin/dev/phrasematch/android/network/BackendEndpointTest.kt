@@ -282,7 +282,25 @@ class BackendEndpointTest {
         assertEquals(EndpointRejection.INVALID_PATH, rejection("https://example.org/a\u0000b"))
     }
 
+    @Test
+    fun pathsOkHttpWouldRewriteAreRejected() {
+        for (raw in listOf(
+            "https://example.org/pm ",
+            "https://example.org/a/../b",
+            "https://example.org/./pm",
+        )) {
+            assertEquals(raw, EndpointRejection.INVALID_PATH, rejection(raw))
+        }
+    }
+
     // ---- IPv6 literals ---------------------------------------------------------
+
+    @Test
+    fun longFormIpv6ProducesTheCanonicalKey() {
+        val endpoint = BackendEndpoint.parse("https://[0000:0:0:0:0:0:0:0001]:8443/pm")
+        assertEquals("https://[::1]:8443/pm", endpoint.backendKey)
+        assertEquals(BackendEndpoint.parse("https://[::1]:8443/pm"), endpoint)
+    }
 
     @Test
     fun ipv6LoopbackIsPreservedAndLocalityCheckedOnParsedBytes() {

@@ -103,7 +103,9 @@ internal class JsonCardTransport(
      *  [ClientFailure.Conflict] after exactly that one PUT — no follow-up GET
      *  (AC4); the caller reloads the card deliberately. A successful save
      *  returns the stored card with its new ETag, verified as in
-     *  [fetchCard]. */
+     *  [fetchCard]. Valid [content] is the caller's precondition:
+     *  structurally invalid content throws [SerializationException] before
+     *  any request is made. */
     suspend fun saveCard(id: UUID, content: CardContent, revision: Long): FetchedCard {
         val bytes = WireJson.encodeContent(content)
         val request = Request.Builder()
