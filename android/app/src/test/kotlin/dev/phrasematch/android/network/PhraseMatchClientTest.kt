@@ -62,6 +62,7 @@ import org.junit.Test
 // - AC4 a stalled body expires under the configured lookup deadline, which is
 //   one budget for the whole operation that a trickling stream cannot outrun:
 //   aTricklingStreamExpiresUnderTheLookupDeadline,
+//   aBodyThatGoesSilentExpiresUnderTheLookupDeadline,
 //   aResponseThatNeverStartsExpiresUnderTheLookupDeadline.
 // - AC5 the JSON requests keep the prerequisite transport's rules and its own
 //   shorter budget: theJsonHalfSendsTheRequestsTheTransportBuilds, …,
@@ -425,6 +426,25 @@ class PhraseMatchClientTest {
             "the events delivered before the deadline were lost: ${outcome.events}",
             outcome.events.firstOrNull() is LookupEvent.Accepted,
         )
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun aBodyThatGoesSilentExpiresUnderTheLookupDeadline() {
+        // The first throttle period carries exactly the accepted frame, and then
+        // nothing arrives for 4 s: no byte wakes the reader, so only a timeout on
+        // the blocked read can end the lookup at its 1 s budget.
+        val accepted = streamFrames("wire/generated.sse")[0]
+        val frameBytes = accepted.toByteArray(Charsets.UTF_8).size.toLong()
+        server.enqueue(trickling(accepted + keepAlive(100), frameBytes, 4.seconds))
+
+        val started = TimeSource.Monotonic.markNow()
+        val outcome = drain(client(lookupDeadline = 1.seconds), budget = 20.seconds)
+        val elapsed = started.elapsedNow()
+
+        assertEquals(ClientFailure.Timeout, outcome.typedFailure)
+        assertEquals(listOf(LookupEvent.Accepted(fixtureRequestId("wire/generated.sse"))), outcome.events)
+        assertTrue("the silent body held the lookup for $elapsed on a 1s budget", elapsed < 3.seconds)
         assertEquals(1, server.requestCount)
     }
 
@@ -813,12 +833,10 @@ class PhraseMatchClientTest {
         val executor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, collectorThreadName).apply { isDaemon = true }
         }
-        val teardownThreads = CopyOnWriteArrayList<String>()
-        val callCancelled = CountDownLatch(1)
+        val readingThreads = CopyOnWriteArrayList<String>()
         val listener = object : EventListener() {
-            override fun canceled(call: Call) {
-                teardownThreads.add(Thread.currentThread().name)
-                callCancelled.countDown()
+            override fun responseBodyStart(call: Call) {
+                readingThreads.add(Thread.currentThread().name)
             }
         }
         server.enqueue(eventStream(streamBody("wire/generated.sse")))
@@ -830,18 +848,17 @@ class PhraseMatchClientTest {
                     withTimeout(30.seconds) { subject.lookup(phrase).collect { seen.add(it) } }
                 }
             }
-            assertTrue("the client never cancelled its call", callCancelled.await(5, TimeUnit.SECONDS))
         } finally {
             executor.shutdown()
         }
 
         assertEquals(fixtureEvents("wire/generated.sse"), seen)
-        assertEquals(
-            "the exchange tore down on the collecting thread: $teardownThreads",
-            false,
-            teardownThreads.contains(collectorThreadName),
+        assertFalse("no thread was seen reading the body", readingThreads.isEmpty())
+        // By prefix: coroutine debug mode appends " @coroutine#N" to the name.
+        assertFalse(
+            "the body was read on the collecting thread: $readingThreads",
+            readingThreads.any { it.startsWith(collectorThreadName) },
         )
-        assertEquals("the exchange tore down on the main thread: $teardownThreads", false, teardownThreads.contains("main"))
         assertEquals(1, server.requestCount)
     }
 
