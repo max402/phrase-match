@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?><!--
+  Auto Backup content rules (pre-31 cloud backup; API 31+ reads
+  data_extraction_rules.xml). The Room database is a locally rebuildable
+  cache whose rows are scoped by backend and whose WAL/rollback sidecars can
+  be half-written at backup time, so the database directory is excluded file
+  by file — the names are PhraseMatchDatabase.DATABASE_NAME and its SQLite
+  sidecars — while everything else the app may back up stays eligible.
+-->
+<full-backup-content>
+    <exclude domain="database" path="phrasematch.db" />
+    <exclude domain="database" path="phrasematch.db-wal" />
+    <exclude domain="database" path="phrasematch.db-shm" />
+    <exclude domain="database" path="phrasematch.db-journal" />
+</full-backup-content>
