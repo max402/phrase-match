@@ -19,6 +19,9 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
 
     val session: StateFlow<BackendSession?> = container.session
 
+    /** False until the store's first value has replaced the placeholder. */
+    val settingsLoaded: StateFlow<Boolean> = container.settingsLoaded
+
     /** A backend change waiting for confirmation, shared across activities. */
     val pendingSettings: StateFlow<AppSettings?> = container.pendingSettings
 

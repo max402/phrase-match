@@ -14,6 +14,7 @@ import dev.phrasematch.android.persistence.PhraseMatchDatabase
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -225,6 +226,42 @@ class BackendSessionTest {
             assertNull(container.session.value)
             assertEquals("http://bad host!", container.settings.value.baseUrl)
         }
+
+    @Test
+    fun storedLocalHttpHostRefusedByTheInstalledPolicyBuildsNoSession() =
+        runTest(UnconfinedTestDispatcher()) {
+            val store = RecordingStore(AppSettings("http://192.168.1.40:8080"))
+            val clients = mutableListOf<FakeClient>()
+            val container = container(store, this, clients, mutableListOf(), policy = NetworkPolicy.installed(""))
+
+            assertNull(container.session.value)
+            assertTrue(clients.isEmpty())
+            assertEquals("http://192.168.1.40:8080", container.settings.value.baseUrl)
+        }
+
+    @Test
+    fun cancelledSaveStaysACancellationInsteadOfAFailureResult() =
+        runTest(UnconfinedTestDispatcher()) {
+            val store = RecordingStore(AppSettings("https://alpha.example.org"))
+            val container = container(store, this, mutableListOf(), mutableListOf())
+            store.failure = CancellationException("cancelled")
+
+            val outcome = runCatching { container.apply(AppSettings("https://beta.example.org")) }
+
+            assertTrue(outcome.exceptionOrNull() is CancellationException)
+        }
+
+    @Test
+    fun settingsReadAsNotLoadedUntilTheStoreEmits() = runTest(UnconfinedTestDispatcher()) {
+        val silent = object : SettingsStore {
+            override val settings: Flow<AppSettings> = emptyFlow()
+            override suspend fun save(settings: AppSettings) {}
+        }
+        assertFalse(container(silent, this, mutableListOf(), mutableListOf()).settingsLoaded.value)
+
+        val store = RecordingStore(AppSettings(null))
+        assertTrue(container(store, this, mutableListOf(), mutableListOf()).settingsLoaded.value)
+    }
 
     // ---- dirty-draft confirmation ------------------------------------------
 
