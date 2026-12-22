@@ -37,6 +37,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -282,18 +283,20 @@ class LiveLookupProviderTest {
         return checkNotNull(outcome.get()) to flagAfter.get()
     }
 
-    /** A monotonic fake clock: every read advances by [stepNanos], wrapping with the Long range. */
+    /**
+     * A monotonic fake clock: every read advances by [stepNanos], wrapping with the Long
+     * range. A reading can land on the caller's thread while the adapter's own decoder task
+     * is [advancing] the same clock, so both move one [AtomicLong] with `addAndGet` and
+     * neither update can be lost.
+     */
     private class FakeClock(startNanos: Long, private val stepNanos: Long = 1_000L) {
-        private var next = startNanos
+        private val next = AtomicLong(startNanos)
 
-        fun read(): Long {
-            next += stepNanos
-            return next
-        }
+        fun read(): Long = next.addAndGet(stepNanos)
 
         /** Moves the clock forward without a read, the way a slow stage of the attempt would. */
         fun advance(nanos: Long) {
-            next += nanos
+            next.addAndGet(nanos)
         }
     }
 
