@@ -47,7 +47,8 @@ enum class EndpointRejection {
      *  `.local`. */
     HOST_NOT_LOCAL_FOR_HTTP,
 
-    /** The path carries a control character OkHttp would silently mangle. */
+    /** The path carries a control character, or anything else OkHttp would
+     *  rewrite (a dot segment, an unescaped space). */
     INVALID_PATH,
 }
 
@@ -191,23 +192,27 @@ data class BackendEndpoint(val baseUrl: HttpUrl, val backendKey: String) {
             // is dropped, a single trailing DNS root dot on the host is
             // preserved verbatim, and trailing path slashes are removed. A
             // non-root path keeps its case and percent-escaping verbatim.
-            val normalized = buildString {
-                append(scheme).append("://")
-                if (ipv6 != null) append('[').append(host).append(']') else append(host)
-                val defaultPort = if (scheme == "https") 443 else 80
-                if (port != null && port != defaultPort) append(':').append(port)
-                var normalizedPath = path
-                while (normalizedPath.endsWith("/")) {
-                    normalizedPath = normalizedPath.dropLast(1)
-                }
-                append(normalizedPath)
-            }
+            val defaultPort = if (scheme == "https") 443 else 80
+            val portSuffix = if (port != null && port != defaultPort) ":$port" else ""
+            val normalizedPath = path.trimEnd('/')
+            val normalized = "$scheme://${bracketed(host)}$portSuffix$normalizedPath"
             val baseUrl = normalized.toHttpUrlOrNull()
                 // Every component was validated above; only a path character
                 // OkHttp still dislikes could land here.
                 ?: throw InvalidEndpointException(EndpointRejection.INVALID_PATH, raw)
-            return BackendEndpoint(baseUrl, normalized)
+            // The key must name the URL that is actually requested.
+            if (baseUrl.encodedPath != normalizedPath.ifEmpty { "/" }) {
+                throw InvalidEndpointException(EndpointRejection.INVALID_PATH, raw)
+            }
+            // One IPv6 address has many spellings; OkHttp's is the canonical one.
+            val keyHost = if (ipv6 != null) baseUrl.host else host
+            val backendKey = "$scheme://${bracketed(keyHost)}$portSuffix$normalizedPath"
+            return BackendEndpoint(baseUrl, backendKey)
         }
+
+        /** An IPv6 host in its URL authority form; any other host unchanged. */
+        private fun bracketed(host: String): String =
+            if (':' in host) "[$host]" else host
 
         /** A scheme token: an ASCII letter, then letters, digits, `+`, or
          *  `-` (RFC 3986 `scheme`, without the case rule). */

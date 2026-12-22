@@ -23,6 +23,10 @@ internal class OneShotJsonBody(private val content: ByteArray) : RequestBody() {
 
     override fun contentLength(): Long = content.size.toLong()
 
+    /** Tells OkHttp not to replay the body in a follow-up, such as after a
+     *  503 with `Retry-After: 0`: that response is returned as it is. */
+    override fun isOneShot(): Boolean = true
+
     @Throws(IOException::class)
     override fun writeTo(sink: BufferedSink) {
         if (written) {
