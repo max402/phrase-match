@@ -225,6 +225,58 @@ private final class FakeCardStore: CardStore, @unchecked Sendable {
     func serverHistory() async throws -> [HistoryItem] { [] }
 }
 
+/// The store half of the delivery tests whose snapshot write must stay
+/// observable mid-flight: every `upsert` parks on a continuation the test
+/// releases, and the recorded upserts stay countable. The other members are
+/// unused by delivery — they answer trivially so the protocol is complete.
+private final class GatedUpsertCardStore: CardStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var upsertedCards: [CardEnvelope] = []
+    private var pendingUpserts: [CheckedContinuation<Void, Never>] = []
+
+    var upserts: [CardEnvelope] {
+        lock.lock(); defer { lock.unlock() }
+        return upsertedCards
+    }
+
+    var upsertCallCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return upsertedCards.count
+    }
+
+    func upsert(_ card: CardEnvelope) async throws {
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Never>) in
+            self.lock.lock()
+            self.upsertedCards.append(card)
+            self.pendingUpserts.append(continuation)
+            self.lock.unlock()
+        }
+    }
+
+    /// Let every parked write finish.
+    func releaseUpserts() {
+        lock.lock()
+        let parked = pendingUpserts
+        pendingUpserts = []
+        lock.unlock()
+        for continuation in parked { continuation.resume() }
+    }
+
+    func card(id: UUID) async throws -> CardEnvelope? { nil }
+
+    func card(phrase: String) async throws -> CardEnvelope? { nil }
+
+    func recordCompletion(card: CardEnvelope, submittedPhrase: String,
+                          completedAt: Date) async throws {}
+
+    func deviceHistory() async throws -> [DeviceHistoryEntry] { [] }
+
+    func mergeServerHistory(_ page: HistoryPage) async throws {}
+
+    func serverHistory() async throws -> [HistoryItem] { [] }
+}
+
 /// The connectivity flag a testable initializer reads: an open made while it
 /// says offline sends no request at all.
 private final class Connectivity: @unchecked Sendable {
@@ -568,8 +620,12 @@ struct CardEditorCoordinatorTests {
             switch (scenario.putStatus, scenario.currentRevision) {
             case (200, let advanced?):
                 // The PUT succeeded and returned the card at the next
-                // revision; the coordinator adopts it.
-                let saved = card(revision: advanced, meaning: edit.meaning)
+                // revision; the coordinator adopts it. The returned content
+                // is distinct from the submitted edit, so "the draft adopts
+                // the returned content" cannot pass by the coordinator never
+                // re-seeding at all.
+                let saved = card(revision: advanced,
+                                 meaning: "Saved elsewhere: \(edit.meaning)")
                 harness.client.completeSave(
                     FetchedCard(card: saved, etag: "\"\(advanced)\""))
                 try await waitUntil("scenario \(scenario.id) to save") {
@@ -638,6 +694,14 @@ struct CardEditorCoordinatorTests {
             default:
                 Issue.record("scenario \(scenario.id): unhandled putStatus \(scenario.putStatus)")
             }
+
+            // The vector's draft-retention verdict, read off the live
+            // draft: it is the user's exact edit on every row that says the
+            // draft is retained, and on the successful-save row the returned
+            // content has replaced it (the returned content is distinct
+            // from the edit, and the adoption is checked in the 200 branch).
+            #expect((harness.coordinator.draft == edit) == scenario.draftRetained,
+                    "scenario \(scenario.id): the draft-retention verdict is wrong")
 
             // The automatic path is exactly one PUT: whatever the outcome,
             // nothing re-submits by itself.
@@ -732,7 +796,10 @@ struct CardEditorCoordinatorTests {
         let original = card(revision: 3)
         let reRead = card(revision: 4, meaning: "Someone else rewrote it.")
         let edit = editedDraft(of: original)
-        let saved = card(revision: 5, meaning: edit.meaning)
+        // The returned content is distinct from the submitted edit, so the
+        // re-seed check at the end cannot pass by the coordinator never
+        // adopting the response.
+        let saved = card(revision: 5, meaning: "Saved elsewhere: \(edit.meaning)")
 
         let conflictBody = Data(
             #"{"code":"precondition_failed","message":"stale revision","retryable":true}"#.utf8)
@@ -1031,6 +1098,117 @@ struct CardEditorCoordinatorTests {
                 "the superseded save upserted a snapshot")
     }
 
+    /// An offline replacement open retires the previous card's in-flight
+    /// save too: connectivity drops before the switch, so B's open is
+    /// blocked, and A's late success — arriving after B is already blocked —
+    /// repaints neither the blocked state nor the store nor the callback.
+    @Test("An offline replacement open retires the prior card's in-flight save")
+    func offlineReplacementOpenRetiresThePriorSave() async throws {
+        let harness = Harness()
+        defer {
+            harness.client.drainRemainingGates(
+                with: FetchedCard(card: card(id: editorCardID, revision: 3),
+                                  etag: "\"3\""))
+        }
+        let cardA = card(id: editorCardID, revision: 3)
+        try await harness.openToEditing(cardA)
+        harness.coordinator.draft = editedDraft(of: cardA)
+
+        harness.coordinator.save()
+        try await harness.awaitSaveCall()
+        #expect(harness.client.saveCalls.last?.id == editorCardID)
+
+        // Connectivity drops, then the writer switches to another card: the
+        // open is blocked offline while A's PUT is still suspended.
+        harness.connectivity.isOffline = true
+        harness.coordinator.open(cardID: otherCardID)
+        await settle()
+        #expect(harness.state.phase == .loadingFailed,
+                "the blocked offline open did not publish the failure")
+        #expect(harness.state.cardID == otherCardID)
+        #expect(harness.state.failure?.code == "offline",
+                "the blocked open did not say offline")
+        #expect(harness.coordinator.draft == nil,
+                "the blocked open did not clear the replaced card's draft")
+        #expect(harness.client.fetchCallCount == 1,
+                "the blocked offline open still reached the client")
+
+        // A's late success arrives after B is blocked: it belongs to a
+        // retired operation and lands nowhere.
+        let lateSaved = card(id: editorCardID, revision: 4)
+        harness.client.completeSave(FetchedCard(card: lateSaved, etag: "\"4\""))
+        await settle()
+        #expect(harness.state.phase == .loadingFailed,
+                "A's late save repainted B's blocked offline open")
+        #expect(harness.state.cardID == otherCardID,
+                "A's late save repainted the screen with A")
+        #expect(harness.coordinator.draft == nil,
+                "A's late save re-seeded B's draft")
+        #expect(harness.saved.all.isEmpty,
+                "A's late save delivered a card")
+        #expect(harness.store.upserts.isEmpty,
+                "A's late save upserted a snapshot")
+    }
+
+    /// A replacement online open retires a delivery suspended mid-upsert:
+    /// A's snapshot write is released only after B is open, and the retired
+    /// delivery reaches neither the screen nor a second upsert.
+    @Test("A replacement open retires a delivery suspended mid-upsert")
+    func replacementOpenRetiresDeliverySuspendedMidUpsert() async throws {
+        let client = GatedCardEditClient()
+        let store = GatedUpsertCardStore()
+        let savedCards = SavedCards()
+        let cardA = card(id: editorCardID, revision: 3)
+        let cardB = card(id: otherCardID, revision: 7)
+
+        let coordinator = CardEditorCoordinator(
+            client: client, store: store, isOffline: { false },
+            onSaved: { card in savedCards.append(card) })
+        coordinator.open(cardID: editorCardID)
+        try await waitUntil("the client to be asked for the open fetch") {
+            client.fetchCallCount >= 1
+        }
+        client.completeFetch(FetchedCard(card: cardA, etag: "\"3\""))
+        try await waitUntil("the editor to reach editing") {
+            coordinator.state.phase == .editing
+        }
+        coordinator.draft = editedDraft(of: cardA)
+        coordinator.save()
+        try await waitUntil("the client to be asked for the save") {
+            client.saveCallCount >= 1
+        }
+        let saved = card(id: editorCardID, revision: 4)
+        client.completeSave(FetchedCard(card: saved, etag: "\"4\""))
+        try await waitUntil("the save to land") {
+            coordinator.state.phase == .saved
+        }
+        // The snapshot write has started and is suspended.
+        try await waitUntil("the snapshot write to suspend") {
+            store.upsertCallCount >= 1
+        }
+
+        // The writer moves to another card while A's write is suspended.
+        coordinator.open(cardID: otherCardID)
+        try await waitUntil("the client to be asked for the second open") {
+            client.fetchCallCount >= 2
+        }
+        client.completeFetch(FetchedCard(card: cardB, etag: "\"7\""))
+        try await waitUntil("the second card to open") {
+            coordinator.state.cardID == otherCardID
+                && coordinator.state.phase == .editing
+        }
+
+        // A's suspended write returns: its delivery was cancelled by the
+        // replacement open, so no callback arrives.
+        store.releaseUpserts()
+        await settle()
+        #expect(savedCards.all.isEmpty,
+                "the replaced delivery reached the screen")
+        #expect(store.upserts == [saved],
+                "the delivery upserted more than the one snapshot")
+        client.drainRemainingGates(with: FetchedCard(card: cardB, etag: "\"7\""))
+    }
+
     /// A coordinator the session dropped delivers nothing: with no live
     /// editor, a late save success has nobody to repaint, and the delivery
     /// dies with the coordinator that owns it.
@@ -1075,6 +1253,60 @@ struct CardEditorCoordinatorTests {
                 "a released coordinator delivered \(saved.all.count) cards")
         #expect(store.upserts.isEmpty,
                 "a released coordinator upserted a snapshot")
+    }
+
+    /// The delivery task does not keep a released coordinator alive across
+    /// the snapshot write: with the write still suspended, the last external
+    /// reference ends, the weak reference clears, and the write's return
+    /// finds no coordinator to deliver to.
+    @Test("A coordinator released during the snapshot write delivers nothing")
+    func releasedDuringSnapshotWriteDeliversNothing() async throws {
+        let client = GatedCardEditClient()
+        let store = GatedUpsertCardStore()
+        let savedCards = SavedCards()
+        weak var weakCoordinator: CardEditorCoordinator?
+        let original = card(revision: 3)
+
+        do {
+            let coordinator = CardEditorCoordinator(
+                client: client, store: store, isOffline: { false },
+                onSaved: { card in savedCards.append(card) })
+            weakCoordinator = coordinator
+            coordinator.open(cardID: editorCardID)
+            try await waitUntil("the client to be asked for the open fetch") {
+                client.fetchCallCount >= 1
+            }
+            client.completeFetch(FetchedCard(card: original, etag: "\"3\""))
+            try await waitUntil("the editor to reach editing") {
+                coordinator.state.phase == .editing
+            }
+            coordinator.draft = editedDraft(of: original)
+            coordinator.save()
+            try await waitUntil("the client to be asked for the save") {
+                client.saveCallCount >= 1
+            }
+            let saved = card(revision: 4)
+            client.completeSave(FetchedCard(card: saved, etag: "\"4\""))
+            try await waitUntil("the snapshot write to suspend") {
+                store.upsertCallCount >= 1
+            }
+        } // The coordinator's last strong reference ends here, with the
+          // snapshot write still suspended.
+
+        try await waitUntil("the coordinator to be released") {
+            weakCoordinator == nil
+        }
+        // The write returns with no coordinator left to deliver to.
+        store.releaseUpserts()
+        await settle()
+        #expect(weakCoordinator == nil,
+                "the delivery task kept the released coordinator alive")
+        #expect(savedCards.all.isEmpty,
+                "a released coordinator delivered \(savedCards.all.count) cards")
+        #expect(store.upserts.count == 1,
+                "the released delivery wrote \(store.upserts.count) snapshots")
+        client.drainRemainingGates(
+            with: FetchedCard(card: original, etag: "\"3\""))
     }
 
     // MARK: Offline open and the two retry paths
@@ -1129,7 +1361,10 @@ struct CardEditorCoordinatorTests {
     /// `retryOpen()` re-issues the failed *initial open* through the open
     /// path — a fresh fetch that re-seeds the draft and lands in editing —
     /// not through the reload path, which would need a draft and a card on
-    /// review that a failed open never had.
+    /// review that a failed open never had. The offline gate is re-read on
+    /// the retry too: a device that has gone offline since the failure sends
+    /// no request and reports the retryable offline failure, and the retry
+    /// succeeds once the device is back.
     @Test("retryOpen reissues the failed initial fetch through the open path")
     func retryOpenUsesTheOpenPath() async throws {
         let harness = Harness()
@@ -1146,6 +1381,21 @@ struct CardEditorCoordinatorTests {
         await settle()
         #expect(harness.state.failure?.code == "transport")
 
+        // The device goes offline before the retry: no further fetch, and
+        // the retryable offline failure replaces the transport one.
+        harness.connectivity.isOffline = true
+        harness.coordinator.retryOpen()
+        await settle()
+        #expect(harness.client.fetchCallCount == 1,
+                "an offline retry after a core failure still reached the client")
+        #expect(harness.state.phase == .loadingFailed)
+        #expect(harness.state.failure?.code == "offline",
+                "the offline retry did not report the offline gate")
+        #expect(harness.state.failure?.retryable == true,
+                "the offline retry is not retryable")
+
+        // Back online: the retry re-issues the open and re-seeds the draft.
+        harness.connectivity.isOffline = false
         harness.coordinator.retryOpen()
         try await harness.awaitFetchCall(count: 2)
         let current = card(revision: 3)
