@@ -34,7 +34,8 @@ class SelectTest(unittest.TestCase):
             self.assertEqual(ci_scope.select([path]), want, path)
 
     def test_shared_unknown_and_empty_changes_run_everything(self):
-        for paths in (["contract/card.schema.json"], [".github/workflows/ci.yml"], ["newthing/x"],
+        for paths in (["contract/card.schema.json"], [".github/workflows/ci.yml"],
+                      [".github/pull_request_template.md"], ["newthing/x"],
                       ["backendish/x"], []):
             self.assertEqual(ci_scope.select(paths), set(ci_scope.JOBS), paths)
         self.assertEqual(ci_scope.select(["README.md"], everything=True), set(ci_scope.JOBS))

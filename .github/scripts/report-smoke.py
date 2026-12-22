@@ -13,10 +13,19 @@ def main(path):
     except OSError as error:
         print("::error::no smoke log: %s" % error)
         return 1
-    checks = [check for line in lines for check in json.loads(line)["checks"]]
-    for check in checks:
-        print("%s smoke %s (0ms)" % ("✔" if check["outcome"] == "pass" else "✖", check["name"]))
-    failed = [check for check in checks if check["outcome"] != "pass"]
+    # One evidence record per phase, in order. The two phases both start with a
+    # "health-ok" check, so the second record's is labelled after the restart to
+    # keep every printed case name distinct.
+    checks = []
+    for index, line in enumerate(lines):
+        for check in json.loads(line)["checks"]:
+            name = check["name"]
+            if index == 1 and name == "health-ok":
+                name = "health-ok-after-restart"
+            checks.append((name, check["outcome"]))
+    for name, outcome in checks:
+        print("%s smoke %s (0ms)" % ("✔" if outcome == "pass" else "✖", name))
+    failed = [(name, outcome) for name, outcome in checks if outcome != "pass"]
     print("%d passed, %d failed" % (len(checks) - len(failed), len(failed)))
     if not checks:
         print("::error::the smoke log records no checks")

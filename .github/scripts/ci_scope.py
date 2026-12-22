@@ -16,7 +16,6 @@ JOBS = ("web", "contract", "backend", "macos", "ios", "smoke")
 
 # First match wins. A trailing "/" is a folder prefix; anything else is an exact path.
 RULES = (
-    (".github/pull_request_template.md", ()),
     (".github/", JOBS),
     ("contract/", JOBS),                 # every suite validates against the shared contract
     ("web/", ("web",)),
