@@ -29,6 +29,12 @@ import java.util.Locale
  * or the regex `\s`: Java's class misses NO-BREAK SPACE (U+00A0) and FIGURE
  * SPACE (U+2007), while `\s` never leaves ASCII at all. U+0085 NEL collapses
  * like any space, while U+FEFF and U+200B ZWSP are not whitespace and stay.
+ *
+ * The class is spelled out code point by code point instead of the
+ * `\p{IsWhite_Space}` / `\p{IsCc}` property prefixes: Android's regex engine
+ * only learned those prefixes in API 29, while the app's minSdk is 26, and
+ * on API 26–28 the prefixed patterns would throw `PatternSyntaxException`
+ * during this object's initialization.
  */
 object PhraseKey {
 
@@ -41,9 +47,13 @@ object PhraseKey {
      */
     const val MAX_PHRASE_CODE_POINTS = 160
 
-    private val UNICODE_WHITESPACE_RUN = Regex("\\p{IsWhite_Space}+")
+    // Unicode White_Space, enumerated: TAB–CR, SPACE, NEL, NBSP,
+    // OGHAM SPACE MARK, the U+2000–U+200A spaces, LINE/PARA separators,
+    // NARROW NBSP, MEDIUM NBSP, IDEOGRAPHIC SPACE.
+    private val UNICODE_WHITESPACE_RUN =
+        Regex("[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+")
 
-    private val CONTROL_CHARACTER = Regex("\\p{IsCc}")
+    private val CONTROL_CHARACTER = Regex("\\p{Cc}")
 
     /**
      * Normalizes [value] to the comparison form above. Idempotent — the final
