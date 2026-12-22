@@ -1,6 +1,6 @@
 # PoC acceptance record
 
-poc-plan §8 requires GUI and automated acceptance to be recorded separately. This page holds the automated record; the manual/browser record follows once its ticket runs.
+poc-plan §8 requires GUI and automated acceptance to be recorded separately. This page holds the automated record (GH-38, GH-39); the manual/browser record filed by GH-115 follows under [Manual acceptance (GH-115)](#manual-acceptance-gh-115) and is observation evidence, not harness output.
 
 ## Automated acceptance (GH-38)
 
@@ -151,6 +151,65 @@ Re-run on 2026-12-20 on this branch, with every command's exit code and result l
 
 §6 records the GUI spot checks separately from this automated record: the macOS app's own timer on a warmed stack, checked in the editor flows rather than by the harness. That record is **pending** with the manual acceptance work tracked in GH-37; the automated numbers above do not stand in for it.
 
-## Manual acceptance — pending
+## Manual acceptance (GH-115)
 
-The browser companion check against the real backend and the macOS GUI flows need the browser acceptance work tracked in GH-37; that record is **pending** until the separate manual acceptance PR files it. The §6 latency cohorts are recorded above, under the Latency gate (GH-39); their GUI spot checks are pending there as well.
+Filed 2026-12-22 on Maxim's Mac (macOS 27.2, arm64) from this branch. Everything under this heading is **observed UI evidence**, distinct from the automated records above, which are harness output: the checks below were performed interactively against a disposable PoC-mode stack and read back through screen captures and the database, not by the smoke harness. The §6 GUI spot check (app timer) stays **pending** — it is not part of this ticket — and #43 still covers the separate reviewed-only browser pass.
+
+### Test evidence (recorded separately from the interactive checks)
+
+Run on 2026-12-22 on this machine (Swift 6.4.2, target `arm64-apple-macosx27.2.0`; Node v24.14.1):
+
+- `swift test --package-path macos`: **exit 0** — `Test run with 24 tests in 4 suites passed` (PhraseMatchAppTests and PhraseMatchCoreTests included).
+- `npm ci --prefix contract`: **exit 0**.
+- `npm --prefix contract test`: **exit 0** — `tests 104`, `suites 14`, `pass 104`, `fail 0`.
+- `node --test web/*.test.mjs`: **exit 0** — `tests 189`, `suites 44`, `pass 189`, `fail 0`.
+
+These four results are the automated portion of this ticket's evidence; the desktop and browser observations below are the interactive portion.
+
+### Stack
+
+- Disposable Compose project `phrasematch-manual-115` started from this repository's `compose.yaml` with `PHRASEMATCH_DB_PORT=55444`: the unrelated `ssh` tunnel (pid 76523) still held 55432 and 55443, as in the 2026-12-19/20 runs above.
+- Backend: `java -jar backend/build/libs/backend-0.1.0.jar` on 127.0.0.1:18081 against `jdbc:postgresql://127.0.0.1:55444/phrasematch`, default PoC-mode fake provider. `/health` answered 200 after 4s, and `lsof -nP -a -p <pid> -iTCP:18081 -sTCP:LISTEN` confirmed the launched process owned the listener.
+- Proxy: `PHRASEMATCH_BASE_URL=http://127.0.0.1:18081 node web/server.mjs` served the companion at http://127.0.0.1:4173 and forwarded `POST /api/v1/lookups` to the backend. Because the backend port is nondefault, both the desktop executable and the Node proxy were pointed at it through `PHRASEMATCH_BASE_URL`, as the ticket's Interfaces section prescribes.
+- Desktop app: built with `macos/scripts/build-app.sh` (`macos/.build/PhraseMatch.app`, ad-hoc signed) and launched with `PHRASEMATCH_BASE_URL=http://127.0.0.1:18081`.
+
+### Observed browser check
+
+Real Chrome build, driven headless over raw CDP: **Google Chrome 159.0.8154.113** (`HeadlessChrome/159.0.0.0` user agent, `--headless=new`), opened against the proxy-served companion page `http://127.0.0.1:4173/`. The generated fake fixture phrase `делать из мухи слона` was typed into the page's phrase field and submitted through the page's own button; a MutationObserver recorded the status/result surfaces. The fresh volume made the lookup cold, so the preview was expected and observed.
+
+Observed order (timestamps are page `performance.now()` milliseconds at the recorded DOM change):
+
+| t | status surface | result surface |
+|---|---|---|
+| 142 | `Looking up…` | empty |
+| 257 | `Provisional result — waiting for the completed card.` | `Provisional` heading with partial card content (meaning and first German variant), provisional flag true |
+| 448 | `Lookup complete.` | completed card: phrase heading, meaning, German variants with register/notes/examples, English variants; provisional flag false |
+
+So the browser evidence is a visible preview followed by a completed card, in that order, through the proxy (`POST /api/v1/lookups`). Stack cleanup for this run is recorded under Cleanup evidence below.
+
+### Observed desktop checks
+
+Each named action below has its observed result; none was pending. The app's global shortcut is ⌃⌥⇧P.
+
+- **Shortcut and focus, TextEdit:** with TextEdit frontmost (a document containing a typed, selected phrase), the shortcut opened the lookup panel and moved keyboard focus to its phrase field: text typed immediately afterwards replaced the field's selected content, verified by reading the field back from a screen capture. The panel does not copy the editor's selection into the field — by design it keeps its previous field text, selected and ready to replace — so the focus requirement is that the field takes the keyboard, which it did.
+- **Shortcut and focus, Sublime Text (the second editor):** same result from Sublime Text frontmost — the shortcut opened the panel, and characters typed from the Sublime context landed in the panel's field (the field read back as `Wsublime-focus-check` after two typed inputs).
+- **Escape:** from both the TextEdit and the Sublime Text contexts, Escape closed the panel and keyboard focus went back to the invoking editor (the frontmost query reported TextEdit, then `sublime_text`, after each Escape). The panel's close button dismisses through the same path (observed once: the window left the screen list).
+- **Menu fallback:** the `PM` status item's menu offers `Look up` with no hotkey-failure item (registration succeeded); clicking it opened the panel — the same route the hotkey uses.
+- **Preview:** the generated fixture card and its history rows were deleted inside the Compose project (`DELETE FROM lookup_history WHERE card_id = …; DELETE FROM card_documents WHERE id = … AND origin = 'generated'`, one row each, psql through `docker compose exec`), making `делать из мухи слона` cold again. Submitting it from the panel showed, in a sequence of rapid screen captures: the previous completed card → **`Provisional - still being refined`** with partial content (frame 6) → the completed card with the full fixture content (frame 7 onward). The preview was visible, then replaced by the complete card.
+- **Typed failure:** submitting `совершенно не поддерживается фразой` produced the failure message `Phrase is not in the seed data - no provider output was available for it.` with no retry hint (the failure is non-retryable), and the failed phrase gained no `lookup_history` row — the database held only the two successful lookups' rows afterwards.
+- **History and corrections:**
+  - A completed card in the open lookup result and in History carries an `Edit…` control at the card's end; it opens a separate `Correct card — PhraseMatch` window with the source read-only and editable meaning/variant fields.
+  - Saving raises the revision: the database moved 1 → 2 → 3 across two saves (the first save re-saved the unchanged meaning; the second carries the corrected meaning ending `[hand-corrected]`), and the editor reported `Saved - revision 3.`
+  - **Immediately:** after closing the editor, the History card page showed the corrected meaning including `[hand-corrected]` without a manual reload.
+  - **From an older entry:** a newer lookup (`копаться в грязном белье`, which became the newer history row) was made, then the older `делать из мухи слона` entry was reopened from the History list — it displayed the latest corrected revision.
+  - **After restart:** the backend process was killed and a new process launched against the same volume (`/health` 200 after 4s). Reopening the History list and the same entry displayed the same latest corrected revision.
+
+### Observation method and environment notes
+
+The app's accessibility tree was degraded in this session (window elements reported zero frames; System Events listed no windows for the app, TextEdit or Sublime), so observations were made by capturing the screen, cropping the panel window's bounds from the capture, and reading the text with Vision OCR; input was CGEvents posted to the session event tap (keyboard, mouse, scroll, and the ⌃⌥⇧P shortcut). Two session quirks to know for the next manual pass, not app findings: the agent host app held the frontmost slot persistently, so the frontmost-app query kept reporting the editor even while the panel had keyboard focus — focus was therefore verified by where typed text landed; and the display sleeps between checks, so every capture is preceded by `caffeinate -u` (a capture taken while the display sleeps is entirely black). Cyrillic typed through System Events `keystroke` came out as repeated `a`s on this keyboard layout; unicode keyboard events preserved it.
+
+### Cleanup evidence
+
+After the checks: the app, the proxy, headless Chrome and the backend were stopped; `docker compose -p phrasematch-manual-115 down -v --remove-orphans` removed the project's container, volume and network, and `docker ps -a`, `docker volume ls` and `docker network ls` filtered on `phrasematch-manual-115` were all empty afterwards. The `PHRASEMATCH_BASE_URL` set with `launchctl setenv` for the `open`-launched app was unset again. The scratch CDP probe script used for the browser check was removed from the checkout; this PR touches only this file.
+
+The §6 latency cohorts' GUI spot checks (app timer) remain **pending** under the Latency gate (GH-39) above; the automated numbers there do not stand in for them.
