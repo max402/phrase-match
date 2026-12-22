@@ -99,9 +99,10 @@ class RoomCardStore(
      * first — `revision <= :revision` is the guard, in SQL, against the row
      * for this backend plus this card id — and insert only when no row
      * exists yet. A losing revision therefore changes no row (item 9), a
-     * fresh card gets its row keyed by its own normalized source phrase,
-     * and the unique phrase index aborts the enclosing transaction when a
-     * second card would take a phrase this scope already answers.
+     * fresh card gets its row keyed by its own normalized source phrase. A
+     * card with a new id for a phrase this scope already holds (the backend's
+     * database was recreated at the same URL) replaces the old snapshot, so
+     * the phrase key stays unique and the completion still commits.
      *
      * Runs inside the caller's transaction. The update list never carries
      * `normalized_phrase`, so nothing here can move a snapshot onto another
@@ -112,11 +113,13 @@ class RoomCardStore(
         val changed = cardDao.replaceIfNotStale(backendKey, card.id, card.revision, cardJson)
         if (changed > 0) return
         if (cardDao.findCardId(backendKey, card.id) != null) return
+        val normalizedPhrase = PhraseKey.normalize(card.content.source.phrase)
+        cardDao.deleteByNormalizedPhrase(backendKey, normalizedPhrase)
         cardDao.insert(
             CardEntity(
                 backend = backendKey,
                 cardId = card.id,
-                normalizedPhrase = PhraseKey.normalize(card.content.source.phrase),
+                normalizedPhrase = normalizedPhrase,
                 revision = card.revision,
                 cardJson = cardJson,
             ),

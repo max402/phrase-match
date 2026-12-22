@@ -64,8 +64,9 @@ kotlin {
 
 // Room's schema exporter writes the versioned database description next to
 // the sources (android/app/schemas/<database class>/1.json), where the
-// migration tooling and reviewers can diff it. The file is committed; an
-// unregistered schema change then fails the build instead of drifting.
+// migration tooling and reviewers can diff it. The file is committed so
+// reviewers see schema changes; Room rejects a mismatched or unmigrated
+// database when it is opened.
 ksp {
     arg("room.schemaLocation", projectDir.resolve("schemas").toString())
 }

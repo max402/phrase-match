@@ -20,8 +20,8 @@ import dev.phrasematch.android.persistence.PhraseMatchDatabase.Companion.DATABAS
  * The schema is exported by Room's KSP processor to
  * `android/app/schemas/<qualified class name>/<version>.json` (the location
  * is set by the `room.schemaLocation` KSP argument in `build.gradle.kts`)
- * and the JSON files are committed, so a schema change without a registered
- * migration fails rather than silently reshaping the file.
+ * and the JSON files are committed so reviewers can see schema changes. Room
+ * rejects a mismatched or unmigrated database when it is opened.
  */
 @Database(
     entities = [CardEntity::class, DeviceHistoryEntity::class],

@@ -223,11 +223,15 @@ class RoomCardStoreTest {
         val first = cardFor(id = "11111111-1111-4111-8111-111111111111", revision = 1)
         store.recordCompletion(first, "делать из мухи слона", Instant.parse("2026-12-11T10:00:00Z"))
 
-        // A second card — a different id — whose source phrase normalizes to
-        // the key the first card already answers. The unique
-        // backend+normalized-phrase key makes that insert a constraint
-        // failure inside the completion transaction, so the already-appended
-        // history row must roll back with it: no half-stored completion.
+        // A test-only trigger fails the rival's cache insert inside the
+        // completion transaction, so the already-appended history row and the
+        // removal of the old phrase holder must roll back with it.
+        database.openHelper.writableDatabase.execSQL(
+            """
+            CREATE TRIGGER fail_card_insert BEFORE INSERT ON cards
+            BEGIN SELECT RAISE(ABORT, 'injected cache failure'); END
+            """,
+        )
         val rival = cardFor(
             id = "22222222-2222-4222-8222-222222222222",
             revision = 5,
@@ -250,6 +254,23 @@ class RoomCardStoreTest {
         assertEquals(first, store.card(UUID.fromString(first.id)))
         assertNull(store.card(UUID.fromString(rival.id)))
         assertEquals(first, store.card("делать из мухи слона"))
+    }
+
+    @Test
+    fun newCardIdForACachedPhraseReplacesTheSnapshotAndKeepsHistory() = runTest {
+        val (database, _) = openNewDatabase()
+        val store = RoomCardStore(database, "https://pilot.example.org")
+        val first = cardFor(id = "11111111-1111-4111-8111-111111111111", revision = 3)
+        store.recordCompletion(first, "делать из мухи слона", Instant.parse("2026-12-11T10:00:00Z"))
+
+        // The same phrase under a new id, as after a recreated backend.
+        val replacement = cardFor(id = "22222222-2222-4222-8222-222222222222", revision = 1)
+        store.recordCompletion(replacement, "делать из мухи слона", Instant.parse("2026-12-11T11:00:00Z"))
+
+        assertEquals(replacement, store.card("делать из мухи слона"))
+        assertEquals(replacement, store.card(UUID.fromString(replacement.id)))
+        assertNull(store.card(UUID.fromString(first.id)))
+        assertEquals(2, store.deviceHistory().first().size)
     }
 
     // ---- AC2: reopen --------------------------------------------------------
@@ -603,11 +624,16 @@ class RoomCardStoreTest {
             "${PhraseMatchDatabase.DATABASE_NAME}-shm",
             "${PhraseMatchDatabase.DATABASE_NAME}-journal",
         )
-        for (ruleName in listOf("backup_rules", "data_extraction_rules")) {
+        val sectionsByRule = mapOf(
+            "backup_rules" to listOf("full-backup-content"),
+            "data_extraction_rules" to listOf("cloud-backup", "device-transfer"),
+        )
+        for ((ruleName, sections) in sectionsByRule) {
             val resourceId = resources.getIdentifier(ruleName, "xml", packageName)
             assertTrue("$ruleName must exist as an xml resource", resourceId != 0)
             val parser = resources.getXml(resourceId)
-            val excluded = mutableSetOf<String>()
+            val excluded = mutableMapOf<String, MutableSet<String>>()
+            var section = ""
             try {
                 var event = parser.next()
                 while (event != XmlPullParser.END_DOCUMENT) {
@@ -617,14 +643,21 @@ class RoomCardStoreTest {
                             "database",
                             parser.getAttributeValue(null, "domain"),
                         )
-                        excluded += parser.getAttributeValue(null, "path")
+                        excluded.getOrPut(section) { mutableSetOf() } +=
+                            parser.getAttributeValue(null, "path")
+                    } else if (event == XmlPullParser.START_TAG) {
+                        section = parser.name
                     }
                     event = parser.next()
                 }
             } finally {
                 parser.close()
             }
-            assertEquals("$ruleName must exclude the database and its sidecars", expected, excluded)
+            assertEquals(
+                "$ruleName must exclude the database and its sidecars in every section",
+                sections.associateWith { expected },
+                excluded,
+            )
         }
     }
 
