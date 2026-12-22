@@ -40,7 +40,13 @@ import PhraseMatchCore
 /// exactly one: `UITestConfiguration` calls ``install(fixture:offline:)`` from `PhraseMatchApp`,
 /// and a unit test calls it directly. Both gates start closed at every install, so a fixture
 /// answers the same way twice running whatever an earlier test or lookup released.
-final class FixtureURLProtocol: URLProtocol {
+///
+/// `@unchecked Sendable`: URLSession makes one instance per response, sets `request` and `client`
+/// before it calls `startLoading`, and calls `startLoading` and `stopLoading` on it in order. This
+/// class's own fields are read and written under `stateLock`, and every callback it makes — stream
+/// headers, frame writes, the stream's finish and its teardown — runs on that response's one serial
+/// drain queue, so a response's work is confined to two places: the lock, and its own queue.
+final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
     /// The stages a fixture delivery pauses at, in the order the fixture's frames arrive.
     ///
     /// A stage holds its own frame and nothing else, yet frames still leave in fixture order:
@@ -164,85 +170,152 @@ final class FixtureURLProtocol: URLProtocol {
         }
     }
 
-    /// Teardown: drop this response's queued stage deliveries so nothing lands on a transfer the
-    /// caller has abandoned, then report the cancellation the session asked for.
+    /// Teardown: stop this response, then — on the same queue its headers and frame writes ran on,
+    /// so every queued drain has either run or seen the stopped state — drop its queued stage
+    /// deliveries and report the cancellation the session asked for.
     override func stopLoading() {
-        let hadQueued = Self.state.dropDeliveries(ownedBy: owner)
         stateLock.lock()
-        let wasOpen = !finished
         stopped = true
-        if wasOpen { finished = true }
+        // Claim the terminal callback here, while the lock is held, so a drain that is mid-write
+        // cannot finish the transfer out from under the cancellation.
+        let claimsCancellation = !settled
+        if claimsCancellation { settled = true }
         stateLock.unlock()
-        guard hadQueued || wasOpen else { return }
-        Self.state.log("stop")
-        if wasOpen {
-            client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+
+        drainQueue.async { [self] in
+            let hadQueued = Self.state.dropDeliveries(ownedBy: owner)
+            guard hadQueued || claimsCancellation else { return }
+            Self.state.log("stop")
+            if claimsCancellation {
+                client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+            }
         }
     }
 
     // MARK: - Streaming one fixture
 
-    /// Send the event-stream headers, then hand over as many frames as their gates allow: the
+    /// Publish the event-stream headers, then hand over as many frames as their gates allow: the
     /// leading `accepted` frame at once, the rest stage by stage.
+    ///
+    /// Nothing is written from here directly — everything goes through ``drain()``, one execution
+    /// context per response — so the headers can never follow a frame a release squeezed in during
+    /// setup.
     private func openStream(to url: URL, frames: [FixtureFrame]) {
         stateLock.lock()
         self.frames = frames
+        self.streamURL = url
         stateLock.unlock()
 
-        // Register before writing anything: a release that lands between the two must still find
-        // this response, and a gate that is already open reports that — the flush below then
-        // covers it.
+        // Register before scheduling anything: a release that lands before the first drain runs
+        // must still find this response, and a gate an earlier release opened is covered by that
+        // same drain, because the drain reads the gates rather than the release's answer.
         for stage in [Stage.preview, .terminal] {
             _ = Self.state.register(stage: stage, owner: owner) { [weak self] in
-                self?.attemptFlush()
+                self?.scheduleDrain()
             }
         }
-
-        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
-                                       headerFields: ["Content-Type": "text/event-stream",
-                                                      "Cache-Control": "no-cache"])!
-        Self.state.log("respond 200")
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        attemptFlush()
+        scheduleDrain()
     }
 
-    /// Write the longest run of frames whose gates are open, and finish the response once the
-    /// last frame has gone.
-    private func attemptFlush() {
+    /// Ask this response's queue for a drain, coalescing with one that is already queued.
+    ///
+    /// The serial queue is the response's single execution context: headers, frame writes, the
+    /// stream's finish and the teardown all run there, in the order they were queued. That is what
+    /// makes an overlapping release impossible to lose — a release that lands while a drain is busy
+    /// or parked can only queue another drain behind it, and ``drain()`` clears its own flag before
+    /// it reads the gates, so a release that lands from that point on is never coalesced away.
+    private func scheduleDrain() {
         stateLock.lock()
-        guard !flushing, !stopped, !finished else {
+        guard !drainScheduled else {
             stateLock.unlock()
             return
         }
-        flushing = true
-        var pending: [FixtureFrame] = []
-        while nextFrame < frames.count {
-            let frame = frames[nextFrame]
-            if let stage = frame.stage, !Self.state.isReleased(stage) { break }
-            pending.append(frame)
-            nextFrame += 1
-        }
-        let completedStream = nextFrame == frames.count
-        if completedStream { finished = true }
+        drainScheduled = true
         stateLock.unlock()
+        drainQueue.async { [self] in drain() }
+    }
 
-        for frame in pending {
-            Self.state.serve(frame.bytes)
-            client?.urlProtocol(self, didLoad: frame.bytes)
-            Self.state.log("deliver \(frame.label)")
-        }
-        guard completedStream else {
+    /// Publish the headers if nobody has yet, write the longest run of frames whose gates are open,
+    /// and finish the response once the last frame has gone.
+    ///
+    /// Every pass starts by clearing `drainScheduled` under the lock and only then looks at the
+    /// gates, and it re-checks the gates after each batch of writes, so a gate opened during a write
+    /// is either written by this pass or by one queued behind it. A pass that finds the response
+    /// stopped — because `stopLoading` ran first — writes nothing at all.
+    private func drain() {
+        while true {
             stateLock.lock()
-            flushing = false
+            if stopped || settled {
+                drainScheduled = false
+                stateLock.unlock()
+                return
+            }
+            drainScheduled = false
+            guard let url = streamURL else {
+                stateLock.unlock()
+                return
+            }
+            let publishHeaders = !headersSent
+            if publishHeaders { headersSent = true }
+            var pending: [FixtureFrame] = []
+            while nextFrame < frames.count {
+                let frame = frames[nextFrame]
+                if let stage = frame.stage, !Self.state.isReleased(stage) { break }
+                pending.append(frame)
+                nextFrame += 1
+            }
+            let completedStream = nextFrame == frames.count
+            let response = publishHeaders
+                ? HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                  headerFields: ["Content-Type": "text/event-stream",
+                                                 "Cache-Control": "no-cache"])!
+                : nil
             stateLock.unlock()
-            return
-        }
 
-        // Every frame is out, so any waiter left under this response's name is a release that raced
-        // the last write. Drop it rather than let it re-enter a finished transfer; the answer to
-        // "was anything queued" is not needed here, because the stream is already complete.
-        _ = Self.state.dropDeliveries(ownedBy: owner)
-        client?.urlProtocolDidFinishLoading(self)
+            if let response {
+                Self.state.log("respond 200")
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            }
+            if !pending.isEmpty {
+                Self.state.holdWritePause()
+                for frame in pending {
+                    Self.state.serve(frame.bytes)
+                    client?.urlProtocol(self, didLoad: frame.bytes)
+                    Self.state.log("deliver \(frame.label)")
+                }
+            }
+
+            if completedStream {
+                stateLock.lock()
+                let claimsFinish = !settled
+                if claimsFinish { settled = true }
+                stateLock.unlock()
+                guard claimsFinish else { return }
+                // Every frame is out, so any waiter left under this response's name is a release
+                // that raced the last write. Drop it rather than let it re-enter a finished
+                // transfer; the answer to "was anything queued" is not needed here, because the
+                // stream is already complete.
+                _ = Self.state.dropDeliveries(ownedBy: owner)
+                client?.urlProtocolDidFinishLoading(self)
+                return
+            }
+            // Nothing gated the stream open again, so this drain is done; a release that lands
+            // after here queues the next one.
+            if pending.isEmpty && !publishHeaders { return }
+        }
+    }
+
+    // MARK: - The one-shot write pause a test arms
+
+    /// Hold the next fixture stream's first frame write until the returned block runs.
+    ///
+    /// The drain publishes its headers and then waits here, which is how a test puts a gate release
+    /// exactly where a real backend would put it — in the middle of a write — instead of hoping a
+    /// yield lands there. A drain that finds no pause armed writes straight through, which is every
+    /// other stream's behaviour, and ``reset()`` drops — and resumes — a pause no stream consumed,
+    /// so an armed pause cannot park a later test.
+    static func armWritePause() -> () -> Void {
+        Self.state.armWritePause()
     }
 
     // MARK: - The conditional card save
@@ -265,11 +338,6 @@ final class FixtureURLProtocol: URLProtocol {
                     message: "the card body must be the complete content in the wire shape", to: url)
             return
         }
-        guard ifMatch == card.etag else {
-            respond(status: 412, code: "stale_revision",
-                    message: "the card changed after \(ifMatch) was read", to: url)
-            return
-        }
 
         // A fixture has no clock: the new revision keeps the timestamp the fixture published and
         // changes only the content and the revision, so a save-and-reopen sequence stays
@@ -280,19 +348,27 @@ final class FixtureURLProtocol: URLProtocol {
                                  provenance: card.envelope.provenance,
                                  content: content)
         let body = (try? WireCoding.makeEncoder().encode(saved)) ?? Data()
-        Self.state.storeCard(ServedCard(body: body,
-                                   etag: "\"\(saved.revision)\"",
-                                   revision: saved.revision,
-                                   envelope: saved))
+        // The validator check and the replacement are one operation on the stored card, so two
+        // overlapping saves that read the same validator cannot both move it to the same next
+        // revision: the loser sees the winner's validator and conflicts.
+        guard Self.state.replaceCard(ifETag: ifMatch,
+                                     with: ServedCard(body: body,
+                                                      etag: "\"\(saved.revision)\"",
+                                                      revision: saved.revision,
+                                                      envelope: saved)) else {
+            respond(status: 412, code: "stale_revision",
+                    message: "the card changed after \(ifMatch) was read", to: url)
+            return
+        }
         respond(status: 200, headers: ["Content-Type": "application/json",
                                        "ETag": "\"\(saved.revision)\""], body: body, to: url)
     }
 
-    /// Fail a transfer outright — a request with no URL, or the offline scenario — and mark it
-    /// finished, because the teardown that follows a reported failure must report nothing extra.
+    /// Fail a transfer outright — a request with no URL, or the offline scenario — and settle it,
+    /// because the teardown that follows a reported failure must report nothing extra.
     private func fail(with error: URLError) {
         stateLock.lock()
-        finished = true
+        settled = true
         stateLock.unlock()
         client?.urlProtocol(self, didFailWithError: error)
     }
@@ -300,7 +376,7 @@ final class FixtureURLProtocol: URLProtocol {
     /// Send one non-streaming response and finish: the JSON routes and every refusal.
     private func respond(status: Int, headers: [String: String], body: Data, to url: URL) {
         stateLock.lock()
-        finished = true
+        settled = true
         stateLock.unlock()
 
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
@@ -319,7 +395,7 @@ final class FixtureURLProtocol: URLProtocol {
             ErrorEnvelope(code: code, message: message, retryable: false))) ?? Data()
         let headers = ["Content-Type": "application/json"]
         stateLock.lock()
-        finished = true
+        settled = true
         stateLock.unlock()
 
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
@@ -337,15 +413,24 @@ final class FixtureURLProtocol: URLProtocol {
     /// queued deliveries.
     private let owner = UUID()
     private let stateLock = NSLock()
-    /// The fixture's frames, in order, as soon as the stream headers are out.
+    /// This response's one execution context: stream headers, frame writes, the stream's finish and
+    /// the teardown all run here, in the order they were queued.
+    private let drainQueue = DispatchQueue(label: "dev.phrasematch.fixture.response")
+    /// The fixture's frames, in order, as soon as the response knows its stream.
     private var frames: [FixtureFrame] = []
-    /// How many of them have been handed over.
+    /// The URL the stream headers are answered on, set with `frames` before the first drain.
+    private var streamURL: URL?
+    /// How many frames have been handed over.
     private var nextFrame = 0
-    /// One flush at a time: a release landing during a write is picked up by that writer's own
-    /// re-check rather than by a second writer racing it.
-    private var flushing = false
+    /// Whether a drain is already queued, so releases coalesce into one instead of piling up. It is
+    /// cleared at the start of a pass, before that pass reads the gates.
+    private var drainScheduled = false
+    /// Whether this response's event-stream headers have gone out.
+    private var headersSent = false
+    /// The caller has abandoned this response, so a queued drain writes nothing.
     private var stopped = false
-    private var finished = false
+    /// This response's terminal callback has been delivered, or claimed by whoever is delivering it.
+    private var settled = false
 
     // MARK: - Route and header checks
 
@@ -386,11 +471,15 @@ final class FixtureURLProtocol: URLProtocol {
     }
 
     /// The UUID a `/api/v1/cards/<id>` path names, or nil for any other path.
+    ///
+    /// The prefix is looked for from the *end* of the path, because the production client keeps a
+    /// configured backend's own path prefix on every route: a launch aimed at
+    /// `https://pilot.example.org/pilot-a` asks for `/pilot-a/api/v1/cards/<id>`, which is the same
+    /// route as `/api/v1/cards/<id>`. The UUID must then be the whole remainder, so
+    /// `…/cards/<id>/notes` names no card.
     private static func cardID(in path: String) -> UUID? {
-        guard path.hasPrefix(cardPathPrefix) else { return nil }
-        let tail = path.dropFirst(cardPathPrefix.count)
-        guard !tail.isEmpty else { return nil }
-        return UUID(uuidString: String(tail))
+        guard let found = path.range(of: cardPathPrefix, options: .backwards) else { return nil }
+        return UUID(uuidString: String(path[found.upperBound...]))
     }
 
     /// The headers a route needs from its caller, in the contract's own order: a body the route
@@ -483,8 +572,8 @@ final class FixtureURLProtocol: URLProtocol {
 
     private static let lookupPath = "/api/v1/lookups"
     private static let historyPath = "/api/v1/history"
-    /// The prefix every card path starts with, so the id is whatever follows it — behind a
-    /// deployment prefix too, since the match is on the contract's own path.
+    /// The contract's own card path, so the id is whatever follows its last occurrence — behind a
+    /// deployment prefix too, since every route is matched on the contract's own path.
     private static let cardPathPrefix = "/api/v1/cards/"
 
     // MARK: - Reading the installed fixtures
@@ -633,9 +722,9 @@ final class FixtureURLProtocol: URLProtocol {
 
 /// Why a fixture could not become this process's answer.
 ///
-/// A UI-test launch whose fixture cannot be read keeps the app's normal transport instead of
-/// replaying the wrong bytes, so the smoke test fails on the behaviour it was checking rather than
-/// on a fixture the build never carried.
+/// A UI-test launch whose fixture cannot be read stops there with this error rather than falling
+/// through to the ordinary transport, so a misspelled or missing fixture is the setup failure it is
+/// instead of a fixture run that quietly talked to a real backend.
 struct FixtureTransportInstallError: Error, CustomStringConvertible {
     let reason: String
     var description: String { reason }
@@ -718,9 +807,9 @@ private struct ServedCard {
 
 /// The one fixture a process replays, its two stage gates, and the trace of what it has done.
 ///
-/// `@unchecked Sendable`: every field is read and written under `lock`, and a queued delivery runs
-/// only after the lock is dropped, so releasing a stage never writes to a transport inside the lock
-/// and never waits on one.
+/// `@unchecked Sendable`: every field is read and written under `lock`, and a queued delivery — like
+/// an armed write pause — runs only after the lock is dropped, so releasing a stage never writes to a
+/// transport inside the lock and never waits on one.
 private final class FixtureState: @unchecked Sendable {
     private let lock = NSLock()
     private var script: FixtureScript?
@@ -733,6 +822,8 @@ private final class FixtureState: @unchecked Sendable {
     private var bytes = Data()
     /// The card the card routes answer with, which a successful save moves forward one revision.
     private var card: ServedCard?
+    /// A one-shot pause a test has armed in front of a stream's first frame write, or nil.
+    private var writePause: DispatchSemaphore?
 
     struct Snapshot {
         let script: FixtureScript
@@ -741,7 +832,7 @@ private final class FixtureState: @unchecked Sendable {
 
     /// Replace everything this process replays, and close both gates.
     func install(script newScript: FixtureScript, offline newOffline: Bool) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         script = newScript
         offline = newOffline
         released = []
@@ -749,10 +840,14 @@ private final class FixtureState: @unchecked Sendable {
         lines = []
         bytes = Data()
         card = newScript.card
+        let armedPause = writePause
+        writePause = nil
+        lock.unlock()
+        armedPause?.signal()
     }
 
     func reset() {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         script = nil
         offline = false
         released = []
@@ -760,6 +855,12 @@ private final class FixtureState: @unchecked Sendable {
         lines = []
         bytes = Data()
         card = nil
+        // A pause no stream ever consumed goes with the fixture, and it is resumed rather than
+        // dropped so a drain already parked on it cannot outlive the test that armed it.
+        let armedPause = writePause
+        writePause = nil
+        lock.unlock()
+        armedPause?.signal()
     }
 
     var isInstalled: Bool {
@@ -789,9 +890,17 @@ private final class FixtureState: @unchecked Sendable {
         return card
     }
 
-    func storeCard(_ saved: ServedCard) {
+    /// Replace the current card with `saved` only while `expected` is still its validator, and report
+    /// whether the replacement happened.
+    ///
+    /// The comparison and the write are one operation under this lock, which is what keeps two
+    /// overlapping saves that read the same validator from both landing at the same next revision:
+    /// the loser compares against the winner's card and reports no.
+    func replaceCard(ifETag expected: String, with saved: ServedCard) -> Bool {
         lock.lock(); defer { lock.unlock() }
+        guard card?.etag == expected else { return false }
         card = saved
+        return true
     }
 
     func isReleased(_ stage: FixtureURLProtocol.Stage) -> Bool {
@@ -822,6 +931,36 @@ private final class FixtureState: @unchecked Sendable {
         waiting[stage] = nil
         lock.unlock()
         for delivery in queued { delivery.run() }
+    }
+
+    /// Arm a one-shot pause in front of the next stream's first frame write, and hand back the block
+    /// that resumes it. The pause stays installed until that block runs, which is how the block knows
+    /// it is the one still owing the signal; resuming twice, or resuming a pause a later install or
+    /// reset already dropped and signalled, changes nothing.
+    func armWritePause() -> () -> Void {
+        let gate = DispatchSemaphore(value: 0)
+        lock.lock(); writePause = gate; lock.unlock()
+        return { [self] in
+            lock.lock()
+            let armed = writePause === gate
+            if armed { writePause = nil }
+            lock.unlock()
+            if armed { gate.signal() }
+        }
+    }
+
+    /// Wait out an armed pause, outside this lock, so a response's drain is held where a test asked
+    /// for it rather than wherever the scheduler liked.
+    ///
+    /// The pause stays installed while the drain waits — dropping it here would leave the arming
+    /// block believing nobody owed a signal, and the drain parked. It goes with the first `resume()`,
+    /// which signals the very gate a parked drain is waiting on, so at most one wait ever consumes
+    /// one signal and a later stream finds no pause armed.
+    func holdWritePause() {
+        lock.lock()
+        let gate = writePause
+        lock.unlock()
+        gate?.wait()
     }
 
     /// Drop everything the response `owner` had queued behind a gate, and report whether it had

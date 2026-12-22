@@ -79,16 +79,15 @@ struct UITestConfiguration {
                          isSharedAcrossProcesses: false)
     }
 
-    /// Install this launch's fixture and build the session its client should run on, or nil when
-    /// the fixture cannot be read.
+    /// Install this launch's fixture and build the session its client should run on.
     ///
-    /// Nil is deliberate: a launch whose fixture is missing from the bundle keeps the app's normal
-    /// transport, so the smoke test fails on the behaviour it was written for instead of passing on
-    /// a real network answer — or, worse, on a different fixture's bytes.
-    func installFixtureSession() -> URLSession? {
-        guard (try? FixtureURLProtocol.install(fixture: fixtureName, offline: offline)) != nil else {
-            return nil
-        }
+    /// - Throws: ``FixtureTransportInstallError`` when this build's bundle does not carry the named
+    ///   fixture, or when the card inside it cannot be read. The error is the caller's to handle
+    ///   rather than an answer here: a fixture run whose fixture is unreadable must not fall through
+    ///   to the ordinary transport and storage, because it would then be driving a real backend while
+    ///   a test believed it was replaying bytes.
+    func installFixtureSession() throws -> URLSession {
+        try FixtureURLProtocol.install(fixture: fixtureName, offline: offline)
         return URLSession(configuration: BackendSession.fixtureSessionConfiguration())
     }
 
