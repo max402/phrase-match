@@ -11,6 +11,7 @@ import dev.phrasematch.android.persistence.CardStore
 import dev.phrasematch.android.persistence.PhraseMatchDatabase
 import java.util.Collections
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -104,6 +105,11 @@ class AppContainer(
      *  replaces the pre-load placeholder. */
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
+    private val _settingsLoaded = MutableStateFlow(false)
+
+    /** False while [settings] still holds the pre-load placeholder. */
+    val settingsLoaded: StateFlow<Boolean> = _settingsLoaded.asStateFlow()
+
     /** The current session, or null while unconfigured. */
     val session: StateFlow<BackendSession?> = _session.asStateFlow()
 
@@ -155,7 +161,7 @@ class AppContainer(
                 }
                 settingsStore.save(settings)
                 _pendingSettings.value = null
-            }
+            }.onFailure { if (it is CancellationException) throw it }
         }
 
     /** Commit the pending backend change: persist it, which replaces the
@@ -166,7 +172,7 @@ class AppContainer(
             runCatching {
                 settingsStore.save(pending)
                 _pendingSettings.value = null
-            }
+            }.onFailure { if (it is CancellationException) throw it }
         }
 
     /** Drop the pending backend change: the stored settings, the session, and
@@ -194,11 +200,13 @@ class AppContainer(
     private suspend fun onSettingsPersisted(persisted: AppSettings) {
         changeMutex.withLock {
             _settings.value = persisted
-            // A stored value that no longer parses (a setting written by a
-            // future, stricter build) reads as unconfigured here without
-            // killing the settings collection: the user fixes it in Settings,
-            // and the raw value stays visible to do that with.
-            val endpoint = persisted.baseUrl?.let { runCatching { BackendEndpoint.parse(it) }.getOrNull() }
+            _settingsLoaded.value = true
+            // A stored value that no longer parses, or whose cleartext host
+            // this build's installed policy refuses (saved by a build with
+            // more exceptions), gets no session here without killing the
+            // settings collection: the user fixes it in Settings, and the raw
+            // value stays visible to do that with.
+            val endpoint = runCatching { candidateEndpoint(persisted) }.getOrNull()
             val previous = _session.value
             if (previous != null && endpoint != null &&
                 previous.endpoint.backendKey == endpoint.backendKey

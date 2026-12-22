@@ -23,8 +23,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             val viewModel = viewModel { AppViewModel(container) }
             val settings by viewModel.settings.collectAsStateWithLifecycle()
+            val settingsLoaded by viewModel.settingsLoaded.collectAsStateWithLifecycle()
             PhraseMatchApp(
-                unconfigured = settings.baseUrl == null,
+                unconfigured = settingsLoaded && settings.baseUrl == null,
                 onOpenSettings = {
                     startActivity(Intent(this, SettingsActivity::class.java))
                 },
