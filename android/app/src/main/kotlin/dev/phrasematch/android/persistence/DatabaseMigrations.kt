@@ -28,8 +28,8 @@ object DatabaseMigrations {
      *  so a repeated page merge stays idempotent from the first version a
      *  device ran this migration on. */
     val MIGRATION_1_2 = object : Migration(1, 2) {
-        override fun migrate(database: SupportSQLiteDatabase) {
-            database.execSQL(
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL(
                 """
                 CREATE TABLE IF NOT EXISTS `server_history` (
                     `backend` TEXT NOT NULL,

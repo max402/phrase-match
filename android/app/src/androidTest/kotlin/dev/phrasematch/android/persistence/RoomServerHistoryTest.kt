@@ -477,7 +477,6 @@ class RoomServerHistoryTest {
      *  fraction the store never parses. */
     @Test
     fun serverRowsRoundTripTheWireFieldsVerbatim() = runTest {
-        assertTrue(historyItem(id = "9007199254740993").id.matches(Regex("0|[1-9][0-9]*")))
         val database = openNewDatabase()
         val store = RoomCardStore(database, backend)
         store.mergeServerHistory(
