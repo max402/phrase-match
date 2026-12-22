@@ -784,19 +784,23 @@ class LiveLookupProviderTest {
             assertTrue(flagAfter, "and the flag is still the caller's on return")
             assertFalse(tooLate in interrupted.toString(), "a discarded card leaves nothing behind ($interrupted)")
 
-            // A validation that both interrupts and crosses the budget reports
-            // interruption first, whatever else is true.
-            val wrapping = FakeClock(startNanos = 1_000_000L)
+            // Set both conditions on the caller before it can settle the outcome.
             val (interruptedAndExpired, flagAfterExpiry) = onThread {
-                val caller = Thread.currentThread()
+                val clock = FakeClock(startNanos = 1_000_000L)
+                var clockReads = 0
                 adapter(
                     endpoint,
                     "interrupted-and-expired",
-                    nanoTime = { wrapping.read() },
+                    nanoTime = {
+                        // After start, send gate, response wait, and decoder submission gate.
+                        if (++clockReads == 5) {
+                            Thread.currentThread().interrupt()
+                            clock.advance(budget.toNanos() + 1)
+                        }
+                        clock.read()
+                    },
                     timeout = budget,
                     decodeResponse = { _, _, _ ->
-                        wrapping.advance(budget.toNanos() + 1)
-                        caller.interrupt()
                         DraftDecodeResult.Card("""{"marker":"$tooLate"}""")
                     },
                 ).generate(request)
