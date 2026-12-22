@@ -35,17 +35,29 @@ final class AppModel {
     private let settingsStore: SettingsStore
     private let configuration: BackendSession.EndpointConfiguration
 
+    /// The transport every session this model opens is built over, or nil to let each client
+    /// build its own.
+    ///
+    /// A Debug UI-test launch passes the fixture transport here — see `UITestConfiguration` —
+    /// which is why it survives a settings change: replacing the backend replaces the client, and
+    /// the new client has to answer from the same fixture as the one it replaced. Tests pass a
+    /// counting transport for the same reason.
+    private let transport: URLSession?
+
     /// Over `storage`: the settings suite and container the process resolved through
-    /// `DatabaseLocation.resolveStorage`, and — for tests — the validator an endpoint is
-    /// checked against, which lets a simulator test carry a physical device's answers.
+    /// `DatabaseLocation.resolveStorage`, the validator an endpoint is checked against — which
+    /// lets a simulator test carry a physical device's answers — and the transport every session
+    /// this model opens is built over.
     init(storage: StorageLocations,
          configuration: @escaping BackendSession.EndpointConfiguration =
-             BackendSession.productionConfiguration) {
+             BackendSession.productionConfiguration,
+         transport: URLSession? = nil) {
         let settingsStore = SettingsStore(defaults: storage.defaults)
         let loaded = settingsStore.load()
 
         self.storage = storage
         self.configuration = configuration
+        self.transport = transport
         self.settingsStore = settingsStore
         self.settings = loaded
         // A stored address was validated before `apply` saved it, so opening its session
@@ -56,7 +68,8 @@ final class AppModel {
         self.session = loaded.baseURL.flatMap { rawEndpoint in
             try? Self.makeSession(rawEndpoint: rawEndpoint,
                                   storage: storage,
-                                  configuration: configuration)
+                                  configuration: configuration,
+                                  transport: transport)
         }
     }
 
@@ -86,7 +99,8 @@ final class AppModel {
             if let rawEndpoint = newSettings.baseURL {
                 replacement = try Self.makeSession(rawEndpoint: rawEndpoint,
                                                    storage: storage,
-                                                   configuration: configuration)
+                                                   configuration: configuration,
+                                                   transport: transport)
             } else {
                 replacement = nil
             }
@@ -118,14 +132,16 @@ final class AppModel {
     }
 
     /// Validate `rawEndpoint` and open the client and backend-scoped store it needs, in this
-    /// process's container.
+    /// process's container and over `transport`.
     private static func makeSession(
         rawEndpoint: String,
         storage: StorageLocations,
-        configuration: BackendSession.EndpointConfiguration
+        configuration: BackendSession.EndpointConfiguration,
+        transport: URLSession?
     ) throws -> BackendSession {
         try BackendSession.make(rawEndpoint: rawEndpoint,
                                 databaseURL: DatabaseLocation.databaseURL(containerURL: storage.containerURL),
-                                configuration: configuration)
+                                configuration: configuration,
+                                session: transport)
     }
 }
