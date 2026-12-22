@@ -170,6 +170,20 @@ class AndroidResultsTest(unittest.TestCase):
         self.assertIn("malformed JUnit XML", err)
         self.passing_fixture()
 
+        # A malformed report that sorts before a valid one must not hide the
+        # valid report's cases: an interrupted run can leave a truncated XML
+        # file ahead of complete ones, the scan continues through the
+        # remaining files, and the directory still fails.
+        self.write(self.unit_dir, "TEST-aaa-truncated.xml",
+                   "<testsuite name=\"broken\"><testcase name=\"a\" classname=\"b\"\n")
+        status, out, err = self.run_reporter()
+        self.assertEqual(status, 1)
+        self.assertIn("malformed JUnit XML", err)
+        for name, _outcome in UNIT_CASES:
+            self.assertIn("Test Case '-[dev.phrasematch.android.BootstrapTest %s]' passed."
+                          % name, out)
+        self.passing_fixture()
+
         # A positive suite header with zero testcase elements.
         (self.unit_dir / "TEST-dev.phrasematch.android.BootstrapTest.xml").write_text(
             '<testsuite name="dev.phrasematch.android.BootstrapTest" tests="3" '

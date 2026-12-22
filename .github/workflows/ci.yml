@@ -268,7 +268,18 @@ jobs:
         # already-installed component is reused, so this is idempotent.
         run: bash android/scripts/sdk.sh install
       - name: Create the API 36 AVD
-        run: bash android/scripts/sdk.sh avd
+        shell: bash
+        run: |
+          set -euo pipefail
+          # One explicit job-private AVD home for creation and every later
+          # Android step: sdk.sh, the test driver and the emulator all take
+          # their default from $HOME/.android/avd, and avdmanager does not
+          # guarantee it follows that default. GITHUB_ENV persists the same
+          # directory into the subsequent steps.
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/phrasematch-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf 'ANDROID_AVD_HOME=%s\n' "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          bash android/scripts/sdk.sh avd
       - name: Check hardware acceleration
         # The driver's own accel-check diagnostic is non-fatal (software
         # fallback works, just slowly), so the job makes it a prerequisite:
@@ -300,11 +311,12 @@ jobs:
       - name: Run the full Android suite
         # The existing driver in full-suite mode: assembleDebug, JVM unit
         # tests, lintDebug and connectedDebugAndroidTest. ANDROID_SERIAL is
-        # left unset, so the driver starts and stops its own emulator under
-        # its launch-token ownership check and exit trap; there is no
-        # blanket emulator kill here and a device owned by another run is
-        # never stopped by this job.
-        run: bash android/scripts/test.sh all
+        # explicitly unset with env -u, so an inherited serial cannot steer
+        # the driver into its explicit-device branch; the driver starts and
+        # stops its own emulator under its launch-token ownership check and
+        # exit trap, there is no blanket emulator kill here, and a device
+        # owned by another run is never stopped by this job.
+        run: env -u ANDROID_SERIAL bash android/scripts/test.sh all
       - name: Report Android test results
         # Runs even when the suite failed, so every available XML report is
         # still named in the log. The reporter rejects missing, malformed,
