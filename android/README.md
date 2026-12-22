@@ -222,7 +222,11 @@ are idempotent and reuse what is installed; `install` adds the pinned
 components the project needs (`platforms;android-36`, `build-tools;35.0.0`,
 `emulator`, `system-images;android-36;google_apis;x86_64`) and, with
 `CI=true`, answers the sdkmanager license prompts automatically. `avd`
-creates the `PhraseMatch_API_36` AVD from the x86_64 Google APIs image.
+creates the `PhraseMatch_API_36` AVD from the x86_64 Google APIs image in a
+job-private `ANDROID_AVD_HOME` (`$RUNNER_TEMP/phrasematch-avd`), exported
+before the call and persisted for every later Android step, so `sdk.sh`, the
+test driver and the emulator all read the registration from one directory
+instead of relying on each tool's `$HOME/.android/avd` default.
 
 **Full-suite mode.** The job runs `bash android/scripts/test.sh all` —
 assembleDebug, JVM unit tests, lintDebug and connectedDebugAndroidTest —

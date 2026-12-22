@@ -61,7 +61,10 @@ def _read_directory(directory: pathlib.Path, label: str):
     errored, skipped) counted from its <testcase> elements.
 
     Raises _ReportInvalid for a missing directory, malformed XML, no XML, or
-    no executed case. Prints one outcome line per testcase.
+    no executed case. Prints one outcome line per testcase. A malformed file
+    does not abort the scan: every remaining XML file is still parsed and its
+    cases reported, and the parse errors are surfaced together after the
+    directory has been read.
     """
     if not directory.is_dir():
         raise _ReportInvalid("%s: report directory %s does not exist" % (label, directory))
@@ -71,11 +74,15 @@ def _read_directory(directory: pathlib.Path, label: str):
         raise _ReportInvalid("%s: no JUnit XML reports under %s" % (label, directory))
 
     executed = passed = failed = errored = skipped = 0
+    parse_errors = []
     for report in reports:
         try:
             root = ET.parse(report).getroot()
         except (ET.ParseError, ValueError) as error:
-            raise _ReportInvalid("%s: malformed JUnit XML in %s: %s" % (label, report, error))
+            # An interrupted run can leave one truncated report ahead of
+            # complete ones; the remaining files must still be reported.
+            parse_errors.append("%s: malformed JUnit XML in %s: %s" % (label, report, error))
+            continue
         # Gradle's reports also carry <properties>, <system-out> and
         # <system-err> bookkeeping; those hold no test case, so only
         # <testcase> elements are collected.
@@ -97,6 +104,9 @@ def _read_directory(directory: pathlib.Path, label: str):
                     errored += 1
                 else:
                     passed += 1
+
+    if parse_errors:
+        raise _ReportInvalid("; ".join(parse_errors))
 
     print("%s: executed %d case(s): %d passed, %d failed, %d errored, %d skipped"
           % (label, executed, passed, failed, errored, skipped))
