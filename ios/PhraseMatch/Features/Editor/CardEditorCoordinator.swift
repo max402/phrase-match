@@ -150,31 +150,62 @@ final class CardEditorCoordinator {
     /// through the shared view model and seed the draft from it. A device
     /// known offline never reaches the client: the open ends in a retryable
     /// offline failure, and `retryOpen()` re-runs this check.
+    ///
+    /// A replacement open retires everything the replaced open left in
+    /// flight — the pending snapshot delivery is cancelled and cleared here,
+    /// and the core operation is cancelled on both branches (the offline
+    /// branch in `blockOpen`, the online branch inside `viewModel.open`) —
+    /// so a late result for the old card cannot repaint this one.
     func open(cardID: UUID) {
         isRetired = false
+        deliverTask?.cancel()
+        deliverTask = nil
         guard !isOffline() else {
-            isBlockedOffline = true
-            draft = nil
-            var blocked = CardEditState(phase: .loadingFailed, cardID: cardID)
-            blocked.failure = Self.offlineFailure
-            state = blocked
+            blockOpen(cardID: cardID)
             return
         }
         isBlockedOffline = false
         viewModel.open(cardID: cardID)
     }
 
+    /// The offline-blocked open, shared by `open` and `retryOpen`: cancel
+    /// the core operation the replaced open left running *before* publishing
+    /// the failure, because `viewModel.cancel()` mirrors an `.idle` state
+    /// synchronously — the blocked state must be published after that
+    /// callback, or the idle mirror would overwrite it.
+    private func blockOpen(cardID: UUID) {
+        viewModel.cancel()
+        isBlockedOffline = true
+        draft = nil
+        var blocked = CardEditState(phase: .loadingFailed, cardID: cardID)
+        blocked.failure = Self.offlineFailure
+        state = blocked
+    }
+
     /// Retry a failed initial open through the open path, never through the
     /// reload path: a failed open has no draft to retain and nothing to
     /// review, so the retry re-fetches and re-seeds (the shared view model's
-    /// `retryOpen`). An open blocked while offline re-runs the offline check
-    /// instead of reaching the view model, which holds no state for it.
+    /// `retryOpen`). The offline gate is re-read on *every* retry, not only
+    /// when the previous open was already blocked: a device that has gone
+    /// offline since a regular failed open sends no request and reports the
+    /// retryable offline failure like any blocked open. Once the device is
+    /// back, a retry of an adapter-blocked open goes straight through the
+    /// core open path (the view model holds no state for it); a retry of a
+    /// core failure re-runs the view model's own open path.
     func retryOpen() {
-        if isBlockedOffline, let cardID = state.cardID {
-            open(cardID: cardID)
+        guard let cardID = state.cardID else {
+            viewModel.retryOpen()
             return
         }
-        viewModel.retryOpen()
+        if isOffline() {
+            blockOpen(cardID: cardID)
+            return
+        }
+        if isBlockedOffline {
+            viewModel.open(cardID: cardID)
+        } else {
+            viewModel.retryOpen()
+        }
     }
 
     // MARK: - Save
@@ -265,10 +296,17 @@ final class CardEditorCoordinator {
     /// one's.
     private func deliverSaved(_ card: CardEnvelope) {
         deliverTask?.cancel()
+        // The store is captured on its own: binding `self` across the
+        // awaited write would keep a coordinator the session has already
+        // released alive until the write returns. The liveness check before
+        // the write reads the weak reference without binding it; `self` is
+        // reacquired only after the await, and retirement and cancellation
+        // are rechecked before the callback.
+        let store = self.store
         deliverTask = Task { @MainActor [weak self] in
-            guard let self, !self.isRetired else { return }
-            try? await self.store.upsert(card)
-            guard !self.isRetired, !Task.isCancelled else { return }
+            guard self?.isRetired == false, !Task.isCancelled else { return }
+            try? await store.upsert(card)
+            guard let self, !self.isRetired, !Task.isCancelled else { return }
             self.onSaved(card)
         }
     }
