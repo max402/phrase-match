@@ -6,6 +6,7 @@ import app.phrasematch.domain.TargetLanguage
 import app.phrasematch.silenceDraftLogging
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
@@ -14,6 +15,8 @@ import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
 import java.io.PrintStream
 import java.net.ServerSocket
 import java.nio.file.Files
@@ -525,6 +528,119 @@ class DraftCommandTest {
         assertEquals(DraftCommand.EXIT_INVALID_CONFIGURATION, status)
         assertEquals("invalid_configuration\n", outputs.second)
         assertEquals("", outputs.first)
+    }
+
+    @Test
+    fun anUnexpectedGeneratorFailureExitsFourWithTheUnavailableCode() {
+        assumePosix()
+        val queue = tempDir.resolve("queue")
+        // The exception's message carries a secret-looking value, exactly as
+        // the JDK's header rejection carries the whole `Bearer <key>`: the
+        // command reports the fixed code and never the exception.
+        val generator = RecordingGenerator().apply { thrown = IllegalStateException("invalid header value: \"Bearer $API_KEY\"") }
+
+        val (_, status, outputs) = execute(listOf("generate", "--allow-model"), modelEnv(queue, 1), generator = generator)
+        val (stdout, stderr) = outputs
+
+        assertEquals(DraftCommand.EXIT_ADAPTER_FAILURE, status)
+        assertEquals("unavailable\n", stderr)
+        assertEquals("", stdout)
+        val all = stdout + stderr
+        assertFalse(all.contains(API_KEY))
+        assertFalse(all.contains("invalid header value"))
+        assertEquals(emptyList<String>(), pendingEntries(queue))
+    }
+
+    @Test
+    fun aNonLatin1ApiKeyFailsAsUnavailableWithoutLeakingTheKeyThroughTheProductionPath() {
+        assumePosix()
+        val queue = tempDir.resolve("queue")
+        val nonLatin1Key = "sk-测试_key"
+        val port = ServerSocket(0).use { it.localPort }
+        val environment = modelEnv(queue, port) + ("PHRASEMATCH_DRAFT_API_KEY" to nonLatin1Key)
+
+        // The precondition of the whole scenario: DraftConfig accepts the
+        // key, and the real adapter's transport then rejects it — the JDK
+        // header builder throws with the full `Bearer <key>` value in the
+        // message — so an unexpected exception genuinely escapes generate.
+        assertThrows(IllegalArgumentException::class.java) {
+            FlashNextDraftAdapter(DraftConfig.fromEnvironment(environment)).generate(request)
+        }
+
+        // Through the command, that exception is the adapter's own
+        // `unavailable` code at exit 4 — one line on stderr, nothing on
+        // stdout, and the key nowhere in the output.
+        val (status, outputs) = executeProduction(listOf("generate", "--allow-model"), environment)
+        val (stdout, stderr) = outputs
+
+        assertEquals(DraftCommand.EXIT_ADAPTER_FAILURE, status)
+        assertEquals("unavailable\n", stderr)
+        assertEquals("", stdout)
+        val all = stdout + stderr
+        assertFalse(all.contains(nonLatin1Key))
+        assertFalse(all.contains("测试"))
+        assertTrue(pendingEntries(queue).isEmpty())
+    }
+
+    @Test
+    fun aStdinThatFailsMidReadIsInvalidInputWithZeroAttempts() {
+        assumePosix()
+        val queue = tempDir.resolve("queue")
+        val generator = RecordingGenerator()
+        val stdoutBytes = ByteArrayOutputStream()
+        val stderrBytes = ByteArrayOutputStream()
+        val failing =
+            object : InputStream() {
+                override fun read(): Int = throw IOException("stdin broken")
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int = throw IOException("stdin broken")
+            }
+
+        val status =
+            DraftCommand.run(
+                arrayOf("generate", "--allow-model"),
+                queueOnlyEnv(queue),
+                failing,
+                PrintStream(stdoutBytes, true, "UTF-8"),
+                PrintStream(stderrBytes, true, "UTF-8"),
+                generator.seam,
+            )
+
+        assertEquals(DraftCommand.EXIT_INVALID_INPUT, status)
+        assertEquals("invalid_input\n", stderrBytes.toString("UTF-8"))
+        assertEquals("", stdoutBytes.toString("UTF-8"))
+        assertTrue(generator.attempts.isEmpty())
+    }
+
+    @Test
+    fun anUnexpectedExceptionOutsideEveryMappedFailureStillExitsWithOneFixedCode() {
+        assumePosix()
+        val queue = tempDir.resolve("queue")
+        val generator = RecordingGenerator()
+        val stdoutBytes = ByteArrayOutputStream()
+        val stderrBytes = ByteArrayOutputStream()
+        // An unchecked failure no step of the command maps — a stream that
+        // throws something other than an IOException — must still collapse
+        // to one fixed code at exit 5 rather than a stack trace.
+        val failing =
+            object : InputStream() {
+                override fun read(): Int = throw IllegalStateException("unexpected stream failure")
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int = throw IllegalStateException("unexpected stream failure")
+            }
+
+        val status =
+            DraftCommand.run(
+                arrayOf("generate", "--allow-model"),
+                queueOnlyEnv(queue),
+                failing,
+                PrintStream(stdoutBytes, true, "UTF-8"),
+                PrintStream(stderrBytes, true, "UTF-8"),
+                generator.seam,
+            )
+
+        assertEquals(DraftCommand.EXIT_QUEUE_ERROR, status)
+        assertEquals("queue_error\n", stderrBytes.toString("UTF-8"))
+        assertEquals("", stdoutBytes.toString("UTF-8"))
+        assertTrue(generator.attempts.isEmpty())
     }
 
     @Test

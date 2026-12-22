@@ -5,6 +5,7 @@ import app.phrasematch.domain.LookupRequest
 import app.phrasematch.domain.RequestValidator
 import com.fasterxml.jackson.core.JacksonException
 import com.fasterxml.jackson.core.JsonParser
+import java.io.IOException
 import java.io.InputStream
 import java.io.PrintStream
 import java.nio.ByteBuffer
@@ -62,7 +63,13 @@ import java.util.UUID
  * (exit 3), a lowercase [DraftFailureCode] (exit 4), or `queue_error`
  * (exit 5). Only those fixed codes reach the streams, so the endpoint, the
  * bearer key, the prompt, and the card text never ride out through the
- * command's output.
+ * command's output. The rule holds for failures no step foresees, too: an
+ * unexpected exception from the model attempt — the adapter's transport
+ * rejecting a configured key above U+00FF, or a decoder failure it
+ * rethrows — is reported as `unavailable` (exit 4), a stdin that fails
+ * mid-read as `invalid_input` (exit 2), and whatever still escapes the
+ * command as `queue_error` (exit 5); the exception and its message never
+ * print.
  */
 internal object DraftCommand {
 
@@ -102,6 +109,17 @@ internal object DraftCommand {
             stderr.println(failure.code)
             stderr.flush()
             failure.exit
+        } catch (@Suppress("SwallowedException") unexpected: Exception) {
+            // Every failure execute can foresee is already a CommandFailure
+            // with its fixed code; whatever still escapes here — an
+            // unexpected exception from the queue work, the only part not
+            // guarded step by step — collapses to the one code this layer
+            // owns. The exception and its message never print, so nothing
+            // riding out through an unexpected stack trace can carry the
+            // endpoint, the key, or the prompt.
+            stderr.println(QUEUE_ERROR)
+            stderr.flush()
+            EXIT_QUEUE_ERROR
         }
 
     // ── the command itself ──────────────────────────────────────────────────
@@ -132,6 +150,17 @@ internal object DraftCommand {
                         generate(request)
                     } catch (@Suppress("SwallowedException") badConfig: DraftConfigurationException) {
                         throw CommandFailure(INVALID_CONFIGURATION, EXIT_INVALID_CONFIGURATION)
+                    } catch (@Suppress("SwallowedException") unexpected: Exception) {
+                        // The adapter documents that an unexpected decoder
+                        // failure propagates, and the JDK transport rejects a
+                        // header value above U+00FF — a configured API key
+                        // with such characters throws with the whole
+                        // `Bearer <key>` value in its message. Neither may
+                        // reach the streams: an attempt that ended in an
+                        // unexpected exception is one the endpoint never
+                        // served, so it reports the adapter's own
+                        // `unavailable` code, never the exception.
+                        throw CommandFailure(DraftFailureCode.UNAVAILABLE.name.lowercase(), EXIT_ADAPTER_FAILURE)
                     }
                 when (result) {
                     is DraftResult.Failed -> throw CommandFailure(result.code.name.lowercase(), EXIT_ADAPTER_FAILURE)
@@ -189,7 +218,15 @@ internal object DraftCommand {
      * any queue, configuration, or model work runs (AC2).
      */
     private fun readRequest(stdin: InputStream): LookupRequest {
-        val bytes = readCapped(stdin)
+        // A stdin that fails mid-read is an input failure like any other:
+        // the request never arrived complete, and the code — not the
+        // stream's exception — is the whole report.
+        val bytes =
+            try {
+                readCapped(stdin)
+            } catch (@Suppress("SwallowedException") brokenStream: IOException) {
+                throw CommandFailure(INVALID_INPUT, EXIT_INVALID_INPUT)
+            }
         val text =
             try {
                 STRICT_UTF_8.decode(ByteBuffer.wrap(bytes)).toString()
