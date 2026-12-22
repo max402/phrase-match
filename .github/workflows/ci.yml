@@ -20,6 +20,7 @@ jobs:
       backend: ${{ steps.select.outputs.backend }}
       macos: ${{ steps.select.outputs.macos }}
       ios: ${{ steps.select.outputs.ios }}
+      android: ${{ steps.select.outputs.android }}
       smoke: ${{ steps.select.outputs.smoke }}
     steps:
       - uses: actions/checkout@v5
@@ -230,6 +231,103 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  android:
+    name: CI / Android
+    needs: scope
+    if: needs.scope.outputs.android == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      # The SDK directory the ubuntu-24.04 runners ship. sdk.sh install adds
+      # whatever the pinned project needs (platforms;android-36,
+      # build-tools;35.0.0, emulator, system-images;android-36;google_apis;
+      # x86_64); the runner user already has the licenses accepted.
+      ANDROID_HOME: /usr/local/lib/android/sdk
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          # CI / Backend owns the shared Gradle cache; this job only reads
+          # it, so pull_request runs (and main runs) never push to it.
+          cache-read-only: true
+      - name: Test the Android results reporter
+        # The reporter's fixtures in verbose mode: python unittest -v prints
+        # one "... ok" / "... FAIL" line per case with its full name, plus
+        # the Ran/OK summary, so the job log names every fixture case and
+        # its actual outcome.
+        run: python3 -m unittest discover -s .github/scripts -p test_report_android_tests.py -v
+      - name: Provision the Android SDK
+        # CI=true lets sdk.sh answer the sdkmanager license prompts; every
+        # already-installed component is reused, so this is idempotent.
+        run: bash android/scripts/sdk.sh install
+      - name: Create the API 36 AVD
+        run: bash android/scripts/sdk.sh avd
+      - name: Check hardware acceleration
+        # The driver's own accel-check diagnostic is non-fatal (software
+        # fallback works, just slowly), so the job makes it a prerequisite:
+        # without KVM the API 36 emulator cannot boot inside the job's
+        # timeout, and this step names the exact reason instead of letting
+        # the boot wait expire.
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -e /dev/kvm ]; then
+            echo '::error::/dev/kvm does not exist on this runner; CI / Android needs KVM hardware acceleration for the API 36 emulator (ubuntu-24.04 runners provide it)'
+            exit 1
+          fi
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "making /dev/kvm usable by this job: $(ls -l /dev/kvm)"
+            sudo chmod 0666 /dev/kvm
+          fi
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "::error::/dev/kvm exists but this job cannot read or write it ($(ls -l /dev/kvm)); the API 36 emulator needs KVM acceleration"
+            exit 1
+          fi
+          accel_rc=0
+          accel_output="$("$ANDROID_HOME/emulator/emulator" -accel-check 2>&1)" || accel_rc=$?
+          printf '%s\n' "$accel_output"
+          if [ "$accel_rc" -ne 0 ]; then
+            echo "::error::emulator -accel-check exited $accel_rc; the KVM acceleration check failed, so the API 36 emulator would fall back to software rendering"
+            exit 1
+          fi
+      - name: Run the full Android suite
+        # The existing driver in full-suite mode: assembleDebug, JVM unit
+        # tests, lintDebug and connectedDebugAndroidTest. ANDROID_SERIAL is
+        # left unset, so the driver starts and stops its own emulator under
+        # its launch-token ownership check and exit trap; there is no
+        # blanket emulator kill here and a device owned by another run is
+        # never stopped by this job.
+        run: bash android/scripts/test.sh all
+      - name: Report Android test results
+        # Runs even when the suite failed, so every available XML report is
+        # still named in the log. The reporter rejects missing, malformed,
+        # empty, skipped-only and failed reports, counts execution from
+        # <testcase> elements only, and never trusts a suite header count.
+        if: always()
+        run: python3 .github/scripts/report-android-tests.py
+      - name: Upload failure reports
+        # Only on failure: the JVM, instrumentation and lint reports plus
+        # the selected emulator's diagnostic log. A path that a failed run
+        # never produced warns instead of failing the upload.
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-failure-reports
+          path: |
+            android/app/build/test-results/testDebugUnitTest
+            android/app/build/outputs/androidTest-results/connected
+            android/app/build/reports/lint-results-debug.xml
+            android/app/build/reports/lint-results-debug.html
+            ${{ env.ANDROID_HOME }}/phrasematch-runner/emulator-5554.log
+          if-no-files-found: warn
+
   workflows:
     name: CI / Workflows
     runs-on: ubuntu-24.04
@@ -294,7 +392,7 @@ jobs:
     # The one check the main ruleset requires. It always reports, so a job this change did
     # not need can be skipped without blocking the merge.
     name: CI Gate
-    needs: [scope, web, contract, backend, macos, ios, workflows, smoke]
+    needs: [scope, web, contract, backend, macos, ios, android, workflows, smoke]
     if: always()
     runs-on: ubuntu-24.04
     steps:

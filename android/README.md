@@ -198,6 +198,70 @@ stays on the selected emulator even when other adb devices are connected. A
 non-`emulator-*` serial is rejected before Gradle runs, and an emulator this
 run did not launch is never claimed or stopped.
 
+## Continuous integration
+
+The `CI / Android` job (`.github/workflows/ci.yml`) runs this project's
+suites on every change that selects it: anything under `android/`, and the
+shared paths that select every component (`.github/`, `contract/`). The
+selection lives in `.github/scripts/ci_scope.py`; its unit tests and the
+job-selection/gate tests run in the always-on `CI / Workflows` job.
+
+**Hosted toolchain.** `ubuntu-24.04`, 40-minute job timeout, Temurin JDK 21
+via `actions/setup-java`, and `gradle/actions/setup-gradle@v4` with a
+read-only Gradle cache (CI / Backend owns the shared cache). Before any
+emulator work the job asserts its hardware-acceleration prerequisite: it
+fails with a specific diagnostic when `/dev/kvm` is missing or not usable,
+or when `emulator -accel-check` fails — the driver's own accel-check
+diagnostic is non-fatal locally, but on the hosted runner a software-only
+boot would not finish inside the job's timeout.
+
+**SDK and AVD prerequisites.** The job exports
+`ANDROID_HOME=/usr/local/lib/android/sdk` (the SDK the runners ship) and runs
+`./android/scripts/sdk.sh install` and `./android/scripts/sdk.sh avd`. Both
+are idempotent and reuse what is installed; `install` adds the pinned
+components the project needs (`platforms;android-36`, `build-tools;35.0.0`,
+`emulator`, `system-images;android-36;google_apis;x86_64`) and, with
+`CI=true`, answers the sdkmanager license prompts automatically. `avd`
+creates the `PhraseMatch_API_36` AVD from the x86_64 Google APIs image.
+
+**Full-suite mode.** The job runs `bash android/scripts/test.sh all` —
+assembleDebug, JVM unit tests, lintDebug and connectedDebugAndroidTest —
+with `ANDROID_SERIAL` initially unset, so the driver starts and stops its
+own emulator on the default port. The workflow adds no blanket emulator
+kill: the driver's launch-token ownership check and EXIT trap stop only the
+emulator that this run started, and a device owned by another run is left
+alone. Test discovery has no per-method allowlist — every case in the
+existing `BootstrapTest` and `BootstrapUiTest` classes runs, and cases added
+later are picked up automatically.
+
+**Report locations and the results reporter.** The driver refreshes two
+fresh XML report directories before each run:
+
+* JVM unit tests: `android/app/build/test-results/testDebugUnitTest`
+* instrumentation: `android/app/build/outputs/androidTest-results/connected`
+
+Lint writes `android/app/build/reports/lint-results-debug.xml` and
+`.html`. After the suite (even when it failed) the job runs
+`python3 .github/scripts/report-android-tests.py`, which reads the two
+result directories separately with `xml.etree.ElementTree`, prints the class,
+method and outcome of every `<testcase>`, and fails on a missing, malformed,
+empty, skipped-only or failed/errored report — execution is counted from
+`<testcase>` elements, never from a suite header's `tests=` count. The
+reporter's own fixtures
+(`.github/scripts/test_report_android_tests.py`) run in the same job in
+verbose mode, so their outcomes are named in the job log. On failure the job
+uploads the available JVM, instrumentation and lint reports plus the
+selected emulator's diagnostic log
+(`$ANDROID_HOME/phrasematch-runner/emulator-5554.log`) as the
+`android-failure-reports` artifact.
+
+**Emulator coverage versus physical devices.** CI covers the headless
+emulator only. The physical-device setup described above (a real device
+trusted over adb, selected with `ANDROID_SERIAL=<serial>` — which this
+project's runner rejects because automated tests must run on an
+`emulator-*` serial) is a local practice, not something the hosted job
+exercises; on-device behavior still needs a manual pass on real hardware.
+
 ## Contract fixtures
 
 `app/build.gradle.kts` wires `contract/fixtures/` (the repository's shared

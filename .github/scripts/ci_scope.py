@@ -12,7 +12,7 @@ import os
 import subprocess
 import sys
 
-JOBS = ("web", "contract", "backend", "macos", "ios", "smoke")
+JOBS = ("web", "contract", "backend", "macos", "ios", "android", "smoke")
 
 # First match wins. A trailing "/" is a folder prefix; anything else is an exact path.
 RULES = (
@@ -26,7 +26,7 @@ RULES = (
     ("scripts/", ()),                    # diagnostics; no job runs them
     ("macos/", ("macos", "ios")),        # the iOS project builds the macos Swift package
     ("ios/", ("ios",)),
-    ("android/", ()),                    # no Android job yet
+    ("android/", ("android",)),
     ("docs/", ()),
     ("coordination/", ()),
 )
