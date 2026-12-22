@@ -10,8 +10,10 @@ import kotlinx.serialization.SerializationException
 // Structural wire validation for the typed models: shapes and enumerations the
 // JSON schemas enforce but Kotlinx Serialization cannot express (UUID and
 // decimal-string patterns, positive revision, calendar-valid UTC timestamps,
-// const/enum values). Phrase normalization, semantic card checks, SSE framing
-// and storage belong to other tickets; nothing here interprets content.
+// const/enum values). Phrase normalization and the semantic card checks live
+// in PhraseKey and CardContentValidator; WireJson runs them after the
+// structural checks here on every content-bearing decode. Nothing else in
+// this file interprets content.
 
 /** Validation helpers and per-model checks shared by every WireJson decoder.
  *  A violated rule throws [SerializationException], so malformed metadata
@@ -88,7 +90,9 @@ object WireValidation {
 
     val TARGET_LANGUAGES: List<String> = listOf("de", "en")
 
-    private val ORIGIN_STATUSES: Set<String> = setOf("imagery", "unknown")
+    // Shared with CardContentValidator so the semantic layer reports the same
+    // status set the structural layer enforces.
+    internal val ORIGIN_STATUSES: Set<String> = setOf("imagery", "unknown")
 
     fun fail(message: String): Nothing = throw SerializationException(message)
 
