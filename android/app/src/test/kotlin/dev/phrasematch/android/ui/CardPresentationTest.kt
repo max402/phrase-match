@@ -137,13 +137,6 @@ class CardPresentationTest {
         for (fixture in fixtures) {
             val content = content(fixture)
             for (target in content.targets) {
-                val expectedRanks = target.variants.indices.map { it + 1 }
-                assertEquals(
-                    "${fixture.name}/${target.language}: ranks must start at one and run " +
-                        "through the original array in order",
-                    expectedRanks,
-                    (0 until target.variants.size).map { it + 1 },
-                )
                 // The variants under a visible target keep their original order,
                 // which is the order the index-plus-one ranks are computed from.
                 val visible = CardPresentation.visibleTargets(content, TargetVisibility.BOTH)
@@ -198,16 +191,15 @@ class CardPresentationTest {
     // ---- AC10: the presentation sources import nothing but presentation ----
 
     /** Import prefixes the presentation components may use: Compose and
-     *  Material 3, the generated resources, the immutable contract and
-     *  configuration types, and the Kotlin/Java standard library. Anything
+     *  Material 3, the generated resources, the immutable contract types,
+     *  TargetVisibility, and the Kotlin standard library. Anything
      *  outside this set — navigation, OkHttp, the network, persistence or
      *  app packages — fails the scan. */
     private val allowedImportPrefixes = listOf(
         "androidx.compose.",
         "dev.phrasematch.android.R",
         "dev.phrasematch.android.contract.",
-        "dev.phrasematch.android.configuration.",
-        "java.",
+        "dev.phrasematch.android.configuration.TargetVisibility",
         "kotlin.",
     )
 

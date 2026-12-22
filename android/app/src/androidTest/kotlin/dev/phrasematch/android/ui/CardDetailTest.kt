@@ -1,12 +1,18 @@
 package dev.phrasematch.android.ui
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -24,6 +30,7 @@ import dev.phrasematch.android.contract.PreviewEvent
 import dev.phrasematch.android.contract.WireJson
 import kotlin.math.roundToInt
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -123,6 +130,19 @@ class CardDetailTest {
     /** The rendered width in pixels of the single node carrying [tag]. */
     private fun taggedWidth(tag: String): Int =
         rule.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot.width.roundToInt()
+
+    /** Asserts from the text layout that [node] wraps onto several lines
+     *  with no line limit or ellipsis cutting it off. */
+    private fun assertWrapsInFull(node: SemanticsNodeInteraction) {
+        val layouts = mutableListOf<TextLayoutResult>()
+        node.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        val layout = layouts.single()
+        val lastLine = layout.lineCount - 1
+        assertTrue("the text must wrap onto several lines", layout.lineCount > 1)
+        assertFalse("the text must not overflow its height", layout.didOverflowHeight)
+        assertFalse("the text must not be ellipsized", layout.isLineEllipsized(lastLine))
+        assertEquals(layout.layoutInput.text.length, layout.getLineEnd(lastLine))
+    }
 
     // ---- AC1: both seed fixtures render their populated fields --------------
 
@@ -464,7 +484,17 @@ class CardDetailTest {
             },
         )
 
-        showCard(stretched, TargetVisibility.BOTH)
+        // A scrolling parent, so the screen height never cuts a text off.
+        rule.setContent {
+            MaterialTheme {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    CardDetail(card = envelope(stretched), targets = TargetVisibility.BOTH)
+                }
+            }
+        }
+
+        assertWrapsInFull(rule.onNodeWithTag("card.source.phrase"))
+        assertWrapsInFull(rule.onAllNodesWithTag("card.variant.example")[0])
 
         val screenWidth = instrumentation.targetContext.resources.displayMetrics.widthPixels
         // The full text is present (nothing clipped out of the value) and
