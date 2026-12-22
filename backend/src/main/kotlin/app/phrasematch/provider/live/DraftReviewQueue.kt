@@ -582,7 +582,7 @@ internal class DraftReviewQueue(private val root: Path) {
         private const val SUPERUSER = "root"
 
         /** The POSIX sticky bit (`0o1000`) inside the raw file mode the `unix:mode` attribute reports. */
-        private const val STICKY_BIT = 0b1_0000_0000_00
+        private const val STICKY_BIT = 0x200
         private const val GIT_MARKER = ".git"
         private const val MAX_CHECKOUT_HOPS = 64
 

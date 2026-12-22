@@ -210,14 +210,24 @@ class DraftReviewQueueTest {
         assertThrows(DraftQueueException::class.java) { queueAt(missing).validate() }
         assertFalse(Files.exists(missing, LinkOption.NOFOLLOW_LINKS))
 
+        // The setgid bit (0x400) alone does not restrict entry removal: a
+        // group-writable parent carrying only 0x400 still leaves the queue's
+        // directory entry replaceable by its peers, so both queue paths are
+        // refused (AC5).
+        val sharedMode = Files.getAttribute(shared, "unix:mode", LinkOption.NOFOLLOW_LINKS) as Number
+        val permissionBits = sharedMode.toInt() and 0xFFF
+        Files.setAttribute(shared, "unix:mode", permissionBits or 0x400, LinkOption.NOFOLLOW_LINKS)
+        assertThrows(DraftQueueException::class.java) { queueAt(existing).validate() }
+        assertThrows(DraftQueueException::class.java) { queueAt(missing).validate() }
+        assertFalse(Files.exists(missing, LinkOption.NOFOLLOW_LINKS))
+
         // The same parent with the sticky bit — the root-owned system
         // temporary-directory case — restricts entry removal to each entry's
         // owner, so a private queue the invoking account creates beneath it
         // stays under the invoking account's control and validates.
         // PosixFilePermissions cannot spell the sticky bit, so the raw mode
         // carries it: set the 0o1000 bit through the unix:mode attribute.
-        val sharedMode = Files.getAttribute(shared, "unix:mode", LinkOption.NOFOLLOW_LINKS) as Number
-        Files.setAttribute(shared, "unix:mode", sharedMode.toInt() or STICKY_MODE_BIT, LinkOption.NOFOLLOW_LINKS)
+        Files.setAttribute(shared, "unix:mode", permissionBits or STICKY_MODE_BIT, LinkOption.NOFOLLOW_LINKS)
         val stickyQueue = shared.resolve("sticky-queue")
         DraftReviewQueue(stickyQueue).validate()
         assertEquals(listOf("approved", "pending"), entryNames(stickyQueue))
@@ -533,7 +543,7 @@ class DraftReviewQueueTest {
 
     private companion object {
         /** The POSIX sticky bit (`0o1000`) inside the raw file mode `unix:mode` reports. */
-        const val STICKY_MODE_BIT = 0b1_0000_0000_00
+        const val STICKY_MODE_BIT = 0x200
 
         /**
          * The contract's canonical UTC form, pinned here independently of
