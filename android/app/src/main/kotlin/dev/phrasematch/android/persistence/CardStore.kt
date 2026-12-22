@@ -1,6 +1,8 @@
 package dev.phrasematch.android.persistence
 
 import dev.phrasematch.android.contract.CardEnvelope
+import dev.phrasematch.android.contract.HistoryItem
+import dev.phrasematch.android.contract.HistoryPage
 import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
@@ -62,6 +64,29 @@ interface CardStore {
      *  item 10). A display list may reverse this; the store keeps the order
      *  the submissions happened in, monotone across reopenings. */
     fun deviceHistory(): Flow<List<DeviceHistoryEntry>>
+
+    /**
+     * Merge one downloaded server-history page into this scope's independent
+     * server-history cache (issue #132), in one transaction. The merge is
+     * idempotent per (backend, history id): a repeated page or an overlapping
+     * pagination window updates the rows it already holds and appends the new
+     * ones, never duplicating. A server row is stored even when this device
+     * has never cached its card snapshot — the row describes a backend
+     * record, not a local lookup — and two rows may share one card id while
+     * keeping their own submitted spellings.
+     *
+     * Device history is a separate collection: merging a page neither appends
+     * to nor reorders it.
+     */
+    suspend fun mergeServerHistory(page: HistoryPage)
+
+    /** This scope's cached server history as a flow: newest first, ordered
+     *  numerically by the wire history id — significant length, then
+     *  lexicographic value — with every row's id, phrase, source language and
+     *  time exactly as the wire carried them. A row whose card snapshot is
+     *  not cached appears here all the same. Device history never appears
+     *  here, and this flow never reflects another backend scope. */
+    fun serverHistory(): Flow<List<HistoryItem>>
 }
 
 /**
