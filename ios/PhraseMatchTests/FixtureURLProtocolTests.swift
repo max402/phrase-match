@@ -778,8 +778,7 @@ struct FixtureURLProtocolTests {
             FixtureURLProtocol.trace.last == "stop"
         })
 
-        // The drain wakes with the cancellation already behind it: it re-reads the stopped state in
-        // front of the frame it had selected, and writes nothing.
+        // Cancellation already owns the lock's decision when the drain tries to commit the frame.
         resumeTerminalWrite()
         await settle()
         #expect(!FixtureURLProtocol.trace.contains("deliver complete"),
@@ -795,6 +794,50 @@ struct FixtureURLProtocolTests {
         await stop(consumer)
         #expect(events.lastFailure == nil,
                 "a cancelled lookup must end quietly, got \(String(describing: events.lastFailure))")
+    }
+
+    @Test("Cancellation after the terminal commit traces stop after the committed handoff")
+    func cancellingAfterTheTerminalCommitKeepsTheCommittedFrame() async throws {
+        try FixtureURLProtocol.install(fixture: "generated")
+        defer { FixtureURLProtocol.reset() }
+
+        var request = URLRequest(url: try #require(URL(string: "\(fixtureHost)/api/v1/lookups")))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        // Call stopLoading directly so cancellation has taken the lock before the test resumes
+        // the drain. The adjacent cancellation cases cover URLSession and the production client.
+        let response = FixtureURLProtocol(request: request, cachedResponse: nil, client: nil)
+        response.startLoading()
+        defer { response.stopLoading() }
+
+        FixtureURLProtocol.releasePreview()
+        try #require(await waitUntil("the preview frame to commit") {
+            FixtureURLProtocol.trace.last == "deliver preview"
+        })
+
+        let resumeTerminalWrite = FixtureURLProtocol.armWritePause(at: .afterCommit)
+        defer { resumeTerminalWrite() }
+        FixtureURLProtocol.releaseTerminal()
+        try #require(await waitUntil("the committed terminal handoff to pause") {
+            FixtureURLProtocol.trace.last == "pause after commit complete"
+        })
+
+        let streamFixture = try FixtureLoader.data("wire/generated.sse")
+        let committedTrace = ["request POST /api/v1/lookups", "respond 200",
+                              "deliver accepted", "deliver preview", "deliver complete",
+                              "pause after commit complete"]
+        response.stopLoading()
+        #expect(FixtureURLProtocol.servedBytes == streamFixture)
+        #expect(FixtureURLProtocol.trace == committedTrace,
+                "stop must wait for the committed frame's handoff")
+
+        resumeTerminalWrite()
+        try #require(await waitUntil("the deferred stop trace") {
+            FixtureURLProtocol.trace.last == "stop"
+        })
+        #expect(FixtureURLProtocol.trace == committedTrace + ["stop"])
+        #expect(FixtureURLProtocol.servedBytes == streamFixture)
     }
 
     /// A gate release with no response waiting behind it is inert rather than fatal, and the next
