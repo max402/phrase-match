@@ -15,9 +15,9 @@ import androidx.room.Index
  * the shared normalization rule pins one backend card per normalized phrase
  * (the device and the backend run the identical rule, verified by
  * `contract/fixtures/mobile/normalization.json`), so a phrase names at most
- * one snapshot per scope — and a second card that would take a phrase a
- * first card already answers is a contract violation the index refuses,
- * inside the completion transaction.
+ * one snapshot per scope. A card arriving under a new id for a cached phrase
+ * (a recreated backend database) replaces the old row inside the same
+ * transaction.
  *
  * `normalized_phrase` is written on insert and never updated: the contract
  * forbids re-keying a card (ADR 0001 item 12 keeps the source structure

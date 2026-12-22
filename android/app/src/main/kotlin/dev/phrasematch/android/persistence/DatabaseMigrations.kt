@@ -13,8 +13,9 @@ import androidx.room.migration.Migration
  * Version 1 — the card cache and the device history — is the baseline this
  * build ships, so the list is currently empty. The server-history ticket
  * adds `MIGRATION_1_2` (its new `server_history` table plus nothing else)
- * to this array; the exported schema JSONs make any unregistered drift a
- * build failure, not a silent one.
+ * to this array. The exported schema JSONs are committed so reviewers can
+ * see schema changes; Room rejects a mismatched or unmigrated database when
+ * it is opened.
  */
 object DatabaseMigrations {
 

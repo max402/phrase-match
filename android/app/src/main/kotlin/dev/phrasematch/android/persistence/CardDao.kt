@@ -55,11 +55,19 @@ interface CardDao {
 
     /** Insert one snapshot. Either uniqueness — this backend plus this card
      *  id, or this backend plus this normalized phrase — makes the insert a
-     *  constraint failure, which is how a stale-arrival race and a
-     *  two-cards-for-one-phrase contract violation both abort the enclosing
-     *  transaction. */
+     *  constraint failure that aborts the enclosing transaction. */
     @Insert
     suspend fun insert(entity: CardEntity)
+
+    /** Drop the snapshot holding a phrase in this scope, so that a card with
+     *  a new id (a recreated backend database) can take the phrase over. */
+    @Query(
+        """
+        DELETE FROM cards
+            WHERE backend = :backend AND normalized_phrase = :normalizedPhrase
+        """
+    )
+    suspend fun deleteByNormalizedPhrase(backend: String, normalizedPhrase: String)
 
     /** The id alone, so a caller can ask "does this scope already hold a row
      *  for this card?" without decoding the snapshot. */
