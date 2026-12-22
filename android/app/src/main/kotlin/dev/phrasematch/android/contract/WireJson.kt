@@ -162,13 +162,44 @@ object WireJson {
     fun decodeCard(text: String): CardEnvelope {
         val card = json.decodeFromString(CardEnvelope.serializer(), text)
         WireValidation.validateCard(card)
+        requireValidContent(card.content)
         return card
     }
 
     fun decodeContent(text: String): CardContent {
         val content = json.decodeFromString(CardContent.serializer(), text)
         WireValidation.validateContent(content)
+        requireValidContent(content)
         return content
+    }
+
+    /**
+     * The semantic layer behind every content-bearing decode (GH-58/4): a
+     * structurally sound document whose text carries control characters, is
+     * blank after normalization, is too long in code points, names a wrong
+     * language or origin, or holds duplicate and colliding phrases is
+     * rejected here too, through the same SerializationException surface as
+     * a malformed document. The failure names every offending path and its
+     * stable code.
+     */
+    private fun requireValidContent(content: CardContent) {
+        val issues = CardContentValidator.validate(content)
+        if (issues.isNotEmpty()) {
+            WireValidation.fail(
+                "content is semantically invalid: " +
+                    issues.joinToString("; ") { "${it.path} (${it.code})" }
+            )
+        }
+    }
+
+    private fun requireValidPreview(preview: PreviewEvent) {
+        val issues = CardContentValidator.validatePreview(preview)
+        if (issues.isNotEmpty()) {
+            WireValidation.fail(
+                "preview is semantically invalid: " +
+                    issues.joinToString("; ") { "${it.path} (${it.code})" }
+            )
+        }
     }
 
     fun decodeHistory(text: String): HistoryPage {
@@ -191,12 +222,14 @@ object WireJson {
             "preview" -> {
                 val preview = json.decodeFromString(PreviewEvent.serializer(), data)
                 WireValidation.validatePreviewEvent(preview)
+                requireValidPreview(preview)
                 LookupEvent.Preview(preview)
             }
 
             "complete" -> {
                 val complete = json.decodeFromString(CompleteEvent.serializer(), data)
                 WireValidation.validateCompleteEvent(complete)
+                requireValidContent(complete.card.content)
                 LookupEvent.Complete(complete)
             }
 
