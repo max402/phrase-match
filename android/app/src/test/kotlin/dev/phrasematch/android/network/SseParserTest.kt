@@ -7,6 +7,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.nio.charset.CharacterCodingException
 import java.util.Random
 
 /** GH-58/5: incremental SSE framing for the Android client, extracted from
@@ -58,10 +59,10 @@ class SseParserTest {
                 assertEquals("$path seeded chunking (seed $seed)", whole, chunked)
             }
 
-            // Every frame's payload decodes through the shared strict JSON
-            // surface under its event name (integration with WireJson).
+            // Every frame's payload decodes through the frame-to-event
+            // boundary that callers use (integration with WireJson).
             for (frame in whole) {
-                val event = WireJson.decodeEvent(frame.event, frame.data)
+                val event = frame.decodeEvent()
                 assertTrue(
                     "$path frame ${frame.event} must decode as a contract event",
                     event != null,
@@ -83,8 +84,8 @@ class SseParserTest {
 
         assertEquals(listOf("accepted", "preview", "complete"), frames.map { it.event })
 
-        val preview = requireNotNull(WireJson.decodeEvent(frames[1].event, frames[1].data))
-        val complete = requireNotNull(WireJson.decodeEvent(frames[2].event, frames[2].data))
+        val preview = requireNotNull(frames[1].decodeEvent())
+        val complete = requireNotNull(frames[2].decodeEvent())
         val fake = WireJson.decodeContent(FixtureLoader.text("fake/make-mountain.json"))
 
         // The preview mirrors the fake fixture's first German variant,
@@ -323,7 +324,8 @@ class SseParserTest {
     fun missingDataLineDispatchesEmptyDataThatStrictDecodingRejects() {
         // An event frame whose data: line never arrived dispatches on its
         // blank line with an empty data value (the SSE join of zero lines),
-        // and the strict JSON surface then rejects the empty payload.
+        // and the frame-to-event decoding boundary then rejects the empty
+        // payload as a protocol failure, preserving the wire cause.
         val parser = SseParser()
         val frames = parser.feed("event: accepted\n\n".toByteArray(Charsets.UTF_8))
         assertEquals(1, frames.size)
@@ -331,15 +333,71 @@ class SseParserTest {
         assertEquals("", frames[0].data)
 
         try {
-            WireJson.decodeEvent(frames[0].event, frames[0].data)
+            frames[0].decodeEvent()
             fail("an empty data payload must fail strict decoding")
-        } catch (expected: SerializationException) {
-            // The contract requires exactly one JSON object as data.
+        } catch (expected: SseProtocolException) {
+            // The contract requires exactly one JSON object as data; the
+            // SerializationException from the wire stays the cause.
+            assertTrue(
+                "the serialization failure must be preserved as the cause",
+                expected.cause is SerializationException,
+            )
         }
 
         // A data: line with an empty value is the same empty string.
         val empty = SseParser().feed("event: accepted\ndata:\n\n".toByteArray(Charsets.UTF_8))
         assertEquals("", empty[0].data)
+
+        // A known terminal event whose payload shape changed fails the same
+        // way: a protocol exception at the decoding boundary, never a raw
+        // serialization error escaping to consumers.
+        val brokenTerminal = SseParser().feed(
+            "event: complete\ndata: {\"card\": not-json}\n\n".toByteArray(Charsets.UTF_8),
+        )
+        assertEquals(1, brokenTerminal.size)
+        assertEquals("complete", brokenTerminal[0].event)
+        try {
+            brokenTerminal[0].decodeEvent()
+            fail("a malformed known terminal payload must fail strict decoding")
+        } catch (expected: SseProtocolException) {
+            assertTrue(
+                "the serialization failure must be preserved as the cause",
+                expected.cause is SerializationException,
+            )
+        }
+    }
+
+    @Test
+    fun malformedUtf8SplitAcrossFeedsFailsAsProtocolException() {
+        // A proxy that mistakenly transcoded the stream can deliver a
+        // complete data line whose otherwise valid JSON carries a Latin-1
+        // "é" (byte 0xE9) — invalid UTF-8 on its own. The bad byte is
+        // split across feeds: the line is decoded only once its LF has
+        // arrived, so the failure surfaces from the feed that completes
+        // the line, as a protocol exception — not a silently repaired
+        // U+FFFD inside the lookup content.
+        val frame = ("event: accepted\ndata: {\"phrase\":\"café\"}\n\n")
+            .toByteArray(Charsets.ISO_8859_1)
+        val badByte = frame.indexOf(0xE9.toByte())
+        assertTrue("the fixture must carry the invalid byte", badByte >= 0)
+
+        val parser = SseParser()
+        // First feed ends inside the invalid byte, before any LF: nothing
+        // is decoded yet and nothing dispatches.
+        val first = parser.feed(frame.copyOfRange(0, badByte + 1))
+        assertTrue("a line decodes only once its LF arrives", first.isEmpty())
+
+        // The second feed completes the data line; the strict decoder
+        // rejects the malformed UTF-8 at the line boundary.
+        try {
+            parser.feed(frame.copyOfRange(badByte + 1, frame.size))
+            fail("malformed UTF-8 in a complete line must fail as a protocol exception")
+        } catch (expected: SseProtocolException) {
+            assertTrue(
+                "the decoder failure must be preserved as the cause",
+                expected.cause is CharacterCodingException,
+            )
+        }
     }
 
     // ---- helpers -------------------------------------------------------------

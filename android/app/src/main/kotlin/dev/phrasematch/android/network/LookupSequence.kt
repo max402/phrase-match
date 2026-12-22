@@ -2,14 +2,19 @@ package dev.phrasematch.android.network
 
 import dev.phrasematch.android.contract.LookupEvent
 
-/** The stream followed a contract event that the order rules forbid: a
- *  duplicate or late `accepted`, a `preview` before the first `accepted` or
- *  a second one, or a terminal event ([LookupEvent.Complete] /
- *  [LookupEvent.LookupError]) out of position or twice. Unknown event names
- *  never reach the guard — WireJson.decodeEvent answers null for them and
- *  the caller skips them — so a protocol failure always names a contract
- *  event. */
-class SseProtocolException(message: String) : Exception(message)
+/** The single protocol-failure type of an SSE lookup stream, thrown by
+ *  both the frame-decoding boundary and the order guard: [SseParser]
+ *  raises it for a line whose UTF-8 is malformed, [SseFrame.decodeEvent]
+ *  raises it for a known event whose payload WireJson rejects (wrapping
+ *  the serialization failure as [cause]), and [LookupSequence.accept]
+ *  raises it for an invalid event order. The stream followed a contract
+ *  event that the order rules forbid: a duplicate or late `accepted`, a
+ *  `preview` before the first `accepted` or a second one, or a terminal
+ *  event ([LookupEvent.Complete] / [LookupEvent.LookupError]) out of
+ *  position or twice. Unknown event names never reach the guard —
+ *  WireJson.decodeEvent answers null for them and the caller skips them —
+ *  so an order violation always names a contract event. */
+class SseProtocolException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
 /** The stream reached EOF before any terminal event arrived (an empty
  *  stream, or one that stopped after `accepted` or after `preview`). This
