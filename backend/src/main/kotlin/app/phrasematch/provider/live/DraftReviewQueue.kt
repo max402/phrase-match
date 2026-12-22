@@ -15,6 +15,7 @@ import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileAttribute
+import java.nio.file.attribute.PosixFileAttributes
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
@@ -74,10 +75,10 @@ internal class DraftQueueException : Exception("Invalid draft review queue.")
  *   pool, that the pool performs atomic moves, and that the account can
  *   write the queue.
  *
- * Symlinks *above* the nearest existing ancestor are not managed by the
- * queue and are not refused: on macOS the system temporary area itself sits
- * behind a symlink (`/var` → `/private/var`), and the queue resolves its
- * root to a real path before managing anything below it.
+ * Symlinks *above* the nearest existing ancestor can be used if the link
+ * entries and the directories traversed through their targets are controlled
+ * by the invoking user or root. This permits macOS system aliases such as
+ * `/var` → `/private/var`.
  *
  * ## What [enqueue] and [approve] do
  *
@@ -100,7 +101,7 @@ internal class DraftReviewQueue(private val root: Path) {
      * Validates the configured queue and brings its layout into existence, so
      * a caller can run this before any generation and trust that a return
      * means the queue is absolute, outside the checkout, under the invoking
-     * account's control, symlink-free, private, and able to support the
+     * account's control, private, and able to support the
      * atomic moves [enqueue] and [approve] perform. Anything else throws
      * [DraftQueueException]; a validation that fails partway may have
      * created the queue directories above the failing check, but never an
@@ -110,10 +111,10 @@ internal class DraftReviewQueue(private val root: Path) {
         if (!root.isAbsolute) throw DraftQueueException()
 
         val invokingUser = System.getProperty("user.name")
+        requireControlledAncestors(invokingUser)
         val resolvedRoot = resolvedLocation()
 
         if (isInsideCheckout(resolvedRoot)) throw DraftQueueException()
-        requireControlledAncestors(resolvedRoot, invokingUser)
 
         if (existsNoFollow(root)) {
             rejectSymlink(root)
@@ -391,8 +392,8 @@ internal class DraftReviewQueue(private val root: Path) {
      * parent can hide the real location of a queue that does not exist yet
      * — a workspace symlink under an existing checkout subdirectory keeps
      * the lexical path outside the checkout while the real parent sits
-     * inside it — so the containment and ancestor checks run against this
-     * resolved location before [validate] creates anything (AC5). A real
+     * inside it — so the containment check runs against this resolved
+     * location before [validate] creates anything (AC5). A real
      * path that cannot be resolved fails closed, never falls back to the
      * lexical path.
      */
@@ -413,30 +414,45 @@ internal class DraftReviewQueue(private val root: Path) {
     }
 
     /**
-     * Checks every existing ancestor that holds the queue's directory
-     * entries, before any directory creation or move probe (AC5). Ownership
-     * and mode `0700` on the queue itself do not control its directory
-     * entry: in a group- or other-writable parent without the sticky bit,
-     * any peer with write access to that parent can rename or remove the
-     * queue entry. So every existing ancestor of the resolved location must
-     * be owned by the invoking account or by root, and must not carry
-     * group or other write bits unless it is sticky. The sticky bit limits
-     * entry removal to each entry's owner, the directory's owner, and root,
-     * so beneath a trusted sticky ancestor — the root-owned system
-     * temporary areas of the supported hosts — the next component is
-     * replaceable only by its owner: an existing one is already required to
-     * be invoking- or root-owned by the loop below, and a missing one is the
-     * private directory the invoking account is about to create.
+     * Checks the configured parent path in traversal order (AC5). A peer
+     * can replace an alias in a shared directory even when its target is
+     * private. Inspect each link's own owner and expand its target one
+     * component at a time so chained aliases receive the same checks.
+     * A sticky directory is safe here because each entry it contains on
+     * the path must also be owned by the invoking account or root.
      */
-    private fun requireControlledAncestors(resolvedRoot: Path, invokingUser: String) {
-        var current = resolvedRoot.parent
-        while (current != null) {
-            if (existsNoFollow(current)) {
-                val owner = ownerName(current)
+    private fun requireControlledAncestors(invokingUser: String) {
+        val parent = root.parent ?: return
+        val components = ArrayDeque(parent.toList())
+        var directory = checkNotNull(parent.root)
+        var entry = directory
+        var followedLinks = 0
+        try {
+            while (true) {
+                val attributes = Files.readAttributes(entry, PosixFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                val owner = attributes.owner().name
                 if (owner != invokingUser && owner != SUPERUSER) throw DraftQueueException()
-                requireStableDirectory(current)
+
+                if (attributes.isSymbolicLink) {
+                    if (++followedLinks > MAX_ANCESTOR_LINKS) throw DraftQueueException()
+                    val target = Files.readSymbolicLink(entry)
+                    // Relative targets start in the directory that holds the link.
+                    directory = target.root ?: directory
+                    components.addAll(0, target.toList())
+                } else {
+                    if (!attributes.isDirectory) throw DraftQueueException()
+                    requireStableDirectory(entry, attributes.permissions())
+                    // Handle ".." only after checking the directory it traverses.
+                    directory = entry.normalize()
+                }
+
+                if (components.isEmpty()) return
+                entry = directory.resolve(components.removeFirst())
             }
-            current = current.parent
+        } catch (@Suppress("SwallowedException") unreadable: IOException) {
+            throw DraftQueueException()
+        } catch (@Suppress("SwallowedException") unsupported: UnsupportedOperationException) {
+            throw DraftQueueException()
         }
     }
 
@@ -445,13 +461,7 @@ internal class DraftReviewQueue(private val root: Path) {
      * place: no group or other write bits at all, or the sticky bit
      * restricting entry removal to each entry's owner (AC5).
      */
-    private fun requireStableDirectory(path: Path) {
-        val permissions =
-            try {
-                Files.getPosixFilePermissions(path)
-            } catch (@Suppress("SwallowedException") unreadable: IOException) {
-                throw DraftQueueException()
-            }
+    private fun requireStableDirectory(path: Path, permissions: Set<PosixFilePermission>) {
         val sharedWritable =
             permissions.contains(PosixFilePermission.GROUP_WRITE) ||
                 permissions.contains(PosixFilePermission.OTHERS_WRITE)
@@ -585,6 +595,7 @@ internal class DraftReviewQueue(private val root: Path) {
         private const val STICKY_BIT = 0x200
         private const val GIT_MARKER = ".git"
         private const val MAX_CHECKOUT_HOPS = 64
+        private const val MAX_ANCESTOR_LINKS = 40
 
         private const val FIELD_SCHEMA_VERSION = "schemaVersion"
         private const val FIELD_DRAFT_ID = "draftId"

@@ -234,6 +234,35 @@ class DraftReviewQueueTest {
     }
 
     @Test
+    fun aQueueUnderAnAliasInAGroupWritableParentIsRejected() {
+        assumePosix()
+        val shared = Files.createDirectory(tempDir.resolve("shared"))
+        val targetParent = Files.createDirectories(tempDir.resolve("target").resolve("sub"))
+        val existing = targetParent.resolve("existing")
+        queueAt(existing).validate()
+        val alias = Files.createSymbolicLink(shared.resolve("alias"), targetParent.parent)
+        val chainedAlias = Files.createSymbolicLink(tempDir.resolve("chained-alias"), tempDir.relativize(alias))
+        Files.setPosixFilePermissions(shared, PosixFilePermissions.fromString("rwxrwx---"))
+        val sharedMode = Files.getAttribute(shared, "unix:mode", LinkOption.NOFOLLOW_LINKS) as Number
+        val permissionBits = sharedMode.toInt() and 0xFFF
+
+        for (mode in listOf(permissionBits, permissionBits or 0x400)) {
+            Files.setAttribute(shared, "unix:mode", mode, LinkOption.NOFOLLOW_LINKS)
+            for (route in listOf(alias, chainedAlias)) {
+                val throughAlias = route.resolve("sub")
+                assertThrows(DraftQueueException::class.java) { queueAt(throughAlias.resolve("existing")).validate() }
+                assertThrows(DraftQueueException::class.java) { queueAt(throughAlias.resolve("missing")).validate() }
+                assertFalse(Files.exists(targetParent.resolve("missing"), LinkOption.NOFOLLOW_LINKS))
+            }
+        }
+
+        Files.setAttribute(shared, "unix:mode", permissionBits or STICKY_MODE_BIT, LinkOption.NOFOLLOW_LINKS)
+        queueAt(chainedAlias.resolve("sub").resolve("existing")).validate()
+        queueAt(chainedAlias.resolve("sub").resolve("missing")).validate()
+        assertEquals(listOf("approved", "pending"), entryNames(targetParent.resolve("missing")))
+    }
+
+    @Test
     fun aSymlinkedOrFileShapedPendingDirectoryIsRejected() {
         assumePosix()
         val queue = newValidatedQueue()
