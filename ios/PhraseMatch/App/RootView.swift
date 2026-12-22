@@ -12,6 +12,12 @@ import SwiftUI
 /// and with it the results, history selection and path the retired backend's features hold —
 /// while a visibility-only change, which keeps the session, leaves the screen exactly where
 /// the user left it (AC7, AC8, AC9).
+///
+/// The scene also carries the fixture stage controls a Debug UI-test launch needs, overlaid on
+/// the navigation stack rather than put on one screen: a test that has navigated to a card still
+/// has to be able to release the stage its stream is waiting on. An ordinary launch has no
+/// fixture installed, so the overlay holds nothing and the scene draws exactly what it drew
+/// before; a Release build compiles the controls out with the rest of the seam (AC4).
 struct RootView: View {
     let model: AppModel
 
@@ -29,6 +35,9 @@ struct RootView: View {
             .navigationTitle("Phrase Match")
         }
         .id(model.session?.id)
+        .overlay(alignment: .bottomTrailing) {
+            fixtureStageControls
+        }
     }
 
     /// The state a device with no configured backend starts in: no card list, no lookup, and
@@ -69,5 +78,32 @@ struct RootView: View {
                 .accessibilityIdentifier("settings.action")
             }
         }
+    }
+
+    /// The two stage gates a fixture-backed launch is holding, identified the way a UI test
+    /// reaches them: `fixture.releasePreview` and `fixture.releaseTerminal`.
+    ///
+    /// Tapping one opens that gate in this process, which is the only way a test driving the app
+    /// from outside can let a held frame through — the transport that is waiting lives here, not
+    /// in the test runner's process. For a launch that installed no fixture, and for every
+    /// Release build, this is nothing.
+    @ViewBuilder
+    private var fixtureStageControls: some View {
+        #if DEBUG
+        if FixtureURLProtocol.isInstalled {
+            HStack(spacing: 12) {
+                Button("Release preview") {
+                    FixtureURLProtocol.releasePreview()
+                }
+                .accessibilityIdentifier("fixture.releasePreview")
+
+                Button("Release terminal") {
+                    FixtureURLProtocol.releaseTerminal()
+                }
+                .accessibilityIdentifier("fixture.releaseTerminal")
+            }
+            .padding()
+        }
+        #endif
     }
 }

@@ -64,6 +64,22 @@ final class BackendSession {
                                 requestDeadline: BackendSession.requestDeadline)
     }
 
+    #if DEBUG
+    /// A session configuration whose only transport is the Debug fixture protocol (Debug only).
+    ///
+    /// `UITestConfiguration` builds a launched app's session from this, and a unit test hands the
+    /// same configuration to `make` to exercise that composition without launching anything. The
+    /// fixture protocol answers *every* request the session makes, so a route the installed fixture
+    /// does not model fails inside the process instead of reaching a network (AC3) — the reason this
+    /// replaces the transport list rather than adding to it. Ephemeral because a fixture launch must
+    /// not inherit another launch's cached responses.
+    nonisolated static func fixtureSessionConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FixtureURLProtocol.self]
+        return configuration
+    }
+    #endif
+
     init(id: UUID = UUID(), backendKey: String, client: PhraseMatchClient, store: any CardStore) {
         self.id = id
         self.backendKey = backendKey
@@ -94,8 +110,9 @@ final class BackendSession {
     /// during parsing (AC5).
     ///
     /// - Parameter session: the transport the client is built over. nil lets the client build its
-    ///   own, which is what the app does; a test hands in a transport that counts requests to see
-    ///   that a refused endpoint never reached one.
+    ///   own, which is what an ordinary launch does; a test hands in a transport that counts requests
+    ///   to see that a refused endpoint never reached one, and a Debug UI-test launch hands in the
+    ///   fixture transport `fixtureSessionConfiguration` builds.
     static func make(rawEndpoint: String,
                      databaseURL: URL,
                      configuration: EndpointConfiguration = productionConfiguration,

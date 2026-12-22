@@ -113,6 +113,7 @@
 				AA0000000000000000000016 /* Sources */,
 				AA0000000000000000000017 /* Frameworks */,
 				AA0000000000000000000018 /* Resources */,
+				AA0000000000000000000050 /* Copy contract fixtures (Debug only) */,
 			);
 			buildRules = (
 			);
@@ -245,6 +246,26 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		AA0000000000000000000050 /* Copy contract fixtures (Debug only) */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Copy contract fixtures (Debug only)";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# The contract fixtures are Debug-only app assets: the Debug fixture transport\n# replays them out of the app bundle, and a Release build carries neither these\n# bytes nor the launch hooks that read them (GH-57.4 AC4).\nif [ \"$CONFIGURATION\" != Debug ]; then\n  exit 0\nfi\nditto \"$SRCROOT/../contract/fixtures\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/fixtures\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		AA0000000000000000000016 /* Sources */ = {

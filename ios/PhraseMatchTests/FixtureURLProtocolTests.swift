@@ -1,0 +1,860 @@
+import Foundation
+import PhraseMatchCore
+import SwiftUI
+import Testing
+
+@testable import PhraseMatch
+
+// MARK: - Test support
+
+/// The card the `generated` fixture completes with, which is also the only card id the fixture
+/// transport answers for. `cardReadServesFixturesOwnBytes` checks it against the fixture rather
+/// than trusting the literal.
+private let fixtureCardID = UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!
+
+/// A host no resolver can answer for: `invalid` is reserved and never resolves. Every reply these
+/// tests receive therefore proves the fixture transport answered, because a request that really
+/// left the process could only have come back as `.unreachable` (AC3).
+private let fixtureHost = "https://fixture.invalid"
+
+/// The card path the client builds, and the transport records, for one id.
+private func cardPath(_ id: UUID) -> String {
+    "/api/v1/cards/\(id.uuidString.lowercased())"
+}
+
+/// One test's fixture transport: the session configuration the app itself builds a fixture launch
+/// on, plus a client aimed at a host that cannot resolve.
+///
+/// Installing here is what a UI-test launch does at startup through `UITestConfiguration`; a test
+/// installs directly because it wants the transport rather than a launched process.
+@MainActor
+private func fixtureTransport(fixture name: String = "generated",
+                              offline: Bool = false) throws -> FixtureTransport {
+    try FixtureURLProtocol.install(fixture: name, offline: offline)
+    let session = URLSession(configuration: BackendSession.fixtureSessionConfiguration())
+    let client = try PhraseMatchClient(
+        configuration: ClientConfiguration(baseURLString: fixtureHost,
+                                           policy: .mobile,
+                                           lookupDeadline: 30,
+                                           requestDeadline: 10),
+        session: session)
+    return FixtureTransport(session: session, client: client)
+}
+
+private struct FixtureTransport {
+    let session: URLSession
+    let client: PhraseMatchClient
+}
+
+/// Thread-safe collection of what one lookup stream produced: its events in order, its failure if
+/// it had one, and whether it has stopped.
+private final class EventCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [ServerEvent] = []
+    private var failure: (any Error)?
+    private var stopped = false
+
+    func append(_ event: ServerEvent) {
+        lock.lock(); events.append(event); lock.unlock()
+    }
+
+    func fail(_ error: any Error) {
+        lock.lock(); failure = error; stopped = true; lock.unlock()
+    }
+
+    func finish() {
+        lock.lock(); stopped = true; lock.unlock()
+    }
+
+    var all: [ServerEvent] {
+        lock.lock(); defer { lock.unlock() }; return events
+    }
+
+    var lastFailure: (any Error)? {
+        lock.lock(); defer { lock.unlock() }; return failure
+    }
+
+    var isStopped: Bool {
+        lock.lock(); defer { lock.unlock() }; return stopped
+    }
+}
+
+/// Consume `stream` in the background, so the test releases the stages in the order it wants
+/// rather than the order the bytes happen to arrive in.
+@MainActor
+private func consume(_ stream: LookupStream) -> (Task<Void, Never>, EventCollector) {
+    let events = EventCollector()
+    let task = Task {
+        do {
+            for try await event in stream { events.append(event) }
+        } catch {
+            events.fail(error)
+        }
+        events.finish()
+    }
+    return (task, events)
+}
+
+/// Stop a consumer and let it finish, so no test leaves a lookup in flight. Cancelling first is
+/// also what bounds every wait in this suite: a stream that never delivers ends quietly here
+/// instead of leaving the test suspended.
+@MainActor
+private func stop(_ task: Task<Void, Never>) async {
+    task.cancel()
+    await task.value
+}
+
+/// Run the main actor until `condition` holds, by yielding rather than sleeping a fixed time, and
+/// report whether it ever did within the bounded budget.
+@MainActor
+private func waitUntil(_ what: String, iterations: Int = 600,
+                       _ condition: @MainActor @escaping () async -> Bool) async -> Bool {
+    for round in 0..<iterations {
+        if await condition() { return true }
+        await Task.yield()
+        if round % 16 == 15 { try? await Task.sleep(nanoseconds: 2_000_000) }
+    }
+    Issue.record("timed out waiting for \(what)")
+    return false
+}
+
+/// Let everything already queued run, so a frame the transport handed over behind the current turn
+/// has landed on the collector before the test reads how many arrived.
+@MainActor
+private func settle(rounds: Int = 24) async {
+    for round in 0..<rounds {
+        await Task.yield()
+        if round % 4 == 3 { try? await Task.sleep(nanoseconds: 2_000_000) }
+    }
+}
+
+/// How many events arrived once everything already queued has run, which is how "nothing more came"
+/// is asserted: the deterministic half of the same check is the trace, which records a delivery the
+/// moment the transport performs it.
+@MainActor
+private func settledCount(_ events: EventCollector) async -> Int {
+    await settle()
+    return events.all.count
+}
+
+/// The contract events of a stream fixture, decoded by the production parser: the same
+/// `ServerEvent` values the transport's frames have to produce, read from the shared fixture rather
+/// than restated in the test. Unknown events are dropped, as the client drops them.
+private func fixtureEvents(_ name: String) throws -> [ServerEvent] {
+    var parser = SSEParser()
+    let frames = parser.feed(Array(try FixtureLoader.data("wire/\(name).sse")))
+    parser.finish()
+    var events: [ServerEvent] = []
+    for frame in frames {
+        let event = try ServerEvent(frame: frame)
+        if case .unknown = event { continue }
+        events.append(event)
+    }
+    return events
+}
+
+/// The card the generated fixture's `complete` frame carries.
+private func fixtureCard() throws -> CardEnvelope {
+    for event in try fixtureEvents("generated") {
+        if case .complete(let complete) = event { return complete.card }
+    }
+    throw MissingEvent(fixture: "generated", name: "complete")
+}
+
+private struct MissingEvent: Error, CustomStringConvertible {
+    let fixture: String
+    let name: String
+    var description: String { "wire/\(fixture).sse carries no \(name) event" }
+}
+
+/// Whether an event is the provisional preview.
+private func isPreview(_ event: ServerEvent?) -> Bool {
+    guard case .preview = event else { return false }
+    return true
+}
+
+/// A defaults suite and container of its own, so nothing here reads or writes the app's own
+/// settings or database.
+private func testStorage(_ label: String) -> StorageLocations {
+    StorageLocations(
+        defaults: UserDefaults(
+            suiteName: "dev.phrasematch.unittest.fixture.\(label).\(UUID().uuidString)")!,
+        containerURL: FileManager.default.temporaryDirectory
+            .appending(path: "phrasematch-fixture-tests-\(label)-\(UUID().uuidString)"),
+        isSharedAcrossProcesses: true)
+}
+
+/// The reflected view tree, with reflection's own quote escapes resolved back to the characters the
+/// view shows — the way `CardPresentationTests` reads a view's content.
+@MainActor
+private func rendered(_ view: some View) -> String {
+    String(describing: view.body)
+        .replacingOccurrences(of: "\\'", with: "'")
+        .replacingOccurrences(of: "\\\"", with: "\"")
+}
+
+/// The typed HTTP failure a call reports, asserting that it is one.
+private func httpFailure(_ error: any Error) -> (status: Int, code: String?) {
+    guard case let .http(status, envelope) = error as? PhraseMatchClientError else {
+        Issue.record("expected a typed HTTP failure, got \(String(describing: error))")
+        return (0, nil)
+    }
+    return (status, envelope?.code)
+}
+
+/// One hand-built request through the fixture session, refused with a status and a contract code.
+///
+/// The requests are hand-built precisely because they are the ones `PhraseMatchClient` does not
+/// send — a missing header, an unmodelled method — which is what shows the transport's header and
+/// route checks bite rather than everything simply being accepted.
+@MainActor
+private func expectRefusal(_ session: URLSession, method: String, path: String,
+                           status: Int, code: String, accept: String? = nil,
+                           contentType: String? = nil, ifMatch: String? = nil) async throws {
+    var request = URLRequest(url: try #require(URL(string: "\(fixtureHost)\(path)")))
+    request.httpMethod = method
+    if let accept { request.setValue(accept, forHTTPHeaderField: "Accept") }
+    if let contentType { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
+    if let ifMatch { request.setValue(ifMatch, forHTTPHeaderField: "If-Match") }
+
+    let (body, response) = try await session.data(for: request)
+    let http = try #require(response as? HTTPURLResponse)
+    #expect(http.statusCode == status,
+            "\(method) \(path) must be refused with \(status), got \(http.statusCode)")
+    let envelope = try? WireCoding.makeDecoder().decode(ErrorEnvelope.self, from: body)
+    #expect(envelope?.code == code,
+            "\(method) \(path) must carry the \(code) envelope, got \(String(describing: envelope?.code))")
+}
+
+// MARK: - The suite
+
+/// The Debug fixture transport, checked through the production client and parser rather than against
+/// a description of itself.
+///
+/// Each case installs one fixture, releases the stages the way a UI test will — one gate at a time —
+/// and asserts against the transport's own trace, which records every request, every status and
+/// every frame it handed over. That is what turns "only the expected routes were touched", "nothing
+/// arrived after that cancel", and "the preview stayed behind its own gate" into statements a test
+/// can check instead of infer.
+///
+/// The suite runs serialized: the installed fixture, the two gates and the trace are process state,
+/// shared with the transport's own queue, because a launched app has exactly one of each.
+///
+/// Every client here points at `fixture.invalid`, a host no resolver can answer for, so a 200 or a
+/// 404 proves the fixture transport answered where an accidental network fallback would have
+/// reported `.unreachable` (AC3). A Release simulator build carries none of this seam — not the
+/// launch hooks, not the fixture-reading code, and not the fixture bytes the project's Debug-only
+/// copy phase installs — which is verified by building Release (AC4) rather than by a case running
+/// in Debug.
+@MainActor
+@Suite("FixtureURLProtocol", .serialized)
+struct FixtureURLProtocolTests {
+    // MARK: AC1 and AC2: the gates, through the real client
+
+    /// The stream opens as soon as the request is accepted: `accepted` arrives with neither gate
+    /// released, `preview` only after `releasePreview`, and the terminal frame only after
+    /// `releaseTerminal` — and each reaches the test as a decoded contract event, which is the
+    /// production `SSEParser` and `ServerEvent` doing the work rather than the transport describing
+    /// its own frames (AC1).
+    @Test("Accepted arrives at once and each gated frame decodes after its own release")
+    func gatedFramesDecodeThroughTheProductionClient() async throws {
+        let transport = try fixtureTransport()
+        defer { FixtureURLProtocol.reset() }
+        let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
+        defer { consumer.cancel() }
+
+        #expect(await waitUntil("the accepted event") { events.all.count == 1 })
+        guard case .accepted = try #require(events.all.first) else {
+            Issue.record("expected accepted first, got \(events.all)")
+            return
+        }
+        // Nothing else could have been written: both gates are still closed.
+        #expect(FixtureURLProtocol.trace
+                == ["request POST /api/v1/lookups", "respond 200", "deliver accepted"],
+                "the stream must stop after its accepted frame until a gate is released")
+
+        FixtureURLProtocol.releasePreview()
+        #expect(await waitUntil("the preview frame") { events.all.count == 2 })
+        guard case .preview(let preview) = try #require(events.all.dropFirst().first) else {
+            Issue.record("expected a preview, got \(events.all)")
+            return
+        }
+        #expect(preview.language == "de")
+        #expect(preview.variant.phrase == "aus einer Mücke einen Elefanten machen")
+
+        FixtureURLProtocol.releaseTerminal()
+        #expect(await waitUntil("the terminal event") { events.isStopped })
+        #expect(events.lastFailure == nil,
+                "a released stream must end without a failure, got \(String(describing: events.lastFailure))")
+        let delivered = events.all
+        #expect(delivered.count == 3)
+        guard case .complete(let complete) = try #require(delivered.last) else {
+            Issue.record("expected a complete event, got \(delivered)")
+            return
+        }
+        #expect(complete.servedFrom == .generated)
+        let published = try fixtureCard()
+        #expect(complete.card == published)
+        #expect(FixtureURLProtocol.trace
+                == ["request POST /api/v1/lookups", "respond 200",
+                    "deliver accepted", "deliver preview", "deliver complete"])
+
+        await stop(consumer)
+    }
+
+    /// AC2 in the direction that matters most: the two gates are two controls. Opening the terminal
+    /// gate neither releases the preview nor lets the terminal frame overtake it — the client ends a
+    /// lookup at its terminal event, so a `complete` that arrived first would silently discard the
+    /// preview. Opening the preview gate afterwards lets both through, in the fixture's own order.
+    @Test("Each gate releases only its own frame, and no frame overtakes the one before it")
+    func gatesAreIndependentAndFramesStayInOrder() async throws {
+        let transport = try fixtureTransport()
+        defer { FixtureURLProtocol.reset() }
+        let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
+        defer { consumer.cancel() }
+
+        #expect(await waitUntil("the accepted event") { events.all.count == 1 })
+
+        FixtureURLProtocol.releaseTerminal()
+        #expect(FixtureURLProtocol.trace
+                == ["request POST /api/v1/lookups", "respond 200", "deliver accepted"],
+                "releasing the terminal gate must not deliver the preview frame")
+        #expect(await settledCount(events) == 1, "nothing may arrive before the preview gate opens")
+        #expect(events.lastFailure == nil)
+
+        FixtureURLProtocol.releasePreview()
+        #expect(await waitUntil("both remaining frames") { events.isStopped })
+        let delivered = events.all
+        #expect(delivered.count == 3)
+        #expect(isPreview(delivered.dropFirst().first),
+                "the preview must still come before the terminal event, got \(delivered)")
+        #expect(events.lastFailure == nil,
+                "a stream released in both gates must end without a failure, got \(String(describing: events.lastFailure))")
+        #expect(FixtureURLProtocol.trace
+                == ["request POST /api/v1/lookups", "respond 200",
+                    "deliver accepted", "deliver preview", "deliver complete"])
+
+        await stop(consumer)
+    }
+
+    /// A stored hit has no preview to hold, so its terminal gate is the only control it needs: the
+    /// gates come from the fixture's own frames rather than from a table the transport keeps beside
+    /// them. Releasing a gate with no frame behind it delivers nothing.
+    @Test("A stored hit needs only the terminal release because its fixture has no preview")
+    func storedHitNeedsOnlyTheTerminalGate() async throws {
+        let transport = try fixtureTransport(fixture: "stored")
+        defer { FixtureURLProtocol.reset() }
+        let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
+        defer { consumer.cancel() }
+
+        #expect(await waitUntil("the accepted event") { events.all.count == 1 })
+        FixtureURLProtocol.releasePreview()
+        #expect(await settledCount(events) == 1, "stored.sse has no preview frame to deliver")
+        #expect(FixtureURLProtocol.trace
+                == ["request POST /api/v1/lookups", "respond 200", "deliver accepted"])
+
+        FixtureURLProtocol.releaseTerminal()
+        #expect(await waitUntil("the terminal event") { events.isStopped })
+        let delivered = events.all
+        #expect(delivered.count == 2)
+        guard case .complete(let complete) = try #require(delivered.last) else {
+            Issue.record("expected a complete event, got \(delivered)")
+            return
+        }
+        #expect(complete.servedFrom == .stored)
+        #expect(events.lastFailure == nil)
+        let storedFixture = try FixtureLoader.data("wire/stored.sse")
+        #expect(FixtureURLProtocol.servedBytes == storedFixture)
+
+        await stop(consumer)
+    }
+
+    /// A terminal `lookup_error` is a terminal frame too: it waits behind the same gate and arrives
+    /// typed, so a miss the fake provider cannot serve is as releasable as a success.
+    @Test("A lookup_error is held by the terminal gate and arrives typed")
+    func lookupErrorIsHeldByTheTerminalGate() async throws {
+        let transport = try fixtureTransport(fixture: "error")
+        defer { FixtureURLProtocol.reset() }
+        let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
+        defer { consumer.cancel() }
+
+        #expect(await waitUntil("the accepted event") { events.all.count == 1 })
+        FixtureURLProtocol.releaseTerminal()
+        #expect(await waitUntil("the lookup_error event") { events.isStopped })
+        #expect(events.all.count == 2)
+        guard case .lookupError(let envelope) = try #require(events.all.last) else {
+            Issue.record("expected a lookup_error event, got \(events.all)")
+            return
+        }
+        #expect(envelope.code == "unsupported_phrase")
+        #expect(!envelope.retryable)
+        #expect(events.lastFailure == nil)
+        #expect(FixtureURLProtocol.trace
+                == ["request POST /api/v1/lookups", "respond 200",
+                    "deliver accepted", "deliver lookup_error"])
+
+        await stop(consumer)
+    }
+
+    // MARK: AC1 against the shared fixtures: the bytes are the contract's
+
+    /// Everything the transport wrote for the stream is the fixture file, byte for byte — header
+    /// comments, key order, multibyte text and every frame's terminating blank line included. A
+    /// transport that re-encoded frames, dropped the file's comments, or rebuilt the framing fails
+    /// here instead of agreeing with itself.
+    @Test("The lookup stream replays the shared fixture byte for byte")
+    func lookupStreamReplaysFixtureBytes() async throws {
+        let transport = try fixtureTransport()
+        defer { FixtureURLProtocol.reset() }
+        let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
+        defer { consumer.cancel() }
+
+        #expect(await waitUntil("the accepted event") { events.all.count == 1 })
+        FixtureURLProtocol.releasePreview()
+        FixtureURLProtocol.releaseTerminal()
+        #expect(await waitUntil("the whole stream") { events.isStopped })
+
+        let streamFixture = try FixtureLoader.data("wire/generated.sse")
+        #expect(FixtureURLProtocol.servedBytes == streamFixture,
+                "the transport must write the fixture file, not a rendering of it")
+
+        await stop(consumer)
+    }
+
+    /// The card routes serve the fixture's own card: the body is a literal byte slice of the fixture
+    /// file, the card it decodes to is the one the `complete` frame carries, and the ETag is the
+    /// strong validator for that revision — the value `If-Match` has to echo.
+    @Test("The card read serves the fixture's own bytes, card and strong ETag")
+    func cardReadServesFixturesOwnBytes() async throws {
+        let transport = try fixtureTransport()
+        defer { FixtureURLProtocol.reset() }
+
+        let fetched = try await transport.client.fetchCard(id: fixtureCardID)
+        let generated = try FixtureLoader.data("wire/generated.sse")
+        #expect(generated.range(of: FixtureURLProtocol.servedBytes) != nil,
+                "the card body must be bytes taken from the fixture, not re-encoded ones")
+        let published = try fixtureCard()
+        #expect(fetched.card == published)
+        #expect(fetched.card.id == fixtureCardID, "the fixture's own card id is the one it answers for")
+        #expect(fetched.etag == "\"1\"", "a strong ETag carries the revision, quotes included")
+        #expect(FixtureURLProtocol.trace == ["request GET \(cardPath(fixtureCardID))", "respond 200"])
+    }
+
+    /// History serves the shared page fixture unchanged, and records the paged route the client
+    /// actually sent. The page names the same card the stream completes with, so a UI test walks from
+    /// history to that card without a second fixture.
+    @Test("History serves the shared page fixture unchanged and records its cursor route")
+    func historyServesSharedPageFixture() async throws {
+        let transport = try fixtureTransport()
+        defer { FixtureURLProtocol.reset() }
+
+        let first = try await transport.client.fetchHistory()
+        let pageFixture = try FixtureLoader.data("wire/history-page.json")
+        #expect(FixtureURLProtocol.servedBytes == pageFixture)
+        #expect(first.items.count == 2)
+        #expect(first.items.map(\.cardId) == [fixtureCardID, fixtureCardID])
+        #expect(first.nextBefore == "9007199254740993")
+
+        let next = try await transport.client.fetchHistory(before: "9007199254740993")
+        #expect(next == first, "one page fixture answers a cursor request with the page it has")
+        #expect(FixtureURLProtocol.trace
+                == ["request GET /api/v1/history?limit=20", "respond 200",
+                    "request GET /api/v1/history?limit=20&before=9007199254740993", "respond 200"])
+    }
+
+    // MARK: Expected routes, header acceptance, and the conditional save
+
+    /// All four device routes in one trace, on the headers the production client really sends. A save
+    /// whose `If-Match` matches the current validator stores what was submitted at the next revision
+    /// and becomes the card the next read returns; a save whose validator is stale is a `412` the
+    /// client answers by re-reading the card. The trace is the whole exchange in order, including
+    /// that the refused save stored nothing.
+    @Test("Every modelled route answers the client's own request, and a stale save is refused")
+    func expectedRoutesHeadersAndConditionalSave() async throws {
+        let transport = try fixtureTransport()
+        defer { FixtureURLProtocol.reset() }
+
+        let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
+        defer { consumer.cancel() }
+        #expect(await waitUntil("the accepted event") { events.all.count == 1 })
+        FixtureURLProtocol.releasePreview()
+        FixtureURLProtocol.releaseTerminal()
+        #expect(await waitUntil("the whole stream") { events.isStopped })
+        await stop(consumer)
+
+        let current = try await transport.client.fetchCard(id: fixtureCardID)
+        #expect(current.etag == "\"1\"")
+
+        let page = try await transport.client.fetchHistory()
+        #expect(page.items.count == 2)
+
+        var edited = current.card.content
+        edited.meaning = "Saved through the fixture transport, not through a network."
+        let saved = try await transport.client.saveCard(id: fixtureCardID,
+                                                        revision: current.card.revision,
+                                                        content: edited)
+        #expect(saved.card.revision == 2, "a save that matches the validator moves to the next revision")
+        #expect(saved.card.content.meaning == edited.meaning,
+                "the saved card carries the content that was submitted")
+        #expect(saved.etag == "\"2\"")
+        #expect(WireDate.format(saved.card.updatedAt).hasPrefix("2026-12-11T10:05:00"),
+                "a fixture has no clock, so a save keeps the instant the fixture published")
+
+        // The same revision again: the card moved, so this validator is stale and the client re-reads
+        // the card it is now looking at (plan §5.5).
+        do {
+            _ = try await transport.client.saveCard(id: fixtureCardID,
+                                                    revision: current.card.revision,
+                                                    content: edited)
+            Issue.record("a save with a superseded validator must conflict")
+        } catch {
+            guard case .conflict(let latest) = error as? PhraseMatchClientError else {
+                Issue.record("expected a conflict, got \(String(describing: error))")
+                return
+            }
+            #expect(latest?.revision == 2, "the conflict carries the card as the transport now stores it")
+        }
+
+        let card = cardPath(fixtureCardID)
+        #expect(FixtureURLProtocol.trace
+                == ["request POST /api/v1/lookups", "respond 200",
+                    "deliver accepted", "deliver preview", "deliver complete",
+                    "request GET \(card)", "respond 200",
+                    "request GET /api/v1/history?limit=20", "respond 200",
+                    "request PUT \(card)", "respond 200",
+                    "request PUT \(card)", "respond 412 stale_revision",
+                    "request GET \(card)", "respond 200"],
+                "the requests the transport accepted must be exactly the ones the client sent")
+    }
+
+    // MARK: AC3: refusals stay inside the process
+
+    /// An unmodelled method, a card id the fixture does not carry, and headers the routes need that a
+    /// hand-built request omits are each refused in the process, in the contract's own error envelope,
+    /// rather than handed to something that could reach the network. The base host is
+    /// `fixture.invalid`, so a network answer was not available to any of these: it would have been
+    /// `.unreachable` instead of a status. The last request is the first one's route with the header
+    /// set and the fixture's own card id, which is what makes the refusals above a statement about
+    /// the request rather than about the route.
+    @Test("An unmodelled route or a missing header is refused in the process, never sent out")
+    func unmodelledRoutesAndMissingHeadersAreRefused() async throws {
+        let transport = try fixtureTransport()
+        defer { FixtureURLProtocol.reset() }
+
+        let transports = transport.session.configuration.protocolClasses ?? []
+        #expect(transports.count == 1 && transports.first === FixtureURLProtocol.self,
+                "the fixture session must carry no transport that could reach the network")
+
+        let unknown = UUID()
+        do {
+            _ = try await transport.client.fetchCard(id: unknown)
+            Issue.record("a card id outside the fixture must not be served")
+        } catch {
+            let failure = httpFailure(error)
+            #expect(failure.status == 404)
+            #expect(failure.code == "not_found")
+        }
+
+        // Hand-built: the shapes the production client never produces, which is how the header and
+        // route checks are shown to mean something.
+        try await expectRefusal(transport.session, method: "POST", path: "/api/v1/lookups",
+                                status: 400, code: "invalid_request",
+                                accept: "application/json", contentType: "application/json")
+        try await expectRefusal(transport.session, method: "POST", path: "/api/v1/lookups",
+                                status: 415, code: "unsupported_media_type",
+                                accept: "text/event-stream", contentType: "text/plain")
+        try await expectRefusal(transport.session, method: "DELETE", path: "/api/v1/lookups",
+                                status: 404, code: "not_found", accept: "application/json")
+        try await expectRefusal(transport.session, method: "GET", path: "/api/v1/history",
+                                status: 400, code: "invalid_request")
+        try await expectRefusal(transport.session, method: "PUT", path: cardPath(fixtureCardID),
+                                status: 428, code: "precondition_required",
+                                accept: "application/json", contentType: "application/json")
+
+        // The control: the same route with the fixture's card id and the right headers is served.
+        _ = try await transport.client.fetchCard(id: fixtureCardID)
+
+        #expect(FixtureURLProtocol.trace
+                == ["request GET \(cardPath(unknown))", "respond 404 not_found",
+                    "request POST /api/v1/lookups", "respond 400 invalid_request",
+                    "request POST /api/v1/lookups", "respond 415 unsupported_media_type",
+                    "request DELETE /api/v1/lookups", "respond 404 not_found",
+                    "request GET /api/v1/history", "respond 400 invalid_request",
+                    "request PUT \(cardPath(fixtureCardID))", "respond 428 precondition_required",
+                    "request GET \(cardPath(fixtureCardID))", "respond 200"],
+                "one request and one answer each: nothing was retried, forwarded, or sent out")
+    }
+
+    // MARK: Cancellation
+
+    /// Cancelling the consumer after it has taken its preview cancels the queued delivery with it: the
+    /// terminal frame is never written, releasing its gate afterwards writes nothing, and the stream
+    /// the abandoned caller leaves behind ends quietly instead of as an error.
+    @Test("Cancelling after the preview cancels the queued terminal delivery")
+    func cancellingAfterPreviewCancelsQueuedDelivery() async throws {
+        let transport = try fixtureTransport()
+        defer { FixtureURLProtocol.reset() }
+        let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
+
+        #expect(await waitUntil("the accepted event") { events.all.count == 1 })
+        FixtureURLProtocol.releasePreview()
+        #expect(await waitUntil("the preview frame") { events.all.count == 2 })
+
+        consumer.cancel()
+        await consumer.value
+        #expect(events.lastFailure == nil,
+                "a cancelled lookup must end quietly, got \(String(describing: events.lastFailure))")
+        #expect(events.all.count == 2, "the abandoned consumer must not have received the terminal frame")
+        #expect(await waitUntil("the transport to notice the teardown") {
+            FixtureURLProtocol.trace.contains("stop")
+        })
+
+        // The queued terminal delivery went with the response, not with the gate: opening the gate
+        // afterwards writes nothing, and no terminal frame ever enters the trace.
+        let beforeRelease = FixtureURLProtocol.servedBytes
+        FixtureURLProtocol.releaseTerminal()
+        await settle()
+        #expect(FixtureURLProtocol.servedBytes == beforeRelease,
+                "a released gate must not write to a transfer the caller abandoned")
+        #expect(!FixtureURLProtocol.trace.contains("deliver complete"),
+                "the terminal frame must never have been delivered, got \(FixtureURLProtocol.trace)")
+        #expect(FixtureURLProtocol.trace.prefix(4)
+                == ["request POST /api/v1/lookups", "respond 200",
+                    "deliver accepted", "deliver preview"])
+    }
+
+    /// A gate release with no response waiting behind it is inert rather than fatal, and the next
+    /// lookup in the same launch replays the whole fixture at once — the state a UI test reaches
+    /// after releasing once and looking up again.
+    @Test("A gate released with no response waiting is inert, and the next lookup runs through")
+    func releasingWithoutAWaitingResponseIsInert() async throws {
+        let transport = try fixtureTransport()
+        defer { FixtureURLProtocol.reset() }
+
+        FixtureURLProtocol.releasePreview()
+        FixtureURLProtocol.releaseTerminal()
+        #expect(FixtureURLProtocol.trace.isEmpty, "a release with no request waiting delivers nothing")
+
+        let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
+        defer { consumer.cancel() }
+        #expect(await waitUntil("the whole stream") { events.isStopped })
+        #expect(events.all.count == 3)
+        #expect(events.lastFailure == nil)
+        #expect(FixtureURLProtocol.trace
+                == ["request POST /api/v1/lookups", "respond 200",
+                    "deliver accepted", "deliver preview", "deliver complete"])
+
+        await stop(consumer)
+    }
+
+    // MARK: The offline override
+
+    /// `-PMOffline YES` is a scenario rather than a transport switch: every request this launch makes
+    /// has to fail exactly as a device with no connection at all, which is the state the app's
+    /// offline handling is written against.
+    @Test("The offline override fails every request as an offline device")
+    func offlineOverrideFailsRequestsAsOffline() async throws {
+        let transport = try fixtureTransport(offline: true)
+        defer { FixtureURLProtocol.reset() }
+
+        do {
+            _ = try await transport.client.fetchCard(id: fixtureCardID)
+            Issue.record("an offline launch must not serve a card")
+        } catch {
+            #expect(error as? PhraseMatchClientError == .offline,
+                    "an offline launch must report offline, got \(String(describing: error))")
+        }
+
+        let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
+        #expect(await waitUntil("the offline lookup to end") { events.isStopped })
+        await stop(consumer)
+        #expect(events.all.isEmpty)
+        #expect(events.lastFailure as? PhraseMatchClientError == .offline,
+                "an offline stream must fail as offline, got \(String(describing: events.lastFailure))")
+
+        #expect(FixtureURLProtocol.trace
+                == ["request GET \(cardPath(fixtureCardID))", "fail offline",
+                    "request POST /api/v1/lookups", "fail offline"])
+        #expect(FixtureURLProtocol.servedBytes.isEmpty, "an offline launch delivers no body")
+    }
+
+    // MARK: The composition a UI-test launch goes through
+
+    /// The launch arguments a UI test passes install the fixture transport, move the app's storage
+    /// under this launch's own namespace, and hand the resulting session to the app model — after
+    /// which the session's client answers from the fixture exactly as it does in the launched app,
+    /// against the loopback address the namespaced defaults give it.
+    @Test("The launch arguments install the transport, namespace the storage, and compose the session")
+    func launchArgumentsComposeAFixtureBackedApp() async throws {
+        defer { FixtureURLProtocol.reset() }
+        let namespace = "composition-\(UUID().uuidString)"
+        let arguments = [UITestConfiguration.testFlag, UITestConfiguration.affirmativeValue,
+                         UITestConfiguration.fixtureFlag, "generated",
+                         UITestConfiguration.storageNamespaceFlag, namespace]
+        guard let configuration = UITestConfiguration.current(arguments: arguments) else {
+            Issue.record("the documented launch arguments must describe a fixture run")
+            return
+        }
+        #expect(configuration.fixtureName == "generated")
+        #expect(configuration.storageNamespace == namespace)
+        #expect(!configuration.offline)
+
+        let base = DatabaseLocation.resolveStorage(
+            containerURL: FileManager.default.temporaryDirectory
+                .appending(path: "phrasematch-fixture-composition-\(UUID().uuidString)"))
+        let storage = configuration.storage(over: base)
+        #expect(storage.containerURL.lastPathComponent == "PMUITest-\(namespace)")
+        #expect(storage.containerURL != base.containerURL, "a fixture launch gets a directory of its own")
+        #expect(!storage.isSharedAcrossProcesses, "a namespaced container belongs to this launch alone")
+
+        // A different namespace is a different place, which is the isolation a UI test suite needs
+        // between cases that save.
+        let other = UITestConfiguration(fixtureName: "generated",
+                                        storageNamespace: "other-\(UUID().uuidString)",
+                                        offline: false)
+        #expect(other.storage(over: base).containerURL != storage.containerURL)
+
+        guard let session = configuration.installFixtureSession() else {
+            Issue.record("the generated fixture must install")
+            return
+        }
+        #expect(FixtureURLProtocol.isInstalled)
+
+        // The composition a launched app performs, in the same order: storage, then transport, then
+        // the session over both.
+        let model = AppModel(storage: storage, transport: session)
+        let backend = try #require(model.session)
+        #expect(backend.backendKey == AppSettings.defaultSimulatorEndpoint,
+                "namespaced defaults give a fixture launch the simulator's loopback backend")
+        #expect(backend.store is SQLiteCardStore)
+
+        let (consumer, events) = consume(backend.client.lookup(phrase: "делать из мухи слона"))
+        defer { consumer.cancel() }
+        #expect(await waitUntil("the accepted event") { events.all.count == 1 })
+        FixtureURLProtocol.releasePreview()
+        FixtureURLProtocol.releaseTerminal()
+        #expect(await waitUntil("the whole stream") { events.isStopped })
+        #expect(events.all.count == 3)
+        #expect(events.lastFailure == nil)
+        let streamFixture = try FixtureLoader.data("wire/generated.sse")
+        #expect(FixtureURLProtocol.servedBytes == streamFixture)
+
+        await stop(consumer)
+    }
+
+    /// The seams are opt-in: only the arguments a UI test passes select them. A plain launch, a
+    /// launch that says no, a launch that names a fixture but no namespace, and a flag spelled in
+    /// another case all leave the app on its own transport and its own storage — which is what keeps
+    /// an ordinary Debug launch, and this suite's own host process, untouched by the fixture seam.
+    @Test("Arguments that do not ask for a fixture run install nothing and move no storage")
+    func ordinaryLaunchesStayOnTheirOwnTransport() throws {
+        FixtureURLProtocol.reset()
+        #expect(!FixtureURLProtocol.isInstalled)
+
+        let namespace = "unused-\(UUID().uuidString)"
+        let askedFor = [UITestConfiguration.testFlag, UITestConfiguration.affirmativeValue,
+                        UITestConfiguration.fixtureFlag, "generated",
+                        UITestConfiguration.storageNamespaceFlag, namespace]
+        let flag = UITestConfiguration.testFlag
+
+        #expect(UITestConfiguration.current(arguments: []) == nil)
+        #expect(UITestConfiguration.current(arguments: [flag, "NO",
+                                                       UITestConfiguration.fixtureFlag, "generated",
+                                                       UITestConfiguration.storageNamespaceFlag,
+                                                       namespace]) == nil)
+        #expect(UITestConfiguration.current(arguments: [flag, "YES",
+                                                       UITestConfiguration.fixtureFlag, "generated"]) == nil,
+                "a fixture without a storage namespace is a half-stated fixture run")
+        #expect(UITestConfiguration.current(arguments: [flag, "YES",
+                                                       UITestConfiguration.storageNamespaceFlag,
+                                                       namespace]) == nil,
+                "a namespace without a fixture is a half-stated fixture run")
+        #expect(UITestConfiguration.current(arguments: ["-pmuitest", "YES",
+                                                       UITestConfiguration.fixtureFlag, "generated",
+                                                       UITestConfiguration.storageNamespaceFlag,
+                                                       namespace]) == nil,
+                "the flags are case-sensitive, as every other launch argument here is")
+        #expect(UITestConfiguration.current(arguments: askedFor + [flag]) == nil,
+                "a flag with no value after it names no value")
+
+        let offline = UITestConfiguration.current(arguments: askedFor + [
+            UITestConfiguration.offlineFlag, UITestConfiguration.affirmativeValue])
+        #expect(offline?.offline == true)
+        #expect(offline?.storageNamespace == namespace)
+
+        // A repeated flag resolves to its last occurrence, the way `SettingsStore`'s launch override
+        // does.
+        let repeated = UITestConfiguration.current(arguments: askedFor + [
+            UITestConfiguration.fixtureFlag, "stored"])
+        #expect(repeated?.fixtureName == "stored")
+        #expect(repeated?.offline == false)
+
+        #expect(!FixtureURLProtocol.isInstalled, "parsing the arguments must not install anything")
+    }
+
+    // MARK: The bundle that carries the fixtures, and the controls a UI test taps
+
+    /// A Debug build carries the shared fixtures in its own bundle, at the paths and with the bytes
+    /// the test bundle carries too, which is what lets the launched app replay them with no
+    /// repository and no network. A name the build does not carry is refused at install rather than
+    /// answered later with somebody else's bytes.
+    @Test("The transport reads the shared fixtures out of the bundle this build carries")
+    func fixturesRideInTheBundlesThatReadThem() throws {
+        defer { FixtureURLProtocol.reset() }
+
+        let resources = try #require(Bundle.main.resourceURL)
+        let inAppBundle = resources.appending(path: "fixtures/wire/generated.sse")
+        #expect(FileManager.default.isReadableFile(atPath: inAppBundle.path),
+                "a Debug build must carry the contract fixtures the fixture transport reads")
+        let fromAppBundle = try Data(contentsOf: inAppBundle)
+        let fromTestBundle = try FixtureLoader.data("wire/generated.sse")
+        #expect(fromAppBundle == fromTestBundle,
+                "both bundles must hold the same shared original, not two copies of it")
+
+        try FixtureURLProtocol.install(fixture: "generated")
+        #expect(FixtureURLProtocol.isInstalled)
+        #expect(FixtureURLProtocol.trace.isEmpty, "installing a fixture delivers nothing by itself")
+
+        #expect(throws: FixtureTransportInstallError.self) {
+            try FixtureURLProtocol.install(fixture: "not-a-fixture")
+        }
+        #expect(throws: FixtureTransportInstallError.self) {
+            try FixtureURLProtocol.install(fixture: "")
+        }
+    }
+
+    /// The in-app controls a UI test taps are offered to a launch that installed a fixture and
+    /// withheld from every other one, so a fixture run can release its stages from the screen while
+    /// an ordinary Debug launch draws the screen it drew before.
+    ///
+    /// The check is on the controls' titles rather than their accessibility identifiers, because
+    /// `String(describing:)` prints a view's identifiers as an empty attachment and never their
+    /// values — a lesson `CardPresentationTests` already lives by, asserting on shown text for the
+    /// same reason. The identifiers the UI test names (`fixture.releasePreview`,
+    /// `fixture.releaseTerminal`) are set on the same buttons and are checked at the UI layer, which
+    /// is what the suite's own host process cannot reach from inside.
+    @Test("The stage controls are offered only to a launch that installed a fixture")
+    func stageControlsAppearOnlyForAFixtureLaunch() throws {
+        defer { FixtureURLProtocol.reset() }
+        let model = AppModel(storage: testStorage("controls"))
+        _ = try #require(model.session)
+
+        let plain = rendered(RootView(model: model))
+        #expect(plain.contains("SettingsView"), "an ordinary launch draws the ordinary screen")
+        #expect(!plain.contains("Release preview") && !plain.contains("Release terminal"),
+                "an ordinary launch has no fixture stage to release")
+
+        try FixtureURLProtocol.install(fixture: "generated")
+        let fixtureLaunch = rendered(RootView(model: model))
+        #expect(fixtureLaunch.contains("Release preview"),
+                "a fixture launch must offer the control that releases its preview")
+        #expect(fixtureLaunch.contains("Release terminal"),
+                "a fixture launch must offer the control that releases its terminal event")
+        #expect(fixtureLaunch.contains("SettingsView"), "and it is offered on top of the usual screen")
+
+        FixtureURLProtocol.reset()
+        let reset = rendered(RootView(model: model))
+        #expect(!reset.contains("Release preview") && !reset.contains("Release terminal"),
+                "resetting the fixture must take its controls away with it")
+    }
+}

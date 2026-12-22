@@ -8,12 +8,27 @@ import SwiftUI
 /// group is available, app-private storage when it is not — so the app and the Share
 /// extension read one settings value and one card cache as soon as the group is provisioned,
 /// and the app still runs on its own before then.
+///
+/// A Debug launch that passed the UI-test arguments takes the other branch: the fixture
+/// transport is installed, this launch's own storage namespace is put over the resolved
+/// storage, and the model is opened over the fixture session, so the app process it drives is
+/// the same composition a user gets with a fixture in place of the network. Without those
+/// arguments — every ordinary launch, and every Release build, which compiles the seam out —
+/// nothing here installs a transport or moves the storage.
 @main
 struct PhraseMatchApp: App {
     @State private var model: AppModel
 
     init() {
-        _model = State(initialValue: AppModel(storage: DatabaseLocation.resolveStorage()))
+        let storage = DatabaseLocation.resolveStorage()
+        #if DEBUG
+        if let uiTest = UITestConfiguration.current(), let transport = uiTest.installFixtureSession() {
+            _model = State(initialValue: AppModel(storage: uiTest.storage(over: storage),
+                                                  transport: transport))
+            return
+        }
+        #endif
+        _model = State(initialValue: AppModel(storage: storage))
     }
 
     var body: some Scene {
