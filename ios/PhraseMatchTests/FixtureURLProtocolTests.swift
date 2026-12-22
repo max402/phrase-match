@@ -23,17 +23,20 @@ private func cardPath(_ id: UUID) -> String {
 }
 
 /// One test's fixture transport: the session configuration the app itself builds a fixture launch
-/// on, plus a client aimed at a host that cannot resolve.
+/// on, plus a client aimed at a base URL no resolver can answer for.
 ///
 /// Installing here is what a UI-test launch does at startup through `UITestConfiguration`; a test
-/// installs directly because it wants the transport rather than a launched process.
+/// installs directly because it wants the transport rather than a launched process. `baseURL` is the
+/// whole setting a device gets, so a test can aim a fixture run at a backend behind a path prefix the
+/// way the Settings override does.
 @MainActor
 private func fixtureTransport(fixture name: String = "generated",
-                              offline: Bool = false) throws -> FixtureTransport {
+                              offline: Bool = false,
+                              baseURL: String = fixtureHost) throws -> FixtureTransport {
     try FixtureURLProtocol.install(fixture: name, offline: offline)
     let session = URLSession(configuration: BackendSession.fixtureSessionConfiguration())
     let client = try PhraseMatchClient(
-        configuration: ClientConfiguration(baseURLString: fixtureHost,
+        configuration: ClientConfiguration(baseURLString: baseURL,
                                            policy: .mobile,
                                            lookupDeadline: 30,
                                            requestDeadline: 10),
@@ -337,6 +340,57 @@ struct FixtureURLProtocolTests {
         await stop(consumer)
     }
 
+    /// AC2's race, made deterministic: the release that lands *during* a frame write.
+    ///
+    /// A one-shot write pause holds the drain after its headers are out and before its first
+    /// `didLoad`, so `releasePreview` arrives while the writer is busy and has already chosen the
+    /// frames it is about to write. The writer then has to notice the opened gate itself — or queue
+    /// the drain that does — because this test releases the preview exactly once. A release consumed
+    /// by a busy writer that never looked again is the lost release this case is written against.
+    @Test("A preview released during a frame write is delivered by that one release")
+    func previewReleasedDuringAWriteIsDelivered() async throws {
+        let transport = try fixtureTransport()
+        defer { FixtureURLProtocol.reset() }
+        let resumeWrite = FixtureURLProtocol.armWritePause()
+        defer { resumeWrite() }
+
+        let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
+        defer { consumer.cancel() }
+
+        // Headers first, then the parked write: the stream is open and no frame has been handed over.
+        let headersAreOut = await waitUntil("the stream headers with no frame written yet") {
+            FixtureURLProtocol.trace == ["request POST /api/v1/lookups", "respond 200"]
+        }
+        #expect(headersAreOut,
+                "the headers must be published before a drain is allowed to write a frame")
+        #expect(events.all.isEmpty, "no frame may arrive while its write is held")
+
+        FixtureURLProtocol.releasePreview()
+        await settle()
+        #expect(events.all.isEmpty, "the preview cannot overtake a write that is still held")
+        #expect(FixtureURLProtocol.trace == ["request POST /api/v1/lookups", "respond 200"],
+                "a release must not write a frame from its own thread, got \(FixtureURLProtocol.trace)")
+
+        resumeWrite()
+        #expect(await waitUntil("accepted then preview from the one release") { events.all.count == 2 })
+        #expect(isPreview(events.all.last),
+                "the preview must arrive from the single release, got \(events.all)")
+        #expect(FixtureURLProtocol.trace
+                == ["request POST /api/v1/lookups", "respond 200",
+                    "deliver accepted", "deliver preview"],
+                "the preview must follow the headers and the accepted frame, in fixture order")
+
+        FixtureURLProtocol.releaseTerminal()
+        #expect(await waitUntil("the terminal event") { events.isStopped })
+        #expect(events.lastFailure == nil,
+                "a released stream must end without a failure, got \(String(describing: events.lastFailure))")
+        #expect(events.all.count == 3)
+        #expect(FixtureURLProtocol.trace.last == "deliver complete",
+                "the terminal frame must go out once its own gate opens, got \(FixtureURLProtocol.trace)")
+
+        await stop(consumer)
+    }
+
     /// A stored hit has no preview to hold, so its terminal gate is the only control it needs: the
     /// gates come from the fixture's own frames rather than from a table the transport keeps beside
     /// them. Releasing a gate with no frame behind it delivers nothing.
@@ -527,6 +581,53 @@ struct FixtureURLProtocolTests {
                 "the requests the transport accepted must be exactly the ones the client sent")
     }
 
+    /// A backend behind a deployment prefix is the supported shape — `ClientConfiguration` appends
+    /// the contract paths to the base URL's own path — so the fixture transport has to answer all
+    /// four routes with the prefix still in front of them. Answering only the unprefixed ones is how
+    /// a fixture launch gets a history list it cannot open: the client keeps `/pilot-a` on every
+    /// route, and a card route that requires the path to *start* with the contract's own is a `404`
+    /// beside a history page that loaded.
+    @Test("A backend URL with a path prefix reaches every fixture route")
+    func prefixedBackendReachesEveryFixtureRoute() async throws {
+        defer { FixtureURLProtocol.reset() }
+        let prefixedHost = "\(fixtureHost)/pilot-a"
+        let transport = try fixtureTransport(baseURL: prefixedHost)
+
+        let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
+        defer { consumer.cancel() }
+        #expect(await waitUntil("the accepted event") { events.all.count == 1 })
+        FixtureURLProtocol.releasePreview()
+        FixtureURLProtocol.releaseTerminal()
+        #expect(await waitUntil("the whole stream") { events.isStopped })
+        await stop(consumer)
+
+        let card = "/pilot-a" + cardPath(fixtureCardID)
+        let fetched = try await transport.client.fetchCard(id: fixtureCardID)
+        #expect(fetched.etag == "\"1\"")
+
+        let page = try await transport.client.fetchHistory()
+        #expect(page.items.count == 2, "the same page fixture answers a prefixed history read")
+
+        var edited = fetched.card.content
+        edited.meaning = "Saved through a prefixed fixture backend."
+        let saved = try await transport.client.saveCard(id: fixtureCardID,
+                                                       revision: fetched.card.revision,
+                                                       content: edited)
+        #expect(saved.etag == "\"2\"", "a prefixed save is the same conditional save as any other")
+        let reopened = try await transport.client.fetchCard(id: fixtureCardID)
+        #expect(reopened.card.revision == 2)
+        #expect(reopened.card.content.meaning == edited.meaning)
+
+        #expect(FixtureURLProtocol.trace
+                == ["request POST /pilot-a/api/v1/lookups", "respond 200",
+                    "deliver accepted", "deliver preview", "deliver complete",
+                    "request GET \(card)", "respond 200",
+                    "request GET /pilot-a/api/v1/history?limit=20", "respond 200",
+                    "request PUT \(card)", "respond 200",
+                    "request GET \(card)", "respond 200"],
+                "the launch's own prefix must stay on every route the fixture answers")
+    }
+
     // MARK: AC3: refusals stay inside the process
 
     /// An unmodelled method, a card id the fixture does not carry, and headers the routes need that a
@@ -571,6 +672,12 @@ struct FixtureURLProtocolTests {
                                 status: 428, code: "precondition_required",
                                 accept: "application/json", contentType: "application/json")
 
+        // Something after the id is a different resource, not this card with extra text: the UUID
+        // has to be the whole remainder of the card path.
+        try await expectRefusal(transport.session, method: "GET",
+                                path: "\(cardPath(fixtureCardID))/notes",
+                                status: 404, code: "not_found", accept: "application/json")
+
         // The control: the same route with the fixture's card id and the right headers is served.
         _ = try await transport.client.fetchCard(id: fixtureCardID)
 
@@ -581,6 +688,7 @@ struct FixtureURLProtocolTests {
                     "request DELETE /api/v1/lookups", "respond 404 not_found",
                     "request GET /api/v1/history", "respond 400 invalid_request",
                     "request PUT \(cardPath(fixtureCardID))", "respond 428 precondition_required",
+                    "request GET \(cardPath(fixtureCardID))/notes", "respond 404 not_found",
                     "request GET \(cardPath(fixtureCardID))", "respond 200"],
                 "one request and one answer each: nothing was retried, forwarded, or sent out")
     }
@@ -714,10 +822,24 @@ struct FixtureURLProtocolTests {
                                         offline: false)
         #expect(other.storage(over: base).containerURL != storage.containerURL)
 
-        guard let session = configuration.installFixtureSession() else {
-            Issue.record("the generated fixture must install")
-            return
+        // A fixture this build does not carry is the install error the launch has to stop on, not a
+        // session: falling through to the ordinary transport is what made a broken setup look like a
+        // fixture run.
+        let misspelled = UITestConfiguration(fixtureName: "not-a-fixture",
+                                             storageNamespace: namespace,
+                                             offline: false)
+        var installFailure: (any Error)?
+        do {
+            _ = try misspelled.installFixtureSession()
+        } catch {
+            installFailure = error
         }
+        #expect(installFailure is FixtureTransportInstallError,
+                "an unreadable fixture name must report the install error, got \(String(describing: installFailure))")
+        #expect(!FixtureURLProtocol.isInstalled,
+                "a failed install must not leave a fixture installed behind it")
+
+        let session = try configuration.installFixtureSession()
         #expect(FixtureURLProtocol.isInstalled)
 
         // The composition a launched app performs, in the same order: storage, then transport, then
