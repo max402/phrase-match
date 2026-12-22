@@ -2,6 +2,8 @@ package dev.phrasematch.android.persistence
 
 import androidx.room.withTransaction
 import dev.phrasematch.android.contract.CardEnvelope
+import dev.phrasematch.android.contract.HistoryItem
+import dev.phrasematch.android.contract.HistoryPage
 import dev.phrasematch.android.contract.PhraseKey
 import dev.phrasematch.android.contract.WireJson
 import java.time.Instant
@@ -89,6 +91,42 @@ class RoomCardStore(
                     cardId = UUID.fromString(entity.cardId),
                     phrase = entity.phrase,
                     completedAt = Instant.parse(entity.completedAt),
+                )
+            }
+        }
+
+    /**
+     * The idempotent page merge of issue #132: every item is written under
+     * its own (backend, history id) primary key inside one transaction, so a
+     * repeated page or an overlapping window rewrites the rows it already
+     * holds and appends the new ones — never a duplicate. The card cache and
+     * the device history are not touched: a server row is stored with or
+     * without a cached snapshot of its card, and rows sharing one card id
+     * keep their own spellings.
+     */
+    override suspend fun mergeServerHistory(page: HistoryPage) {
+        val entities = page.items.map { item ->
+            ServerHistoryEntity(
+                backend = backendKey,
+                id = item.id,
+                cardId = item.cardId,
+                phrase = item.phrase,
+                sourceLanguage = item.sourceLanguage,
+                lookedUpAt = item.lookedUpAt,
+            )
+        }
+        database.withTransaction { historyDao.upsertServerHistory(entities) }
+    }
+
+    override fun serverHistory(): Flow<List<HistoryItem>> =
+        historyDao.observeServerHistory(backendKey).map { entities ->
+            entities.map { entity ->
+                HistoryItem(
+                    id = entity.id,
+                    cardId = entity.cardId,
+                    phrase = entity.phrase,
+                    sourceLanguage = entity.sourceLanguage,
+                    lookedUpAt = entity.lookedUpAt,
                 )
             }
         }

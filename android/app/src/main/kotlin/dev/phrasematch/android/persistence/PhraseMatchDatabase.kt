@@ -7,10 +7,10 @@ import androidx.room.RoomDatabase
 import dev.phrasematch.android.persistence.PhraseMatchDatabase.Companion.DATABASE_NAME
 
 /**
- * The app's single Room database: the card cache and the device history
- * (schema version 1). Server history, eviction and sync arrive as later,
- * explicitly registered migrations — [DatabaseMigrations] is where they are
- * declared and [open] is where every builder registers them.
+ * The app's single Room database: the card cache, the device history and the
+ * server-history cache (schema version 2). Eviction and background sync
+ * arrive as later, explicitly registered migrations — [DatabaseMigrations] is
+ * where they are declared and [open] is where every builder registers them.
  *
  * Backend scopes are column values, never file names: two `RoomCardStore`
  * instances over one database with different `backendKey` values are two
@@ -24,8 +24,8 @@ import dev.phrasematch.android.persistence.PhraseMatchDatabase.Companion.DATABAS
  * rejects a mismatched or unmigrated database when it is opened.
  */
 @Database(
-    entities = [CardEntity::class, DeviceHistoryEntity::class],
-    version = 1,
+    entities = [CardEntity::class, DeviceHistoryEntity::class, ServerHistoryEntity::class],
+    version = 2,
     exportSchema = true,
 )
 abstract class PhraseMatchDatabase : RoomDatabase() {
@@ -52,7 +52,8 @@ abstract class PhraseMatchDatabase : RoomDatabase() {
          *  [fileName]. The only builder for this schema: migrations come from
          *  [DatabaseMigrations] and there is deliberately **no** destructive
          *  fallback — an unregistered version change throws here instead of
-         *  wiping the cache and the device history on the user's device. */
+         *  wiping the cache, the device history and the cached server history
+         *  on the user's device. */
         fun open(context: Context, fileName: String = DATABASE_NAME): PhraseMatchDatabase =
             Room.databaseBuilder(context, PhraseMatchDatabase::class.java, fileName)
                 .addMigrations(*DatabaseMigrations.ALL)
