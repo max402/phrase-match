@@ -59,15 +59,15 @@ class SseParser {
 
         /** Consumed-prefix length that triggers compaction of the buffer. */
         const val COMPACT_THRESHOLD = 8192
-
-        /** Strict UTF-8 decoder: malformed or unmappable bytes raise
-         *  [CharacterCodingException] instead of being replaced with
-         *  U+FFFD. Not thread-safe; a parser instance is fed from one
-         *  stream at a time. */
-        private val strictUtf8: CharsetDecoder = Charsets.UTF_8.newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT)
     }
+
+    /** Strict UTF-8 decoder: malformed or unmappable bytes raise
+     *  [CharacterCodingException] instead of being replaced with U+FFFD.
+     *  Not thread-safe, so each parser owns one; a parser instance is fed
+     *  from one stream at a time. */
+    private val strictUtf8: CharsetDecoder = Charsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
 
     private var buffer = ByteArray(0)
     private var size = 0
