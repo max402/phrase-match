@@ -140,3 +140,55 @@ no message, no response body, no endpoint, no key, no prompt:
 runs the adapter against a loopback endpoint and pins each of those outcomes, the
 single POST and its headers, both byte caps, the deadline, the lease, and what
 may and may not appear in a result.
+
+## The `draft` command
+
+The explicit owner entry point (#90): `draft generate --allow-model` and
+`draft approve <id>` are dispatched from the application entry point before
+Spring starts, so neither command boots the application context, the database,
+or the HTTP server. Every other invocation starts the API exactly as before.
+
+**Generating.** `generate` accepts exactly the `--allow-model` flag — without
+it, no model attempt happens — and reads one strict `LookupRequest` JSON
+object from stdin under an 8 KiB byte cap:
+
+```sh
+echo '{"phrase":"привет","sourceLanguage":"ru","targetLanguages":["de","en"]}' |
+  ./gradlew -q bootRun --args='draft generate --allow-model'
+```
+
+The request is judged before any queue, configuration, or model work:
+malformed JSON, duplicate fields, trailing tokens, invalid UTF-8, unknown
+fields, and requests outside the `POST /lookups` rules are all
+`invalid_input`, and an unsafe or unusable queue is `queue_error` — each
+before the adapter runs, so a refused input never costs a model attempt. The
+queue directory comes from `PHRASEMATCH_DRAFT_QUEUE_DIR` (an absolute path
+outside the checkout, under your own account's control; the same rules
+`DraftReviewQueue` enforces), and it is validated before the adapter is
+invoked. On success the store persists the complete artifact under
+`pending/<uuid>.json` first, and only then does the command print exactly one
+line naming the pending draft:
+
+```json
+{"draftId":"…","status":"pending"}
+```
+
+**Approving.** `approve <canonical-lowercase-uuid>` calls the queue directly:
+it reads no model settings and touches no database, so it works with every
+`PHRASEMATCH_DRAFT_*` setting unset. The pending artifact moves byte for byte
+to `approved/<id>.json`, and the command prints
+`{"draftId":"…","status":"approved"}`. An unknown id is `queue_error`.
+
+**Reviewing the queue.** The queue directory holds every draft as one JSON
+artifact: `pending/` for drafts waiting for review, `approved/` for the ones
+you promoted, each file a complete `{schemaVersion, draftId, createdAt,
+request, card, provenance}` document with owner-only permissions. An
+artifact leaves `pending/` only through `draft approve`.
+
+**Exit statuses and redaction.** Success is exit 0 with the one JSON line on
+stdout. Every failure writes exactly one code to stderr and leaves stdout
+empty: `invalid_usage` or `invalid_input` (exit 2), `invalid_configuration`
+(exit 3), a lowercase adapter failure code such as `timeout` or `busy`
+(exit 4), or `queue_error` (exit 5). Only those fixed codes reach the
+streams — the endpoint, the bearer key, the prompt, and the card text never
+appear in the command's output.
