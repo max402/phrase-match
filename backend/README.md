@@ -153,9 +153,12 @@ it, no model attempt happens — and reads one strict `LookupRequest` JSON
 object from stdin under an 8 KiB byte cap:
 
 ```sh
+./gradlew bootJar
 echo '{"phrase":"привет","sourceLanguage":"ru","targetLanguages":["de","en"]}' |
-  ./gradlew -q bootRun --args='draft generate --allow-model'
+  java -jar build/libs/backend-0.1.0.jar draft generate --allow-model
 ```
+
+Approval is run the same way, `java -jar build/libs/backend-0.1.0.jar draft approve <id>`; do not use `bootRun`, which does not forward stdin or the exit status.
 
 The request is judged before any queue, configuration, or model work:
 malformed JSON, duplicate fields, trailing tokens, invalid UTF-8, unknown
