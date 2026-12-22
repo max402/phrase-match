@@ -245,7 +245,7 @@ private final class GatedUpsertCardStore: CardStore, @unchecked Sendable {
     }
 
     func upsert(_ card: CardEnvelope) async throws {
-        try await withCheckedThrowingContinuation {
+        await withCheckedContinuation {
             (continuation: CheckedContinuation<Void, Never>) in
             self.lock.lock()
             self.upsertedCards.append(card)
