@@ -344,9 +344,10 @@ struct FixtureURLProtocolTests {
     ///
     /// A one-shot write pause holds the drain after its headers are out and before its first
     /// `didLoad`, so `releasePreview` arrives while the writer is busy and has already chosen the
-    /// frames it is about to write. The writer then has to notice the opened gate itself — or queue
-    /// the drain that does — because this test releases the preview exactly once. A release consumed
-    /// by a busy writer that never looked again is the lost release this case is written against.
+    /// frames it is about to write, and the `pause accepted` line it records proves the writer is
+    /// parked there. The writer then has to notice the opened gate itself — or queue the drain that
+    /// does — because this test releases the preview exactly once. A release consumed by a busy
+    /// writer that never looked again is the lost release this case is written against.
     @Test("A preview released during a frame write is delivered by that one release")
     func previewReleasedDuringAWriteIsDelivered() async throws {
         let transport = try fixtureTransport()
@@ -357,18 +358,21 @@ struct FixtureURLProtocolTests {
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
         defer { consumer.cancel() }
 
-        // Headers first, then the parked write: the stream is open and no frame has been handed over.
-        let headersAreOut = await waitUntil("the stream headers with no frame written yet") {
-            FixtureURLProtocol.trace == ["request POST /api/v1/lookups", "respond 200"]
+        // Headers first, then the parked write: the stream is open, the drain has chosen its frame,
+        // and nothing has been handed over yet. The `pause accepted` line is the drain's own proof
+        // that it reached the pause, so this test never has to infer it from a delay.
+        let writeIsHeld = await waitUntil("the stream headers with the accepted write held") {
+            FixtureURLProtocol.trace == ["request POST /api/v1/lookups", "respond 200", "pause accepted"]
         }
-        #expect(headersAreOut,
-                "the headers must be published before a drain is allowed to write a frame")
+        #expect(writeIsHeld,
+                "the headers must be published, and the chosen frame's write held, before any frame goes out")
         #expect(events.all.isEmpty, "no frame may arrive while its write is held")
 
         FixtureURLProtocol.releasePreview()
         await settle()
         #expect(events.all.isEmpty, "the preview cannot overtake a write that is still held")
-        #expect(FixtureURLProtocol.trace == ["request POST /api/v1/lookups", "respond 200"],
+        #expect(FixtureURLProtocol.trace
+                == ["request POST /api/v1/lookups", "respond 200", "pause accepted"],
                 "a release must not write a frame from its own thread, got \(FixtureURLProtocol.trace)")
 
         resumeWrite()
@@ -376,7 +380,7 @@ struct FixtureURLProtocolTests {
         #expect(isPreview(events.all.last),
                 "the preview must arrive from the single release, got \(events.all)")
         #expect(FixtureURLProtocol.trace
-                == ["request POST /api/v1/lookups", "respond 200",
+                == ["request POST /api/v1/lookups", "respond 200", "pause accepted",
                     "deliver accepted", "deliver preview"],
                 "the preview must follow the headers and the accepted frame, in fixture order")
 
@@ -729,6 +733,68 @@ struct FixtureURLProtocolTests {
         #expect(FixtureURLProtocol.trace.prefix(4)
                 == ["request POST /api/v1/lookups", "respond 200",
                     "deliver accepted", "deliver preview"])
+    }
+
+    /// The ordering a queued drain can win: the gate is open, the drain has already *selected* the
+    /// terminal frame, and the caller cancels before that frame reaches the client. Discarding only
+    /// the deliveries still parked behind a gate leaves the selected frame to go out after the
+    /// teardown, so the abandoned lookup would still end as a completed card.
+    ///
+    /// The write pause puts the drain exactly there — `pause complete` is its own proof that it
+    /// reached the pause with `complete` chosen — and `stop` proves `stopLoading` ran. The pause is
+    /// installed for the whole time in between, so the drain cannot have written the frame in that
+    /// window either way: it was either already parked or goes and parks. Only then is the write
+    /// resumed, which leaves every byte and trace line below a fact about the transport rather than
+    /// about how the scheduler happened to run.
+    @Test("Cancelling while a selected terminal frame is held before its write discards it")
+    func cancellingWhileTheSelectedTerminalFrameIsHeldDiscardsIt() async throws {
+        let transport = try fixtureTransport()
+        defer { FixtureURLProtocol.reset() }
+        let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
+        defer { consumer.cancel() }
+
+        #expect(await waitUntil("the accepted event") { events.all.count == 1 })
+        FixtureURLProtocol.releasePreview()
+        #expect(await waitUntil("the preview frame") { events.all.count == 2 })
+        let written = FixtureURLProtocol.servedBytes
+        let writtenTrace = FixtureURLProtocol.trace
+        #expect(writtenTrace
+                == ["request POST /api/v1/lookups", "respond 200",
+                    "deliver accepted", "deliver preview"],
+                "the lookup must be open with its preview delivered")
+
+        let resumeTerminalWrite = FixtureURLProtocol.armWritePause()
+        defer { resumeTerminalWrite() }
+        FixtureURLProtocol.releaseTerminal()
+
+        #expect(await waitUntil("the selected terminal write to be held") {
+            FixtureURLProtocol.trace.last == "pause complete"
+        })
+        #expect(FixtureURLProtocol.servedBytes == written,
+                "a held write must not have served the frame it selected")
+
+        consumer.cancel()
+        #expect(await waitUntil("the transport to report the teardown") {
+            FixtureURLProtocol.trace.last == "stop"
+        })
+
+        // The drain wakes with the cancellation already behind it: it re-reads the stopped state in
+        // front of the frame it had selected, and writes nothing.
+        resumeTerminalWrite()
+        await settle()
+        #expect(!FixtureURLProtocol.trace.contains("deliver complete"),
+                "a frame selected before the cancel must not be written after it, got \(FixtureURLProtocol.trace)")
+        #expect(FixtureURLProtocol.servedBytes == written,
+                "the woken drain must serve nothing after the teardown")
+        #expect(FixtureURLProtocol.trace
+                == writtenTrace + ["pause complete", "stop"],
+                "the exchange must end at the teardown, got \(FixtureURLProtocol.trace)")
+        #expect(events.all.count == 2,
+                "the abandoned consumer must not have received a terminal event, got \(events.all)")
+
+        await stop(consumer)
+        #expect(events.lastFailure == nil,
+                "a cancelled lookup must end quietly, got \(String(describing: events.lastFailure))")
     }
 
     /// A gate release with no response waiting behind it is inert rather than fatal, and the next
