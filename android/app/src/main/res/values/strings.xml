@@ -21,6 +21,23 @@
     <string name="settings_error_cleartext">Cleartext to %1$s is not permitted by this build\'s network security configuration. Rebuild with this host in -PpmLocalHttpHosts to allow it.</string>
     <string name="settings_error_persistence">The settings could not be saved. Nothing was changed.</string>
 
+    <!-- Card and preview presentation labels (GH-58/6). The imagery and
+         unknown origin statuses carry deliberately distinct labels. -->
+    <string name="card_meaning_label">Meaning</string>
+    <string name="card_usage_notes_label">Usage notes</string>
+    <string name="card_warnings_label">Warnings</string>
+    <string name="card_variant_rank">Rank %1$d</string>
+    <string name="card_variant_register">Register: %1$s</string>
+    <string name="card_variant_closeness">Why it fits: %1$s</string>
+    <string name="card_variant_example">Example: %1$s</string>
+    <string name="card_language_german">German</string>
+    <string name="card_language_english">English</string>
+    <string name="card_origin_label">Origin</string>
+    <string name="card_origin_status_imagery">Shared imagery</string>
+    <string name="card_origin_status_unknown">Unknown origin</string>
+    <string name="card_preliminary_label">Preliminary result</string>
+    <string name="card_waiting_label">Waiting for the final result…</string>
+
     <string name="settings_confirm_title">Leave this backend?</string>
     <string name="settings_confirm_message">You have an unsaved draft. Switching backends cancels it. Switch anyway?</string>
     <string name="settings_confirm">Switch backend</string>
