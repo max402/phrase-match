@@ -205,7 +205,7 @@ internal object DraftCommand {
                 DomainJson.mapper
                     .readerFor(LookupRequest::class.java)
                     .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
-                    .readValue<LookupRequest>(text)
+                    .readValue<LookupRequest?>(text) ?: throw CommandFailure(INVALID_INPUT, EXIT_INVALID_INPUT)
             } catch (@Suppress("SwallowedException") malformed: JacksonException) {
                 throw CommandFailure(INVALID_INPUT, EXIT_INVALID_INPUT)
             }

@@ -3,12 +3,15 @@ package app.phrasematch.provider.live
 import app.phrasematch.domain.LookupRequest
 import app.phrasematch.domain.SourceLanguage
 import app.phrasematch.domain.TargetLanguage
+import app.phrasematch.silenceDraftLogging
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.PrintStream
@@ -245,7 +248,7 @@ class DraftCommandTest {
         assumePosix()
         val queue = tempDir.resolve("queue")
 
-        for (malformed in listOf("", "not json", """{"phrase":""", "[1,2,3]", "{}")) {
+        for (malformed in listOf("", "not json", """{"phrase":""", "[1,2,3]", "{}", "null")) {
             val generator = RecordingGenerator()
             val (recorder, status, outputs) = execute(listOf("generate", "--allow-model"), queueOnlyEnv(queue), malformed.toByteArray(), generator)
             val (stdout, stderr) = outputs
@@ -559,6 +562,18 @@ class DraftCommandTest {
         assertFalse(all.contains(MODEL_NAME))
         assertFalse(all.contains(PROMPT_TEXT))
         assertEquals("invalid_configuration\n", stderr)
+    }
+
+    @Test
+    fun theDraftCommandTurnsLibraryLoggingOff() {
+        val root = LoggerFactory.getLogger(Logger.ROOT_LOGGER_NAME) as ch.qos.logback.classic.Logger
+        val previous = root.level
+        try {
+            silenceDraftLogging()
+            assertFalse(LoggerFactory.getLogger("com.networknt.schema.TypeValidator").isErrorEnabled)
+        } finally {
+            root.level = previous
+        }
     }
 
     private companion object {
