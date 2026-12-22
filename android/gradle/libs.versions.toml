@@ -8,6 +8,10 @@ lifecycle = "2.10.0"
 navigationCompose = "2.9.8"
 coroutines = "1.11.0"
 kotlinxSerialization = "1.9.0"
+# 5.5.x raises minCompileSdk to 37, which the pinned AGP 8.11.1 /
+# compileSdk 36 toolchain does not support; 5.4.0 is the newest line that
+# still consumes compileSdk 36 (okhttp-android AAR metadata).
+okhttp = "5.4.0"
 junit = "4.13.2"
 androidxTestJunit = "1.3.0"
 androidxTestRunner = "1.7.0"
@@ -27,6 +31,8 @@ navigation-compose = { group = "androidx.navigation", name = "navigation-compose
 coroutines-core = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-core", version.ref = "coroutines" }
 coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "coroutines" }
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerialization" }
+okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
+mockwebserver = { group = "com.squareup.okhttp3", name = "mockwebserver", version.ref = "okhttp" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-test-ext-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidxTestJunit" }
 androidx-test-runner = { group = "androidx.test", name = "runner", version.ref = "androidxTestRunner" }
