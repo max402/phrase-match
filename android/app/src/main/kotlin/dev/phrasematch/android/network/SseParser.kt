@@ -1,5 +1,13 @@
 package dev.phrasematch.android.network
 
+import dev.phrasematch.android.contract.LookupEvent
+import dev.phrasematch.android.contract.WireJson
+import kotlinx.serialization.SerializationException
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CharsetDecoder
+import java.nio.charset.CodingErrorAction
+
 /** One completed SSE frame: an event name and its (joined) data lines.
  *
  *  The contract frames every event as one `event:` line plus one `data:` line
@@ -7,7 +15,21 @@ package dev.phrasematch.android.network
  *  parser also tolerates the general SSE rule of multiple `data:` lines per
  *  frame, joined with newlines, and defaults a frame without an `event:`
  *  line to the SSE default event name `message`. */
-data class SseFrame(val event: String, val data: String)
+data class SseFrame(val event: String, val data: String) {
+
+    /** Decodes this frame's payload under its event name through
+     *  [WireJson.decodeEvent]. Unknown event names answer null — the
+     *  caller skips them. A known name whose payload WireJson rejects
+     *  surfaces as [SseProtocolException] carrying the original
+     *  serialization failure as its cause, so every frame-level protocol
+     *  problem reaches consumers as the one protocol exception type. */
+    fun decodeEvent(): LookupEvent? =
+        try {
+            WireJson.decodeEvent(event, data)
+        } catch (e: SerializationException) {
+            throw SseProtocolException("the payload of event '$event' failed strict decoding", e)
+        }
+}
 
 /** Incremental server-sent-events parser over raw response bytes
  *  (GH-58/5, extracted from #77; mirrors the shared Swift `SSEParser`).
@@ -37,6 +59,14 @@ class SseParser {
 
         /** Consumed-prefix length that triggers compaction of the buffer. */
         const val COMPACT_THRESHOLD = 8192
+
+        /** Strict UTF-8 decoder: malformed or unmappable bytes raise
+         *  [CharacterCodingException] instead of being replaced with
+         *  U+FFFD. Not thread-safe; a parser instance is fed from one
+         *  stream at a time. */
+        private val strictUtf8: CharsetDecoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
     }
 
     private var buffer = ByteArray(0)
@@ -77,7 +107,7 @@ class SseParser {
             // ever stripped once its LF has arrived.
             val contentEnd =
                 if (lineEnd > lineStart && buffer[lineEnd - 1] == CARRIAGE_RETURN) lineEnd - 1 else lineEnd
-            val line = String(buffer, lineStart, contentEnd - lineStart, Charsets.UTF_8)
+            val line = decodeLine(lineStart, contentEnd)
             lineStart = lineEnd + 1
             scanFrom = lineEnd + 1
             consumeLine(line)?.let { frames.add(it) }
@@ -110,12 +140,23 @@ class SseParser {
     // ---- private ----------------------------------------------------------
 
     private fun ensureCapacity(extra: Int) {
-        if (size + extra <= buffer.size) return
-        var capacity = maxOf(buffer.size, size + extra)
-        while (capacity < size + extra) {
-            capacity *= 2
+        val required = size + extra
+        if (required <= buffer.size) return
+        // Grow geometrically: repeated small feeds then copy the buffered
+        // prefix only when capacity runs out, not on every feed.
+        buffer = buffer.copyOf(maxOf(required, buffer.size * 2))
+    }
+
+    /** Decodes one complete line's bytes as strict UTF-8. A line is decoded
+     *  only once its LF has arrived (an unterminated tail stays buffered and
+     *  is discarded by [finish]), so malformed bytes surface as a protocol
+     *  failure at the line boundary, never as a replaced U+FFFD. */
+    private fun decodeLine(start: Int, end: Int): String {
+        return try {
+            strictUtf8.decode(ByteBuffer.wrap(buffer, start, end - start)).toString()
+        } catch (e: CharacterCodingException) {
+            throw SseProtocolException("an SSE line contains malformed UTF-8", e)
         }
-        buffer = buffer.copyOf(capacity)
     }
 
     /** Index of the first LF at or after [from], or -1. */

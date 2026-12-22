@@ -81,7 +81,7 @@ class LookupSequenceTest {
         var sawPreview = false
         for (byte in bytes) {
             for (frame in parser.feed(byteArrayOf(byte))) {
-                val event = WireJson.decodeEvent(frame.event, frame.data) ?: continue
+                val event = frame.decodeEvent() ?: continue
                 sequence.accept(event)
                 when (event) {
                     is LookupEvent.Accepted -> {
@@ -128,9 +128,9 @@ class LookupSequenceTest {
         val sequence = LookupSequence()
         val presented = ArrayList<LookupEvent>()
         for (frame in frames) {
-            // WireJson answers null for the unknown name; the guard never
-            // sees it.
-            val event = WireJson.decodeEvent(frame.event, frame.data)
+            // The decoding boundary answers null for the unknown name; the
+            // guard never sees it.
+            val event = frame.decodeEvent()
             if (event != null) {
                 sequence.accept(event)
                 presented.add(event)
@@ -292,7 +292,7 @@ class LookupSequenceTest {
         val sequence = LookupSequence()
         val events = ArrayList<LookupEvent>()
         for (frame in frames) {
-            val event = requireNotNull(WireJson.decodeEvent(frame.event, frame.data)) {
+            val event = requireNotNull(frame.decodeEvent()) {
                 "$path frame ${frame.event} must decode as a contract event"
             }
             sequence.accept(event)
