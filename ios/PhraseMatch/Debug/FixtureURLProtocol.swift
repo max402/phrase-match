@@ -89,9 +89,8 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
 
     /// Everything the transport has done since the last install, oldest first, one line per event:
     /// `request <METHOD> <path>`, `respond <status>[ <code>]`, `deliver <event>`,
-    /// `pause <event>`, `fail offline`, `stop`. Asserting the whole list is what makes "only the
-    /// expected routes were touched" and "nothing was delivered after that cancel" checkable instead
-    /// of incidental.
+    /// `pause <event>`, `pause after commit <event>`, `fail offline`, `stop`. The trace makes route
+    /// and cancellation ordering observable to the tests.
     static var trace: [String] {
         Self.state.trace
     }
@@ -171,25 +170,21 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
         }
     }
 
-    /// Teardown: stop this response, drop its queued stage deliveries and record the cancellation in
-    /// the same pass under `stateLock` — so a test that waits for the `stop` line knows the response
-    /// is stopped and has nothing queued, even while a drain is parked in front of a frame — and
-    /// then report the cancellation on the queue its headers and frame writes ran on, so the terminal
-    /// callback still lands behind every write the caller did get.
+    /// Cancel under the same lock that commits frames. If a committed frame's callback is in
+    /// flight, put the stop trace and cancellation callback behind that handoff on the drain queue.
     override func stopLoading() {
         stateLock.lock()
         stopped = true
-        // Claim the terminal callback here, while the lock is held, so a drain that is mid-write —
-        // or held in front of a frame by a test's write pause — cannot finish the transfer, or write
-        // a frame it had already selected, out from under the cancellation.
         let claimsCancellation = !settled
         if claimsCancellation { settled = true }
         let hadQueued = Self.state.dropDeliveries(ownedBy: owner)
-        if hadQueued || claimsCancellation { Self.state.log("stop") }
+        let traceAfterHandoff = claimsCancellation && handingOffFrame
+        if (hadQueued || claimsCancellation) && !traceAfterHandoff { Self.state.log("stop") }
         stateLock.unlock()
 
         guard claimsCancellation else { return }
         drainQueue.async { [self] in
+            if traceAfterHandoff { Self.state.log("stop") }
             client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
         }
     }
@@ -243,10 +238,7 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
     /// Every pass starts by clearing `drainScheduled` under the lock and only then looks at the
     /// gates, and it re-checks the gates after each batch of writes, so a gate opened during a write
     /// is either written by this pass or by one queued behind it. A pass that finds the response
-    /// stopped — because `stopLoading` ran first — writes nothing at all, and it re-reads the stopped
-    /// state in front of each frame of a batch it has already chosen, so a cancellation that lands
-    /// mid-batch or during a write pause discards the frames nobody has handed over yet instead of
-    /// writing them after the teardown.
+    /// stopped writes nothing. Each selected frame must still commit under the cancellation lock.
     private func drain() {
         while true {
             stateLock.lock()
@@ -281,36 +273,34 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
                 Self.state.log("respond 200")
                 client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             }
-            if !pending.isEmpty {
-                Self.state.holdWritePause(before: pending[0].label)
-                for frame in pending {
-                    // A pause a test armed, or a release that raced this write, can put the
-                    // cancellation in front of a frame this pass has already chosen: re-read the
-                    // stopped state here, outside the lock and before the frame is served or handed
-                    // over, so a drain that selected a frame cannot write it after `stopLoading`
-                    // reported the teardown.
-                    stateLock.lock()
-                    let abandoned = stopped || settled
+            for frame in pending {
+                Self.state.holdWritePause(at: .beforeCommit, label: frame.label)
+                stateLock.lock()
+                guard !stopped, !settled else {
                     stateLock.unlock()
-                    guard !abandoned else { return }
-
-                    Self.state.serve(frame.bytes)
-                    client?.urlProtocol(self, didLoad: frame.bytes)
-                    Self.state.log("deliver \(frame.label)")
+                    return
                 }
+                handingOffFrame = true
+                Self.state.serve(frame.bytes, recording: "deliver \(frame.label)")
+                stateLock.unlock()
+
+                Self.state.holdWritePause(at: .afterCommit, label: frame.label)
+                client?.urlProtocol(self, didLoad: frame.bytes)
+
+                stateLock.lock()
+                handingOffFrame = false
+                stateLock.unlock()
             }
 
             if completedStream {
                 stateLock.lock()
                 let claimsFinish = !settled
-                if claimsFinish { settled = true }
+                if claimsFinish {
+                    settled = true
+                    _ = Self.state.dropDeliveries(ownedBy: owner)
+                }
                 stateLock.unlock()
                 guard claimsFinish else { return }
-                // Every frame is out, so any waiter left under this response's name is a release
-                // that raced the last write. Drop it rather than let it re-enter a finished
-                // transfer; the answer to "was anything queued" is not needed here, because the
-                // stream is already complete.
-                _ = Self.state.dropDeliveries(ownedBy: owner)
                 client?.urlProtocolDidFinishLoading(self)
                 return
             }
@@ -322,18 +312,14 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
 
     // MARK: - The one-shot write pause a test arms
 
-    /// Hold the next selected frame write until the returned block runs.
-    ///
-    /// A drain waits here once its headers are out and its batch of frames is chosen, which is how a
-    /// test puts a gate release — or a cancellation — exactly where a real backend would put it, in
-    /// the middle of a write, instead of hoping a yield lands there. The pause stays installed until
-    /// that block runs, and a drain that reaches it records `pause <event>` for the frame it is about
-    /// to write, so a test can wait for the write to be held instead of assuming it is. A drain that
-    /// finds no pause armed writes straight through, which is every other stream's behaviour, and
-    /// ``reset()`` drops — and resumes — a pause no stream consumed, so an armed pause cannot park a
-    /// later test.
-    static func armWritePause() -> () -> Void {
-        Self.state.armWritePause()
+    enum WriteCheckpoint {
+        case beforeCommit
+        case afterCommit
+    }
+
+    /// Hold the drain at the chosen checkpoint until the returned block runs.
+    static func armWritePause(at checkpoint: WriteCheckpoint = .beforeCommit) -> () -> Void {
+        Self.state.armWritePause(at: checkpoint)
     }
 
     // MARK: - The conditional card save
@@ -438,7 +424,7 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
     private var frames: [FixtureFrame] = []
     /// The URL the stream headers are answered on, set with `frames` before the first drain.
     private var streamURL: URL?
-    /// How many frames have been handed over.
+    /// How many frames the drain has selected.
     private var nextFrame = 0
     /// Whether a drain is already queued, so releases coalesce into one instead of piling up. It is
     /// cleared at the start of a pass, before that pass reads the gates.
@@ -447,6 +433,8 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
     private var headersSent = false
     /// The caller has abandoned this response, so a queued drain writes nothing.
     private var stopped = false
+    /// A frame has committed and its client callback has yet to return.
+    private var handingOffFrame = false
     /// This response's terminal callback has been delivered, or claimed by whoever is delivering it.
     private var settled = false
 
@@ -840,8 +828,13 @@ private final class FixtureState: @unchecked Sendable {
     private var bytes = Data()
     /// The card the card routes answer with, which a successful save moves forward one revision.
     private var card: ServedCard?
-    /// A one-shot pause a test has armed in front of a stream's first frame write, or nil.
-    private var writePause: DispatchSemaphore?
+    private struct WritePause {
+        let checkpoint: FixtureURLProtocol.WriteCheckpoint
+        let gate: DispatchSemaphore
+        var reached = false
+    }
+
+    private var writePause: WritePause?
 
     struct Snapshot {
         let script: FixtureScript
@@ -861,7 +854,7 @@ private final class FixtureState: @unchecked Sendable {
         let armedPause = writePause
         writePause = nil
         lock.unlock()
-        armedPause?.signal()
+        armedPause?.gate.signal()
     }
 
     func reset() {
@@ -878,7 +871,7 @@ private final class FixtureState: @unchecked Sendable {
         let armedPause = writePause
         writePause = nil
         lock.unlock()
-        armedPause?.signal()
+        armedPause?.gate.signal()
     }
 
     var isInstalled: Bool {
@@ -951,39 +944,37 @@ private final class FixtureState: @unchecked Sendable {
         for delivery in queued { delivery.run() }
     }
 
-    /// Arm a one-shot pause in front of the next stream's first frame write, and hand back the block
-    /// that resumes it. The pause stays installed until that block runs, which is how the block knows
-    /// it is the one still owing the signal; resuming twice, or resuming a pause a later install or
-    /// reset already dropped and signalled, changes nothing.
-    func armWritePause() -> () -> Void {
+    func armWritePause(at checkpoint: FixtureURLProtocol.WriteCheckpoint) -> () -> Void {
         let gate = DispatchSemaphore(value: 0)
-        lock.lock(); writePause = gate; lock.unlock()
+        lock.lock()
+        let previous = writePause
+        writePause = WritePause(checkpoint: checkpoint, gate: gate)
+        lock.unlock()
+        previous?.gate.signal()
         return { [self] in
             lock.lock()
-            let armed = writePause === gate
+            let armed = writePause?.gate === gate
             if armed { writePause = nil }
             lock.unlock()
             if armed { gate.signal() }
         }
     }
 
-    /// Wait out an armed pause, outside this lock, so a response's drain is held where a test asked
-    /// for it rather than wherever the scheduler liked.
-    ///
-    /// The pause stays installed while the drain waits — dropping it here would leave the arming
-    /// block believing nobody owed a signal, and the drain parked. It goes with the first `resume()`,
-    /// which signals the very gate a parked drain is waiting on, so at most one wait ever consumes
-    /// one signal and a later stream finds no pause armed. Arriving at an armed pause is recorded as
-    /// `pause <event>`, the frame the drain has selected and is about to write, which is how a test
-    /// proves the drain reached the pause it armed — and can therefore tell a cancellation that beat
-    /// the write from one that lost to it — instead of guessing from a delay.
-    func holdWritePause(before label: String) {
+    /// Record the checkpoint before blocking. Keep the gate accessible to resume or reset, while
+    /// allowing only one drain to claim it.
+    func holdWritePause(at checkpoint: FixtureURLProtocol.WriteCheckpoint, label: String) {
         lock.lock()
-        let gate = writePause
+        guard let pause = writePause, pause.checkpoint == checkpoint, !pause.reached else {
+            lock.unlock()
+            return
+        }
+        writePause?.reached = true
+        switch checkpoint {
+        case .beforeCommit: lines.append("pause \(label)")
+        case .afterCommit: lines.append("pause after commit \(label)")
+        }
         lock.unlock()
-        guard let gate else { return }
-        log("pause \(label)")
-        gate.wait()
+        pause.gate.wait()
     }
 
     /// Drop everything the response `owner` had queued behind a gate, and report whether it had
@@ -1004,9 +995,10 @@ private final class FixtureState: @unchecked Sendable {
         lines.append(line)
     }
 
-    func serve(_ data: Data) {
+    func serve(_ data: Data, recording delivery: String? = nil) {
         lock.lock(); defer { lock.unlock() }
         bytes.append(data)
+        if let delivery { lines.append(delivery) }
     }
 
     /// One response's interest in one gate.
