@@ -159,8 +159,7 @@ Filed 2026-12-22 on Maxim's Mac (macOS 27.2, arm64). Build under test: the app, 
 
 Run on 2026-12-22 on this machine (Swift 6.4.2, target `arm64-apple-macosx27.2.0`; Node v24.14.1):
 
-- `swift test --package-path macos`: **exit 0**, rerun 2026-12-22 with the full log kept. The full log carries exactly two test-run summaries, one per test target: PhraseMatchCoreTests — `Test run with 140 tests in 9 suites passed after 30.806 seconds.`, and PhraseMatchAppTests — `Test run with 24 tests in 4 suites passed after 10.600 seconds.`, neither with a failure. The log also holds two XCTest `All tests` bundles that executed 0 tests each: both targets use swift-testing, so their XCTest bundles are empty scaffolding. An earlier entry for this line kept only the last summary line and wrongly claimed both targets were covered by it; that parenthetical is removed.
-- `npm ci --prefix contract`: **exit 0**.
+- `swift test --package-path macos`: **exit 0**, rerun 2026-12-22 with the full log kept. The full log carries exactly two test-run summaries, one per test target: PhraseMatchCoreTests — `Test run with 140 tests in 9 suites passed after 30.806 seconds.`, and PhraseMatchAppTests — `Test run with 24 tests in 4 suites passed after 10.600 seconds.`, neither with a failure. The log also holds two XCTest `All tests` bundles that executed 0 tests each: both targets use swift-testing, so their XCTest bundles are empty scaffolding.- `npm ci --prefix contract`: **exit 0**.
 - `npm --prefix contract test`: **exit 0** — `tests 104`, `suites 14`, `pass 104`, `fail 0`.
 - `node --test web/*.test.mjs`: **exit 0** — `tests 189`, `suites 44`, `pass 189`, `fail 0`.
 
