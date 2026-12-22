@@ -121,6 +121,36 @@ class DraftReviewQueueTest {
     }
 
     @Test
+    fun aMissingQueueUnderAnAliasAboveItsParentIsRejectedBeforeCreation() {
+        assumePosix()
+        assumeTrue(checkoutAboveWorkingDir() != null, "the test needs to run inside a checkout")
+        val checkout = checkNotNull(checkoutAboveWorkingDir())
+        // A workspace directory inside the checkout, with a real subdirectory
+        // under it, aliased by a symlink above the immediate parent: the
+        // proposed queue path is lexically outside the checkout (under
+        // tempDir) and its immediate parent is not itself a symlink, but the
+        // nearest existing ancestor resolves inside the checkout.
+        val workspace =
+            Files.createDirectories(
+                checkout.resolve("backend").resolve("build").resolve("queue-alias-workspace"),
+            )
+        val aliased = Files.createDirectory(workspace.resolve("sub"))
+        val alias = tempDir.resolve("workspace-alias")
+        Files.createSymbolicLink(alias, workspace)
+        val proposed = alias.resolve("sub").resolve("queue")
+        try {
+            // The first validate must reject the real location, before it
+            // creates anything there (AC5).
+            assertThrows(DraftQueueException::class.java) { queueAt(proposed).validate() }
+            assertFalse(Files.exists(proposed, LinkOption.NOFOLLOW_LINKS))
+        } finally {
+            Files.deleteIfExists(alias)
+            Files.deleteIfExists(aliased)
+            Files.deleteIfExists(workspace)
+        }
+    }
+
+    @Test
     fun aSymlinkedQueueRootIsRejected() {
         assumePosix()
         val real = Files.createDirectory(tempDir.resolve("real-queue"))
@@ -159,6 +189,38 @@ class DraftReviewQueueTest {
         // Group-only widening is refused too: privacy means owner bits only.
         Files.setPosixFilePermissions(queue, PosixFilePermissions.fromString("rwxrwx---"))
         assertThrows(DraftQueueException::class.java) { queueAt(queue).validate() }
+    }
+
+    @Test
+    fun aQueueUnderAGroupWritableNonStickyParentIsRejected() {
+        assumePosix()
+        val shared = Files.createDirectory(tempDir.resolve("shared-parent"))
+        // 0770 without the sticky bit: any peer with write access to the
+        // parent can rename or remove the queue's directory entry, so the
+        // queue is not under the invoking account's control (AC5) — even a
+        // private, account-owned queue beneath it is not.
+        Files.setPosixFilePermissions(shared, PosixFilePermissions.fromString("rwxrwx---"))
+
+        val existing = shared.resolve("queue")
+        Files.createDirectory(existing)
+        Files.setPosixFilePermissions(existing, PosixFilePermissions.fromString("rwx------"))
+        assertThrows(DraftQueueException::class.java) { queueAt(existing).validate() }
+
+        val missing = shared.resolve("missing-queue")
+        assertThrows(DraftQueueException::class.java) { queueAt(missing).validate() }
+        assertFalse(Files.exists(missing, LinkOption.NOFOLLOW_LINKS))
+
+        // The same parent with the sticky bit — the root-owned system
+        // temporary-directory case — restricts entry removal to each entry's
+        // owner, so a private queue the invoking account creates beneath it
+        // stays under the invoking account's control and validates.
+        // PosixFilePermissions cannot spell the sticky bit, so the raw mode
+        // carries it: set the 0o1000 bit through the unix:mode attribute.
+        val sharedMode = Files.getAttribute(shared, "unix:mode", LinkOption.NOFOLLOW_LINKS) as Number
+        Files.setAttribute(shared, "unix:mode", sharedMode.toInt() or STICKY_MODE_BIT, LinkOption.NOFOLLOW_LINKS)
+        val stickyQueue = shared.resolve("sticky-queue")
+        DraftReviewQueue(stickyQueue).validate()
+        assertEquals(listOf("approved", "pending"), entryNames(stickyQueue))
     }
 
     @Test
@@ -232,15 +294,51 @@ class DraftReviewQueueTest {
         assumePosix()
         val queue = newValidatedQueue()
         val pending = queue.resolve("pending")
-        // The queue root stays writable, but the move target directory does
-        // not accept new entries, so the atomic move fails after the
-        // temporary file exists.
+        // Probe-cleanup coverage: validation itself fails here — the queue
+        // root stays writable, but the probe move target directory does not
+        // accept new entries — and the failed probe leaves no temporary
+        // behind. The publication failure of an enqueue is covered by
+        // aFailedPublicationMoveCleansUpTheArtifactTemporaryFile below.
         Files.setPosixFilePermissions(pending, PosixFilePermissions.fromString("r-x------"))
 
         assertThrows(DraftQueueException::class.java) { queueAt(queue).enqueue(request, syntheticSuccess()) }
 
         assertEquals(emptyList<String>(), pendingEntries(queue))
         // The temporary file is gone: only the two queue directories remain.
+        assertEquals(listOf("approved", "pending"), entryNames(queue))
+    }
+
+    @Test
+    fun aFailedPublicationMoveCleansUpTheArtifactTemporaryFile() {
+        assumePosix()
+        val queue = newValidatedQueue()
+        val store = queueAt(queue)
+        // An existing pending artifact the failed enqueue must leave alone.
+        val existingId = store.enqueue(request, syntheticSuccess())
+        val existingArtifact = queue.resolve("pending").resolve("$existingId.json")
+        val existingBytes = Files.readAllBytes(existingArtifact)
+
+        var temporaryAtPublication: Path? = null
+        var temporaryCarriedTheArtifact = false
+        assertThrows(DraftQueueException::class.java) {
+            store.enqueue(request, syntheticSuccess()) { temporary, _ ->
+                // The complete artifact temporary exists at the final move.
+                val document = DomainJson.readDocument(Files.readString(temporary))
+                temporaryCarriedTheArtifact = document.get("schemaVersion").asInt() == 1
+                temporaryAtPublication = temporary
+                throw java.io.IOException("injected publication failure")
+            }
+        }
+
+        // The injected failure ran at the final move, on the written artifact.
+        val temporary = checkNotNull(temporaryAtPublication)
+        assertTrue(temporaryCarriedTheArtifact, "the final move must see the serialized artifact temporary")
+        // The temporary is gone, and the seeded artifact and queue entries
+        // are unchanged: the failed enqueue left no new review artifact (AC1).
+        assertFalse(Files.exists(temporary, LinkOption.NOFOLLOW_LINKS))
+        assertArrayEquals(existingBytes, Files.readAllBytes(existingArtifact))
+        assertEquals(listOf("$existingId.json"), pendingEntries(queue))
+        assertEquals(emptyList<String>(), approvedEntries(queue))
         assertEquals(listOf("approved", "pending"), entryNames(queue))
     }
 
@@ -434,6 +532,9 @@ class DraftReviewQueueTest {
     }
 
     private companion object {
+        /** The POSIX sticky bit (`0o1000`) inside the raw file mode `unix:mode` reports. */
+        const val STICKY_MODE_BIT = 0b1_0000_0000_00
+
         /**
          * The contract's canonical UTC form, pinned here independently of
          * [CanonicalUtc]: uppercase `T` and `Z`, seconds always present,

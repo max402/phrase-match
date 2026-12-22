@@ -53,10 +53,11 @@ internal class DraftQueueException : Exception("Invalid draft review queue.")
  *   directory), and the queue's real path may neither equal nor sit inside
  *   it (AC5).
  * - The queue is **under the invoking account's control**: an existing root
- *   must be owned by the invoking user, and a root about to be created must
- *   have a nearest existing ancestor owned by the invoking user or by root
- *   (the system temporary areas of the supported hosts are root-owned but
- *   account-writable).
+ *   must be owned by the invoking user, and every existing ancestor holding
+ *   the queue's directory entries must be owned by the invoking user or by
+ *   root and carry no group or other write bits unless sticky (the system
+ *   temporary areas of the supported hosts are root-owned and sticky, so
+ *   their account- or root-controlled children stay safe).
  * - The layout uses **private directories and files** on the supported POSIX
  *   hosts: every queue directory the queue owns or verifies is created and
  *   required to carry owner-only permission bits, and every artifact file is
@@ -107,9 +108,12 @@ internal class DraftReviewQueue(private val root: Path) {
      */
     fun validate() {
         if (!root.isAbsolute) throw DraftQueueException()
-        if (isInsideCheckout()) throw DraftQueueException()
 
         val invokingUser = System.getProperty("user.name")
+        val resolvedRoot = resolvedLocation()
+
+        if (isInsideCheckout(resolvedRoot)) throw DraftQueueException()
+        requireControlledAncestors(resolvedRoot, invokingUser)
 
         if (existsNoFollow(root)) {
             rejectSymlink(root)
@@ -142,12 +146,28 @@ internal class DraftReviewQueue(private val root: Path) {
      * failure anywhere after the temporary file exists removes it, so a
      * failed enqueue leaves no new review artifact behind (AC1).
      */
-    fun enqueue(request: LookupRequest, draft: DraftResult.Success): UUID {
+    fun enqueue(request: LookupRequest, draft: DraftResult.Success): UUID =
+        enqueue(request, draft) { temporary, target ->
+            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, LinkOption.NOFOLLOW_LINKS)
+        }
+
+    /**
+     * [enqueue] with the artifact publication move injectable: the production
+     * entry point above passes the atomic [Files.move], and a test can make
+     * the final publication fail after the complete artifact temporary has
+     * been written. The validation probes inside [validate] still run real
+     * moves; only the final rename is replaced.
+     */
+    internal fun enqueue(
+        request: LookupRequest,
+        draft: DraftResult.Success,
+        publish: (Path, Path) -> Unit,
+    ): UUID {
         validate()
         val id = UUID.randomUUID()
         val artifact = serializeArtifact(id, request, draft)
         val temporary = createTemporaryFile()
-        storeArtifact(temporary, pendingDirectory().resolve(artifactName(id)), artifact)
+        storeArtifact(temporary, pendingDirectory().resolve(artifactName(id)), artifact, publish)
         return id
     }
 
@@ -207,11 +227,12 @@ internal class DraftReviewQueue(private val root: Path) {
     // ── the atomic write ────────────────────────────────────────────────────
 
     /**
-     * Writes [artifact] to [temporary], then moves it atomically onto
-     * [target]. Every failure after the temporary file exists removes it,
-     * so no failed write leaves a stray temporary behind in the queue (AC1).
+     * Writes [artifact] to [temporary], then publishes it onto [target] with
+     * the given [publish] move. Every failure after the temporary file exists
+     * removes it, so no failed write leaves a stray temporary behind in the
+     * queue (AC1).
      */
-    private fun storeArtifact(temporary: Path, target: Path, artifact: ByteArray) {
+    private fun storeArtifact(temporary: Path, target: Path, artifact: ByteArray, publish: (Path, Path) -> Unit) {
         try {
             Files.write(temporary, artifact)
             if (existsNoFollow(target)) {
@@ -220,7 +241,7 @@ internal class DraftReviewQueue(private val root: Path) {
                 deleteQuietly(temporary)
                 throw DraftQueueException()
             }
-            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, LinkOption.NOFOLLOW_LINKS)
+            publish(temporary, target)
         } catch (@Suppress("SwallowedException") failed: IOException) {
             deleteQuietly(temporary)
             throw DraftQueueException()
@@ -364,19 +385,96 @@ internal class DraftReviewQueue(private val root: Path) {
     }
 
     /**
-     * True when the queue's path sits inside the checkout: the real path
-     * when it exists, the absolute normalized path otherwise, compared
-     * against the checkout root for equality or containment (AC5).
+     * The queue's real location: its real path when the root exists, and
+     * otherwise the real path of the nearest existing ancestor with the
+     * unresolved missing suffix appended. An alias above the immediate
+     * parent can hide the real location of a queue that does not exist yet
+     * — a workspace symlink under an existing checkout subdirectory keeps
+     * the lexical path outside the checkout while the real parent sits
+     * inside it — so the containment and ancestor checks run against this
+     * resolved location before [validate] creates anything (AC5). A real
+     * path that cannot be resolved fails closed, never falls back to the
+     * lexical path.
      */
-    private fun isInsideCheckout(): Boolean {
-        val checkout = checkoutRoot() ?: return false
-        val probe =
-            try {
-                if (existsNoFollow(root)) root.toRealPath() else root.toAbsolutePath().normalize()
-            } catch (@Suppress("SwallowedException") unreadable: IOException) {
-                root.toAbsolutePath().normalize()
+    private fun resolvedLocation(): Path {
+        if (existsNoFollow(root)) return realPath(root)
+        val ancestor = nearestExistingAncestor(root) ?: throw DraftQueueException()
+        return realPath(ancestor).resolve(ancestor.relativize(root)).normalize()
+    }
+
+    /**
+     * True when the queue's resolved location sits inside the checkout: it
+     * is compared against the *real* checkout root for equality or
+     * containment (AC5).
+     */
+    private fun isInsideCheckout(resolved: Path): Boolean {
+        val checkout = checkoutRoot()?.let { realPath(it) } ?: return false
+        return resolved == checkout || resolved.startsWith(checkout)
+    }
+
+    /**
+     * Checks every existing ancestor that holds the queue's directory
+     * entries, before any directory creation or move probe (AC5). Ownership
+     * and mode `0700` on the queue itself do not control its directory
+     * entry: in a group- or other-writable parent without the sticky bit,
+     * any peer with write access to that parent can rename or remove the
+     * queue entry. So every existing ancestor of the resolved location must
+     * be owned by the invoking account or by root, and must not carry
+     * group or other write bits unless it is sticky. The sticky bit limits
+     * entry removal to each entry's owner, the directory's owner, and root,
+     * so beneath a trusted sticky ancestor — the root-owned system
+     * temporary areas of the supported hosts — the next component is
+     * replaceable only by its owner: an existing one is already required to
+     * be invoking- or root-owned by the loop below, and a missing one is the
+     * private directory the invoking account is about to create.
+     */
+    private fun requireControlledAncestors(resolvedRoot: Path, invokingUser: String) {
+        var current = resolvedRoot.parent
+        while (current != null) {
+            if (existsNoFollow(current)) {
+                val owner = ownerName(current)
+                if (owner != invokingUser && owner != SUPERUSER) throw DraftQueueException()
+                requireStableDirectory(current)
             }
-        return probe == checkout || probe.startsWith(checkout)
+            current = current.parent
+        }
+    }
+
+    /**
+     * True when the invoking account keeps [path]'s directory entries in
+     * place: no group or other write bits at all, or the sticky bit
+     * restricting entry removal to each entry's owner (AC5).
+     */
+    private fun requireStableDirectory(path: Path) {
+        val permissions =
+            try {
+                Files.getPosixFilePermissions(path)
+            } catch (@Suppress("SwallowedException") unreadable: IOException) {
+                throw DraftQueueException()
+            }
+        val sharedWritable =
+            permissions.contains(PosixFilePermission.GROUP_WRITE) ||
+                permissions.contains(PosixFilePermission.OTHERS_WRITE)
+        if (!sharedWritable) return
+        if (!isStickyDirectory(path)) throw DraftQueueException()
+    }
+
+    /**
+     * True when [path] carries the POSIX sticky bit. The `unix:mode`
+     * attribute reports the raw file mode, so the sticky bit is the `0o1000`
+     * bit of [STICKY_BIT]; a provider that cannot report it fails closed.
+     */
+    private fun isStickyDirectory(path: Path): Boolean {
+        val mode =
+            try {
+                Files.getAttribute(path, "unix:mode", LinkOption.NOFOLLOW_LINKS)
+            } catch (@Suppress("SwallowedException") unreadable: IOException) {
+                throw DraftQueueException()
+            } catch (@Suppress("SwallowedException") unsupported: RuntimeException) {
+                throw DraftQueueException()
+            }
+        val modeBits = (mode as? Number)?.toLong() ?: throw DraftQueueException()
+        return (modeBits and STICKY_BIT.toLong()) != 0L
     }
 
     /**
@@ -482,6 +580,9 @@ internal class DraftReviewQueue(private val root: Path) {
         private const val TEMPORARY_FILE_SUFFIX = ".tmp"
         private const val SCHEMA_VERSION = 1
         private const val SUPERUSER = "root"
+
+        /** The POSIX sticky bit (`0o1000`) inside the raw file mode the `unix:mode` attribute reports. */
+        private const val STICKY_BIT = 0b1_0000_0000_00
         private const val GIT_MARKER = ".git"
         private const val MAX_CHECKOUT_HOPS = 64
 
