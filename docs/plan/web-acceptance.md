@@ -28,7 +28,7 @@ The database is its own Compose project (`phrasematch-web-43`), so it owns a vol
 
 The browser pass drove real Google Chrome over raw CDP: `--headless=new --remote-debugging-port=9333` with a scratch user-data directory, driven from a scratch Node script (Node 24's global `WebSocket`, no npm dependencies) that also owned the backend and proxy lifecycles for the connection-loss step. The script was scratch and was removed; this PR touches only this file.
 
-Cleanup, from the repository root:
+Cleanup: press Ctrl-C in the terminal running `node web/server.mjs` and in the one running the backend `java -jar`, then, from the repository root:
 
 ```console
 $ docker compose -p phrasematch-web-43 down -v --remove-orphans
@@ -36,7 +36,7 @@ $ docker compose -p phrasematch-web-43 down -v --remove-orphans
 
 ## Observed browser check
 
-**Identity and viewport.** Google Chrome 159.0.8154.113 (`--headless=new`), user agent `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36`, opened against the proxy-served page `http://127.0.0.1:4173/`. Viewport widths recorded from the page itself: the windowed headless window reported `window.innerWidth` 1280 (client width 1280, scroll width 1280), and an explicit 1280×800 emulation override reported `innerWidth` 1280 with scroll width 1280 — no horizontal overflow at either width.
+**Identity and viewport.** Google Chrome 159.0.8154.113 (`--headless=new`), user agent `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36`, opened against the proxy-served page `http://127.0.0.1:4173/`. Viewport widths recorded from the page itself: the windowed headless window reported `window.innerWidth` 1280 (client width 1280, scroll width 1280), and an explicit 1280×800 emulation override reported `innerWidth` 1280 with scroll width 1280 — no horizontal overflow in either observation. Only the 1280 width was exercised; no narrow or wrapping layout was observed.
 
 Every action below was performed in that browser against the stack above; a `MutationObserver` on the page's `#status` and `#result` surfaces recorded what appeared, and the browser's own network log recorded every request (see the allowlist verification at the end).
 
@@ -57,22 +57,25 @@ Run on the same machine and commit, before the database query below:
 - `npm ci --prefix contract`: **exit 0**.
 - `npm --prefix contract test`: **exit 0** — `tests 104`, `suites 14`, `pass 104`, `fail 0`.
 - `node --test web/*.test.mjs`: **exit 0** — `tests 189`, `suites 44`, `pass 189`, `fail 0`.
-- The three focused #34 backend suites, `(cd backend && ./gradlew test --tests 'app.phrasematch.lookup.LookupModeConfigTest' --tests 'app.phrasematch.lookup.LookupServiceTest' --tests 'app.phrasematch.http.LookupControllerTest')`: **exit 0**, `BUILD SUCCESSFUL in 37s` — 59 tests, none failing: `LookupControllerTest` 21 (including its nested `ReviewedOnlyMode` suite's 2), `LookupModeConfigTest` 4, `LookupServiceTest` 32, among them `reviewed-only answers a miss, a generated card, and a corrected seed with the exact coverage error()`.
+- The three focused #34 backend suites, `(cd backend && ./gradlew test --tests 'app.phrasematch.lookup.LookupModeConfigTest' --tests 'app.phrasematch.lookup.LookupServiceTest' --tests 'app.phrasematch.http.LookupControllerTest')`: **exit 0**, `BUILD SUCCESSFUL in 37s` — 59 tests, none failing: `LookupControllerTest` 23 (including its nested `ReviewedOnlyMode` suite's 2), `LookupModeConfigTest` 4, `LookupServiceTest` 32, among them `reviewed-only answers a miss, a generated card, and a corrected seed with the exact coverage error()`.
 
 Database evidence, queried after the whole browser pass and before teardown, through the disposable stack's own container:
 
 ```console
 $ docker compose -p phrasematch-web-43 exec -T db psql -U phrasematch -d phrasematch \
-    -c 'SELECT count(*) FROM lookup_history;' -c 'SELECT count(*) FROM card_documents;'
+    -c 'SELECT count(*) AS history_rows FROM lookup_history;' -c 'SELECT count(*) AS card_rows FROM card_documents;'
  history_rows
 --------------
             0
+(1 row)
+
  card_rows
 -----------
          2
+(1 row)
 ```
 
-Zero `lookup_history` rows after the pass, although the slice served six lookups: the reviewed-only mode records no history at all, and `card_documents` holds exactly the two seeded reference cards — no generated card and no correction. The preview evidence this slice does not produce is the one filed under [Manual acceptance (GH-115) → Observed browser check](poc-acceptance.md#observed-browser-check).
+Zero `lookup_history` rows after the pass, although the pass made six lookup POSTs, five of which reached the backend: the reviewed-only mode records no history at all, and `card_documents` holds exactly the two seeded reference cards — no generated card and no correction. The preview evidence this slice does not produce is the one filed under [Manual acceptance (GH-115) → Observed browser check](poc-acceptance.md#observed-browser-check).
 
 ## Cleanup evidence
 
