@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cleartext is denied by default: there is no application-wide
+     cleartextTrafficPermitted allowance here, so HTTPS relies on the
+     platform's normal certificate validation with no custom trust anchors.
+     The only cleartext exceptions are the exact development loopback hosts
+     below. When -PpmLocalHttpHosts supplies development hosts (see
+     app/build.gradle.kts), the build installs a generated copy of this file
+     carrying the same entries plus one exact <domain> per supplied host, and
+     the manifest points at that copy instead of this file. includeSubdomains is
+     false everywhere — no wildcard, no subdomain-wide exception. -->
+<network-security-config>
+    <!-- Stated explicitly rather than inherited from the targetSdk default,
+         so the installed configuration says in itself that cleartext is
+         denied unless a domain-config below permits it. -->
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+</network-security-config>

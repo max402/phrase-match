@@ -2,4 +2,27 @@
 <resources>
     <string name="app_name">PhraseMatch</string>
     <string name="lookup_input">Search a phrase</string>
+
+    <string name="settings_open">Settings</string>
+    <string name="settings_unconfigured">No backend configured yet. Open Settings to choose one.</string>
+    <string name="settings_title">Backend settings</string>
+    <string name="settings_url_label">Backend URL</string>
+    <string name="settings_targets_label">Visible target languages</string>
+    <string name="settings_target_both">Both</string>
+    <string name="settings_target_german">German</string>
+    <string name="settings_target_english">English</string>
+    <string name="settings_save">Save</string>
+    <string name="settings_clear">Clear backend</string>
+    <string name="settings_back">Back</string>
+
+    <!-- Rejection wording is generic on purpose: the raw input may carry
+         credentials, and the screen must not echo them. -->
+    <string name="settings_error_invalid_endpoint">That backend address was refused: use an https URL, or http only for a local host, without credentials, query or fragment.</string>
+    <string name="settings_error_cleartext">Cleartext to %1$s is not permitted by this build\'s network security configuration. Rebuild with this host in -PpmLocalHttpHosts to allow it.</string>
+    <string name="settings_error_persistence">The settings could not be saved. Nothing was changed.</string>
+
+    <string name="settings_confirm_title">Leave this backend?</string>
+    <string name="settings_confirm_message">You have an unsaved draft. Switching backends cancels it. Switch anyway?</string>
+    <string name="settings_confirm">Switch backend</string>
+    <string name="settings_cancel">Keep draft</string>
 </resources>
