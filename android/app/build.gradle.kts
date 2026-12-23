@@ -125,7 +125,14 @@ android {
         versionCode = 1
         versionName = "0.1.0"
 
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // The project's own runner (androidTest, issue #130): it starts the
+        // fixture seam's application, so a test's TestAppContainer — its
+        // fixture endpoint, its own database file and its own online status —
+        // is the container a launched activity really uses. It is a subclass of
+        // AndroidJUnitRunner, so every runner behaviour besides the Application
+        // is unchanged, and it lives in the androidTest source set: a Release
+        // build contains neither it nor the fixture server it installs.
+        testInstrumentationRunner = "dev.phrasematch.android.fixture.PhraseMatchTestRunner"
 
         // The same host list the generated network security config carries,
         // so NetworkPolicy.installed() models the installed file exactly.
