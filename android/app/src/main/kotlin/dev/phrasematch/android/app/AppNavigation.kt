@@ -33,6 +33,9 @@ import androidx.navigation.navArgument
 import dev.phrasematch.android.R
 import dev.phrasematch.android.configuration.BackendSession
 import dev.phrasematch.android.configuration.NetworkMonitor
+import dev.phrasematch.android.history.HistoryCardScreen
+import dev.phrasematch.android.history.HistoryScreen
+import dev.phrasematch.android.history.HistoryViewModel
 import dev.phrasematch.android.lookup.LookupScreen
 import dev.phrasematch.android.lookup.LookupViewModel
 import dev.phrasematch.android.settings.SettingsRoute
@@ -42,8 +45,8 @@ import java.util.UUID
 /** The app's navigation routes (GH-58/8).
  *
  *  The lookup route is the start destination and carries no arguments. The
- *  two card routes are reserved contracts for the implementation tickets —
- *  history (GH-58.9) and editor (GH-58.10) — and `cardId` is a UUID string:
+ *  history and history-card routes are bound for real (GH-127); the editor
+ *  route stays a reserved contract for GH-58.10. `cardId` is a UUID string:
  *  a UUID travels only through these destination arguments, never through
  *  any other route (AC14). Settings is bound for real. */
 object AppRoutes {
@@ -84,6 +87,21 @@ class LookupViewModelFactory(
         LookupViewModel(session, networkMonitor, clock) as T
 }
 
+/** Builds the [HistoryViewModel] of one backend session: the session whose
+ *  history it shows and the device's connectivity. One factory instance
+ *  belongs to one session — the session identity is the ViewModel's key, so
+ *  a replaced backend gets a fresh ViewModel and everything the old session's
+ *  history accumulated stays with it. */
+class HistoryViewModelFactory(
+    private val session: BackendSession,
+    private val networkMonitor: NetworkMonitor,
+) : ViewModelProvider.Factory {
+
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T =
+        HistoryViewModel(session, networkMonitor) as T
+}
+
 /** The app's Navigation Compose host, starting at lookup (GH-58/8).
  *
  *  The host is wired to the application-owned [container]: settings, the
@@ -94,11 +112,15 @@ class LookupViewModelFactory(
  *    identity through [LookupViewModelFactory]: the instance survives
  *    rotation, navigation back to lookup and target-only changes (all of
  *    which keep the session), and a replaced backend gets a fresh one;
+ *  - the **history** and **history-card** destinations share one
+ *    session-scoped [HistoryViewModel] per session identity (GH-127), built
+ *    here so both destinations render the same selection: the instance
+ *    survives rotation, navigation between the two and target-only changes,
+ *    and a replaced backend gets a fresh one;
  *  - the **settings** destination is the real Settings screen over the same
  *    container;
- *  - the **history** and **editor** routes are reserved contracts: their
- *    destinations hold a placeholder until GH-58.9 and GH-58.10 connect
- *    them, and the History action stays disabled until then.
+ *  - the **editor** route is a reserved contract: its destination holds a
+ *    placeholder until GH-58.10 connects it.
  *
  *  Replacing the backend clears the previous session's navigation state:
  *  the stack pops back to lookup whenever the session identity changes.
@@ -134,6 +156,19 @@ fun AppNavigation(
         seenBackendKey = backendKey
     }
 
+    // One session-scoped history ViewModel per backend (GH-127), owned by
+    // the activity's store so the history list and the opened history card
+    // render the same selection. The session identity is the key, so
+    // rotation, navigation and target-only changes keep the running instance
+    // and a replaced backend gets a fresh one. Null only while unconfigured:
+    // the history destinations say so instead of rendering a list.
+    val historyViewModel: HistoryViewModel? = session?.let { active ->
+        viewModel(
+            key = "history-${active.id}",
+            factory = HistoryViewModelFactory(active, container.networkMonitor),
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -153,19 +188,18 @@ fun AppNavigation(
                 )
             }
 
-            // Reserved contracts (GH-58.9, GH-58.10): the routes and their
-            // cardId argument exist now; the screens arrive with their
-            // implementation tickets.
             composable(AppRoutes.HISTORY) {
-                ReservedDestination(
-                    tag = "destination.history",
-                    text = stringResource(R.string.reserved_history),
+                HistoryDestination(
+                    historyViewModel = historyViewModel,
+                    navController = navController,
                 )
             }
             composable(AppRoutes.HISTORY_CARD, arguments = AppRoutes.cardIdArgument) { entry ->
-                ReservedDestination(
-                    tag = "destination.historyCard",
-                    text = stringResource(R.string.reserved_history_card, entry.cardId()),
+                HistoryCardDestination(
+                    container = container,
+                    historyViewModel = historyViewModel,
+                    navController = navController,
+                    cardId = entry.cardId(),
                 )
             }
             composable(AppRoutes.EDITOR, arguments = AppRoutes.cardIdArgument) { entry ->
@@ -185,8 +219,8 @@ fun AppNavigation(
     }
 }
 
-/** The app's standing actions: History — disabled until GH-58.9 connects the
- *  history destination — and Settings, which the host may redirect. */
+/** The app's standing actions: History and Settings, which the host may
+ *  redirect. */
 @Composable
 private fun AppTopBar(
     navController: NavController,
@@ -200,10 +234,6 @@ private fun AppTopBar(
     ) {
         Button(
             onClick = { navController.navigate(AppRoutes.HISTORY) },
-            // The history destination arrives with its implementation
-            // ticket; until then the action says where it is going and
-            // stays pressed-out.
-            enabled = false,
             modifier = Modifier.testTag("navigation.history"),
         ) { Text(stringResource(R.string.navigation_history)) }
 
@@ -287,6 +317,84 @@ private fun LookupDestination(
                 navController.navigate(AppRoutes.SETTINGS) { launchSingleTop = true }
             },
         )
+    }
+}
+
+/** The history destination (GH-127): the session-scoped [HistoryViewModel]
+ *  rendered by [HistoryScreen]. Every interaction is an action the ViewModel
+ *  owns — a scope switch is `refresh(scope)`, a row tap selects the card and
+ *  opens the card route that carries its UUID, load more and retry are the
+ *  ViewModel's own. Unconfigured, there is no history to show. */
+@Composable
+private fun HistoryDestination(
+    historyViewModel: HistoryViewModel?,
+    navController: NavController,
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        val viewModel = historyViewModel
+        if (viewModel == null) {
+            Text(
+                text = stringResource(R.string.settings_unconfigured),
+                modifier = Modifier
+                    .padding(horizontal = 16.dp)
+                    .testTag("history.unconfigured"),
+            )
+        } else {
+            val state by viewModel.state.collectAsStateWithLifecycle()
+            HistoryScreen(
+                state = state,
+                onScopeChange = viewModel::refresh,
+                onSelect = { cardId ->
+                    viewModel.select(cardId)
+                    navController.navigate(AppRoutes.historyCard(cardId))
+                },
+                onLoadMore = viewModel::loadMore,
+                onRetry = viewModel::retry,
+            )
+        }
+    }
+}
+
+/** The opened history card destination (GH-127): the same session-scoped
+ *  [HistoryViewModel] the list selected from, rendered by [HistoryCardScreen].
+ *
+ *  A selection restored from a dead process carries no selection on the fresh
+ *  ViewModel, so the card route's own argument re-selects its card. The guard
+ *  compares the argument with the live selection first: an activity
+ *  recreation — which re-runs this effect — is a no-op while the ViewModel is
+ *  already showing this card, and a live selection is never restarted. */
+@Composable
+private fun HistoryCardDestination(
+    container: AppContainer,
+    historyViewModel: HistoryViewModel?,
+    navController: NavController,
+    cardId: String,
+) {
+    val settings by container.settings.collectAsStateWithLifecycle()
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        val viewModel = historyViewModel
+        if (viewModel == null) {
+            Text(
+                text = stringResource(R.string.settings_unconfigured),
+                modifier = Modifier
+                    .padding(horizontal = 16.dp)
+                    .testTag("history.card.unconfigured"),
+            )
+        } else {
+            LaunchedEffect(cardId) {
+                if (viewModel.state.value.selectedId?.toString() != cardId) {
+                    viewModel.select(UUID.fromString(cardId))
+                }
+            }
+            val state by viewModel.state.collectAsStateWithLifecycle()
+            HistoryCardScreen(
+                state = state,
+                targets = settings.targets,
+                onEdit = { id -> navController.navigate(AppRoutes.editor(id)) },
+                onBack = { navController.popBackStack() },
+            )
+        }
     }
 }
 
