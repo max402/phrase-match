@@ -4,11 +4,11 @@ The iPhone client: a SwiftUI app target that links the shared client core from
 the macOS SwiftPM package, plus headless build and test commands that need no
 Xcode GUI and no Apple developer account.
 
-Placeholder scope (GH-57.2): the app is a `NavigationStack` with one editable
-field identified by `lookup.input`. Nothing performs a lookup yet; later GH-57
-tickets fill in the screens. What this ticket does establish is everything
-around it: the project, the shared scheme, the core dependency, the fixture
-reference and the repeatable simulator commands.
+The app is a `NavigationStack` around the lookup screen: type or paste a phrase,
+submit it explicitly, follow progress or cancel, and read the card. The editor
+is not connected yet; later GH-57 tickets add the remaining screens. The project
+also carries the shared scheme, the core dependency, the fixture reference and
+the repeatable simulator commands.
 
 ## Prerequisites
 

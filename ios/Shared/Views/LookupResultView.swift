@@ -55,7 +55,6 @@ struct LookupResultView: View {
                 cachedSection
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal)
             .padding(.vertical, 8)
         }
         // The column scrolls, so the focused field above and the submit action
@@ -90,6 +89,7 @@ struct LookupResultView: View {
 
         case let .provisional(preview):
             PreviewCardView(preview: preview, targets: targets)
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("lookup.preview")
 
         case let .complete(complete):
