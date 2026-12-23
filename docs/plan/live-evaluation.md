@@ -30,6 +30,7 @@ The corpus is the versioned 20 Russian expressions in `scripts/live/holdouts.jso
 | Attempted | 20 |
 | Excluded by the ceiling (unattempted) | 0 |
 | Completed, as the evaluator classifies | 0 |
+| Evaluator outcome `invalid-output` | 20 |
 | Drafts stored reviewable in the private queue | 13 |
 | Attempts the draft output validator rejected (child `invalid_output`) | 7 |
 | `unsupported` verdicts | 0 |
@@ -72,9 +73,9 @@ Maxim reviews every draft personally (D1). At filing time no draft has been scor
 | --- | --- | --- |
 | Meaning | pending — reviewed denominator 0 | a meaning note is present in 13/13 |
 | Alternatives | pending — reviewed denominator 0 | 2–4 analog lines spread over the two target languages in all 13 |
-| Examples (where present) | pending — absent by format | the private draft format carries no example field: examples are absent in 13/13 |
-| Register | pending — absent by format | the private draft format carries no register field: absent in 13/13 |
-| False friends | pending — absent by format | the private draft format carries no warnings/false-friend field: absent in 13/13 |
+| Examples (where present) | pending — reviewed denominator 0 | the private draft format carries no example field: examples are absent in 13/13 |
+| Register | pending — reviewed denominator 0 | the private draft format carries no register field: absent in 13/13 |
+| False friends | pending — reviewed denominator 0 | the private draft format carries no warnings/false-friend field: absent in 13/13 |
 | Origin caution | pending — reviewed denominator 0 | an origin note is present in 13/13; it states "unknown" in 8/13 |
 
 Supporting aggregates: every draft names its source language as Russian and leaves the literal-translation field empty, as the draft contract requires for a Russian source; each carries 3 sense-knots and 3–4 tags; the cultural-code field is empty in 1/13. Reviewing proceeds draft by draft against the stored pending artifacts (`draft approve <id>` marks one approved); owner scoring of the dimensions above is the outstanding step for this run.
