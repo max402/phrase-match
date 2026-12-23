@@ -361,6 +361,20 @@ project's runner rejects because automated tests must run on an
 `emulator-*` serial) is a local practice, not something the hosted job
 exercises; on-device behavior still needs a manual pass on real hardware.
 
+## Google sign-in client id
+
+`-PpmGoogleServerClientId=<oauth client id>` (for example
+`-PpmGoogleServerClientId=1234567890-abc123.apps.googleusercontent.com`) is
+the Google OAuth client the Settings account section's sign-in carries as its
+audience; the backend's `PHRASEMATCH_GOOGLE_CLIENT_IDS` lists the same ids.
+The value is baked into `BuildConfig.PM_GOOGLE_SERVER_CLIENT_ID` at build
+time: changing it takes effect on the next build and app start, never at
+runtime.
+
+The property defaults to empty and no client id or secret is committed. With
+it empty the account section keeps its sign-in button on screen, disabled,
+with a "not configured" note.
+
 ## Contract fixtures
 
 `app/build.gradle.kts` wires `contract/fixtures/` (the repository's shared

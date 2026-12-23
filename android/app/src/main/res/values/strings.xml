@@ -49,6 +49,17 @@
     <string name="card_preliminary_label">Preliminary result</string>
     <string name="card_waiting_label">Waiting for the final result…</string>
 
+    <!-- The account section in Settings (GH-257): the one entry point a
+         writer signs in from. The not-configured wording says this build
+         carries no Google client id; the failure wording is generic, like
+         the settings and lookup failures, and a user cancellation shows
+         nothing at all. -->
+    <string name="account_title">Account</string>
+    <string name="account_sign_in">Sign in with Google</string>
+    <string name="account_signed_in">Signed in with Google</string>
+    <string name="account_not_configured">Google sign-in is not configured for this build.</string>
+    <string name="account_error">Sign-in failed. Nothing was changed.</string>
+
     <string name="settings_confirm_title">Leave this backend?</string>
     <string name="settings_confirm_message">You have an unsaved draft. Switching backends cancels it. Switch anyway?</string>
     <string name="settings_confirm">Switch backend</string>

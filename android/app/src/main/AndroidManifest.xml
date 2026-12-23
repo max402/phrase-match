@@ -1,11 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- The only application-requested network permissions: INTERNET to
          reach the backend, ACCESS_NETWORK_STATE for the connectivity
-         monitor. Nothing else is requested. -->
+         monitor. Nothing else is requested. The credential manager's own
+         manifest (pulled in by the Google sign-in dependencies of #257)
+         declares the biometric permissions its password/passkey flows use
+         and this app runs none of them, so they are removed at merge time
+         and the requested set stays exactly the two network permissions. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" tools:node="remove" />
+    <uses-permission android:name="android.permission.USE_FINGERPRINT" tools:node="remove" />
 
     <application
         android:name=".PhraseMatchApplication"

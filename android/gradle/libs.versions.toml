@@ -15,6 +15,12 @@ okhttp = "5.4.0"
 room = "2.8.5"
 # The Preferences DataStore holds the one settings value (issue #79).
 datastore = "1.1.7"
+# Google sign-in (issue #257): the credential manager APIs and the Google
+# ID token credential type. 1.5.0 is the newest credentials line whose AAR
+# metadata stays within this project's compileSdk 36 (newer lines demand
+# 37 and fail checkDebugAarMetadata).
+credentials = "1.5.0"
+googleid = "1.1.1"
 junit = "4.13.2"
 androidxTestJunit = "1.3.0"
 androidxTestRunner = "1.7.0"
@@ -40,6 +46,9 @@ room-runtime = { group = "androidx.room", name = "room-runtime", version.ref = "
 room-compiler = { group = "androidx.room", name = "room-compiler", version.ref = "room" }
 room-testing = { group = "androidx.room", name = "room-testing", version.ref = "room" }
 datastore-preferences = { group = "androidx.datastore", name = "datastore-preferences", version.ref = "datastore" }
+androidx-credentials = { group = "androidx.credentials", name = "credentials", version.ref = "credentials" }
+androidx-credentials-play-services-auth = { group = "androidx.credentials", name = "credentials-play-services-auth", version.ref = "credentials" }
+googleid = { group = "com.google.android.libraries.identity.googleid", name = "googleid", version.ref = "googleid" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-test-ext-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidxTestJunit" }
 androidx-test-runner = { group = "androidx.test", name = "runner", version.ref = "androidxTestRunner" }
