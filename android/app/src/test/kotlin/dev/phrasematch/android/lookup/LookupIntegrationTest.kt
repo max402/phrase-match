@@ -17,11 +17,9 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.resetMain
@@ -79,20 +77,9 @@ class LookupIntegrationTest {
 
         val viewModel = LookupViewModel(session, network, clock, log::record)
 
-        /** Every screen state the flow published, in order, including the
-         *  initial one. */
-        val states = mutableListOf<LookupScreenState>()
-        lateinit var collector: Job
-
-        fun startCollecting() {
-            val scope = CoroutineScope(Dispatchers.Default)
-            collector = scope.launch { viewModel.state.collect { states += it } }
-        }
-
         fun close() {
             viewModel.close()
             session.scope.cancel()
-            collector.cancel()
         }
     }
 
@@ -107,7 +94,6 @@ class LookupIntegrationTest {
         try {
             runBlocking {
                 val harness = Harness(server)
-                harness.startCollecting()
                 try {
                     withTimeout(90.seconds) { body(harness) }
                 } finally {
@@ -158,10 +144,6 @@ class LookupIntegrationTest {
 
     private fun trickling(body: String, bytes: Long, every: Duration): MockResponse =
         eventStream(body).throttleBody(bytes, every.inWholeMilliseconds, TimeUnit.MILLISECONDS)
-
-    private fun keepAlive(bytes: Int): String = buildString {
-        while (length < bytes) append(": keep-alive\n")
-    }
 
     private fun RecordedRequest.bodyText(): String = body.readUtf8()
 
@@ -220,8 +202,9 @@ class LookupIntegrationTest {
         val server = harness.server
         // The first lookup answers slowly enough to still be in flight when the
         // second is submitted: 32 bytes every 100 ms puts its `complete` about
-        // two seconds after its request, well after the supersession below.
-        server.enqueue(trickling(streamBody("wire/generated.sse"), 32, 100.milliseconds))
+        // ten seconds after its request, well after the supersession below.
+        val slowBody = streamBody("wire/generated.sse")
+        server.enqueue(trickling(slowBody, 32, 100.milliseconds))
         server.enqueue(eventStream(streamBody("wire/stored.sse")))
 
         harness.viewModel.submit(submittedPhrase)
@@ -245,10 +228,10 @@ class LookupIntegrationTest {
             server.takeRequest(10, TimeUnit.SECONDS)!!.bodyText(),
         )
 
-        // Let the superseded stream's `complete` and its trailing keep-alives
-        // run into the connection the retired collector left, then check that
-        // none of it wrote or painted anything.
-        delay(3.seconds)
+        // Wait out the superseded stream's whole delivery — its `complete`
+        // arrives about ten seconds after its request — then check that none
+        // of it wrote or painted anything.
+        delay((slowBody.toByteArray(Charsets.UTF_8).size / 32 * 100).milliseconds + 2.seconds)
 
         assertEquals("the superseded lookup wrote a completion of its own", 1, harness.store.completions.size)
         assertEquals(replacementPhrase, harness.store.completions.single().submittedPhrase)
@@ -272,7 +255,8 @@ class LookupIntegrationTest {
     @Test
     fun switchingBackendsStopsTheOldLookupAndTheNewBackendServesTheNextSubmission() = integrationTest { harness ->
         val oldServer = harness.server
-        oldServer.enqueue(trickling(streamBody("wire/generated.sse"), 32, 100.milliseconds))
+        val slowBody = streamBody("wire/generated.sse")
+        oldServer.enqueue(trickling(slowBody, 32, 100.milliseconds))
 
         harness.viewModel.submit(submittedPhrase)
         harness.awaitState("the in-flight lookup's preview") { it.lookup is LookupState.Provisional }
@@ -280,7 +264,10 @@ class LookupIntegrationTest {
         // The backend is replaced: the app cancels the session's scope, and the
         // view model's work — the stream's collection underneath — hangs off it.
         harness.session.scope.cancel()
-        delay(3.seconds) // long enough for the old stream's complete to arrive
+        // Wait out the old stream's whole delivery — its `complete` arrives
+        // about ten seconds after its request — so a lookup whose cancellation
+        // failed would have written a completion by now.
+        delay((slowBody.toByteArray(Charsets.UTF_8).size / 32 * 100).milliseconds + 2.seconds)
 
         assertEquals("the switched-away backend's lookup wrote a completion", 0, harness.store.completions.size)
         assertEquals(0, harness.store.historyWrites)
