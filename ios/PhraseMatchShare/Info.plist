@@ -13,6 +13,14 @@
   two together are still one logical text item — SharedTextLoader is what decides whether the text
   is exactly one, and it refuses more.
 
+  The rule is an NSPredicate string the host parses before it offers this extension, so the third
+  SUBQUERY argument must be a boolean predicate rather than a collection: the inner SUBQUERY over the
+  attachments keeps its `.@count >= 1`, the parenthesised half — "a text attachment, or the item
+  states its own text" — is already a boolean and takes no count of its own, and only the outer
+  SUBQUERY counts items. `ShareExtensionDeclarationTests` parses this string out of the built
+  extension and evaluates it against share-shaped dictionaries, because a rule the host cannot read
+  keeps Phrase Match out of the share sheet without failing anything inside the extension.
+
   No NSExtensionJavaScriptPreprocessingFile and no storyboard: the principal class is a view
   controller, and the sheet's content is the SwiftUI screen that controller hosts.
 
@@ -62,7 +70,7 @@
             ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text"
         ).@count &gt;= 1
         OR $extensionItem.attributedContentText != NULL
-    ).@count &gt;= 1
+    )
 ).@count &gt;= 1</string>
 		</dict>
 		<key>NSExtensionPointIdentifier</key>

@@ -1111,6 +1111,92 @@ struct LookupCoordinatorTests {
                 "the replacement sent \(harness.client.submittedPhrases)")
     }
 
+    /// The write a completion claims stays visible to its own owner until it lands, because an owner
+    /// with a short life has to be able to wait for it: a Share extension's process can be suspended
+    /// the moment its host is told the run ended, which would cut off a save the lookup had already
+    /// earned. Nil before the claim, the task while the write runs, and nil again once it has
+    /// committed — the slot never names a save that already landed, so a wait is never wasted and a
+    /// nil answer really means there is nothing left to wait for.
+    @Test("pendingCompletionSave names the claimed save until it lands")
+    func pendingCompletionSaveTracksTheClaimedSave() async throws {
+        let harness = Harness()
+        let stored = try events(fromFixture: "stored.sse")
+        harness.store.writeGate = Gate()
+
+        #expect(harness.coordinator.pendingCompletionSave == nil,
+                "a coordinator with nothing running offered a save")
+
+        harness.coordinator.submit(phrase: submittedPhrase)
+        try await harness.awaitStream(0)
+        for event in stored { harness.client.yield(event) }
+        harness.client.finish()
+        try await waitUntil("the completion write to be under way") { harness.store.writeAttempts == 1 }
+
+        let save = try #require(harness.coordinator.pendingCompletionSave,
+                                "a claimed save was invisible to its owner")
+        #expect(harness.store.completions.isEmpty, "the gated save committed before its gate opened")
+
+        harness.store.writeGate?.openNow()
+        _ = await save.value
+        #expect(harness.coordinator.pendingCompletionSave == nil,
+                "a save that had landed was still offered as pending")
+        #expect(harness.store.completions.count == 1,
+                "the awaited save wrote \(harness.store.completions.count) rows")
+    }
+
+    /// The slot belongs to the newest claim. A superseded save keeps its own row to commit, and when
+    /// it lands it may not empty the slot a newer save is standing in: an owner asking afterwards
+    /// would then be told nothing is running while a write is on its way to the store, which is the
+    /// same loss this seam exists to prevent.
+    @Test("A save that lands after a newer claim leaves the newer save visible")
+    func aSaveLandingAfterANewerClaimLeavesTheNewerSaveVisible() async throws {
+        let harness = Harness()
+        let replacement = "второй  раз"
+        let stored = try events(fromFixture: "stored.sse")
+        let firstGate = Gate()
+        harness.store.writeGate = firstGate
+
+        harness.coordinator.submit(phrase: submittedPhrase)
+        try await harness.awaitStream(0)
+        for event in stored { harness.client.yield(event) }
+        harness.client.finish()
+        try await waitUntil("the first save to be under way") { harness.store.writeAttempts == 1 }
+        let firstSave = try #require(harness.coordinator.pendingCompletionSave,
+                                     "the first save was never offered to its owner")
+
+        // Supersede it, then complete the newer request behind a gate of its own, so both writes are
+        // in flight at once and neither can finish between two checks.
+        let secondGate = Gate()
+        harness.store.writeGate = secondGate
+        harness.coordinator.submit(phrase: replacement)
+        #expect(harness.coordinator.pendingCompletionSave == nil,
+                "retiring a request left its in-flight save offered as pending")
+        try await harness.awaitStream(1)
+        for event in stored { harness.client.yield(event, toStream: 1) }
+        harness.client.finish(toStream: 1)
+        try await waitUntil("the second save to be under way") { harness.store.writeAttempts == 2 }
+        let secondSave = try #require(harness.coordinator.pendingCompletionSave,
+                                      "the newer claim did not take the slot")
+
+        // The older write lands first: it keeps its own row, and it hands back nothing's slot. The
+        // newer save is still behind its gate, so anything offered as pending now is that newer one.
+        firstGate.openNow()
+        _ = await firstSave.value
+        #expect(harness.coordinator.pendingCompletionSave != nil,
+                "the older save emptied the slot a newer save was standing in")
+        #expect(harness.store.completions.filter { $0.phrase == submittedPhrase }.count == 1,
+                "the superseded save did not commit as itself")
+        #expect(harness.store.completions.filter { $0.phrase == replacement }.isEmpty,
+                "the superseded save wrote the newer request's row")
+
+        secondGate.openNow()
+        _ = await secondSave.value
+        #expect(harness.coordinator.pendingCompletionSave == nil,
+                "two finished saves still left something offered as pending")
+        #expect(harness.store.completions.count == 2,
+                "two completed lookups wrote \(harness.store.completions.count) rows")
+    }
+
     /// AC9: a snapshot that arrives after its own request already completed — or after
     /// its card was corrected — cannot put the older card back on screen. A lookup
     /// that only *failed* is the other half of the rule, and it is the test below this

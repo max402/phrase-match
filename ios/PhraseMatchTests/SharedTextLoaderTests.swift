@@ -509,17 +509,136 @@ private final class RecordingExtensionContext: NSExtensionContext {
     }
 }
 
+/// The run's own store behind a one-shot gate: reads pass straight through to the store behind it,
+/// and a completion write parks inside this type until the test opens the gate.
+///
+/// Holding the write open is what makes the extension's two exits testable at the moment that
+/// matters. An extension does not outlive its request — the host may end the process the moment it is
+/// told the run finished — so an exit taken while the row is still on its way to storage has to wait
+/// for it. Ungated, the row lands whenever the disk decides it should, and "the host was told after
+/// the write" would be a guess about timing rather than something a test can put a button press in the
+/// middle of.
+private final class GatedWriteStore: CardStore, @unchecked Sendable {
+    private let inner: any CardStore
+    private let lock = NSLock()
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var isOpen = false
+    private var attempts = 0
+
+    init(wrapping inner: any CardStore) { self.inner = inner }
+
+    /// How many completion writes have reached this store, which is how a test tells that the run's
+    /// own write is the one being held.
+    var writeAttempts: Int {
+        lock.lock(); defer { lock.unlock() }
+        return attempts
+    }
+
+    /// Let the held write finish, committing through to the store behind this one.
+    func openWrite() {
+        lock.lock()
+        isOpen = true
+        let pending = waiters
+        waiters = []
+        lock.unlock()
+        for continuation in pending { continuation.resume() }
+    }
+
+    // The asynchronous methods need no locking of their own; the gate's sits in the two synchronous
+    // helpers below, because `NSLock` is unavailable in asynchronous contexts.
+
+    func card(id: UUID) async throws -> CardEnvelope? { try await inner.card(id: id) }
+
+    func card(phrase: String) async throws -> CardEnvelope? { try await inner.card(phrase: phrase) }
+
+    func recordCompletion(card: CardEnvelope, submittedPhrase: String,
+                          completedAt: Date) async throws {
+        if !beginWrite() {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                self.enqueue(continuation)
+            }
+        }
+        try await inner.recordCompletion(card: card, submittedPhrase: submittedPhrase,
+                                         completedAt: completedAt)
+    }
+
+    func upsert(_ card: CardEnvelope) async throws { try await inner.upsert(card) }
+
+    func deviceHistory() async throws -> [DeviceHistoryEntry] { try await inner.deviceHistory() }
+
+    func mergeServerHistory(_ page: HistoryPage) async throws {
+        try await inner.mergeServerHistory(page)
+    }
+
+    func serverHistory() async throws -> [HistoryItem] { try await inner.serverHistory() }
+
+    /// Count this write and report whether the gate is already open, so nothing has to suspend.
+    private func beginWrite() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        attempts += 1
+        return isOpen
+    }
+
+    /// Park `continuation` behind the gate, or release it at once if the gate opened between
+    /// `beginWrite()` and here.
+    private func enqueue(_ continuation: CheckedContinuation<Void, Never>) {
+        lock.lock()
+        if isOpen {
+            lock.unlock()
+            continuation.resume()
+            return
+        }
+        waiters.append(continuation)
+        lock.unlock()
+    }
+}
+
 /// A controller for one run: the fixture transport as its session's transport, the shared text as
-/// what the host shared, and a recorder in place of the host's context.
+/// what the host shared, and a recorder in place of the host's context. `store` hands the run a store
+/// of the test's own, which is how a completion write can be held open.
 @MainActor
 private func makeRun(storage: StorageLocations,
                      items: [NSExtensionItem],
-                     fixture: ShareFixture) -> (ShareViewController, RecordingRequests) {
+                     fixture: ShareFixture,
+                     store: (any CardStore)? = nil) -> (ShareViewController, RecordingRequests) {
     let requests = RecordingRequests()
-    let controller = ShareViewController(storage: storage, transport: fixture.transport())
+    let controller = ShareViewController(storage: storage, transport: fixture.transport(), store: store)
     controller.sharedItems = items
     controller.requests = requests
     return (controller, requests)
+}
+
+/// A run taken to the moment its card is on screen and its completion write is parked inside the
+/// extension's own store: the shared text read, one POST sent, both fixture gates released, the write
+/// claimed and held, and nothing after it.
+///
+/// The store handed back is the gate: opening it is what lets a test see which side of the write the
+/// host's act lands on.
+@MainActor
+private func runWithCompletionWriteHeld(_ fixture: ShareFixture, storage: StorageLocations) async throws
+    -> (ShareViewController, RecordingRequests, GatedWriteStore, ShareFlow) {
+    let backendKey = try #require(try BackendSession.backendKey(for: fixture.baseURL))
+    let heldWrite = GatedWriteStore(wrapping: try makeAppStore(storage: storage, backendKey: backendKey))
+    let (controller, requests) = makeRun(storage: storage,
+                                         items: [plainTextItem(sharedPhrase)],
+                                         fixture: fixture,
+                                         store: heldWrite)
+    controller.loadViewIfNeeded()
+    try await waitUntil("the shared text to be read") { controller.sharedText == sharedPhrase }
+    let screen = try #require(installedScreen(controller))
+    let submit = try #require(submitAction(of: screen))
+    let flow = try #require(controller.flow)
+
+    submit()
+    try await waitUntil("the extension's POST") { fixture.trace.contains(lookupTraceLine) }
+    fixture.releasePreview()
+    fixture.releaseTerminal()
+    try await waitUntil("the lookup to complete") {
+        if case .complete = flow.coordinator.state.lookup { return true }
+        return false
+    }
+    try await waitUntil("the completion write to be under way") { heldWrite.writeAttempts == 1 }
+    return (controller, requests, heldWrite, flow)
 }
 
 // MARK: - Reflection helpers
@@ -680,6 +799,13 @@ private func isIdle(_ state: LookupScreenState) -> Bool {
 
 private func isProvisional(_ state: LookupScreenState) -> Bool {
     if case .provisional = state.lookup { return true }
+    return false
+}
+
+/// Whether the screen is showing a completed card, which is what a retired run keeps: retirement ends
+/// an in-flight or provisional display at idle and leaves a finished result until the next submit.
+private func isComplete(_ state: LookupScreenState) -> Bool {
+    if case .complete = state.lookup { return true }
     return false
 }
 
@@ -1190,6 +1316,13 @@ struct ShareViewControllerTests {
         try await waitUntil("the completion to be written") {
             try await flow.session.store.deviceHistory().count == 1
         }
+        // The save clearing its own slot is what makes the act below run in this turn rather than
+        // after a wait, so this test states that the slot is empty before it presses Done. Waiting
+        // for it here rather than assuming keeps the assertion off the race between two queued
+        // main-actor continuations.
+        try await waitUntil("the coordinator to offer nothing pending") {
+            flow.coordinator.pendingCompletionSave == nil
+        }
 
         controller.finishWithCompletion()
         #expect(requests.completions == 1, "Done returns the writer to their app")
@@ -1204,6 +1337,77 @@ struct ShareViewControllerTests {
         #expect(card != nil, "the card the lookup resolved to is readable offline in the app's store")
         #expect(card?.id == history[0].cardID,
                 "the entry opens the very card the completion stored")
+    }
+
+    /// AC8 and AC11 on the one path the app never has to take: the card has arrived and the writer
+    /// presses Done while the history row it earned is still on its way to storage. An extension does
+    /// not outlive its request — the host may end this process as soon as it is told the run ended —
+    /// so the act waits for the write the run already claimed, and the row the writer waited a moment
+    /// for is the app's own device history, written by the extension's own single POST.
+    @Test("AC8 AC11 Done waits for a completion write the run already claimed")
+    func doneWaitsForACompletionWriteTheRunAlreadyClaimed() async throws {
+        let fixture = try installFixture()
+        let storage = try makeSharedStorage(AppSettings(baseURL: fixture.baseURL))
+        let (controller, requests, heldWrite, flow) =
+            try await runWithCompletionWriteHeld(fixture, storage: storage)
+        defer { flow.session.cancel() }
+
+        #expect(requests.completions == 0 && requests.cancellations.isEmpty,
+                "nothing has been asked of the host before Done")
+
+        controller.finishWithCompletion()
+        #expect(requests.completions == 0,
+                "Done ended the run underneath a write that had not reached storage")
+        #expect(isComplete(flow.coordinator.state),
+                "Done took the card the lookup earned off the screen it is leaving")
+        #expect(flow.coordinator.pendingCompletionSave == nil,
+                "retiring the run left a second exit something to wait for")
+        await settle()
+        #expect(requests.completions == 0, "the act stayed held while the write was still parked")
+
+        heldWrite.openWrite()
+        try await waitUntil("the host to be told the run is over") { requests.completions == 1 }
+        #expect(requests.cancellations.isEmpty, "Done reports no cancellation")
+        #expect(fixture.trace.filter { $0 == lookupTraceLine }.count == 1,
+                "the row the writer waited for came from the extension's own one POST: \(fixture.trace)")
+
+        let app = try makeAppStore(storage: storage, backendKey: flow.session.backendKey)
+        let history = try await app.deviceHistory()
+        #expect(history.count == 1, "the write the run waited for is not in the app's device history")
+        #expect(history.first?.phrase == sharedPhrase, "the entry shows the phrase as it was shared")
+    }
+
+    /// Cancel takes the same wait, because the same order of events is real: the writer backs out
+    /// while a completed lookup's row is still being written. Retirement never cancels a claimed
+    /// write, so the run waits for it and then tells the host, and the row survives the writer leaving.
+    @Test("AC11 Cancel waits for a completion write the run already claimed")
+    func cancelWaitsForACompletionWriteTheRunAlreadyClaimed() async throws {
+        let fixture = try installFixture()
+        let storage = try makeSharedStorage(AppSettings(baseURL: fixture.baseURL))
+        let (controller, requests, heldWrite, flow) =
+            try await runWithCompletionWriteHeld(fixture, storage: storage)
+        defer { flow.session.cancel() }
+
+        controller.finishWithCancellation()
+        #expect(requests.cancellations.isEmpty,
+                "Cancel ended the run underneath a write that had not reached storage")
+        #expect(isComplete(flow.coordinator.state),
+                "Cancel took the card the lookup earned off the screen it is leaving")
+        #expect(flow.coordinator.pendingCompletionSave == nil,
+                "retiring the run left a second exit something to wait for")
+
+        heldWrite.openWrite()
+        try await waitUntil("the host to be told the writer backed out") {
+            requests.cancellations.count == 1
+        }
+        let error = (try #require(requests.cancellations.first)) as NSError
+        #expect(error.domain == NSCocoaErrorDomain && error.code == NSUserCancelledError,
+                "the host is still told the writer backed out, in cancelRequest's own domain")
+        #expect(requests.completions == 0, "Cancel reports no completion")
+
+        let app = try makeAppStore(storage: storage, backendKey: flow.session.backendKey)
+        #expect(try await app.deviceHistory().count == 1,
+                "the row a completed lookup earned outlives the writer backing out")
     }
 
     /// AC9: the cache the app filled is what the extension reads. The device cannot reach the
@@ -1524,6 +1728,25 @@ struct ShareViewControllerTests {
 
 // MARK: - The extension as built
 
+/// One share shaped the way the host's activation rule reads it: `extensionItems` holding items,
+/// each with `attachments` whose providers carry `registeredTypeIdentifiers`, and the item's own
+/// `attributedContentText` when the host states the selection instead of attaching it.
+///
+/// Only the nesting and the UTI strings matter: the rule counts attachments and asks whether their
+/// identifiers conform to a type, so a payload is whatever the key needs to be. An absent key is
+/// read as "the item has none of that", which is what a share that attached nothing looks like.
+private func share(attaching typeIdentifiers: [String] = [],
+                   attributedText: String? = nil) -> [String: Any] {
+    var item: [String: Any] = [:]
+    if !typeIdentifiers.isEmpty {
+        item["attachments"] = [["registeredTypeIdentifiers": typeIdentifiers]]
+    }
+    if let attributedText {
+        item["attributedContentText"] = NSAttributedString(string: attributedText)
+    }
+    return ["extensionItems": [item]]
+}
+
 /// The declaration and the wiring a host needs, read from this build and from the project that
 /// produces it: the embedded product, its Info.plist, the App Group both processes ask for, and the
 /// absence of a developer team anything here depends on.
@@ -1561,6 +1784,25 @@ struct ShareExtensionDeclarationTests {
         #expect(!rule.contains("public.image") && !rule.contains("public.url"),
                 "a text-only rule must not admit an image or a link")
         #expect(rule.contains("SUBQUERY"), "the rule must hold for the items a share carries")
+
+        // The rule is the contract between the host and this extension, and the host reads it as an
+        // NSPredicate *before* the extension is ever started: a rule that does not parse, or that
+        // admits the wrong shares, keeps Phrase Match out of the share sheet while every test that
+        // builds a `ShareViewController` by hand still passes. Parsing the copy that was embedded
+        // and running it over share-shaped items is what closes that gap. A rule the parser cannot
+        // read raises an Objective-C exception out of `NSPredicate(format:)` rather than throwing a
+        // Swift error, so a malformed rule fails this test loudly instead of passing quietly.
+        let activation = NSPredicate(format: rule)
+        #expect(activation.evaluate(with: share(attaching: ["public.plain-text", "public.text"])),
+                "a plain-text attachment must be offered to the extension")
+        #expect(activation.evaluate(with: share(attaching: ["public.utf8-plain-text"])),
+                "and the utf8 spelling a selection arrives under")
+        #expect(activation.evaluate(with: share(attributedText: sharedPhrase)),
+                "and a share that states the selection in the item's own attributed text")
+        #expect(!activation.evaluate(with: share(attaching: ["public.png", "public.image"])),
+                "an image-only share is not a lookup this extension can do")
+        #expect(!activation.evaluate(with: share(attaching: ["public.url"])),
+                "and neither is a link-only share")
 
         // The transport rules, because the extension is a separate bundle and iOS reads only its own
         // Info.plist: without these keys a backend the app may reach — a development build's

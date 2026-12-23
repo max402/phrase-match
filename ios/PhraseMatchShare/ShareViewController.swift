@@ -124,6 +124,10 @@ enum ShareFlowFactory {
     ///   - transport: the transport the session's client runs on, or nil to let the client build its
     ///     own. A test hands in the Debug fixture transport to make the extension's own POST a
     ///     deterministic one.
+    ///   - store: the store the run's coordinator writes to, or nil for the container's own SQLite
+    ///     store. A test hands in the container's store behind a gate so a completion write can be
+    ///     held open, which is what turns "Done waits for the write this run already earned" into an
+    ///     assertion rather than a guess about how long a disk write takes. Production passes nothing.
     ///   - isOffline: what this device knows about its own connection, read once per submission.
     ///     Production knows nothing — the same answer `LookupCoordinator`'s own convenience
     ///     initializer gives the app — so an offline verdict arrives from the transport, and the
@@ -132,6 +136,7 @@ enum ShareFlowFactory {
                      configuration: BackendSession.EndpointConfiguration =
                          BackendSession.productionConfiguration,
                      transport: URLSession? = nil,
+                     store: (any CardStore)? = nil,
                      isOffline: @escaping @MainActor () -> Bool = Self.reachable) throws(ShareProblem)
         -> ShareFlow {
         guard storage.isSharedAcrossProcesses else { throw .sharedStorageUnavailable }
@@ -148,10 +153,18 @@ enum ShareFlowFactory {
 
         let session: BackendSession
         do {
-            session = try BackendSession.make(rawEndpoint: rawEndpoint,
-                                              databaseURL: databaseURL,
-                                              configuration: configuration,
-                                              session: transport)
+            let built = try BackendSession.make(rawEndpoint: rawEndpoint,
+                                                databaseURL: databaseURL,
+                                                configuration: configuration,
+                                                session: transport)
+            // An injected store replaces the session's own, so the run's coordinator and the
+            // session agree on which store this run writes through.
+            if let store {
+                session = BackendSession(id: built.id, backendKey: built.backendKey,
+                                         client: built.client, store: store)
+            } else {
+                session = built
+            }
         } catch is ClientConfigurationError {
             // The stored address is not usable here. `AppModel` reads the same refusal as
             // "unconfigured" and leaves the text for the writer to fix; this does the same.
@@ -187,16 +200,20 @@ enum ShareFlowFactory {
 /// `cancelRequest(withError:)`. Either one retires the active lookup first, and retirement happens
 /// at most once per run — a run that reaches Done with a provisional card on screen leaves that
 /// preview as content it never persisted, because `LookupCoordinator` writes only for a lookup that
-/// actually completed (AC11). The host can also take the sheet away itself, which is what
-/// `viewDidDisappear` covers.
+/// actually completed (AC11). Both acts wait for a completion write the run already claimed before
+/// telling the host, because this process ends with the request and a write cut off by that ending
+/// would lose the history row the writer earned. The host can also take the sheet away itself, which
+/// is what `viewDidDisappear` covers.
 ///
 /// # Injected for the simulator
 ///
-/// `storage`, `transport`, `configuration` and `isOffline` come from the initialisers: production
-/// resolves the App Group and lets the client build its transport, a test hands in one common
-/// container so two store instances really are two views of one file, and the Debug fixture
-/// transport makes the extension's POST a known exchange. `requests` is the seam that records where
-/// the run ended, and `sharedItems` is how a test states what the host shared.
+/// `storage`, `transport`, `configuration`, `store` and `isOffline` come from the initialisers:
+/// production resolves the App Group, lets the client build its transport and writes to the
+/// container's own SQLite store; a test hands in one common container so two store instances really
+/// are two views of one file, the fixture transport makes the extension's POST a known exchange, and
+/// a store behind a gate holds a completion write open so the run's ending can be shown to wait for
+/// it. `requests` is the seam that records where the run ended, and `sharedItems` is how a test
+/// states what the host shared.
 final class ShareViewController: UIViewController {
     /// Where this run's two terminal acts go. Production installs `HostRequests`, which reads the
     /// view controller's own extension context when the act runs; a simulator test installs a
@@ -212,9 +229,12 @@ final class ShareViewController: UIViewController {
     /// store it reads back.
     let storage: StorageLocations
 
-    /// The endpoint validator and the transport the session is built with, both injected for tests.
+    /// The endpoint validator, the transport and the store the session is built with, all injected
+    /// for tests: production resolves the endpoint and the container's own SQLite store, and never
+    /// reads these three back.
     private let configuration: BackendSession.EndpointConfiguration
     private let transport: URLSession?
+    private let store: (any CardStore)?
     private let isOffline: @MainActor () -> Bool
 
     /// The items to read the shared text from. A test sets them before the view loads; production
@@ -253,10 +273,12 @@ final class ShareViewController: UIViewController {
          configuration: @escaping BackendSession.EndpointConfiguration =
              BackendSession.productionConfiguration,
          transport: URLSession? = nil,
+         store: (any CardStore)? = nil,
          isOffline: @escaping @MainActor () -> Bool = ShareFlowFactory.reachable) {
         self.storage = storage
         self.configuration = configuration
         self.transport = transport
+        self.store = store
         self.isOffline = isOffline
         super.init(nibName: nil, bundle: nil)
         self.requests = HostRequests { [weak self] in self?.extensionContext }
@@ -268,6 +290,7 @@ final class ShareViewController: UIViewController {
         self.storage = DatabaseLocation.resolveStorage()
         self.configuration = BackendSession.productionConfiguration
         self.transport = nil
+        self.store = nil
         self.isOffline = ShareFlowFactory.reachable
         super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
         self.requests = HostRequests { [weak self] in self?.extensionContext }
@@ -293,6 +316,7 @@ final class ShareViewController: UIViewController {
             flow = try ShareFlowFactory.make(storage: storage,
                                              configuration: configuration,
                                              transport: transport,
+                                             store: store,
                                              isOffline: isOffline)
         } catch {
             presentProblem(error)
@@ -335,16 +359,47 @@ final class ShareViewController: UIViewController {
 
     // MARK: - The two ways out
 
-    /// Done: retire whatever is still running, then hand the request back to the host.
+    /// Done: retire whatever is still running, then hand the request back to the host — once a
+    /// completion write this run already earned has reached storage.
+    ///
+    /// The wait is what the extension needs and the app does not: retirement leaves a claimed write
+    /// running (see `retireActiveWorkOnce`), and this process does not outlive its own request. The
+    /// host may suspend or terminate the extension as soon as it is told the run ended, which would
+    /// lose the card and the history row the writer just earned — and a write cut off mid-flight can
+    /// leave a lock held on the SQLite file the app shares. So a save that is still running is
+    /// awaited on the main actor before the act runs. A run with nothing to save answers nil and
+    /// acts in this same turn, which is every run that ends during generation or before a card.
     func finishWithCompletion() {
+        let pendingSave = flow?.coordinator.pendingCompletionSave
         retireActiveWorkOnce()
-        requests?.complete()
+        guard let pendingSave else {
+            requests?.complete()
+            return
+        }
+        Task { @MainActor [weak self] in
+            _ = await pendingSave.value
+            // A controller that is already gone has no host left to answer.
+            self?.requests?.complete()
+        }
     }
 
-    /// Cancel: retire whatever is still running, then tell the host the writer backed out.
+    /// Cancel: retire whatever is still running, then tell the host the writer backed out — again
+    /// only after a write this run already claimed has committed, for the same reason Done waits.
+    ///
+    /// Backing out after a card arrived is a real order of events: the writer pressed Cancel while
+    /// the row was on its way to the store. Cancelling the request never cancels that write, so the
+    /// run also waits for it rather than being suspended underneath it.
     func finishWithCancellation() {
+        let pendingSave = flow?.coordinator.pendingCompletionSave
         retireActiveWorkOnce()
-        requests?.cancel(with: Self.cancellationError)
+        guard let pendingSave else {
+            requests?.cancel(with: Self.cancellationError)
+            return
+        }
+        Task { @MainActor [weak self] in
+            _ = await pendingSave.value
+            self?.requests?.cancel(with: Self.cancellationError)
+        }
     }
 
     /// Stop this run's lookup, at most once however many doors are walked through.
