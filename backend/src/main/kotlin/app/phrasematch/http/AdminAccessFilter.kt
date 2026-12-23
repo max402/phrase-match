@@ -14,7 +14,6 @@ import org.springframework.boot.web.servlet.FilterRegistrationBean
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.core.Ordered
-import org.springframework.http.ResponseEntity
 import org.springframework.web.filter.OncePerRequestFilter
 
 /**
@@ -92,7 +91,7 @@ class AdminAccessFilter(
         val credential = bearerCredential(request)
         val principal = credential?.let { sessions.resolve(it) }
         if (principal == null) {
-            refuseWith(response, apiErrorEnvelope(ApiErrorCode.UNAUTHORIZED, SESSION_MESSAGE))
+            writeEnvelope(response, apiErrorEnvelope(ApiErrorCode.UNAUTHORIZED, SESSION_MESSAGE))
             return
         }
 
@@ -101,7 +100,7 @@ class AdminAccessFilter(
         } catch (refused: AdminRequiredException) {
             // The boundary's own verdict, worded by the check that raised it
             // and never carrying the caller's credential.
-            refuseWith(response, apiErrorEnvelope(ApiErrorCode.ADMIN_REQUIRED, refused.message))
+            writeEnvelope(response, apiErrorEnvelope(ApiErrorCode.ADMIN_REQUIRED, refused.message))
             return
         }
 
@@ -215,24 +214,4 @@ class AdminAccessConfiguration {
             setAsyncSupported(true)
             setOrder(AdminAccessFilter.ADMIN_ACCESS_ORDER)
         }
-}
-
-/**
- * Answers the request with an envelope built by [apiErrorEnvelope] — the same
- * builder the controllers' advice uses, so a boundary refusal and a controller
- * refusal carry the same shape, the code's own status, and the same fixed
- * user-safe message. Written as UTF-8 bytes with its length stated, as
- * `ApiRequestGuard` writes its refusals, rather than through the response
- * writer, whose charset the container picks.
- */
-private fun refuseWith(response: HttpServletResponse, envelope: ResponseEntity<String>) {
-    response.status = envelope.statusCode.value()
-    envelope.headers.forEach { name, values ->
-        values.forEach { value -> response.setHeader(name, value) }
-    }
-    val body = envelope.body ?: return
-    val bytes = body.toByteArray(Charsets.UTF_8)
-    response.setContentLength(bytes.size)
-    response.outputStream.write(bytes)
-    response.outputStream.flush()
 }

@@ -46,14 +46,15 @@ import org.springframework.stereotype.Service
  * narrower than it looks — an enrollment that lasts across installations and
  * devices is the account id the sign-in returned.
  *
- * **Revocation is removal, and it takes effect at once.** Revoking a
- * development administrator is taking their id out of the setting: there is no
- * revocation flag a grant could carry and forget to honor, and no cached
- * decision to outlive it, because [requireAdmin] reads the grant list on the
- * request it answers. A revoked principal's next call is refused, while its
- * session row is untouched — the credential still resolves on the session
- * routes, still scopes its own #156 data, and is refused on the administration
- * routes. Ending the session too is #159's sign-out work, not this ticket's.
+ * **Revocation is removal, and it takes effect at the next backend restart.**
+ * Revoking a development administrator is taking their id out of the setting:
+ * there is no revocation flag a grant could carry and forget to honor. The list
+ * is bound once, at startup, so enrollment and revocation both wait for a
+ * restart; a running process keeps the grants it started with. After the
+ * restart the revoked principal is refused, while its session row is untouched —
+ * the credential still resolves on the session routes, still scopes its own
+ * #156 data, and is refused on the administration routes. Ending the session too
+ * is #159's sign-out work, not this ticket's.
  *
  * **Two development modes, one setting.** [DevelopmentProperties] says which
  * the process runs in. [DevelopmentMode.POC] is today's single-owner local
@@ -175,10 +176,10 @@ class AdminAuthorizationConfiguration
  * A caller the administrator boundary accepted: the [principal] its current
  * session credential resolves to, now typed as an authorized administrator so
  * a route that holds one did not arrive at it by trusting a header of its own.
- * [requireAdmin] is the only way to obtain one, and it refuses every principal
- * the enrolled list does not name, so this type carrying the resolved session
- * is also the record of *who* the accepted caller was — what an administrative
- * action is audited against.
+ * [requireAdmin] issues it and refuses every principal the enrolled list does
+ * not name, so this type carrying the resolved session is also the record of
+ * *who* the accepted caller was — what an administrative action is audited
+ * against.
  */
 data class AdminPrincipal(val principal: SessionPrincipal)
 
@@ -201,11 +202,11 @@ class AdminRequiredException(message: String) : RuntimeException(message)
  * [AdminPrincipal], and refuses anyone the enrolled list does not currently
  * name.
  *
- * The check is stateless beyond the enrolled set and reads it per call, which
- * is what makes revocation immediate; it consults no session store of its own
- * because the caller's credential has already been resolved by the time this
- * runs — authentication first, authority second, and never the other way
- * around.
+ * The check is stateless beyond the enrolled set, which is bound at startup, so
+ * a changed list applies from the next backend restart; it consults no session
+ * store of its own because the caller's credential has already been resolved by
+ * the time this runs — authentication first, authority second, and never the
+ * other way around.
  */
 @Service
 class AdminAuthorization(private val grants: AdminGrantProperties) {
