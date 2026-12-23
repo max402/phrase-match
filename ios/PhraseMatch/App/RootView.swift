@@ -1,3 +1,4 @@
+import Network
 import SwiftUI
 
 /// Root of the iOS scene: the only place that owns navigation.
@@ -217,10 +218,10 @@ struct RootView: View {
     /// `HistoryCoordinator(session:isOnline:)` registers its retirement with
     /// `BackendSession.registerCancellation`, so retiring the backend stops
     /// every read and request this surface has in flight. The connectivity
-    /// answer is a device with a connection — the app has no reachability
-    /// monitor to inject yet — which is the coordinator's own documented
-    /// default: a request that goes out while the connection dies is answered
-    /// by the client's typed offline failure instead.
+    /// answer is the device's own reachability, read per operation, so an
+    /// offline device keeps reading the copy its store holds instead of sending
+    /// requests it cannot deliver — a request that goes out while the connection
+    /// dies is still answered by the client's typed offline failure.
     @MainActor
     static func rebuildHistoryCoordinatorIfNeeded(_ session: BackendSession,
                                                   in holder: HistoryCoordinatorHolder)
@@ -228,7 +229,9 @@ struct RootView: View {
         if let coordinator = holder.coordinator, holder.sessionID == session.id {
             return coordinator
         }
-        let coordinator = HistoryCoordinator(session: session, isOnline: { true })
+        let reachability = Reachability.shared
+        let coordinator = HistoryCoordinator(session: session,
+                                             isOnline: { reachability.isOnline })
         holder.coordinator = coordinator
         holder.sessionID = session.id
         return coordinator
@@ -279,6 +282,29 @@ final class CoordinatorHolder {
 final class HistoryCoordinatorHolder {
     var sessionID: UUID?
     var coordinator: HistoryCoordinator?
+}
+
+/// Whether the device has a network path. A Debug `-PMOffline YES` launch is always offline.
+@MainActor
+@Observable
+final class Reachability {
+    static let shared = Reachability()
+    private(set) var isOnline = true
+    private let monitor = NWPathMonitor()
+
+    private init() {
+        #if DEBUG
+        if UITestConfiguration.current()?.offline == true {
+            isOnline = false
+            return
+        }
+        #endif
+        monitor.pathUpdateHandler = { [weak self] path in
+            let online = path.status == .satisfied
+            Task { @MainActor in self?.isOnline = online }
+        }
+        monitor.start(queue: DispatchQueue(label: "dev.phrasematch.ios.reachability"))
+    }
 }
 
 /// One route of the history surface on the scene's navigation stack (GH-121):

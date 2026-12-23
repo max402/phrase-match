@@ -13,17 +13,14 @@ import PhraseMatchCore
 /// state of its own, beside — never instead of — the list's failure state on
 /// the screen behind it (AC4), and its Retry re-selects the same card's UUID.
 ///
-/// The editor action is offered only for a complete card while the device can
-/// reach its backend. Every card this route loads is a complete `CardEnvelope`
-/// — history stores and serves whole cards, never a provisional half — so the
-/// gate that decides is connectivity, read off the coordinator's own state:
-/// in server scope a `.loaded` card is the card the backend just delivered
-/// (the coordinator only reaches `.loaded` there through a successful fetch on
-/// a connected device), while a device-scope card — and any card an offline
-/// device is left with — is the snapshot its store holds, and the store's copy
-/// never opens the editor, the same rule the lookup surface's cached snapshot
-/// follows. The control stays disabled until the editor presenter lands
-/// (GH-57.10); the UUID it carries is the card's own.
+/// The editor action is offered only for a loaded card while the device can
+/// reach its backend, and never while it cannot. Every card this route loads is
+/// a complete `CardEnvelope` — history stores and serve whole cards, never a
+/// provisional half — so the gate that decides is connectivity alone, read off
+/// the device's own reachability: a card the screen holds in either scope is a
+/// card the editor can save while the device is online, and an offline device
+/// has nothing to save a correction against. The control stays disabled until
+/// the editor presenter lands (GH-57.10); the UUID it carries is the card's own.
 struct HistoryCardView: View {
     let coordinator: HistoryCoordinator
     let targets: TargetVisibility
@@ -70,8 +67,8 @@ struct HistoryCardView: View {
                     Button("Edit", action: { onEdit(card.id) })
                         .accessibilityIdentifier("card.edit")
                         // Disabled until GH-57.10 connects the editor
-                        // presenter: the action exists, carries the card's
-                        // UUID, and is never offered for a stored copy.
+                        // presenter: the action exists and carries the card's
+                        // UUID, and connectivity is the only gate on it.
                         .disabled(true)
                 }
                 CardDetailView(card: card, targets: targets)
@@ -95,11 +92,10 @@ struct HistoryCardView: View {
         }
     }
 
-    /// Whether this loaded card may offer its editor action: a complete card
-    /// the device just read from its backend, which in this coordinator's
-    /// wiring is exactly a `.loaded` card in server scope (see the type's
-    /// documentation).
+    /// Whether this loaded card may offer its editor action: a card this route
+    /// has loaded in either scope, while the device can reach its backend
+    /// (see the type's documentation).
     private var offersEdit: Bool {
-        coordinator.scope == .server
+        Reachability.shared.isOnline
     }
 }
