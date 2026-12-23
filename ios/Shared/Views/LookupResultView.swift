@@ -75,7 +75,7 @@ struct LookupResultView: View {
 
         case .submitting:
             VStack(alignment: .leading, spacing: 8) {
-                Text("Looking up…")
+                Text(LocalizedStringResource("lookup.progress").resolved)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 ProgressView()
@@ -125,7 +125,8 @@ struct LookupResultView: View {
                 .accessibilityIdentifier("lookup.complete")
 
             if let onEdit {
-                Button("Edit", action: { onEdit(complete.card.id) })
+                Button(LocalizedStringResource("common.edit").resolved,
+                       action: { onEdit(complete.card.id) })
                     .accessibilityIdentifier("card.edit")
                     // The editor presenter is connected (GH-122): the action
                     // carries the card's UUID, and only a completed card ever
@@ -143,7 +144,8 @@ struct LookupResultView: View {
     private var cachedSection: some View {
         if let cached = state.cachedCard, !isShownAsComplete(cached.id) {
             VStack(alignment: .leading, spacing: 8) {
-                Text(state.isRefreshing ? "Saved copy — refreshing" : "Saved on this device")
+                Text(state.isRefreshing ? LocalizedStringResource("cached.refreshing").resolved
+                     : LocalizedStringResource("cached.savedOnDevice").resolved)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("lookup.cached")

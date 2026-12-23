@@ -20,7 +20,11 @@ struct VariantView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("\(rank). \(variant.phrase)")
+            // The rank and the phrase travel through one localized format
+            // (GH-71): the rank is an interpolated argument, the phrase is
+            // verbatim content, and the catalog owns the wording of both
+            // languages' rank lines.
+            Text(LocalizedStringResource("variant.ranked \(rank) \(variant.phrase)").resolved)
                 .font(.title3.weight(.semibold))
                 .accessibilityIdentifier("variant.phrase.\(rank)")
             Text(variant.register)

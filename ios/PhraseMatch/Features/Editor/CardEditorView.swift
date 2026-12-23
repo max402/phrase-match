@@ -79,11 +79,13 @@ struct CardEditorView: View {
         .interactiveDismissDisabled(isDirty || coordinator.state.phase == .saving)
         .onAppear(perform: recordPristine)
         .onChange(of: coordinator.state.phase) { _, _ in recordPristine() }
-        .alert("Discard changes?", isPresented: $confirmingDiscard) {
-            Button("Keep editing", role: .cancel) {}
-            Button("Discard edits", role: .destructive) { onClose() }
+        .alert(LocalizedStringResource("editor.discard.title").resolved,
+               isPresented: $confirmingDiscard) {
+            Button(LocalizedStringResource("editor.discard.keep").resolved, role: .cancel) {}
+            Button(LocalizedStringResource("editor.discard.confirm").resolved,
+                   role: .destructive) { onClose() }
         } message: {
-            Text("Your edits have not been saved. Discard them and close the editor?")
+            Text(LocalizedStringResource("editor.discard.message").resolved)
         }
     }
 
@@ -94,14 +96,16 @@ struct CardEditorView: View {
     /// is its explicit discard decision.
     private var header: some View {
         HStack {
-            Text("Correct card")
+            Text(LocalizedStringResource("editor.title").resolved)
                 .font(.headline)
             Spacer()
             // Disabled while a save is in flight: the close button — like
             // every other dismissal path — must not offer a discard decision
             // for a PUT that may still commit, whose upsert and onSaved a
             // cancellation would then drop.
-            Button(coordinator.state.phase == .saved ? "Done" : "Close",
+            Button(coordinator.state.phase == .saved
+                    ? LocalizedStringResource("common.done").resolved
+                    : LocalizedStringResource("common.close").resolved,
                    action: requestClose)
                 .disabled(coordinator.state.phase == .saving)
                 .accessibilityIdentifier("editor.close")
@@ -131,7 +135,7 @@ struct CardEditorView: View {
     private var loading: some View {
         VStack(spacing: 8) {
             ProgressView()
-            Text("Loading the current card…")
+            Text(LocalizedStringResource("editor.loading").resolved)
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
@@ -145,14 +149,16 @@ struct CardEditorView: View {
     /// a failed open has no draft to retain and nothing to review.
     private var openFailure: some View {
         VStack(spacing: 12) {
-            Text(coordinator.state.failure?.message
-                    ?? "The card could not be opened. Try again.")
+            Text(coordinator.state.failure.map { LocalizedFailure.message(for: $0).resolved }
+                    ?? LocalizedStringResource("editor.openFailure.generic").resolved)
                 .font(.callout)
                 .foregroundStyle(.red)
                 .multilineTextAlignment(.center)
                 .accessibilityIdentifier("editor.openFailure")
-            Button("Try again") { coordinator.retryOpen() }
-                .accessibilityIdentifier("editor.retryOpen")
+            Button(LocalizedStringResource("common.retry").resolved) {
+                coordinator.retryOpen()
+            }
+            .accessibilityIdentifier("editor.retryOpen")
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -192,11 +198,17 @@ struct CardEditorView: View {
 
         if case .invalid = state.phase, !state.validationErrors.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Fix these before saving (\(state.validationErrors.count)):")
+                Text(LocalizedStringResource(
+                    "editor.validation.count \(state.validationErrors.count)").resolved)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.red)
                 ForEach(Array(state.validationErrors.enumerated()), id: \.offset) { _, problem in
-                    Text("• \(problem)")
+                    // Each problem is one of the local validator's finite
+                    // templates (GH-71): the adapter maps it to its localized
+                    // equivalent, and anything it does not know — a backend
+                    // envelope's prose — lands on the generic localized
+                    // fallback. Backend text is never parsed for behaviour.
+                    Text("• \(CardContentValidator.validationMessage(for: problem).resolved)")
                         .font(.caption)
                         .foregroundStyle(.red)
                 }
@@ -207,7 +219,7 @@ struct CardEditorView: View {
 
         if state.phase == .failed || state.phase == .reloadFailed,
            let failure = state.failure {
-            Text(failure.message)
+            Text(LocalizedFailure.message(for: failure).resolved)
                 .font(.callout)
                 .foregroundStyle(.red)
                 .accessibilityIdentifier("editor.saveFailure")
@@ -215,21 +227,21 @@ struct CardEditorView: View {
 
         switch state.phase {
         case .conflict:
-            Text(state.persistedForReview == nil
-                    ? "The card changed since it opened, and the current "
-                        + "values could not be re-read. Your draft is kept — "
-                        + "reload the current values to review them, then "
-                        + "save to resubmit."
-                    : "The card changed since it opened (now at revision "
-                        + "\(state.persistedForReview?.revision ?? state.submitRevision ?? 0)). "
-                        + "Your draft is kept — review the current values "
-                        + "below, then save to resubmit against them.")
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .accessibilityIdentifier("editor.conflictBanner")
+            // The banner names the situation (the pinned `editor.conflict`
+            // key) and then carries the recovery detail the coordinator's
+            // state decides: whether the current values could be re-read, and
+            // at which revision they now stand.
+            VStack(alignment: .leading, spacing: 2) {
+                Text(LocalizedStringResource("editor.conflict").resolved)
+                    .font(.caption.weight(.semibold))
+                Text(conflictDetail(for: state))
+                    .font(.caption)
+            }
+            .foregroundStyle(.orange)
+            .accessibilityIdentifier("editor.conflictBanner")
         case .reloaded:
-            Text("Reloaded the current card (revision \(state.submitRevision ?? 0)). "
-                + "Your draft is kept — review it below, then save to resubmit.")
+            Text(LocalizedStringResource(
+                "editor.reload.banner \(state.submitRevision ?? 0)").resolved)
                 .font(.caption)
                 .foregroundStyle(.orange)
                 .accessibilityIdentifier("editor.reloadedBanner")
@@ -238,7 +250,7 @@ struct CardEditorView: View {
         }
 
         if state.phase == .saved, let saved = state.saved {
-            Text("Saved — revision \(saved.card.revision).")
+            Text(LocalizedStringResource("editor.saved \(saved.card.revision)").resolved)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.green)
                 .accessibilityIdentifier("editor.saved")
@@ -254,8 +266,9 @@ struct CardEditorView: View {
     /// The immutable source, displayed read-only: the PUT carries it verbatim,
     /// and the validator refuses any edit of it.
     private var sourceSection: some View {
-        editorSection("Source (read-only)") {
+        editorSection(LocalizedStringResource("editor.source.title").resolved) {
             if let draft = coordinator.draft {
+                // The source itself is verbatim content in both languages.
                 Text("\(draft.source.phrase)  (\(draft.source.language))")
                     .font(.body)
                     .accessibilityIdentifier("editor.source")
@@ -264,8 +277,8 @@ struct CardEditorView: View {
     }
 
     private var meaningSection: some View {
-        editorSection("Meaning") {
-            labeledField("Meaning") {
+        editorSection(LocalizedStringResource("editor.meaning").resolved) {
+            labeledField(LocalizedStringResource("editor.meaning").resolved) {
                 TextField("",
                           text: textBinding({ $0.meaning }, { $0.meaning = $1 }))
                     .accessibilityIdentifier("editor.meaning")
@@ -280,34 +293,37 @@ struct CardEditorView: View {
         ForEach(Array((coordinator.draft?.targets ?? []).enumerated()), id: \.offset) {
             targetIndex, target in
             let language = target.language
-            editorSection("\(CardPresentation.languageName(language)) (read-only language)") {
+            editorSection(LocalizedStringResource(
+                "editor.language.readOnly \(CardPresentation.localizedLanguageName(language))")
+                .resolved) {
                 ForEach(Array(target.variants.indices), id: \.self) { variantIndex in
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Variant \(variantIndex + 1)")
+                        Text(LocalizedStringResource(
+                            "editor.variant.index \(variantIndex + 1)").resolved)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        labeledField("Phrase") {
+                        labeledField(LocalizedStringResource("editor.field.phrase").resolved) {
                             TextField("", text: textBinding(
                                 { $0.targets[targetIndex].variants[variantIndex].phrase },
                                 { $0.targets[targetIndex].variants[variantIndex].phrase = $1 }))
                                 .accessibilityIdentifier(
                                     "editor.variant.\(language).\(variantIndex + 1).phrase")
                         }
-                        labeledField("Register") {
+                        labeledField(LocalizedStringResource("editor.field.register").resolved) {
                             TextField("", text: textBinding(
                                 { $0.targets[targetIndex].variants[variantIndex].register },
                                 { $0.targets[targetIndex].variants[variantIndex].register = $1 }))
                                 .accessibilityIdentifier(
                                     "editor.variant.\(language).\(variantIndex + 1).register")
                         }
-                        labeledField("Closeness note") {
+                        labeledField(LocalizedStringResource("editor.field.closeness").resolved) {
                             TextField("", text: textBinding(
                                 { $0.targets[targetIndex].variants[variantIndex].closenessNote },
                                 { $0.targets[targetIndex].variants[variantIndex].closenessNote = $1 }))
                                 .accessibilityIdentifier(
                                     "editor.variant.\(language).\(variantIndex + 1).closeness")
                         }
-                        labeledField("Example") {
+                        labeledField(LocalizedStringResource("editor.field.example").resolved) {
                             TextField("", text: textBinding(
                                 { $0.targets[targetIndex].variants[variantIndex].example },
                                 { $0.targets[targetIndex].variants[variantIndex].example = $1 }))
@@ -318,17 +334,18 @@ struct CardEditorView: View {
                 }
                 ForEach(Array(target.warnings.indices), id: \.self) { warningIndex in
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Warning \(warningIndex + 1)")
+                        Text(LocalizedStringResource(
+                            "editor.warning.index \(warningIndex + 1)").resolved)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        labeledField("Phrase") {
+                        labeledField(LocalizedStringResource("editor.field.phrase").resolved) {
                             TextField("", text: textBinding(
                                 { $0.targets[targetIndex].warnings[warningIndex].phrase },
                                 { $0.targets[targetIndex].warnings[warningIndex].phrase = $1 }))
                                 .accessibilityIdentifier(
                                     "editor.warning.\(language).\(warningIndex + 1).phrase")
                         }
-                        labeledField("Note") {
+                        labeledField(LocalizedStringResource("editor.field.note").resolved) {
                             TextField("", text: textBinding(
                                 { $0.targets[targetIndex].warnings[warningIndex].note },
                                 { $0.targets[targetIndex].warnings[warningIndex].note = $1 }))
@@ -344,10 +361,11 @@ struct CardEditorView: View {
     /// The usage notes: every note the persisted card has, in order, editable
     /// text within the fixed count.
     private var usageNotesSection: some View {
-        editorSection("Usage notes (read-only count)") {
+        editorSection(LocalizedStringResource("editor.usage.title").resolved) {
             if let draft = coordinator.draft, !draft.usageNotes.isEmpty {
                 ForEach(Array(draft.usageNotes.indices), id: \.self) { noteIndex in
-                    labeledField("Note \(noteIndex + 1)") {
+                    labeledField(LocalizedStringResource(
+                        "editor.usage.index \(noteIndex + 1)").resolved) {
                         TextField("", text: textBinding(
                             { $0.usageNotes[noteIndex] },
                             { $0.usageNotes[noteIndex] = $1 }))
@@ -361,14 +379,15 @@ struct CardEditorView: View {
     /// The origin status — the only choice the form offers beyond text — and
     /// its note.
     private var originSection: some View {
-        editorSection("Origin") {
-            Picker("Status", selection: textBinding({ $0.origin.status },
-                                                    { $0.origin.status = $1 })) {
-                Text("Imagery").tag("imagery")
-                Text("Unknown origin").tag("unknown")
+        editorSection(LocalizedStringResource("editor.origin.title").resolved) {
+            Picker(LocalizedStringResource("editor.origin.status.label").resolved,
+                   selection: textBinding({ $0.origin.status },
+                                          { $0.origin.status = $1 })) {
+                Text(LocalizedStringResource("card.origin.imagery").resolved).tag("imagery")
+                Text(LocalizedStringResource("card.origin.unknown").resolved).tag("unknown")
             }
             .accessibilityIdentifier("editor.originStatus")
-            labeledField("Origin note") {
+            labeledField(LocalizedStringResource("editor.origin.note").resolved) {
                 TextField("", text: textBinding({ $0.origin.note },
                                                 { $0.origin.note = $1 }))
                     .accessibilityIdentifier("editor.originNote")
@@ -382,11 +401,15 @@ struct CardEditorView: View {
     private var footer: some View {
         HStack {
             if coordinator.canReload {
-                Button("Reload current values") { coordinator.reloadCurrent() }
-                    .accessibilityIdentifier("editor.reload")
+                Button(LocalizedStringResource("editor.reload").resolved) {
+                    coordinator.reloadCurrent()
+                }
+                .accessibilityIdentifier("editor.reload")
             }
             Spacer()
-            Button(coordinator.state.phase == .saving ? "Saving…" : "Save") {
+            Button(coordinator.state.phase == .saving
+                    ? LocalizedStringResource("common.saving").resolved
+                    : LocalizedStringResource("common.save").resolved) {
                 coordinator.save()
             }
             .buttonStyle(.borderedProminent)
@@ -394,6 +417,18 @@ struct CardEditorView: View {
             .accessibilityIdentifier("editor.save")
         }
         .padding()
+    }
+
+    /// The conflict banner's recovery detail (GH-71): whether the current
+    /// values could be re-read, and at which revision they now stand. The
+    /// revision travels as an interpolated argument; the wording is the
+    /// catalog's.
+    private func conflictDetail(for state: CardEditState) -> String {
+        guard state.persistedForReview != nil else {
+            return LocalizedStringResource("editor.conflict.detailNoReload").resolved
+        }
+        let revision = state.persistedForReview?.revision ?? state.submitRevision ?? 0
+        return LocalizedStringResource("editor.conflict.detail \(revision)").resolved
     }
 
     // MARK: - Section building

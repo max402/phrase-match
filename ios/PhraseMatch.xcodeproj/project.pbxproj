@@ -82,6 +82,7 @@
 			membershipExceptions = (
 				Info.plist,
 				PhraseMatchShare.entitlements,
+				"Resources/InfoPlist.xcstrings",
 			);
 			target = AA0000000000000000000013 /* PhraseMatch */;
 		};
@@ -287,6 +288,7 @@
 			knownRegions = (
 				en,
 				Base,
+				ru,
 			);
 			mainGroup = AA0000000000000000000002;
 			packageReferences = (

@@ -21,7 +21,7 @@ struct PreviewCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(CardPresentation.preliminaryLabel)
+            Text(LocalizedStringResource("lookup.provisional").resolved)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("preview.preliminary")
@@ -35,7 +35,7 @@ struct PreviewCardView: View {
 
             if CardPresentation.isLanguageVisible(preview.language,
                                                   visibility: targets) {
-                Text(CardPresentation.languageName(preview.language))
+                Text(CardPresentation.localizedLanguageName(preview.language))
                     .font(.headline)
                     .accessibilityIdentifier("preview.language")
                 VariantView(variant: preview.variant, rank: 1)

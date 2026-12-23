@@ -26,15 +26,25 @@ enum ShareProblem: Error, Equatable, Sendable {
     /// The share itself carried nothing usable, for the reason the loader gives.
     case sharedText(SharedTextError)
 
-    /// The line the writer sees first.
+    /// The line the writer sees first. The wording is a catalog key resolved
+    /// in the device's language (GH-71); the case decides the key, and the
+    /// extension's own bundle carries the catalog.
     var headline: String {
         switch self {
-        case .backendUnavailable: return "No backend configured"
-        case .sharedStorageUnavailable: return "Shared storage unavailable"
-        case .sharedText(.missingText): return "No text shared"
-        case .sharedText(.multipleItems): return "Too much text shared"
-        case .sharedText(.unsupportedAttachment): return "That is not text"
-        case .sharedText(.unreadableText): return "Could not read the text"
+        case .backendUnavailable:
+            return LocalizedStringResource("share.problem.backendUnavailable.headline").resolved
+        case .sharedStorageUnavailable:
+            return LocalizedStringResource("share.problem.sharedStorageUnavailable.headline")
+                .resolved
+        case .sharedText(.missingText):
+            return LocalizedStringResource("share.problem.missingText.headline").resolved
+        case .sharedText(.multipleItems):
+            return LocalizedStringResource("share.problem.multipleItems.headline").resolved
+        case .sharedText(.unsupportedAttachment):
+            return LocalizedStringResource("share.problem.unsupportedAttachment.headline")
+                .resolved
+        case .sharedText(.unreadableText):
+            return LocalizedStringResource("share.problem.unreadableText.headline").resolved
         }
     }
 
@@ -42,17 +52,19 @@ enum ShareProblem: Error, Equatable, Sendable {
     var detail: String {
         switch self {
         case .backendUnavailable:
-            return "Open PhraseMatch on this iPhone and choose a backend in Settings, then share the text again."
+            return LocalizedStringResource("share.problem.backendUnavailable.detail").resolved
         case .sharedStorageUnavailable:
-            return "Phrase Match keeps its card cache in a container the Share extension cannot open on this device yet. Open PhraseMatch, then share the text again — the app's own lookups still work."
+            return LocalizedStringResource("share.problem.sharedStorageUnavailable.detail")
+                .resolved
         case .sharedText(.missingText):
-            return "Select the text you want to look up, then choose PhraseMatch."
+            return LocalizedStringResource("share.problem.missingText.detail").resolved
         case .sharedText(.multipleItems):
-            return "Share one piece of text at a time: Phrase Match looks up one phrase."
+            return LocalizedStringResource("share.problem.multipleItems.detail").resolved
         case .sharedText(.unsupportedAttachment):
-            return "Phrase Match looks up plain text. Share selected text instead of a file or an image."
+            return LocalizedStringResource("share.problem.unsupportedAttachment.detail")
+                .resolved
         case .sharedText(.unreadableText):
-            return "The shared text did not come through. Share it again, or copy it into PhraseMatch."
+            return LocalizedStringResource("share.problem.unreadableText.detail").resolved
         }
     }
 }

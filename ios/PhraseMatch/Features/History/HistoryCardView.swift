@@ -39,7 +39,7 @@ struct HistoryCardView: View {
 
     var body: some View {
         content
-            .navigationTitle("Card")
+            .navigationTitle(LocalizedStringResource("history.card.title").resolved)
     }
 
     @ViewBuilder
@@ -54,7 +54,7 @@ struct HistoryCardView: View {
         case .loading:
             VStack(spacing: 8) {
                 ProgressView()
-                Text("Opening card…")
+                Text(LocalizedStringResource("history.card.opening").resolved)
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -65,7 +65,8 @@ struct HistoryCardView: View {
         case .loaded(_, let card):
             VStack(alignment: .leading, spacing: 12) {
                 if offersEdit {
-                    Button("Edit", action: { onEdit(card.id) })
+                    Button(LocalizedStringResource("common.edit").resolved,
+                           action: { onEdit(card.id) })
                         .accessibilityIdentifier("card.edit")
                         // Connected to the editor sheet (GH-122): the action
                         // carries the card's UUID, and connectivity is the
@@ -78,12 +79,13 @@ struct HistoryCardView: View {
 
         case .failed(let cardID, let failure):
             VStack(alignment: .leading, spacing: 8) {
-                Text(failure.message)
+                Text(LocalizedFailure.message(for: failure).resolved)
                     .font(.callout)
                     .foregroundStyle(.red)
                     .accessibilityIdentifier("history.card.failure")
                 if failure.retryable {
-                    Button("Try again", action: { coordinator.select(cardID: cardID) })
+                    Button(LocalizedStringResource("common.retry").resolved,
+                           action: { coordinator.select(cardID: cardID) })
                         .accessibilityIdentifier("history.card.retry")
                 }
             }

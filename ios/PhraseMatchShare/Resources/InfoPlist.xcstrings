@@ -1,0 +1,22 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "NSLocalNetworkUsageDescription" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Phrase Match asks for local network access so a development build on the iOS simulator can reach a backend running on your Mac. Traffic goes only to the backend address you enter in Settings."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Phrase Match запрашивает доступ к локальной сети, чтобы разработческая сборка на симуляторе iOS могла обратиться к серверу, запущенному на вашем Mac. Трафик идёт только на адрес сервера, который вы указали в настройках."
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}
