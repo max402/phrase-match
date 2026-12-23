@@ -70,6 +70,17 @@ val pmLocalHttpHosts: List<String> = pmLocalHttpHostsRaw
 
 val pmLocalHttpHostsJoined: String = pmLocalHttpHosts.joinToString(",")
 
+// ---- pmGoogleServerClientId: the Google sign-in audience (issue #257) -----
+//
+// `-PpmGoogleServerClientId=1234…-abc.apps.googleusercontent.com` is the
+// Google OAuth client id the sign-in flow carries as its audience; the
+// backend's PHRASEMATCH_GOOGLE_CLIENT_IDS lists the same ids. It is baked
+// into `BuildConfig.PM_GOOGLE_SERVER_CLIENT_ID` at build time and defaults
+// to empty: no client id or secret is committed, and an empty value makes
+// the Settings account section report sign-in as not configured.
+
+val pmGoogleServerClientId: String = providers.gradleProperty("pmGoogleServerClientId").getOrElse("")
+
 /** The resource name the manifest's `networkSecurityConfig` attribute points
  *  at (via the manifest placeholder below): the committed baseline when no
  *  development hosts were supplied, and a generated file carrying the same
@@ -138,6 +149,12 @@ android {
         // so NetworkPolicy.installed() models the installed file exactly.
         buildConfigField("String", "PM_LOCAL_HTTP_HOSTS", "\"$pmLocalHttpHostsJoined\"")
 
+        // The Google OAuth client the sign-in requests carry as their
+        // audience (issue #257); empty unless -PpmGoogleServerClientId
+        // supplied it, in which case the account section reports the
+        // feature as not configured.
+        buildConfigField("String", "PM_GOOGLE_SERVER_CLIENT_ID", "\"$pmGoogleServerClientId\"")
+
         // The manifest attribute names whichever config this build installs.
         manifestPlaceholders["pmNetworkSecurityConfigFile"] = pmNetworkSecurityConfigResource
     }
@@ -204,6 +221,11 @@ dependencies {
     // 2.8.5 is the newest line whose AAR metadata stays below this project's
     // compileSdk 36 (room-runtime declares minCompileSdk 34).
     implementation(libs.datastore.preferences)
+    // Google sign-in (issue #257): the credential manager APIs, their Play
+    // services implementation, and the Google ID token credential type.
+    implementation(libs.androidx.credentials)
+    implementation(libs.androidx.credentials.play.services.auth)
+    implementation(libs.googleid)
     implementation(libs.room.runtime)
     ksp(libs.room.compiler)
 
