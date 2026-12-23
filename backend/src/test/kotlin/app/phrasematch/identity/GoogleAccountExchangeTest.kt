@@ -26,7 +26,7 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import org.junit.jupiter.api.AfterEach
 import org.springframework.boot.builder.SpringApplicationBuilder
-import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext
+import org.springframework.boot.web.server.servlet.context.ServletWebServerApplicationContext
 import org.springframework.context.ConfigurableApplicationContext
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
@@ -830,7 +830,7 @@ class GoogleAccountExchangeTest {
                 "--spring.datasource.password=${postgres.password}",
             )
         startedApps += context
-        return StartedApp(context, (context as ServletWebServerApplicationContext).webServer.port, tokens)
+        return StartedApp(context, (context as ServletWebServerApplicationContext).webServer!!.port, tokens)
     }
 
     private class StartedApp(
