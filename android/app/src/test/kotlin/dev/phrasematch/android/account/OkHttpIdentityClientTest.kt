@@ -10,6 +10,7 @@ import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -159,6 +160,21 @@ class OkHttpIdentityClientTest {
         assertEquals("/pm/api/v2/sessions/current", request.url.encodedPath)
         assertEquals("Bearer stale-credential", request.getHeader("Authorization"))
         assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun unreadableErrorBodyKeepsTheStatus() {
+        server.enqueue(
+            jsonResponse(401, """{"code":"unauthorized","message":"cut off","retryable":false}""")
+                .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+        )
+
+        val failure = assertThrows(ClientFailure.Http::class.java) {
+            runBlocking { client().current("stale-credential") }
+        }
+
+        assertEquals(401, failure.status)
+        assertNull(failure.error)
     }
 
     // ---- AC5: a 201 body without the credential -----------------------------------
