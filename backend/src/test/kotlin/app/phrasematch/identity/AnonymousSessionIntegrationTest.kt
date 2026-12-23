@@ -21,7 +21,7 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.springframework.boot.builder.SpringApplicationBuilder
-import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext
+import org.springframework.boot.web.server.servlet.context.ServletWebServerApplicationContext
 import org.springframework.context.ConfigurableApplicationContext
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
@@ -309,7 +309,7 @@ class AnonymousSessionIntegrationTest {
                 "--spring.datasource.password=${postgres.password}",
             )
         startedApps += context
-        val port = (context as ServletWebServerApplicationContext).webServer.port
+        val port = (context as ServletWebServerApplicationContext).webServer!!.port
         return StartedApp(context, port)
     }
 

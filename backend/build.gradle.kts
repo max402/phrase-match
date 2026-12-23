@@ -13,7 +13,29 @@ plugins {
     // annotated beans, which needs open subclasses — the allopen plugin at the
     // same pinned Kotlin version provides exactly that, nothing else.
     kotlin("plugin.spring") version "2.2.21"
-    id("org.springframework.boot") version "3.5.16"
+    // GH-247 (part of #3, ahead of #174's scan): Spring Boot 4.0.11, the newest
+    // 4.0.x release, chosen over 3.5.x because its spring-webmvc 7.0.12 clears
+    // CVE-2026-47884 and CVE-2026-47890, which no 6.2.x release fixes. Every
+    // other scanned library needs no override on this release: the BOM manages
+    // tomcat-embed-core 11.0.30 (CVE-2026-53404 and CVE-2026-55276 are fixed at
+    // 11.0.23, CVE-2026-65182, CVE-2026-65905 and CVE-2026-68525 at 11.0.25, and
+    // CVE-2026-65637 at 11.0.25), the Jackson 2 bill of materials at 2.21.9
+    // (jackson-core CVE-2026-89407 and CVE-2026-89425 and jackson-databind
+    // CVE-2026-91776 and CVE-2026-91777 at 2.21.7, jackson-databind
+    // CVE-2026-68497 at 2.21.6), and the PostgreSQL driver 42.7.15
+    // (CVE-2026-54291 at 42.7.12), so no `tomcat.version`,
+    // `spring-framework.version`, `jackson-bom.version`,
+    // `jackson-2-bom.version` or `postgresql.version` property is overridden —
+    // `DependencyVersionsTest` fails the suite if any of them drifts back below
+    // the fixed release. 4.1.x and 4.2.x clear the same findings but are not
+    // taken here: Flyway 12.11's command-line `Main` resolves
+    // `org.flywaydb.mcp.McpConfigurationLoader` through a `ServiceLoader`
+    // lookup, which the `exclude(group = "org.flywaydb")` on the jOOQ
+    // generator's Flyway CLI below drops, and they also manage Kotlin 2.3.21 and
+    // 2.4.21 beside this build's pinned 2.2.21 Kotlin plugin, and jOOQ 3.21.10
+    // beside the 3.19.x line the generated models and the codegen configuration
+    // here are written for.
+    id("org.springframework.boot") version "4.0.11"
     id("io.spring.dependency-management") version "1.1.7"
 }
 
@@ -44,11 +66,23 @@ dependencies {
     implementation("org.springframework.boot:spring-boot-starter-jdbc")
     implementation("org.flywaydb:flyway-core")
     implementation("org.flywaydb:flyway-database-postgresql")
+    // Boot 4 moved Flyway's auto-configuration out of `spring-boot-autoconfigure`
+    // into its own `spring-boot-flyway` module
+    // (`org.springframework.boot.flyway.autoconfigure`), so the migrations under
+    // `db/migration` need that module on the classpath to run at startup. The
+    // Flyway libraries themselves stay declared above — Boot's module supplies
+    // the autoconfiguration, not Flyway — and they are the same pair the jOOQ
+    // generator's classpath mirrors, so generator and runtime migrate on one
+    // Flyway version.
+    implementation("org.springframework.boot:spring-boot-flyway")
     implementation("com.fasterxml.jackson.module:jackson-module-kotlin")
     implementation("org.jetbrains.kotlin:kotlin-reflect")
     // Pinned Draft 2020-12 validator for the shared contract schema (domain/).
-    // 1.5.x is the Jackson-2 line: 2.x/3.x pull Jackson 3, which Spring Boot 3.5
-    // does not manage and this project must not dual-wield.
+    // 1.5.x is the Jackson-2 line the domain JSON code (`domain/DomainJson.kt`,
+    // `domain/CardContentSchema.kt`, `provider/live/DraftRequestEncoder.kt`) is
+    // written against; 2.x/3.x are the Jackson-3 line. Spring Boot 4 manages
+    // both bills of materials, so this pin keeps the Jackson 2 artifacts on the
+    // managed 2.21.x line next to the Jackson 3 databind Boot 4 itself uses.
     implementation("com.networknt:json-schema-validator:1.5.9")
     // Generated jOOQ models (#147) live in the main source set, so the
     // runtime needs the jOOQ artifacts they compile against. The version
@@ -69,15 +103,24 @@ dependencies {
     runtimeOnly("org.postgresql:postgresql")
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
+    // Boot 4 split its test support into per-area modules, so the MockMvc slice
+    // support (`@AutoConfigureMockMvc`, now in
+    // `org.springframework.boot.webmvc.test.autoconfigure`) no longer rides in
+    // with spring-boot-test-autoconfigure and is declared here.
+    testImplementation("org.springframework.boot:spring-boot-webmvc-test")
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit5")
     // Package-boundary rule for the production packages (#144). Pinned
     // deliberately; upgrades go through their own change.
     testImplementation("com.tngtech.archunit:archunit:1.5.1")
     // Real PostgreSQL for the storage suite (poc-plan §8: "Run migrations,
     // atomic card/history writes ... against PostgreSQL Testcontainers").
+    // Testcontainers 2.0 renamed every module artifact with a
+    // `testcontainers-` prefix (`junit-jupiter` -> `testcontainers-junit-jupiter`,
+    // `postgresql` -> `testcontainers-postgresql`); the Java packages the suite
+    // imports are unchanged. Versions still come from the Boot bill of materials.
     testImplementation("org.testcontainers:testcontainers")
-    testImplementation("org.testcontainers:junit-jupiter")
-    testImplementation("org.testcontainers:postgresql")
+    testImplementation("org.testcontainers:testcontainers-junit-jupiter")
+    testImplementation("org.testcontainers:testcontainers-postgresql")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 

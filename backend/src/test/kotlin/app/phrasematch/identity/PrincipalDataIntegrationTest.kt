@@ -20,7 +20,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.springframework.boot.builder.SpringApplicationBuilder
-import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext
+import org.springframework.boot.web.server.servlet.context.ServletWebServerApplicationContext
 import org.springframework.context.ConfigurableApplicationContext
 import org.testcontainers.containers.PostgreSQLContainer
 import org.testcontainers.junit.jupiter.Container
@@ -486,7 +486,7 @@ class PrincipalDataIntegrationTest {
                 "--spring.datasource.password=$password",
             )
         startedApps += context
-        val port = (context as ServletWebServerApplicationContext).webServer.port
+        val port = (context as ServletWebServerApplicationContext).webServer!!.port
         return StartedApp(context, port)
     }
 

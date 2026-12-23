@@ -26,7 +26,7 @@ import org.junit.jupiter.api.Test
 import org.springframework.boot.builder.SpringApplicationBuilder
 import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer
 import org.springframework.boot.test.context.runner.ApplicationContextRunner
-import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext
+import org.springframework.boot.web.server.servlet.context.ServletWebServerApplicationContext
 import org.springframework.context.ConfigurableApplicationContext
 import org.testcontainers.containers.PostgreSQLContainer
 import org.testcontainers.junit.jupiter.Container
@@ -616,7 +616,7 @@ class AdminAuthorizationIntegrationTest {
         }
         val context = SpringApplicationBuilder(PhraseMatchApplication::class.java).run(*arguments.toTypedArray())
         startedApps += context
-        return StartedApp(context, (context as ServletWebServerApplicationContext).webServer.port)
+        return StartedApp(context, (context as ServletWebServerApplicationContext).webServer!!.port)
     }
 
     private class Response(val status: Int, val raw: String, val etag: String?) {
@@ -745,7 +745,7 @@ class AdminAuthorizationIntegrationTest {
                         "--spring.datasource.password=${postgres.password}",
                     )
                 try {
-                    val port = (app as ServletWebServerApplicationContext).webServer.port
+                    val port = (app as ServletWebServerApplicationContext).webServer!!.port
                     val admin = anonymousSession(port)
                     val ordinary = anonymousSession(port)
                     val installation = anonymousSession(port)
