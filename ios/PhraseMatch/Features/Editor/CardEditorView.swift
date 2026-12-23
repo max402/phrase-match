@@ -412,8 +412,9 @@ struct CardEditorView: View {
 
     /// One editable field under its own caption: a placeholder disappears
     /// once a field is prefilled, so every field carries a persistent label
-    /// above it, the way the Mac editor captions each field. The field keeps
-    /// its own accessibility identifier.
+    /// above it, the way the Mac editor captions each field. The field takes
+    /// the caption as its accessibility label, so VoiceOver names it on focus,
+    /// and keeps its own accessibility identifier.
     private func labeledField<Content: View>(
         _ caption: String,
         @ViewBuilder _ field: () -> Content
@@ -423,6 +424,7 @@ struct CardEditorView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
             field()
+                .accessibilityLabel(caption)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
