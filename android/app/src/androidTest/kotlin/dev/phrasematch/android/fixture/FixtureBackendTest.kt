@@ -3,6 +3,7 @@ package dev.phrasematch.android.fixture
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.phrasematch.android.PhraseMatchApplication
+import dev.phrasematch.android.configuration.AppSettings
 import dev.phrasematch.android.configuration.BackendEndpoint
 import dev.phrasematch.android.contract.CardEnvelope
 import dev.phrasematch.android.contract.LookupEvent
@@ -57,12 +58,19 @@ import org.junit.runner.RunWith
  *    [previewWaitsBehindItsOwnGateAfterTheTerminalGateIsOpen] holds the preview
  *    back across an already-open terminal gate, then releases the preview and
  *    lets the terminal frame follow, so neither stage can pass without its own
- *    release and neither can overtake the other.
+ *    release and neither can overtake the other, and
+ *    [theNextExchangeIsGatedAgainAfterThePreviousOneReleasedBothGates] shows a
+ *    second exchange queued behind that release starting gated too — the gates
+ *    are the server's, and a queued exchange is stageable from scratch.
  *  - AC3, "teardown closes the HTTP server and DB handles":
  *    [teardownReleasesThePortAndTheDatabaseHandlesForTheNextTest] closes one
  *    test's world and then re-uses it — the same port binds again, the same
  *    database file opens again and still holds the card the closed container
- *    wrote.
+ *    wrote — and [closingAnOlderContainerNeverEvictsTheNewerOne] and
+ *    [aClosedContainerBuildsNoSessionOnItsReleasedDatabase] hold the teardown
+ *    to what it owns: only the installed container publishes the application's
+ *    own container back, and a closed container ends the settings collector it
+ *    gave the container it built.
  *
  * Beyond the criteria: request counting and the refusal of an unmodelled route,
  * in both directions (claimed and unclaimed); a client that cancels and the
@@ -243,6 +251,59 @@ class FixtureBackendTest {
         }
     }
 
+    /** The gates belong to the server and [FixtureBackend.enqueueFixture]
+     *  re-arms them, which is what makes the exchange queued *after* a fully
+     *  released one gated again: the enqueue contract is one staged exchange at
+     *  a time, and this is that contract held to the server's behaviour. */
+    @Test
+    fun theNextExchangeIsGatedAgainAfterThePreviousOneReleasedBothGates() {
+        runBlocking {
+            val backend = newBackend()
+            val endpoint = endpointOf(backend)
+            val container = newContainer(endpoint)
+
+            backend.enqueueFixture(GENERATED_FIXTURE)
+            val first = LookupRun()
+            val firstCollector = first.collectOn(this, container.session.client.lookup(SOURCE_PHRASE))
+            try {
+                await("the first accepted event") { first.events.isNotEmpty() }
+                backend.releasePreview()
+                backend.releaseTerminal()
+                await("the first stream to end") { first.finished.get() }
+                assertEquals(listOf("accepted", "preview", "complete"), first.events.stageNames())
+            } finally {
+                firstCollector.cancel()
+            }
+
+            // Both gates are open from that exchange, and only now is the next
+            // fixture queued — after the exchange it followed had ended, as the
+            // enqueue contract asks — so this exchange starts gated.
+            backend.enqueueFixture(GENERATED_FIXTURE)
+            val second = LookupRun()
+            val secondCollector = second.collectOn(this, container.session.client.lookup(SOURCE_PHRASE))
+            try {
+                await("the second accepted event, with the gates re-armed") { second.events.isNotEmpty() }
+                staysQuiet(
+                    second,
+                    1,
+                    "a stage released for the previous exchange must not deliver this exchange's preview",
+                )
+
+                backend.releasePreview()
+                await("the second preview") { second.events.size >= 2 }
+                staysQuiet(second, 2, "the terminal frame keeps its own gate to its own release")
+
+                backend.releaseTerminal()
+                await("the second stream to end") { second.finished.get() }
+                assertNull("neither exchange was broken: ${second.outcome.get()}", second.outcome.get())
+                assertEquals(listOf("accepted", "preview", "complete"), second.events.stageNames())
+                assertEquals("one request per lookup", 2, backend.requestCount)
+            } finally {
+                secondCollector.cancel()
+            }
+        }
+    }
+
     // ---- the harness exercised: a controlled disconnection ----------------------
 
     @Test
@@ -337,6 +398,10 @@ class FixtureBackendTest {
 
     @Test
     fun teardownReleasesThePortAndTheDatabaseHandlesForTheNextTest() {
+        // Read before anything this test installs: the container the app built
+        // itself, which is what a closed container hands the app back to.
+        val application = instrumentation.targetContext.applicationContext as PhraseMatchApplication
+        val production = application.container
         val databaseName = nextDatabaseName()
         val firstBackend = newBackend()
         val url = firstBackend.start()
@@ -370,7 +435,6 @@ class FixtureBackendTest {
         // offline, and finds what the closed one wrote.
         val reader = TestAppContainer(databaseName, reboundEndpoint, initiallyOffline = true).also { containers += it }
         assertTrue(reader.isOffline)
-        val application = instrumentation.targetContext.applicationContext as PhraseMatchApplication
         assertSame("the reopened container is the one a launch now gets", reader.appContainer, application.container)
         runBlocking {
             assertEquals(
@@ -379,8 +443,13 @@ class FixtureBackendTest {
                 reader.session.store.card(UUID.fromString(fixtureCard().id)),
             )
         }
-        reader.close()
-        writer.close() // idempotent, and puts the application back
+        reader.close() // the installed container, so this is what hands the app back its own
+        writer.close() // the older one, already closed: idempotent, and it publishes nothing
+        assertSame(
+            "an older closed container must not take back what the newer one restored",
+            production,
+            application.container,
+        )
     }
 
     @Test
@@ -396,6 +465,80 @@ class FixtureBackendTest {
         assertEquals(0, backend.pendingFixtures)
         assertEquals("a server nobody asked anything of served nothing", 0, backend.requestCount)
         assertEquals(0, backend.liveExchanges)
+    }
+
+    // ---- who owns the application, and what a closed container owns -------------
+
+    /** The seam hands the application back its own container only when the
+     *  container closing *is* the one the seam holds: an older container —
+     *  closed once already, and [TestAppContainer.close] may be called again —
+     *  must leave a newer container's session in place, or an activity launched
+     *  after it would drive the production backend with nothing to say so. */
+    @Test
+    fun closingAnOlderContainerNeverEvictsTheNewerOne() {
+        val application = instrumentation.targetContext.applicationContext as PhraseMatchApplication
+        val production = application.container
+        val databaseName = nextDatabaseName()
+        val endpoint = BackendEndpoint.parse("http://127.0.0.1:8080")
+
+        val older = TestAppContainer(databaseName, endpoint, initiallyOffline = false).also { containers += it }
+        older.close()
+        assertSame("closing the installed container hands the app back its own", production, application.container)
+
+        // The same file, reopened by a newer container: this is the container a
+        // launch is for now, and the older one is only a closed handle.
+        val newer = TestAppContainer(databaseName, endpoint, initiallyOffline = false).also { containers += it }
+        assertSame("the newer container is the installed one", newer.appContainer, application.container)
+
+        older.close()
+        assertSame(
+            "closing an older container must not evict the installed one",
+            newer.appContainer,
+            application.container,
+        )
+        older.close() // documented as idempotent, and still nothing to publish
+        assertSame(
+            "and not on a further close either, while the newer container is open",
+            newer.appContainer,
+            application.container,
+        )
+
+        newer.close()
+        assertSame(
+            "only the container the seam holds restores what the app built",
+            production,
+            application.container,
+        )
+    }
+
+    /** [TestAppContainer.close] ends the scope it gave the container it built,
+     *  not just the current session's: a collector left alive behind a closed
+     *  container rebuilds a session — and a store over the database close just
+     *  released — the moment a view model that outlived the test saves another
+     *  endpoint. */
+    @Test
+    fun aClosedContainerBuildsNoSessionOnItsReleasedDatabase() {
+        val backend = newBackend()
+        val container = newContainer(endpointOf(backend), initiallyOffline = false)
+        val session = container.session
+
+        container.close()
+        assertFalse("teardown must release the Room handles", container.database.isOpen)
+
+        val saved = runBlocking { container.appContainer.apply(AppSettings(LATER_ENDPOINT)) }
+
+        assertTrue("the save itself must have gone through, got: $saved", saved.isSuccess)
+        assertSame(
+            "a closed container builds no new session over its closed database",
+            session,
+            container.session,
+        )
+        assertEquals(
+            "and the session it kept is still the injected endpoint's",
+            session.endpoint.backendKey,
+            container.session.endpoint.backendKey,
+        )
+        assertFalse("nothing reopened the released database", container.database.isOpen)
     }
 
     // ---- request counting and unmodelled routes ---------------------------------
@@ -614,6 +757,10 @@ class FixtureBackendTest {
         const val GENERATED_FIXTURE = "wire/generated.sse"
         const val SOURCE_PHRASE = "делать из мухи слона"
         const val LOOPBACK_HOST = "127.0.0.1"
+
+        /** A second loopback backend, another one's key: enough to ask a closed
+         *  container for a session it no longer owns. */
+        const val LATER_ENDPOINT = "http://127.0.0.1:8081"
 
         const val WAIT_TIMEOUT_MILLIS = 20_000L
         const val POLL_MILLIS = 25L
