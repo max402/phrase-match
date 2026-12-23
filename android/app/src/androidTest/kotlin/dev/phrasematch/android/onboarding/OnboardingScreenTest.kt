@@ -10,6 +10,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.phrasematch.android.configuration.TargetVisibility
@@ -59,6 +60,17 @@ class OnboardingScreenTest {
         composeRule.onNodeWithTag("onboarding.target.english").performClick()
 
         composeRule.onNodeWithTag("onboarding.continue").assertIsNotEnabled()
+    }
+
+    @Test
+    fun tappingATargetLabelTogglesItsCheckbox() {
+        composeRule.setContent {
+            OnboardingScreen(preselectedSource = "ru", onContinue = { _, _ -> })
+        }
+
+        composeRule.onNodeWithText("English").performClick()
+
+        composeRule.onNodeWithTag("onboarding.target.english").assert(!isChecked())
     }
 
     @Test

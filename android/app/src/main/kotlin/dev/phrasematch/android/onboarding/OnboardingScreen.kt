@@ -5,13 +5,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -22,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import dev.phrasematch.android.R
 import dev.phrasematch.android.configuration.TargetVisibility
@@ -52,70 +58,64 @@ fun OnboardingScreen(
         else -> null
     }
 
-    MaterialTheme {
-        Surface(modifier = Modifier.fillMaxSize()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .safeDrawingPadding()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.onboarding_title),
-                    style = MaterialTheme.typography.headlineSmall,
-                )
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .safeDrawingPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.onboarding_title),
+            style = MaterialTheme.typography.headlineSmall,
+        )
 
-                Text(
-                    text = stringResource(R.string.onboarding_source_label),
-                    style = MaterialTheme.typography.titleMedium,
+        Text(
+            text = stringResource(R.string.onboarding_source_label),
+            style = MaterialTheme.typography.titleMedium,
+        )
+        Column(modifier = Modifier.fillMaxWidth().selectableGroup()) {
+            SUPPORTED_SOURCE_LANGUAGES.forEach { code ->
+                SourceRadioRow(
+                    label = sourceLabel(code),
+                    selected = source == code,
+                    onSelect = { source = code },
+                    tag = "onboarding.source.$code",
                 )
-                SUPPORTED_SOURCE_LANGUAGES.forEach { code ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        RadioButton(
-                            selected = source == code,
-                            onClick = { source = code },
-                            modifier = Modifier.testTag("onboarding.source.$code"),
-                        )
-                        Text(text = sourceLabel(code))
-                    }
-                }
-
-                Text(
-                    text = stringResource(R.string.onboarding_target_label),
-                    style = MaterialTheme.typography.titleMedium,
-                )
-                TargetCheckRow(
-                    label = stringResource(R.string.onboarding_target_german),
-                    checked = germanChecked,
-                    onCheckedChange = { germanChecked = it },
-                    tag = "onboarding.target.german",
-                )
-                TargetCheckRow(
-                    label = stringResource(R.string.onboarding_target_english),
-                    checked = englishChecked,
-                    onCheckedChange = { englishChecked = it },
-                    tag = "onboarding.target.english",
-                )
-
-                if (error != null) {
-                    Text(
-                        text = error,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.testTag("onboarding.error"),
-                    )
-                }
-
-                Button(
-                    onClick = { targets?.let { onContinue(source, it) } },
-                    enabled = targets != null,
-                    modifier = Modifier.testTag("onboarding.continue"),
-                ) { Text(stringResource(R.string.onboarding_continue)) }
             }
         }
+
+        Text(
+            text = stringResource(R.string.onboarding_target_label),
+            style = MaterialTheme.typography.titleMedium,
+        )
+        TargetCheckRow(
+            label = stringResource(R.string.onboarding_target_german),
+            checked = germanChecked,
+            onCheckedChange = { germanChecked = it },
+            tag = "onboarding.target.german",
+        )
+        TargetCheckRow(
+            label = stringResource(R.string.onboarding_target_english),
+            checked = englishChecked,
+            onCheckedChange = { englishChecked = it },
+            tag = "onboarding.target.english",
+        )
+
+        if (error != null) {
+            Text(
+                text = error,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.testTag("onboarding.error"),
+            )
+        }
+
+        Button(
+            onClick = { targets?.let { onContinue(source, it) } },
+            enabled = targets != null,
+            modifier = Modifier.testTag("onboarding.continue"),
+        ) { Text(stringResource(R.string.onboarding_continue)) }
     }
 }
 
@@ -128,6 +128,26 @@ private fun sourceLabel(code: String): String = when (code) {
     else -> code
 }
 
+/** One source row: the whole row is the single tap target, announced as a
+ *  radio button named by its label. */
+@Composable
+private fun SourceRadioRow(label: String, selected: Boolean, onSelect: () -> Unit, tag: String) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .selectable(selected = selected, onClick = onSelect, role = Role.RadioButton)
+            .testTag(tag),
+    ) {
+        RadioButton(selected = selected, onClick = null)
+        Text(text = label)
+    }
+}
+
+/** One target row: the whole row is the single tap target, announced as a
+ *  checkbox named by its label. */
 @Composable
 private fun TargetCheckRow(
     label: String,
@@ -135,12 +155,16 @@ private fun TargetCheckRow(
     onCheckedChange: (Boolean) -> Unit,
     tag: String,
 ) {
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-        Checkbox(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            modifier = Modifier.testTag(tag),
-        )
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .toggleable(value = checked, onValueChange = onCheckedChange, role = Role.Checkbox)
+            .testTag(tag),
+    ) {
+        Checkbox(checked = checked, onCheckedChange = null)
         Text(text = label)
     }
 }
