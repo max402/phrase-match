@@ -74,6 +74,8 @@ final class CardEditorUITests: XCTestCase {
                       "the lookup's Edit action must open the card editor")
         XCTAssertEqual(meaning.value as? String ?? "", Self.storedMeaning,
                        "the editor must prefill the meaning from the stored card")
+        XCTAssertEqual(meaning.label, "Meaning",
+                       "a prefilled field must still be named for VoiceOver")
 
         // AC2 and the ticket's example: both target sections are present —
         // German and English fields side by side — and every approved
