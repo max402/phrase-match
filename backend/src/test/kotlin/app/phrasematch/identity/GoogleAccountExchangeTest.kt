@@ -44,9 +44,12 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *
  * The verifier is replaced by a deterministic fake bean: a token string maps
  * to a [VerifiedGoogleIdentity], or to the refusal an invalid credential
- * raises. Real Google credentials stay out of CI (the ticket's out-of-scope
- * list); the claims policy those refusals stand for — wrong audience, expired,
- * unreadable token — is proven against the real signature and claims checks by
+ * raises. Its token table is mutable and a test fills it as it goes, because a
+ * sign-in's identity must carry the nonce the nonce route just issued to the
+ * session that is signing in — [prepareSignIn] does that pair. Real Google
+ * credentials stay out of CI (the ticket's out-of-scope list); the claims
+ * policy those refusals stand for — wrong audience, expired, unreadable token —
+ * is proven against the real signature and claims checks by
  * [GoogleTokenVerifierTest], which needs no Docker either. What this suite
  * proves is what the exchange does with a verdict: which rows it writes, which
  * rows it moves, which sessions it ends, and what it refuses to write at all.
@@ -62,12 +65,23 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *   exchange ends only its own principal's sessions, and the account keeps the
  *   settings of whichever sign-in created it;
  * - AC4 — the submitted token appears in no stored field of any table, while
- *   the account row holds exactly what the token was verified to.
+ *   the account row holds exactly what the token was verified to;
+ * - the owner's nonce decision (2026-12-23) — `POST /api/v2/sessions/google/nonce`
+ *   issues a short-lived nonce for the caller's session, and the exchange
+ *   accepts the ID token only together with exactly that nonce. A token with no
+ *   nonce claim, a nonce that was never issued, one issued to another session,
+ *   an expired one, and a spent one are each refused with 401 and create no
+ *   account row, no session row and no nonce row;
+ * - the owner's repeat-sign-in decision (2026-12-23) — signing in again with
+ *   the account's own session keeps the account's saved preferences, and
+ *   signing into a different subject from an account session moves no account's
+ *   history or settings.
  *
  * Two further cases come from the route itself: every credential and body this
  * route cannot read is refused before any row is written, and a storage failure
- * inside the exchange's transaction rolls back the account row, the transferred
- * rows, the ended installation sessions, and the new session row together.
+ * inside the exchange's transaction rolls back the consumed nonce, the account
+ * row, the transferred rows, the ended installation sessions, and the new
+ * session row together.
  *
  * The clock is fixed at an instant with a sub-microsecond fraction, so the
  * microsecond truncation PostgreSQL's `timestamptz` needs is visible in what is
@@ -117,14 +131,12 @@ class GoogleAccountExchangeTest {
         val subject = newSubject()
         val firstToken = "gh159-first-token-" + UUID.randomUUID()
         val secondToken = "gh159-second-token-" + UUID.randomUUID()
-        val app = startApp(
-            tokens = mapOf(
-                firstToken to VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"),
-                secondToken to VerifiedGoogleIdentity(subject, "rowan.w@example.com", "Rowan W. Writer"),
-            ),
-        )
+        val firstIdentity = VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer")
+        val secondIdentity = VerifiedGoogleIdentity(subject, "rowan.w@example.com", "Rowan W. Writer")
+        val app = startApp()
 
         val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        prepareSignIn(app, installation.credential, firstToken, firstIdentity)
         val first = issuedOf(exchange(app.port, installation.credential, firstToken))
 
         assertEquals(201, first.status, "a verified exchange issues a session")
@@ -165,8 +177,10 @@ class GoogleAccountExchangeTest {
         )
         assertEquals(401, current(app.port, installation.credential).status.value())
 
-        // The same verified subject, a different display profile: AC1's repeat.
+        // The same verified subject, a different display profile: AC1's repeat,
+        // signed in with the account session the first exchange issued.
         val accountsBefore = rowCount("SELECT count(*) FROM google_accounts")
+        prepareSignIn(app, first.credential, secondToken, secondIdentity)
         val second = issuedOf(exchange(app.port, first.credential, secondToken))
 
         assertEquals(201, second.status, "a repeat sign-in issues a session too")
@@ -201,7 +215,6 @@ class GoogleAccountExchangeTest {
         val expiredToken = "gh159-expired-token-" + UUID.randomUUID()
         val unreadableToken = "gh159-unreadable-token-" + UUID.randomUUID()
         val app = startApp(
-            tokens = mapOf(goodToken to VerifiedGoogleIdentity(subject, null, null)),
             rejections = mapOf(
                 wrongAudienceToken to "the ID token's audience is not one of this deployment's client IDs",
                 expiredToken to "the ID token has expired",
@@ -232,7 +245,9 @@ class GoogleAccountExchangeTest {
             "a refused exchange leaves the installation's own session current",
         )
 
-        // The positive control: the same installation, a good credential.
+        // The positive control: the same installation, a good credential and the
+        // nonce its session was just issued.
+        prepareSignIn(app, installation.credential, goodToken, VerifiedGoogleIdentity(subject, null, null))
         val issued = issuedOf(exchange(app.port, installation.credential, goodToken))
         assertEquals(201, issued.status)
         assertEquals(1, rowCount("SELECT count(*) FROM google_accounts WHERE provider_subject = ?", subject))
@@ -246,7 +261,7 @@ class GoogleAccountExchangeTest {
         val aToken = "gh159-a-token-" + UUID.randomUUID()
         val bToken = "gh159-b-token-" + UUID.randomUUID()
         val identity = VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer")
-        val app = startApp(tokens = mapOf(aToken to identity, bToken to identity))
+        val app = startApp()
         val store = app.context.getBean(PrincipalDataStore::class.java)
         val cardId = firstStoredCardId()
 
@@ -259,6 +274,7 @@ class GoogleAccountExchangeTest {
         assertEquals(200, putPreferences(app.port, a.credential, PREFERENCES_A).status.value())
         assertEquals(200, putPreferences(app.port, b.credential, PREFERENCES_B).status.value())
 
+        prepareSignIn(app, a.credential, aToken, identity)
         val aSession = issuedOf(exchange(app.port, a.credential, aToken))
         assertEquals(201, aSession.status)
         val account = aSession.principalId
@@ -278,8 +294,9 @@ class GoogleAccountExchangeTest {
         )
         assertEquals(PREFERENCES_A_TEXT, preferencesText(getPreferences(app.port, aSession.credential).body), "a new account takes the installation's settings")
 
-        // The second installation links to the same account.
+        // The second installation links to the same account, with its own nonce.
         val accountsBeforeB = rowCount("SELECT count(*) FROM google_accounts")
+        prepareSignIn(app, b.credential, bToken, identity)
         val bSession = issuedOf(exchange(app.port, b.credential, bToken))
 
         assertEquals(201, bSession.status)
@@ -347,9 +364,10 @@ class GoogleAccountExchangeTest {
     fun theSubmittedGoogleTokenAppearsInNoStoredFieldOfAnyTable() {
         val sentinel = "GH159SENTINEL" + UUID.randomUUID().toString().replace("-", "") + "GOOGLEIDTOKEN"
         val subject = newSubject()
-        val app = startApp(tokens = mapOf(sentinel to VerifiedGoogleIdentity(subject, "writer@example.com", "W. Riter")))
+        val app = startApp()
 
         val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        prepareSignIn(app, installation.credential, sentinel, VerifiedGoogleIdentity(subject, "writer@example.com", "W. Riter"))
         val issued = issuedOf(exchange(app.port, installation.credential, sentinel))
         assertEquals(201, issued.status, "the sentinel token is a valid exchange")
 
@@ -383,22 +401,235 @@ class GoogleAccountExchangeTest {
         )
     }
 
+    // ── the nonce: only the one this server issued to this session signs in ──
+
+    @Test
+    fun aTokenWithNoNonceOrOneThisServerNeverIssuedIsRefusedAndCreatesNothing() {
+        val subject = newSubject()
+        val noNonceToken = "gh159-no-nonce-token-" + UUID.randomUUID()
+        val neverIssuedToken = "gh159-never-issued-nonce-token-" + UUID.randomUUID()
+        val goodToken = "gh159-still-spendable-token-" + UUID.randomUUID()
+        val app = startApp()
+        val identity = VerifiedGoogleIdentity(subject, null, null)
+
+        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+
+        // A token that carries no nonce claim: the exchange has nothing to match.
+        app.tokens[noNonceToken] = identity
+        assertRefusedWithNothingWritten(app.port, installation.credential, noNonceToken, "a token with no nonce claim")
+
+        // The nonce route itself needs a current session too, and says so with
+        // the one envelope the session routes use.
+        val unauthenticated = post(app.port, "/api/v2/sessions/google/nonce")
+        assertEquals(401, unauthenticated.status.value(), "the nonce route needs a session credential, got: $unauthenticated")
+        assertEquals("unauthorized", unauthenticated.body.path("code").asText())
+
+        // A token whose nonce is a value this server never issued, presented by
+        // a session that does hold an outstanding nonce of its own.
+        val nonce = issuedNonce(app.port, installation.credential)
+        app.tokens[neverIssuedToken] = identity.copy(nonce = "gh159-nonce-never-issued-" + UUID.randomUUID())
+        assertRefusedWithNothingWritten(app.port, installation.credential, neverIssuedToken, "a nonce that was never issued")
+
+        // Positive control: the refusals spent nothing, so the principal's own
+        // outstanding nonce still signs in.
+        app.tokens[goodToken] = identity.copy(nonce = nonce)
+        val issued = issuedOf(exchange(app.port, installation.credential, goodToken))
+        assertEquals(201, issued.status, "OD1: a refused exchange leaves the issued nonce spendable")
+    }
+
+    @Test
+    fun aNonceIssuedToAnotherSessionIsRefusedAndStaysSpendableByItsOwnPrincipal() {
+        val subject = newSubject()
+        val foreignToken = "gh159-foreign-nonce-token-" + UUID.randomUUID()
+        val goodToken = "gh159-own-nonce-token-" + UUID.randomUUID()
+        val app = startApp()
+        val identity = VerifiedGoogleIdentity(subject, null, null)
+
+        val issuedTo = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val caller = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val nonce = issuedNonce(app.port, issuedTo.credential)
+
+        app.tokens[foreignToken] = identity.copy(nonce = nonce)
+        assertRefusedWithNothingWritten(app.port, caller.credential, foreignToken, "a nonce issued to another session")
+
+        // The nonce is bound to the principal it was issued to, and a refusal by
+        // somebody else did not consume it.
+        app.tokens[goodToken] = identity.copy(nonce = nonce)
+        assertEquals(
+            201,
+            exchange(app.port, issuedTo.credential, goodToken).status.value(),
+            "OD1: the nonce's own principal can still spend it",
+        )
+    }
+
+    @Test
+    fun anExpiredNonceIsRefusedAndClearsOnTheNextIssue() {
+        val subject = newSubject()
+        val token = "gh159-expired-nonce-token-" + UUID.randomUUID()
+        val app = startApp()
+        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val nonce = prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, null, null))
+
+        // Age the row outside the application: issued at the injected clock's
+        // instant, its expiry five minutes later, both now ten minutes back.
+        val aged = executeUpdate(
+            "UPDATE google_sign_in_nonces SET created_at = ?::timestamptz - interval '10 minutes', " +
+                "expires_at = ?::timestamptz - interval '5 minutes' WHERE nonce_verifier = ?",
+            STORED_NOW.toString(),
+            STORED_NOW.toString(),
+            SessionService.verifierOf(nonce),
+        )
+        assertEquals(1, aged, "the test aged the one row it just issued")
+
+        assertRefusedWithNothingWritten(app.port, installation.credential, token, "an expired nonce")
+
+        issuedNonce(app.port, installation.credential)
+        assertEquals(
+            0,
+            rowCount("SELECT count(*) FROM google_sign_in_nonces WHERE nonce_verifier = ?", SessionService.verifierOf(nonce)),
+            "issuing the next nonce clears the expired row",
+        )
+    }
+
+    @Test
+    fun aReusedNonceIsRefusedAndCreatesNoAccountOrSession() {
+        val subject = newSubject()
+        val firstToken = "gh159-first-use-token-" + UUID.randomUUID()
+        val againToken = "gh159-second-use-token-" + UUID.randomUUID()
+        val app = startApp()
+        val identity = VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer")
+
+        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val nonce = prepareSignIn(app, installation.credential, firstToken, identity)
+        val first = issuedOf(exchange(app.port, installation.credential, firstToken))
+        assertEquals(201, first.status, "the nonce's first use signs in")
+        assertEquals(
+            0,
+            rowCount("SELECT count(*) FROM google_sign_in_nonces WHERE nonce_verifier = ?", SessionService.verifierOf(nonce)),
+            "OD1: the exchange consumed the nonce row",
+        )
+
+        // A captured token, replayed with the nonce it was already spent with.
+        app.tokens[againToken] = identity.copy(nonce = nonce)
+        assertRefusedWithNothingWritten(app.port, first.credential, againToken, "a nonce the first exchange already spent")
+    }
+
+    // ── an account caller migrates nothing: its own data stays put ───────────
+
+    @Test
+    fun aRepeatSignInWithTheAccountSessionKeepsTheSavedPreferences() {
+        val subject = newSubject()
+        val firstToken = "gh159-prefs-first-token-" + UUID.randomUUID()
+        val againToken = "gh159-prefs-again-token-" + UUID.randomUUID()
+        val app = startApp()
+
+        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        assertEquals(200, putPreferences(app.port, installation.credential, PREFERENCES_A).status.value())
+
+        prepareSignIn(app, installation.credential, firstToken, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
+        val first = issuedOf(exchange(app.port, installation.credential, firstToken))
+        assertEquals(201, first.status, "the installation signs in")
+        assertEquals(
+            PREFERENCES_A_TEXT,
+            preferencesText(getPreferences(app.port, first.credential).body),
+            "the new account takes the installation's settings",
+        )
+
+        // The account signs in again with its own session — a refreshed session,
+        // the case OD2 is about.
+        prepareSignIn(app, first.credential, againToken, VerifiedGoogleIdentity(subject, "rowan.w@example.com", "Rowan W. Writer"))
+        val second = issuedOf(exchange(app.port, first.credential, againToken))
+
+        assertEquals(201, second.status, "OD2: a repeat sign-in with the account session issues a session")
+        assertEquals(first.principalId, second.principalId, "OD2: and lands on the same account")
+        assertEquals(
+            PREFERENCES_A_TEXT,
+            preferencesText(getPreferences(app.port, second.credential).body),
+            "OD2: the account kept the settings its first sign-in moved in",
+        )
+        assertEquals(
+            listOf(listOf(first.principalId, PREFERENCES_A_TEXT.substringBefore('/'), PREFERENCES_A_TEXT.substringAfter('/'))),
+            rows(
+                "SELECT principal_id::text, array_to_string(target_languages, ',') AS targets, ui_language FROM principal_preferences " +
+                    "WHERE principal_id IN (?::uuid, ?::uuid)",
+                first.principalId,
+                installation.principalId,
+            ),
+            "OD2: the account's own row is still there — the delete that would have removed it never ran",
+        )
+        assertEquals(
+            listOf(listOf("rowan.w@example.com", "Rowan W. Writer")),
+            rows("SELECT email, display_name FROM google_accounts WHERE provider_subject = ?", subject),
+            "the display profile is still refreshed on a repeat",
+        )
+    }
+
+    @Test
+    fun signingIntoAnotherSubjectFromAnAccountSessionMovesNothing() {
+        val subjectA = newSubject()
+        val subjectB = newSubject()
+        val tokenA = "gh159-move-a-token-" + UUID.randomUUID()
+        val tokenB = "gh159-move-b-token-" + UUID.randomUUID()
+        val app = startApp()
+        val store = app.context.getBean(PrincipalDataStore::class.java)
+        val cardId = firstStoredCardId()
+
+        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        store.recordLookup(LookupOwnerId(UUID.fromString(installation.principalId)), cardId, "gh159-moves-nothing-lookup", SourceLanguage.RU, FIXED_NOW)
+        assertEquals(200, putPreferences(app.port, installation.credential, PREFERENCES_A).status.value())
+        prepareSignIn(app, installation.credential, tokenA, VerifiedGoogleIdentity(subjectA, "rowan@example.com", "Rowan Writer"))
+        val accountA = issuedOf(exchange(app.port, installation.credential, tokenA))
+        assertEquals(201, accountA.status, "A's installation signs in, bringing its lookup and settings with it")
+        assertTrue(
+            "gh159-moves-nothing-lookup" in historyPhrases(app.port, accountA.credential),
+            "the installation's lookup moved to A: ${historyPhrases(app.port, accountA.credential)}",
+        )
+
+        // A's account session now signs into a different Google account.
+        prepareSignIn(app, accountA.credential, tokenB, VerifiedGoogleIdentity(subjectB, "other@example.com", "Other Writer"))
+        val accountB = issuedOf(exchange(app.port, accountA.credential, tokenB))
+
+        assertEquals(201, accountB.status, "the sign-in into B succeeds")
+        assertNotEquals(accountA.principalId, accountB.principalId, "B is an account of its own")
+        assertEquals(
+            emptyList<String>(),
+            historyPhrases(app.port, accountB.credential),
+            "OD2: B starts with no history — A's lookup did not follow the session it signed in from",
+        )
+        assertEquals(
+            listOf(listOf(accountA.principalId)),
+            rows("SELECT principal_id::text FROM lookup_history WHERE phrase = ?", "gh159-moves-nothing-lookup"),
+            "OD2: the lookup row still names A's principal",
+        )
+        assertEquals(
+            listOf(listOf(accountA.principalId)),
+            rows(
+                "SELECT principal_id::text FROM principal_preferences WHERE principal_id IN (?::uuid, ?::uuid, ?::uuid)",
+                accountA.principalId,
+                accountB.principalId,
+                installation.principalId,
+            ),
+            "OD2: A's settings are still A's and B was handed no preferences row",
+        )
+    }
+
     // ── the exchange's one transaction, failed halfway through ───────────────
 
     @Test
     fun aStorageFailureInsideTheExchangeTransactionRollsBackEveryRowItWouldHaveTouched() {
         val subject = newSubject()
         val token = "gh159-rollback-token-" + UUID.randomUUID()
-        val app = startApp(tokens = mapOf(token to VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer")))
+        val app = startApp()
         val store = app.context.getBean(PrincipalDataStore::class.java)
         val cardId = firstStoredCardId()
 
         val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val nonce = prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
         store.recordLookup(LookupOwnerId(UUID.fromString(installation.principalId)), cardId, "gh159-rollback-lookup", SourceLanguage.RU, FIXED_NOW)
         assertEquals(200, putPreferences(app.port, installation.credential, PREFERENCES_A).status.value())
         val sessionsBefore = rowCount("SELECT count(*) FROM anonymous_sessions")
 
-        // The exchange's third statement — the history transfer — is made to
+        // The exchange's history transfer — the fourth statement — is made to
         // fail by removing the column it writes, inside the transaction. Then
         // every statement of that transaction has to be undone with it.
         executeDdl("ALTER TABLE lookup_history DROP COLUMN principal_id")
@@ -431,6 +662,25 @@ class GoogleAccountExchangeTest {
         } finally {
             executeDdl("ALTER TABLE lookup_history ADD COLUMN principal_id uuid")
         }
+
+        // The consumed nonce went back with everything else, so the client can
+        // retry the sign-in it was already holding.
+        assertEquals(
+            1,
+            rowCount(
+                "SELECT count(*) FROM google_sign_in_nonces WHERE nonce_verifier = ?",
+                SessionService.verifierOf(nonce),
+            ),
+            "the nonce row rolled back with the transaction, so the nonce was not spent by a failed exchange",
+        )
+        val retried = issuedOf(exchange(app.port, installation.credential, token))
+        assertEquals(201, retried.status, "the same token and the same nonce sign in once the storage fault is gone")
+        assertEquals(1, rowCount("SELECT count(*) FROM google_accounts WHERE provider_subject = ?", subject))
+        assertEquals(
+            0,
+            rowCount("SELECT count(*) FROM google_sign_in_nonces WHERE nonce_verifier = ?", SessionService.verifierOf(nonce)),
+            "and the successful retry is what spends it",
+        )
     }
 
     // ── the route refuses what it cannot read, before writing anything ───────
@@ -439,10 +689,11 @@ class GoogleAccountExchangeTest {
     fun anAbsentOrUnresolvableSessionCredentialIsRefusedAndWritesNothing() {
         val subject = newSubject()
         val token = "gh159-header-token-" + UUID.randomUUID()
-        val app = startApp(tokens = mapOf(token to VerifiedGoogleIdentity(subject, null, null)))
+        val app = startApp()
         val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
         val accountsBefore = rowCount("SELECT count(*) FROM google_accounts")
         val sessionsBefore = rowCount("SELECT count(*) FROM anonymous_sessions")
+        val noncesBefore = rowCount("SELECT count(*) FROM google_sign_in_nonces")
 
         for (authorization in listOf(
             null, // no header at all
@@ -458,12 +709,14 @@ class GoogleAccountExchangeTest {
         }
         assertEquals(accountsBefore, rowCount("SELECT count(*) FROM google_accounts"), "a refused credential creates no account")
         assertEquals(sessionsBefore, rowCount("SELECT count(*) FROM anonymous_sessions"), "and no session")
+        assertEquals(noncesBefore, rowCount("SELECT count(*) FROM google_sign_in_nonces"), "and no nonce")
         assertEquals(
             0,
             rowCount("SELECT count(*) FROM google_accounts WHERE provider_subject = ?", subject),
             "the refused token never reached the verifier",
         )
         assertEquals(200, current(app.port, installation.credential).status.value(), "positive control: the real credential still resolves")
+        prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, null, null))
         assertEquals(201, exchange(app.port, installation.credential, token).status.value())
     }
 
@@ -471,7 +724,7 @@ class GoogleAccountExchangeTest {
     fun everyBodyThisRouteCannotReadIsRefusedBeforeTheTokenIsVerified() {
         val subject = newSubject()
         val token = "gh159-body-token-" + UUID.randomUUID()
-        val app = startApp(tokens = mapOf(token to VerifiedGoogleIdentity(subject, null, null)))
+        val app = startApp()
         val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
         val accountsBefore = rowCount("SELECT count(*) FROM google_accounts")
         val sessionsBefore = rowCount("SELECT count(*) FROM anonymous_sessions")
@@ -513,6 +766,7 @@ class GoogleAccountExchangeTest {
         val maximal = exchangeBody(app.port, "Bearer ${installation.credential}", "application/json", maximalBody)
         assertEquals(401, maximal.status.value(), "a maximal token is read by the route and refused by the verifier")
         assertEquals("unauthorized", maximal.body.path("code").asText())
+        prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, null, null))
         assertEquals(
             201,
             exchangeBody(
@@ -537,8 +791,14 @@ class GoogleAccountExchangeTest {
      * ephemeral port, with [TestConfiguration] supplying the fixed clock and
      * the deterministic fake verifier for this test's tokens.
      */
+    /**
+     * The fake verifier's token table is mutable and travels with the started
+     * app: a test registers the token it is about to exchange only after it has
+     * the nonce the nonce route issued for that session, because the identity a
+     * token answers with must carry exactly that nonce.
+     */
     private fun startApp(
-        tokens: Map<String, VerifiedGoogleIdentity>,
+        tokens: MutableMap<String, VerifiedGoogleIdentity> = mutableMapOf(),
         rejections: Map<String, String> = emptyMap(),
     ): StartedApp {
         TestConfiguration.state = TestState(FixedClock.of(FIXED_NOW), tokens, rejections)
@@ -554,10 +814,15 @@ class GoogleAccountExchangeTest {
                 "--spring.datasource.password=${postgres.password}",
             )
         startedApps += context
-        return StartedApp(context, (context as ServletWebServerApplicationContext).webServer.port)
+        return StartedApp(context, (context as ServletWebServerApplicationContext).webServer.port, tokens)
     }
 
-    private class StartedApp(val context: ConfigurableApplicationContext, val port: Int)
+    private class StartedApp(
+        val context: ConfigurableApplicationContext,
+        val port: Int,
+        /** The same table [TestConfiguration]'s fake verifier reads. */
+        val tokens: MutableMap<String, VerifiedGoogleIdentity>,
+    )
 
     private data class HttpResult(val status: HttpStatusCode, val body: JsonNode)
 
@@ -576,6 +841,82 @@ class GoogleAccountExchangeTest {
             .POST(HttpRequest.BodyPublishers.noBody())
             .build(),
     )
+
+    /** A bodyless POST with a Bearer session credential. */
+    private fun postBearer(port: Int, path: String, credential: String): HttpResult = send(
+        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port$path"))
+            .header("Authorization", "Bearer $credential")
+            .POST(HttpRequest.BodyPublishers.noBody())
+            .build(),
+    )
+
+    /**
+     * `POST /api/v2/sessions/google/nonce` for [credential], returning the
+     * nonce it issues: short-lived against the injected clock, and stored only
+     * as its digest — the value itself is on the wire and in no column.
+     */
+    private fun issuedNonce(port: Int, credential: String): String {
+        val issued = postBearer(port, "/api/v2/sessions/google/nonce", credential)
+        assertEquals(201, issued.status.value(), "the nonce route issues a nonce for a current session, got: $issued")
+        assertEquals(
+            STORED_NOW.plus(GoogleAccountExchange.NONCE_TTL),
+            CanonicalUtc.parse(issued.body.path("expiresAt").asText()),
+            "the nonce is short-lived, from the injected clock: $issued",
+        )
+        val nonce = issued.body.path("nonce").asText()
+        assertTrue(nonce.length >= 32, "the nonce is an opaque value of the session credential's format: $nonce")
+        assertEquals(
+            listOf(listOf(SessionService.verifierOf(nonce))),
+            rows(
+                "SELECT nonce_verifier FROM google_sign_in_nonces WHERE principal_id = ?::uuid",
+                current(port, credential).body.path("principalId").asText(),
+            ),
+            "the stored row is the nonce's digest, bound to the calling principal",
+        )
+        return nonce
+    }
+
+    /**
+     * The sign-in a real client performs, in the order the routes require:
+     * issue a nonce for [credential]'s session, then teach the fake verifier
+     * that [token] verifies to [identity] carrying exactly that nonce. Returns
+     * the nonce, so a test can reuse or age it.
+     */
+    private fun prepareSignIn(
+        app: StartedApp,
+        credential: String,
+        token: String,
+        identity: VerifiedGoogleIdentity,
+    ): String {
+        val nonce = issuedNonce(app.port, credential)
+        app.tokens[token] = identity.copy(nonce = nonce)
+        return nonce
+    }
+
+    /**
+     * Exchanges [token] for [credential] and requires the 401 with nothing
+     * written: no account row, no session row, no nonce row, and the caller's
+     * own session still current. Every count is taken before the request, so
+     * the assertion is about this one refusal.
+     */
+    private fun assertRefusedWithNothingWritten(port: Int, credential: String, token: String, what: String) {
+        val accountsBefore = rowCount("SELECT count(*) FROM google_accounts")
+        val sessionsBefore = rowCount("SELECT count(*) FROM anonymous_sessions")
+        val noncesBefore = rowCount("SELECT count(*) FROM google_sign_in_nonces")
+
+        val refused = exchange(port, credential, token)
+        assertEquals(401, refused.status.value(), "OD1: $what must be refused, got: $refused")
+        assertEquals("unauthorized", refused.body.path("code").asText(), "for $what")
+        assertEquals(false, refused.body.path("retryable").asBoolean(), "the refusal is not retryable for $what")
+        assertEquals(accountsBefore, rowCount("SELECT count(*) FROM google_accounts"), "no account row for $what")
+        assertEquals(sessionsBefore, rowCount("SELECT count(*) FROM anonymous_sessions"), "no session row for $what")
+        assertEquals(noncesBefore, rowCount("SELECT count(*) FROM google_sign_in_nonces"), "no nonce row for $what")
+        assertEquals(
+            200,
+            current(port, credential).status.value(),
+            "the refused sign-in left the caller's own session current for $what",
+        )
+    }
 
     /** `POST /api/v2/sessions/google` with a Bearer session credential. */
     private fun exchange(port: Int, credential: String, idToken: String): HttpResult =
@@ -685,6 +1026,14 @@ class GoogleAccountExchangeTest {
         connection.createStatement().use { statement -> statement.execute(sql) }
     }
 
+    /** Runs an UPDATE outside the application, returning how many rows it changed. */
+    private fun executeUpdate(sql: String, vararg values: Any?): Int = withConnection { connection ->
+        connection.prepareStatement(sql).use { statement ->
+            values.forEachIndexed { index, value -> statement.setObject(index + 1, value) }
+            statement.executeUpdate()
+        }
+    }
+
     /** Any stored card id: the fixture history rows hang off a real card. */
     private fun firstStoredCardId(): UUID = withConnection { connection ->
         connection.createStatement().use { statement ->
@@ -758,7 +1107,7 @@ class GoogleAccountExchangeTest {
     /** What [TestConfiguration]'s beans hand back for the current test. */
     private class TestState(
         val clock: Clock,
-        val tokens: Map<String, VerifiedGoogleIdentity>,
+        val tokens: MutableMap<String, VerifiedGoogleIdentity>,
         val rejections: Map<String, String>,
     )
 

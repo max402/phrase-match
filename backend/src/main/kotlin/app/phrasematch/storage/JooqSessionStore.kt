@@ -1,11 +1,13 @@
 package app.phrasematch.storage
 
 import app.phrasematch.identity.GoogleAccountStore
+import app.phrasematch.identity.GoogleTokenRejectedException
 import app.phrasematch.identity.SessionStore
 import app.phrasematch.identity.StoredSession
 import app.phrasematch.identity.VerifiedGoogleIdentity
 import app.phrasematch.storage.jooq.tables.AnonymousSessions
 import app.phrasematch.storage.jooq.tables.GoogleAccounts
+import app.phrasematch.storage.jooq.tables.GoogleSignInNonces
 import app.phrasematch.storage.jooq.tables.LookupHistory
 import app.phrasematch.storage.jooq.tables.PrincipalPreferences
 import java.sql.SQLException
@@ -24,19 +26,21 @@ import org.springframework.stereotype.Repository
  * GH-155: the [SessionStore] on jOOQ against PostgreSQL (#147's generated
  * models), stored in the V3 `anonymous_sessions` table.
  *
- * The store writes and reads verifiers and instants and nothing else: the
- * credential itself never crosses this boundary, so the column set is the
- * proof of AC2 — there is no field a plaintext credential could land in. The
- * DSL context is built from the application's own [DataSource]; there is no
- * second connection source and no transaction here, because each operation is
- * a single statement and the service's expiry check reads a value the same
- * statement returned.
+ * The store writes and reads verifiers and instants and nothing else: neither
+ * a session credential nor a sign-in nonce ever crosses this boundary in the
+ * clear, so the column set is the proof of AC2 — there is no field a bearer
+ * value could land in. The DSL context is built from the application's own
+ * [DataSource]; there is no second connection source, and the only unit of
+ * work wider than one statement is [linkInstallation]. The one two-statement
+ * operation, [insertNonce], needs no transaction either: its sweep of expired
+ * rows and its insert do not depend on each other's outcome, so the worst a
+ * concurrent issue can cost is one dead row surviving to the next sweep.
  *
  * GH-159 adds [GoogleAccountStore] to the same class because the sign-in
- * exchange needs the session rows and their principal in the same unit of work
- * as the account and the transferred rows: [linkInstallation] is the one place
- * in this store that opens a transaction, and it is the only way an account
- * principal ever appears.
+ * exchange needs the session rows, their principal, and the caller's nonce in
+ * the same unit of work as the account and the transferred rows:
+ * [linkInstallation] is the one place in this store that opens a transaction,
+ * and it is the only way an account principal ever appears.
  */
 @Repository
 class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStore {
@@ -50,6 +54,8 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
     private val history = LookupHistory.LOOKUP_HISTORY
 
     private val preferences = PrincipalPreferences.PRINCIPAL_PREFERENCES
+
+    private val nonces = GoogleSignInNonces.GOOGLE_SIGN_IN_NONCES
 
     override fun insert(
         principalId: UUID,
@@ -74,37 +80,78 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
             }
 
     /**
+     * Records one issued sign-in nonce: the digest of the client's value, the
+     * principal allowed to spend it, and its lifetime. Rows whose expiry has
+     * already passed are deleted first, which is what keeps the table the size
+     * of the outstanding sign-ins rather than the size of every sign-in ever
+     * attempted.
+     */
+    override fun insertNonce(nonceVerifier: String, principalId: UUID, createdAt: Instant, expiresAt: Instant) {
+        dsl.deleteFrom(nonces)
+            .where(nonces.EXPIRES_AT.le(createdAt.atOffset(ZoneOffset.UTC)))
+            .execute()
+        dsl.insertInto(nonces)
+            .set(nonces.NONCE_VERIFIER, nonceVerifier)
+            .set(nonces.PRINCIPAL_ID, principalId)
+            .set(nonces.CREATED_AT, createdAt.atOffset(ZoneOffset.UTC))
+            .set(nonces.EXPIRES_AT, expiresAt.atOffset(ZoneOffset.UTC))
+            .execute()
+    }
+
+    /**
      * The whole GH-159 exchange in one jOOQ-managed transaction on one
      * connection: every statement below runs against the transaction's own
-     * [DSL] context, so a failure anywhere rolls back the account row, the
-     * transferred rows, the deleted installation sessions, and the new session
-     * row together. The instants arrive already truncated to the microsecond
+     * [DSL] context, so a failure anywhere rolls back the consumed nonce row,
+     * the account row, the transferred rows, the deleted installation sessions,
+     * and the new session row together — which is what lets a sign-in that
+     * failed on storage be retried with the nonce it already holds. The instants
+     * arrive already truncated to the microsecond
      * `timestamptz` keeps ([GoogleAccountExchange] truncates them, as
      * [SessionService] does) and are written as UTC offsets.
      *
      * The statements, in the order the exchange's policy states them:
      *
-     * 1. Insert the account for the verified subject, `ON CONFLICT DO NOTHING`
+     * 1. Consume the nonce. A single `DELETE` on the digest, the caller's
+     *    principal, and an expiry still in the future: exactly one matching row
+     *    is the whole replay defense, and anything else — unknown, already
+     *    spent, issued to another principal, or expired — deletes nothing and
+     *    refuses the exchange as [GoogleTokenRejectedException], which the route
+     *    answers with its 401. Being first is what makes the refuse-nothing rule
+     *    hold: an exchange that never spent its nonce has also written nothing
+     *    else. The delete is atomic against a concurrent sign-in with the same
+     *    nonce — one of the two gets the row, the other gets zero and is
+     *    refused — and the exception leaves the transaction before any of the
+     *    statements below runs.
+     * 2. Insert the account for the verified subject, `ON CONFLICT DO NOTHING`
      *    on the subject's unique index. Against a concurrent first sign-in of
      *    the same subject the conflict target makes this wait for that
-     *    transaction and then skip, so the read in step 2 always finds the one
+     *    transaction and then skip, so the read in step 3 always finds the one
      *    account row and two installations can never create two accounts for
      *    one subject.
-     * 2. Refresh the display profile from the newest verified claims. Only
+     * 3. Refresh the display profile from the newest verified claims. Only
      *    `email` and `display_name` move: `principal_id` and `created_at` are
      *    the account's stable part, and the profile is whatever the token in
      *    hand says.
-     * 3. Move every `lookup_history` row this installation owns to the account.
+     *
+     * Steps 4 and 5 are the migration, and they run only when the calling
+     * principal is not itself an account: `google_accounts` carrying its
+     * `principal_id` is exactly what "this caller has already signed in" means.
+     * A repeat sign-in therefore keeps the account's own history and saved
+     * preferences instead of deleting them, and a sign-in into a different
+     * Google account from an account session leaves the first account's rows
+     * where they are instead of moving them to the new one.
+     *
+     * 4. Move every `lookup_history` row this installation owns to the account.
      *    The legacy unscoped rows carry a NULL owner and match neither
      *    predicate, which is exactly #156's decision that they transfer to
      *    nobody.
-     * 4. Preferences: the installation's row moves when the account has none,
+     * 5. Preferences: the installation's row moves when the account has none,
      *    and is deleted when the account already has one. The `principal_id`
      *    swap is checked by the table's primary key — the account row and the
      *    installation row cannot both exist after this statement — so the
      *    account's stored settings win over a second installation's, and no
      *    row is left owned by a principal that has signed in.
-     * 5. Delete this principal's session rows. Every one of them, live or
+     * 6. Delete this principal's session rows. Every one of them, live or
      *    already expired: deleting rather than back-dating `expires_at` avoids
      *    a row that would violate the V3 expiry CHECK when the exchange runs in
      *    the same microsecond the session was created, and it matches #155's
@@ -113,7 +160,7 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
      *    rotates an installation that holds more than one live session, and it
      *    reaches only this principal's rows: another installation's sessions,
      *    and another account's, are untouched.
-     * 6. Insert the new session row naming the account principal, through
+     * 7. Insert the new session row naming the account principal, through
      *    [insertSession] — the same statement the anonymous [insert] uses — so
      *    the two session kinds share one column set and one write.
      */
@@ -124,9 +171,18 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
         credentialVerifier: String,
         createdAt: Instant,
         expiresAt: Instant,
+        nonceVerifier: String,
     ): UUID =
         try {
-            exchangeInOneTransaction(installationPrincipalId, identity, sessionRowId, credentialVerifier, createdAt, expiresAt)
+            exchangeInOneTransaction(
+                installationPrincipalId,
+                identity,
+                sessionRowId,
+                credentialVerifier,
+                createdAt,
+                expiresAt,
+                nonceVerifier,
+            )
         } catch (failure: JooqDataAccessException) {
             // jOOQ reports a failed statement as its own `DataAccessException`,
             // after its own rollback, and outside Spring's DAO hierarchy. The
@@ -146,9 +202,19 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
         credentialVerifier: String,
         createdAt: Instant,
         expiresAt: Instant,
+        nonceVerifier: String,
     ): UUID =
         dsl.transactionResult { configuration ->
             val tx = DSL.using(configuration)
+
+            val consumed = tx.deleteFrom(nonces)
+                .where(nonces.NONCE_VERIFIER.eq(nonceVerifier))
+                .and(nonces.PRINCIPAL_ID.eq(installationPrincipalId))
+                .and(nonces.EXPIRES_AT.gt(createdAt.atOffset(ZoneOffset.UTC)))
+                .execute()
+            if (consumed != 1) {
+                throw GoogleTokenRejectedException("the ID token's nonce is unknown, expired or already used")
+            }
 
             tx.insertInto(accounts)
                 .set(accounts.PRINCIPAL_ID, UUID.randomUUID())
@@ -172,24 +238,35 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
                 .where(accounts.PRINCIPAL_ID.eq(accountPrincipalId))
                 .execute()
 
-            tx.update(history)
-                .set(history.PRINCIPAL_ID, accountPrincipalId)
-                .where(history.PRINCIPAL_ID.eq(installationPrincipalId))
-                .execute()
+            // This caller has already signed in: its principal is an account.
+            // Nothing of any account's moves in that case — not on a repeat
+            // sign-in for its own subject, which would otherwise delete the
+            // account's saved preferences, and not on a sign-in into another
+            // subject from this session, which would otherwise hand this
+            // account's history and settings to that new account.
+            val callerIsAccount =
+                tx.fetchExists(tx.selectOne().from(accounts).where(accounts.PRINCIPAL_ID.eq(installationPrincipalId)))
 
-            val accountHasPreferences = tx.selectOne()
-                .from(preferences)
-                .where(preferences.PRINCIPAL_ID.eq(accountPrincipalId))
-                .fetchAny() != null
-            if (accountHasPreferences) {
-                tx.deleteFrom(preferences)
-                    .where(preferences.PRINCIPAL_ID.eq(installationPrincipalId))
+            if (!callerIsAccount) {
+                tx.update(history)
+                    .set(history.PRINCIPAL_ID, accountPrincipalId)
+                    .where(history.PRINCIPAL_ID.eq(installationPrincipalId))
                     .execute()
-            } else {
-                tx.update(preferences)
-                    .set(preferences.PRINCIPAL_ID, accountPrincipalId)
-                    .where(preferences.PRINCIPAL_ID.eq(installationPrincipalId))
-                    .execute()
+
+                val accountHasPreferences = tx.selectOne()
+                    .from(preferences)
+                    .where(preferences.PRINCIPAL_ID.eq(accountPrincipalId))
+                    .fetchAny() != null
+                if (accountHasPreferences) {
+                    tx.deleteFrom(preferences)
+                        .where(preferences.PRINCIPAL_ID.eq(installationPrincipalId))
+                        .execute()
+                } else {
+                    tx.update(preferences)
+                        .set(preferences.PRINCIPAL_ID, accountPrincipalId)
+                        .where(preferences.PRINCIPAL_ID.eq(installationPrincipalId))
+                        .execute()
+                }
             }
 
             tx.deleteFrom(sessions)
