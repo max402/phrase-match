@@ -5,6 +5,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -79,7 +80,9 @@ fun SettingsRoute(viewModel: AppViewModel, onBack: () -> Unit) {
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    // The padding consumes the insets, so SettingsScreen's own call below
+    // does not pad a second time.
+    Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
         // The account section exists only with a session: its sign-in runs
         // through that session's own account owner, and its view model is
         // keyed by the session identity (issue #79 replaces the session, and
@@ -97,7 +100,7 @@ fun SettingsRoute(viewModel: AppViewModel, onBack: () -> Unit) {
             LaunchedEffect(account) { account.refresh() }
             AccountSection(
                 state = accountState,
-                onSignIn = { scope.launch { accountViewModel.signIn(activityContext) } },
+                onSignIn = { accountViewModel.startSignIn(activityContext) },
             )
         }
 

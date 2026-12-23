@@ -80,7 +80,13 @@ class AccountViewModel(
         }
     }
 
-    /** Run one sign-in against [account]: the session owner mints the nonce
+    /** [signIn] in the view model's own scope, so the attempt and its outcome
+     *  survive the screen being recreated (a rotation). */
+    fun startSignIn(activityContext: Context) {
+        workScope.launch { signIn(activityContext) }
+    }
+
+    /** Run one sign-in against [account]:the session owner mints the nonce
      *  and walks the exchange, and [idTokenProvider] supplies the ID token
      *  for the nonce it is handed.
      *
@@ -105,7 +111,8 @@ class AccountViewModel(
             throw cancellation
         } catch (failure: Throwable) {
             _state.update { it.copy(inProgress = false, failed = true) }
-            emitLog("sign-in failed")
+            // The class only: a message could carry a token or an address.
+            emitLog("sign-in failed: ${failure.javaClass.simpleName}")
         }
     }
 

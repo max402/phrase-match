@@ -126,6 +126,18 @@ class AccountViewModelTest {
         )
     }
 
+    // ---- the screen's entry point -------------------------------------------
+
+    @Test
+    fun startSignInRunsTheAttemptInTheViewModelScope() = accountTest { harness ->
+        harness.viewModel.startSignIn(standIn())
+        advanceUntilIdle()
+
+        assertTrue(harness.state.signedIn)
+        assertFalse(harness.state.inProgress)
+        assertFalse(harness.state.failed)
+    }
+
     // ---- harness ------------------------------------------------------------
 
     /** A JVM unit test has no Android runtime, and the fake provider never
