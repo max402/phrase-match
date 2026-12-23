@@ -391,7 +391,7 @@ private fun ByteArrayInputStream.asServletInputStream(): ServletInputStream =
  * user-safe message. The body is written as UTF-8 bytes with its length stated
  * rather than through the response writer, whose charset the container picks.
  */
-private fun writeEnvelope(response: HttpServletResponse, envelope: ResponseEntity<String>) {
+internal fun writeEnvelope(response: HttpServletResponse, envelope: ResponseEntity<String>) {
     response.status = envelope.statusCode.value()
     envelope.headers.forEach { name, values ->
         values.forEach { value -> response.setHeader(name, value) }
