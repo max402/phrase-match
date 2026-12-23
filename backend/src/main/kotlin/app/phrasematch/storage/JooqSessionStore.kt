@@ -87,15 +87,17 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
      * attempted.
      */
     override fun insertNonce(nonceVerifier: String, principalId: UUID, createdAt: Instant, expiresAt: Instant) {
-        dsl.deleteFrom(nonces)
-            .where(nonces.EXPIRES_AT.le(createdAt.atOffset(ZoneOffset.UTC)))
-            .execute()
-        dsl.insertInto(nonces)
-            .set(nonces.NONCE_VERIFIER, nonceVerifier)
-            .set(nonces.PRINCIPAL_ID, principalId)
-            .set(nonces.CREATED_AT, createdAt.atOffset(ZoneOffset.UTC))
-            .set(nonces.EXPIRES_AT, expiresAt.atOffset(ZoneOffset.UTC))
-            .execute()
+        translatingFailures("the sign-in nonce was not stored") {
+            dsl.deleteFrom(nonces)
+                .where(nonces.EXPIRES_AT.le(createdAt.atOffset(ZoneOffset.UTC)))
+                .execute()
+            dsl.insertInto(nonces)
+                .set(nonces.NONCE_VERIFIER, nonceVerifier)
+                .set(nonces.PRINCIPAL_ID, principalId)
+                .set(nonces.CREATED_AT, createdAt.atOffset(ZoneOffset.UTC))
+                .set(nonces.EXPIRES_AT, expiresAt.atOffset(ZoneOffset.UTC))
+                .execute()
+        }
     }
 
     /**
@@ -173,7 +175,7 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
         expiresAt: Instant,
         nonceVerifier: String,
     ): UUID =
-        try {
+        translatingFailures("the sign-in exchange failed") {
             exchangeInOneTransaction(
                 installationPrincipalId,
                 identity,
@@ -183,15 +185,22 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
                 expiresAt,
                 nonceVerifier,
             )
+        }
+
+    /**
+     * jOOQ reports a failed statement as its own `DataAccessException` (after
+     * its own rollback, inside a transaction), outside Spring's DAO hierarchy.
+     * The sign-in routes' storage verdict — 503 `storage_failure` — is decided
+     * on that hierarchy, so the failure is translated at this boundary rather
+     * than leaking a jOOQ type into the HTTP layer.
+     */
+    private fun <T> translatingFailures(task: String, statements: () -> T): T =
+        try {
+            statements()
         } catch (failure: JooqDataAccessException) {
-            // jOOQ reports a failed statement as its own `DataAccessException`,
-            // after its own rollback, and outside Spring's DAO hierarchy. The
-            // route's storage verdict — 503 `storage_failure` — is decided on
-            // that hierarchy, so the failure is translated at this boundary
-            // rather than leaking a jOOQ type into the HTTP layer.
             val sql = failure.getCause(SQLException::class.java)
                 ?: SQLException(failure.message, failure.sqlState(), failure)
-            throw UncategorizedSQLException("the sign-in exchange failed", "", sql)
+            throw UncategorizedSQLException(task, "", sql)
         }
 
     /** The exchange's statements, all on the transaction's own DSL context. */
