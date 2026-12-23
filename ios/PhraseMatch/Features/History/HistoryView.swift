@@ -34,6 +34,12 @@ struct HistoryView: View {
     /// route a selection opens — is the screen that offers the action.
     let onEdit: (UUID) -> Void
 
+    /// Whether the list has been refreshed since this screen was built. Opening
+    /// the history asks for the current collection once; coming back from a card
+    /// is not opening the history, and refreshing again there would drop the
+    /// paging cursor and retry a list failure the writer never asked to retry.
+    @State private var hasOpened = false
+
     init(coordinator: HistoryCoordinator,
          targets: TargetVisibility,
          onEdit: @escaping (UUID) -> Void) {
@@ -51,7 +57,11 @@ struct HistoryView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .padding()
         .navigationTitle("History")
-        .onAppear { coordinator.refresh(scope: coordinator.scope) }
+        .onAppear {
+            guard !hasOpened else { return }
+            hasOpened = true
+            coordinator.refresh(scope: coordinator.scope)
+        }
     }
 
     // MARK: - The scope

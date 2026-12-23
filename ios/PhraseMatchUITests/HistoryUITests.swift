@@ -6,22 +6,25 @@ import XCTest
 /// store, with `wire/history-page.json` and the `generated` fixture's card as
 /// the backend's answers.
 ///
-/// Two launches, two starting points, each self-contained with its own storage
-/// namespace so the tests never depend on each other's order:
+/// Each test is self-contained with its own storage namespace, so the tests
+/// never depend on each other's order:
 ///
 /// - an online launch proves the device is the default visible scope (AC1),
 ///   that both original spellings of the history fixture are visible as two
 ///   selectable rows pointing at one card UUID (AC2 and the ticket's example),
 ///   and that a selection made while the device can reach its backend opens
-///   the shared completed-card view with its editor action (the online half of
-///   AC3's rule);
+///   the shared completed-card view with its editor action;
 /// - an offline launch relaunches the *same* storage namespace after an online
 ///   launch recorded one completed lookup and cached the backend's history
 ///   page, so its device history and its cached server rows are the device's
-///   own saved copy: selecting an entry offline displays the cached card with
-///   no editor action (AC3), and the server scope's list failure and a
-///   card-selection failure then have independent UI states — separate
-///   elements, each surviving the other (AC4).
+///   own saved copy: selecting an entry offline displays the shared
+///   completed-card view from that copy, with no editor action because the
+///   device cannot reach its backend to save a correction against (AC3);
+/// - an offline launch over a namespace that never looked anything up — its
+///   server rows are cached but none of their cards is — proves the server
+///   scope's list failure and a card-selection failure are independent UI
+///   states: separate elements, each with its own message and Retry, and each
+///   surviving the other (AC4).
 ///
 /// `@MainActor` because `XCUIApplication` and its element queries are
 /// main-actor-isolated, the same reason `BootstrapUITests` carries it.
@@ -47,9 +50,15 @@ final class HistoryUITests: XCTestCase {
     private static let capitalisedSpelling = "Делать из мухи слона"
 
     /// The offline failure the shared client types for a request the device
-    /// could not put on the wire — the message both the list's and the
-    /// selection's failure states carry in the offline launch.
+    /// could not put on the wire — the message the list's failure state carries
+    /// in an offline launch.
     private static let offlineMessage = "You appear to be offline. Reconnect, then try again."
+
+    /// The failure of a selection whose card this device has never saved: the
+    /// row is here and its card is not, which is what a namespace with no
+    /// completed lookup leaves behind.
+    private static let notCachedMessage =
+        "This card is not saved on this device. Reconnect, then try again."
 
     // MARK: - AC1, AC2 and the two-rows-one-UUID example, online
 
@@ -127,18 +136,16 @@ final class HistoryUITests: XCTestCase {
         app.terminate()
     }
 
-    // MARK: - AC3 and AC4, offline over the same storage namespace
+    // MARK: - AC3, offline over the same storage namespace
 
     /// An online launch first records one completed lookup and caches the
-    /// backend's history page; an offline relaunch of the *same* namespace
-    /// then proves an offline selection displays the shared completed-card
-    /// view from the device's saved copy with no editor action (AC3), and that
-    /// the server scope's list failure and a card-selection failure are
-    /// independent UI states: each is its own element, and neither replaces
-    /// the other (AC4).
-    func testOfflineSelectionShowsTheCachedCardAndTheTwoFailuresStayIndependent() {
+    /// backend's history page; an offline relaunch of the *same* namespace then
+    /// proves an offline selection displays the shared completed-card view from
+    /// the device's saved copy with no editor action, in the device scope and
+    /// in the server scope alike (AC3).
+    func testOfflineSelectionShowsTheCachedCardInBothScopes() {
         let namespace = Self.uniqueNamespace()
-        seedSavedHistory(over: namespace)
+        seedSavedHistory(over: namespace, withLookup: true)
 
         let app = launchFixture(offline: true, namespace: namespace)
         XCTAssertTrue(wait(for: element(app, "lookup.input"), timeout: 30),
@@ -168,9 +175,10 @@ final class HistoryUITests: XCTestCase {
         XCTAssertTrue(scopePicker.buttons["Server"].exists,
                       "going back must return to the history list")
 
-        // AC4, first half: the server scope offline shows the rows the device
-        // saved beside the list's own failure — its message, its Retry and the
-        // cached/offline caption — and no card-selection state yet.
+        // AC3 in the server scope: the cached rows are on screen beside the
+        // list's own offline failure, and selecting one of them opens the card
+        // the device saved for it — the shared completed-card view, with no
+        // editor action, because the device cannot reach its backend.
         scopePicker.buttons["Server"].tap()
         let listFailure = element(app, "history.list.failure")
         XCTAssertTrue(listFailure.waitForExistence(timeout: 15),
@@ -181,21 +189,60 @@ final class HistoryUITests: XCTestCase {
                       "a retryable list failure must offer its own Retry")
         XCTAssertTrue(element(app, "history.cached").exists,
                       "the offline server list must say its rows are the saved copy")
-        XCTAssertTrue(app.staticTexts[Self.capitalisedSpelling].firstMatch.waitForExistence(timeout: 10),
+        let serverRow = app.staticTexts[Self.capitalisedSpelling].firstMatch
+        XCTAssertTrue(serverRow.waitForExistence(timeout: 10),
                       "the cached server rows must stay visible beside the failure")
+
+        serverRow.tap()
+        XCTAssertTrue(element(app, "card.detail").waitForExistence(timeout: 15),
+                      "an offline selection of a cached server row must open the cached card")
+        XCTAssertEqual(cardSource(in: app), Self.examplePhrase,
+                       "the offline server card must be the snapshot the lookup saved")
+        XCTAssertFalse(element(app, "card.edit").exists,
+                       "an offline cached selection must offer no editor action")
+        app.terminate()
+    }
+
+    // MARK: - AC4, a list failure and a card failure kept apart
+
+    /// A namespace whose device never made a lookup, relaunched offline: the
+    /// backend's history page is cached as rows while none of their cards is, so
+    /// the server scope's list fails and a card selection fails in its own state
+    /// — a message and a Retry of its own — and leaving the card's route lands
+    /// on the list's failure exactly where it was. Neither failure replaces or
+    /// clears the other (AC4).
+    func testAListFailureAndACardFailureHaveIndependentStates() {
+        let namespace = Self.uniqueNamespace()
+        seedSavedHistory(over: namespace, withLookup: false)
+
+        let app = launchFixture(offline: true, namespace: namespace)
+        XCTAssertTrue(wait(for: element(app, "lookup.input"), timeout: 30),
+                      "the offline relaunch must show the lookup screen")
+
+        element(app, "history.action").tap()
+        let scopePicker = segmentedScopePicker(in: app)
+        XCTAssertTrue(scopePicker.waitForExistence(timeout: 15),
+                      "the history action must open the history screen")
+
+        scopePicker.buttons["Server"].tap()
+        let listFailure = element(app, "history.list.failure")
+        XCTAssertTrue(listFailure.waitForExistence(timeout: 15),
+                      "an offline server refresh must show the list's failure")
+        XCTAssertEqual(listFailure.label, Self.offlineMessage,
+                       "the list failure must say the device is offline")
+        XCTAssertTrue(element(app, "history.list.retry").exists,
+                      "a retryable list failure must offer its own Retry")
         XCTAssertFalse(element(app, "history.card.failure").exists,
                        "a list failure alone must not show a card-selection failure")
 
-        // AC4, second half: selecting a cached row makes the *selection* fail
-        // in its own state — its own message and Retry, on the card's own
-        // route — and leaving that route lands on the list's failure exactly
-        // where it was: neither failure replaces or clears the other.
+        // A row whose card this device has never saved fails in the selection's
+        // own state, on the card's own route, saying why there is no card.
         app.staticTexts[Self.capitalisedSpelling].firstMatch.tap()
         let cardFailure = element(app, "history.card.failure")
         XCTAssertTrue(cardFailure.waitForExistence(timeout: 15),
-                      "an offline selection must fail in the card's own state")
-        XCTAssertEqual(cardFailure.label, Self.offlineMessage,
-                       "the card failure must say the device is offline")
+                      "an offline selection of an unsaved card must fail in the card's own state")
+        XCTAssertEqual(cardFailure.label, Self.notCachedMessage,
+                       "the card failure must say the card is not saved on this device")
         XCTAssertTrue(element(app, "history.card.retry").exists,
                       "a retryable card failure must offer its own Retry")
         XCTAssertFalse(listFailure.exists,
@@ -204,31 +251,38 @@ final class HistoryUITests: XCTestCase {
         goBack(from: app)
         XCTAssertTrue(listFailure.waitForExistence(timeout: 10),
                       "the card failure must not have replaced the list's failure")
-        XCTAssertTrue(app.staticTexts[Self.capitalisedSpelling].firstMatch.exists,
-                      "the list's rows must survive the card's failure")
         XCTAssertTrue(element(app, "history.list.retry").exists,
                       "the list's own Retry must survive the card's failure")
+        XCTAssertTrue(app.staticTexts[Self.capitalisedSpelling].firstMatch.exists,
+                      "the list's rows must survive the card's failure")
         app.terminate()
     }
 
     // MARK: - The seeded launch
 
-    /// One online launch over `namespace`: a completed lookup of the example
-    /// phrase — which records the device history entry and caches its card —
-    /// and a visit to the server scope, which merges the fixture's history
-    /// page into the device's store. What the launch leaves behind is exactly
-    /// what the offline relaunch reads.
-    private func seedSavedHistory(over namespace: String) {
+    /// One online launch over `namespace`, which merges the fixture's history
+    /// page into the device's store and leaves behind exactly what the offline
+    /// relaunch reads.
+    ///
+    /// - Parameter withLookup: whether the launch first makes a completed lookup
+    ///   of the example phrase — which records the device history entry *and*
+    ///   caches the card its row names, so an offline relaunch of this namespace
+    ///   can open that card. A namespace seeded without one holds the server
+    ///   rows alone: their cards are not saved, which is the starting point the
+    ///   two-independent-failures test needs.
+    private func seedSavedHistory(over namespace: String, withLookup: Bool) {
         let app = launchFixture(offline: false, namespace: namespace)
         XCTAssertTrue(wait(for: element(app, "lookup.input"), timeout: 30),
                       "the seeding launch must show the lookup screen")
 
-        enter(Self.examplePhrase, in: element(app, "lookup.input"))
-        element(app, "lookup.submit").tap()
-        element(app, "fixture.releasePreview").tap()
-        element(app, "fixture.releaseTerminal").tap()
-        XCTAssertTrue(element(app, "lookup.complete").waitForExistence(timeout: 20),
-                      "the seeded lookup must complete")
+        if withLookup {
+            enter(Self.examplePhrase, in: element(app, "lookup.input"))
+            element(app, "lookup.submit").tap()
+            element(app, "fixture.releasePreview").tap()
+            element(app, "fixture.releaseTerminal").tap()
+            XCTAssertTrue(element(app, "lookup.complete").waitForExistence(timeout: 20),
+                          "the seeded lookup must complete")
+        }
 
         element(app, "history.action").tap()
         let scopePicker = segmentedScopePicker(in: app)
