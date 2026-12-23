@@ -13,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -33,6 +34,7 @@ import androidx.navigation.navArgument
 import dev.phrasematch.android.R
 import dev.phrasematch.android.configuration.BackendSession
 import dev.phrasematch.android.configuration.NetworkMonitor
+import dev.phrasematch.android.configuration.TargetVisibility
 import dev.phrasematch.android.history.HistoryCardScreen
 import dev.phrasematch.android.history.HistoryScreen
 import dev.phrasematch.android.history.HistoryViewModel
@@ -41,6 +43,7 @@ import dev.phrasematch.android.lookup.LookupViewModel
 import dev.phrasematch.android.settings.SettingsRoute
 import java.time.Clock
 import java.util.UUID
+import kotlinx.coroutines.launch
 
 /** The app's navigation routes (GH-58/8).
  *
@@ -316,6 +319,7 @@ private fun LookupDestination(
             onSettings = {
                 navController.navigate(AppRoutes.SETTINGS) { launchSingleTop = true }
             },
+            onTargetsChange = applyTargetsChange(container),
         )
     }
 }
@@ -396,7 +400,22 @@ private fun HistoryCardDestination(
                 targets = settings.targets,
                 onEdit = { id -> navController.navigate(AppRoutes.editor(id)) },
                 onBack = { navController.popBackStack() },
+                onTargetsChange = applyTargetsChange(container),
             )
+        }
+    }
+}
+
+/** The card destinations' target-switch callback (GH-251): a target-only
+ *  change through the container's [AppContainer.apply] — the session, any
+ *  running lookup and the cached cards are all kept, because a target-only
+ *  change never replaces the session. */
+@Composable
+private fun applyTargetsChange(container: AppContainer): (TargetVisibility) -> Unit {
+    val scope = rememberCoroutineScope()
+    return { value ->
+        scope.launch {
+            container.apply(container.settings.value.copy(targets = value))
         }
     }
 }
