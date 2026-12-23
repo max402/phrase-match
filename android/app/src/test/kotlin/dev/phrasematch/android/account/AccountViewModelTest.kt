@@ -1,5 +1,6 @@
 package dev.phrasematch.android.account
 
+import android.content.ContextWrapper
 import dev.phrasematch.android.network.ClientFailure
 import java.time.Clock
 import java.time.Instant
@@ -130,7 +131,7 @@ class AccountViewModelTest {
 
     @Test
     fun startSignInRunsTheAttemptInTheViewModelScope() = accountTest { harness ->
-        harness.viewModel.startSignIn(standIn())
+        harness.viewModel.startSignIn(ContextWrapper(null))
         advanceUntilIdle()
 
         assertTrue(harness.state.signedIn)
