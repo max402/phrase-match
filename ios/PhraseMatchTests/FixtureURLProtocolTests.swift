@@ -108,15 +108,20 @@ private func stop(_ task: Task<Void, Never>) async {
 }
 
 /// Run the main actor until `condition` holds, by yielding rather than sleeping a fixed time, and
-/// report whether it ever did within the bounded budget.
+/// report whether it ever did within the bounded budget. The round count is generous because the
+/// run's other main-actor suites share this thread: the bound is there to fail a wait whose thing
+/// never arrives, not to measure one that is queued behind them — the pattern
+/// `HistoryCoordinatorTests` states. A condition that lands between the last round and the report
+/// is still a success, so the condition is checked once more before the timeout is recorded.
 @MainActor
-private func waitUntil(_ what: String, iterations: Int = 600,
+private func waitUntil(_ what: String, iterations: Int = 3000,
                        _ condition: @MainActor @escaping () async -> Bool) async -> Bool {
     for round in 0..<iterations {
         if await condition() { return true }
         await Task.yield()
         if round % 16 == 15 { try? await Task.sleep(nanoseconds: 2_000_000) }
     }
+    if await condition() { return true }
     Issue.record("timed out waiting for \(what)")
     return false
 }
