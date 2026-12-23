@@ -118,17 +118,20 @@ fun AppNavigation(
     val session by container.session.collectAsStateWithLifecycle()
 
     // A replaced backend clears the previous session's navigation state:
-    // wherever the stack has wandered, it comes back to lookup. An activity
-    // recreation keeps the current destination — rememberSaveable carries the
-    // last seen session id across the recreation, and only a *changed* id
-    // pops the stack back to lookup.
-    var seenSessionId by rememberSaveable { mutableStateOf<String?>(null) }
-    LaunchedEffect(session?.id) {
-        val current = session?.id?.toString()
-        if (seenSessionId != null && seenSessionId != current) {
+    // wherever the stack has wandered, it comes back to lookup. A recreation
+    // keeps the current destination — rememberSaveable carries the last seen
+    // backend key, which unlike the session id is the same in a new process,
+    // and only a *changed* key pops the stack back to lookup. A session that
+    // is merely not built yet (settings still loading) changes nothing.
+    var seenBackendKey by rememberSaveable { mutableStateOf<String?>(null) }
+    val backendKey = session?.endpoint?.backendKey
+    val sessionPending = session == null && (!settingsLoaded || settings.baseUrl != null)
+    LaunchedEffect(backendKey, sessionPending) {
+        if (sessionPending) return@LaunchedEffect
+        if (seenBackendKey != null && seenBackendKey != backendKey) {
             navController.popBackStack(AppRoutes.LOOKUP, inclusive = false)
         }
-        seenSessionId = current
+        seenBackendKey = backendKey
     }
 
     Column(
