@@ -238,6 +238,7 @@ struct CardEditorView: View {
                     .font(.caption)
             }
             .foregroundStyle(.orange)
+            .accessibilityElement(children: .combine)
             .accessibilityIdentifier("editor.conflictBanner")
         case .reloaded:
             Text(LocalizedStringResource(

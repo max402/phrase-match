@@ -929,6 +929,22 @@
         }
       }
     },
+    "failure.history.failed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The history could not be loaded. Try again."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось загрузить историю. Повторите попытку."
+          }
+        }
+      }
+    },
     "failure.history.notCached" : {
       "localizations" : {
         "en" : {
@@ -2262,13 +2278,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The card has a problem the app could not describe."
+            "value" : "The backend did not accept this card. Check for duplicate phrases, then save again."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "У карточки есть проблема, которую приложению не удалось описать."
+            "value" : "Сервер не принял эту карточку. Проверьте, нет ли повторяющихся фраз, и сохраните снова."
           }
         }
       }
@@ -2332,7 +2348,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%1$@ не должно содержать управляющих символов."
+            "value" : "%1$@: управляющие символы недопустимы."
           }
         }
       }

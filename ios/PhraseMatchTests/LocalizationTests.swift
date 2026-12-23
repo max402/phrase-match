@@ -90,6 +90,7 @@ struct LocalizationTests {
         "failure.editor.payloadTooLarge",
         "failure.editor.saveFailed",
         "failure.generation.unknown",
+        "failure.history.failed",
         "failure.history.notCached",
         "failure.history.storage",
         "failure.interrupted",
@@ -413,6 +414,9 @@ struct LocalizationTests {
         #expect(LocalizedFailure.message(for: LookupFailure(code: "not_cached", message: "",
                                                             retryable: true)).key
                 == "failure.history.notCached")
+        #expect(LocalizedFailure.message(for: LookupFailure(code: "history_failed", message: "",
+                                                            retryable: true)).key
+                == "failure.history.failed")
         #expect(LocalizedFailure.message(for: LookupFailure(code: "offline", message: "",
                                                             retryable: true)).key
                 == "lookup.offline")
@@ -467,11 +471,11 @@ struct LocalizationTests {
         let prose = "The backend rejected the draft: one phrase duplicates another."
         let unknown = CardContentValidator.validationMessage(for: prose)
         #expect(unknown.key == "validation.generic")
-        #expect(String(localized: unknown) == "The card has a problem the app could not describe.")
+        #expect(String(localized: unknown) == "The backend did not accept this card. Check for duplicate phrases, then save again.")
         let unknownRussian = CardContentValidator.validationMessage(
             for: prose, locale: Locale(identifier: "ru"))
         #expect(String(localized: unknownRussian)
-                == "У карточки есть проблема, которую приложению не удалось описать.")
+                == "Сервер не принял эту карточку. Проверьте, нет ли повторяющихся фраз, и сохраните снова.")
     }
 
     // MARK: - AC7: card content stays verbatim

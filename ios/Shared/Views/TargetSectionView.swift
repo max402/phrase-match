@@ -4,7 +4,7 @@ import PhraseMatchCore
 /// One target language block: a named section, its ranked variants, and the
 /// phrases to avoid.
 ///
-/// The language section is named through `CardPresentation.languageName`, the
+/// The language section is named through `CardPresentation.localizedLanguageName`, the
 /// variants carry their one-based ranks, and every warning shows its phrase and
 /// note. The warnings heading appears only when the target has warnings, so an
 /// empty warnings array renders no empty heading.

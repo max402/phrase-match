@@ -5,10 +5,9 @@ import PhraseMatchCore
 ///
 /// The views in this directory are presentation only — no navigation, HTTP or
 /// storage lives here, and the app and Share extension compile the same files
-/// against `PhraseMatchCore` alone. Everything the views show that is *not*
-/// user or backend content — section headings, language names, origin labels —
-/// is decided here as a plain function, so the labels are testable without
-/// rendering SwiftUI and every view stays a thin composer of these rules.
+/// against `PhraseMatchCore` alone. The display rules are plain functions, so
+/// they are testable without rendering SwiftUI; the wording of headings,
+/// language names and origin labels comes from the string catalog.
 ///
 /// Visibility filters *display* only (ADR 0001 item 13, the same rule
 /// `AppSettings` documents): `CardContent` and its members are value types, so
@@ -19,18 +18,6 @@ enum CardPresentation {
     /// The two target language codes the contract defines, `de` first.
     static let germanLanguage = "de"
     static let englishLanguage = "en"
-
-    /// The label every preview carries, so a result still streaming is never
-    /// mistaken for a completed card.
-    static let preliminaryLabel = "Preliminary result"
-
-    /// The heading above a target's warnings. Shown only when the warnings
-    /// array is non-empty; an empty array renders no heading at all.
-    static let avoidHeading = "Avoid"
-
-    /// The heading above a card's usage notes. Shown only when the
-    /// `usageNotes` array is non-empty.
-    static let usageNotesHeading = "Usage notes"
 
     /// The card's targets filtered by the device's visibility preference.
     ///
@@ -102,33 +89,6 @@ enum CardPresentation {
     static func usageNoteRows(of content: CardContent) -> [UsageNoteRow] {
         content.usageNotes.enumerated().map {
             UsageNoteRow(id: $0.offset, note: $0.element)
-        }
-    }
-
-    /// The name of a target language section. The two contract languages have
-    /// fixed names; any other code is shown as it arrived, verbatim.
-    static func languageName(_ language: String) -> String {
-        switch language {
-        case germanLanguage:
-            return "German"
-        case englishLanguage:
-            return "English"
-        default:
-            return language
-        }
-    }
-
-    /// Distinct labels for the two origin statuses the contract defines
-    /// (`imagery` and `unknown`, the only values `CardEditViewModel` accepts).
-    /// Any other status is shown as it arrived.
-    static func originLabel(_ status: String) -> String {
-        switch status {
-        case "imagery":
-            return "Imagery"
-        case "unknown":
-            return "Unknown origin"
-        default:
-            return status
         }
     }
 }
