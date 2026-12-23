@@ -118,6 +118,8 @@ enum LocalizedFailure {
             LocalizedStringResource("failure.invalidResponse", locale: locale)
         case "storage":
             LocalizedStringResource("failure.history.storage", locale: locale)
+        case "history_failed":
+            LocalizedStringResource("failure.history.failed", locale: locale)
         case "not_cached":
             LocalizedStringResource("failure.history.notCached", locale: locale)
         case "save_failed":
@@ -164,8 +166,7 @@ enum LocalizedFailure {
 extension CardPresentation {
     /// The target language's section name as catalog-backed text (GH-71):
     /// the two contract languages have their own keys, and any other code is
-    /// shown as it arrived, verbatim — the same rule `languageName` follows,
-    /// with the label localized.
+    /// shown as it arrived, verbatim.
     static func localizedLanguageName(_ language: String) -> String {
         switch language {
         case germanLanguage:
@@ -179,8 +180,7 @@ extension CardPresentation {
 
     /// The origin status label as catalog-backed text (GH-71): the two
     /// statuses the contract defines have their own keys, and any other
-    /// status is shown as it arrived — the same rule `originLabel` follows,
-    /// with the label localized.
+    /// status is shown as it arrived.
     static func localizedOriginLabel(_ status: String) -> String {
         switch status {
         case "imagery":

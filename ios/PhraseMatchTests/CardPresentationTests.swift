@@ -111,7 +111,7 @@ struct CardPresentationTests {
             var cardFields: [String] = [content.source.phrase, content.meaning]
             cardFields.append(contentsOf: content.usageNotes)
             cardFields.append(content.origin.note)
-            cardFields.append(CardPresentation.originLabel(content.origin.status))
+            cardFields.append(CardPresentation.localizedOriginLabel(content.origin.status))
             for field in cardFields {
                 #expect(cardDump.contains(field),
                         "\(fixture): rendered card is missing \(field.prefix(60))")
@@ -127,7 +127,7 @@ struct CardPresentationTests {
                 // The section renders the named language and every populated
                 // field of its variants and warnings.
                 let sectionDump = rendered(TargetSectionView(target: target))
-                #expect(sectionDump.contains(CardPresentation.languageName(target.language)),
+                #expect(sectionDump.contains(CardPresentation.localizedLanguageName(target.language)),
                         "\(fixture)/\(target.language): section name missing")
                 var sectionFields: [String] = []
                 for variant in target.variants {
@@ -300,17 +300,19 @@ struct CardPresentationTests {
         #expect(!populatedWarnings.warnings.isEmpty)
 
         let emptyDump = rendered(TargetSectionView(target: emptyWarnings))
-        #expect(!emptyDump.contains(CardPresentation.avoidHeading),
+        let avoidHeading = LocalizedStringResource("card.avoid").resolved
+        let usageNotesHeading = LocalizedStringResource("card.usageNotes").resolved
+        #expect(!emptyDump.contains(avoidHeading),
                 "an empty warnings array must not render the warnings heading")
         let populatedDump = rendered(TargetSectionView(target: populatedWarnings))
-        #expect(populatedDump.contains(CardPresentation.avoidHeading),
+        #expect(populatedDump.contains(avoidHeading),
                 "a populated warnings array must render the warnings heading")
 
         // Usage notes: the fake fixture has them, a synthetic card without
         // them must not grow the heading.
         let cardDump = described(CardDetailView(card: Self.envelope(for: content),
                                                  targets: .both).cardContent)
-        #expect(cardDump.contains(CardPresentation.usageNotesHeading))
+        #expect(cardDump.contains(usageNotesHeading))
         let bare = CardContent(
             source: CardSource(phrase: "тест", language: "ru"),
             meaning: "Eine Bedeutung.",
@@ -325,9 +327,9 @@ struct CardPresentationTests {
         )
         let bareDump = described(CardDetailView(card: Self.envelope(for: bare),
                                                  targets: .both).cardContent)
-        #expect(!bareDump.contains(CardPresentation.usageNotesHeading),
+        #expect(!bareDump.contains(usageNotesHeading),
                 "empty usage notes must not render the usage heading")
-        #expect(!bareDump.contains(CardPresentation.avoidHeading),
+        #expect(!bareDump.contains(avoidHeading),
                 "empty warnings must not render the warnings heading")
     }
 
@@ -337,8 +339,8 @@ struct CardPresentationTests {
     /// rendered card carries its own label and not the other's.
     @Test("AC6 Imagery and unknown origin statuses have distinct labels")
     func originStatusesHaveDistinctLabels() throws {
-        let imagery = CardPresentation.originLabel("imagery")
-        let unknown = CardPresentation.originLabel("unknown")
+        let imagery = CardPresentation.localizedOriginLabel("imagery")
+        let unknown = CardPresentation.localizedOriginLabel("unknown")
         #expect(!imagery.isEmpty && !unknown.isEmpty)
         #expect(imagery != unknown, "the two origin statuses need distinct labels")
 
@@ -373,7 +375,8 @@ struct CardPresentationTests {
 
         // AC7: the preview is visibly identified as provisional.
         let bothDump = rendered(PreviewCardView(preview: preview, targets: .both))
-        #expect(bothDump.contains(CardPresentation.preliminaryLabel),
+        let preliminaryLabel = LocalizedStringResource("lookup.provisional").resolved
+        #expect(bothDump.contains(preliminaryLabel),
                 "the preview must carry the provisional label")
         #expect(bothDump.contains(preview.meaning))
         #expect(bothDump.contains(variantPhrase),
@@ -388,7 +391,7 @@ struct CardPresentationTests {
         #expect(CardPresentation.isLanguageVisible("en", visibility: .both))
 
         let hiddenDump = rendered(PreviewCardView(preview: preview, targets: .english))
-        #expect(hiddenDump.contains(CardPresentation.preliminaryLabel))
+        #expect(hiddenDump.contains(preliminaryLabel))
         #expect(hiddenDump.contains(preview.meaning),
                 "the meaning must stay visible when the language is hidden")
         #expect(!hiddenDump.contains(variantPhrase),
