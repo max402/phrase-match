@@ -212,8 +212,16 @@ class TextLookupActivity : ComponentActivity() {
             val clip: ClipData? = intent.clipData
             if (clip != null) {
                 for (index in 0 until clip.itemCount) {
-                    val itemText = clip.getItemAt(index)?.text?.toString()
-                    if (itemText == null) nonPlainTextItems += 1 else plainTexts += itemText
+                    val item = clip.getItemAt(index)
+                    val itemText = item?.text?.toString()
+                    // An item that carries a URI or an Intent alongside its text is
+                    // not a plain-text hand-off: its attachment is the reason it was
+                    // shared, and this activity refuses rather than ignores it.
+                    if (itemText == null || item.uri != null || item.intent != null) {
+                        nonPlainTextItems += 1
+                    } else {
+                        plainTexts += itemText
+                    }
                 }
             }
         } catch (unreadable: RuntimeException) {
@@ -286,14 +294,6 @@ class SharedLookupHost(
 
     private var incomingRead = false
 
-    private val _incoming = MutableStateFlow<IncomingText?>(null)
-
-    /** The text the current hand-off brought, or null when it was refused or has
-     *  not been read. The screen does not read it — the text reaches the screen
-     *  through [lookup]'s field — but "refused", "not read yet" and "no text"
-     *  are three different things to a host that owns a delivery. */
-    val incoming: StateFlow<IncomingText?> = _incoming.asStateFlow()
-
     private val _rejection = MutableStateFlow<IncomingTextRejection?>(null)
 
     /** Why the current hand-off was refused, or null when it carried usable text. */
@@ -331,7 +331,6 @@ class SharedLookupHost(
     fun deliver(result: Result<IncomingText>) {
         incomingRead = true
         val delivered = result.getOrNull()
-        _incoming.value = delivered
         _rejection.value = (result.exceptionOrNull() as? IncomingTextRejectedException)?.rejection
         adopt(session = container.session.value, phrase = delivered?.phrase.orEmpty())
     }
@@ -385,10 +384,13 @@ class SharedLookupHost(
 
     /** Leave: end what the current lookup has in flight.
      *
-     *  [LookupViewModel.cancel] retires the submission and closes its stream,
-     *  while a completion this lookup already saw is left to finish its own
-     *  write: a shared lookup that completed earned its device-history row
-     *  whatever the writer does next. */
+     *  [LookupViewModel.cancel] retires the submission and closes its stream while
+     *  the view model itself stays open, so a write its completion already started
+     *  keeps running and finishes its device-history row. Closing does take that
+     *  write with it — [adopt] closes the view model it replaces and [onCleared]
+     *  closes the last one, and [LookupViewModel.close] cancels the scope those
+     *  writes run on — so a row still in flight when a new hand-off arrives or the
+     *  activity is destroyed for good is cancelled rather than completed. */
     fun stopCurrentLookup() {
         _lookup.value.cancel()
     }
