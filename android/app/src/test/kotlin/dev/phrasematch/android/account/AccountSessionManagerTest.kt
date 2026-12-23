@@ -3,6 +3,7 @@ package dev.phrasematch.android.account
 import dev.phrasematch.android.network.ClientFailure
 import java.time.Clock
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZoneOffset
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -362,6 +363,31 @@ class AccountSessionManagerTest {
 
         assertEquals(listOf("store read $BACKEND_KEY", "client createAnonymous"), trace)
         assertNull(storedSession(store))
+        assertEquals(AccountState.Anonymous, manager.state.value)
+    }
+
+    @Test
+    fun anExpiredAccountStopsBeingSignedInWhenItsReplacementFails() {
+        val trace = mutableListOf<String>()
+        val client = FakeIdentityClient(trace).apply { anonymousFailure = ClientFailure.Unreachable }
+        val store = FakeSessionStore(
+            trace,
+            StoredSession(ACCOUNT_PRINCIPAL, "acct-1", LATER, isAccount = true),
+        )
+        var now = Instant.parse(NOW)
+        val clock = object : Clock() {
+            override fun getZone(): ZoneId = ZoneOffset.UTC
+            override fun withZone(zone: ZoneId): Clock = this
+            override fun instant(): Instant = now
+        }
+        val manager = AccountSessionManager(BACKEND_KEY, client, store, clock)
+
+        runBlocking { manager.refresh() }
+        assertEquals(AccountState.SignedIn, manager.state.value)
+
+        now = Instant.parse(LATER)
+        assertThrows(ClientFailure.Unreachable::class.java) { runBlocking { manager.session() } }
+
         assertEquals(AccountState.Anonymous, manager.state.value)
     }
 
