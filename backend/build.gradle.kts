@@ -13,28 +13,10 @@ plugins {
     // annotated beans, which needs open subclasses — the allopen plugin at the
     // same pinned Kotlin version provides exactly that, nothing else.
     kotlin("plugin.spring") version "2.2.21"
-    // GH-247 (part of #3, ahead of #174's scan): Spring Boot 4.0.11, the newest
-    // 4.0.x release, chosen over 3.5.x because its spring-webmvc 7.0.12 clears
-    // CVE-2026-47884 and CVE-2026-47890, which no 6.2.x release fixes. Every
-    // other scanned library needs no override on this release: the BOM manages
-    // tomcat-embed-core 11.0.30 (CVE-2026-53404 and CVE-2026-55276 are fixed at
-    // 11.0.23, CVE-2026-65182, CVE-2026-65905 and CVE-2026-68525 at 11.0.25, and
-    // CVE-2026-65637 at 11.0.25), the Jackson 2 bill of materials at 2.21.9
-    // (jackson-core CVE-2026-89407 and CVE-2026-89425 and jackson-databind
-    // CVE-2026-91776 and CVE-2026-91777 at 2.21.7, jackson-databind
-    // CVE-2026-68497 at 2.21.6), and the PostgreSQL driver 42.7.15
-    // (CVE-2026-54291 at 42.7.12), so no `tomcat.version`,
-    // `spring-framework.version`, `jackson-bom.version`,
-    // `jackson-2-bom.version` or `postgresql.version` property is overridden —
-    // `DependencyVersionsTest` fails the suite if any of them drifts back below
-    // the fixed release. 4.1.x and 4.2.x clear the same findings but are not
-    // taken here: Flyway 12.11's command-line `Main` resolves
-    // `org.flywaydb.mcp.McpConfigurationLoader` through a `ServiceLoader`
-    // lookup, which the `exclude(group = "org.flywaydb")` on the jOOQ
-    // generator's Flyway CLI below drops, and they also manage Kotlin 2.3.21 and
-    // 2.4.21 beside this build's pinned 2.2.21 Kotlin plugin, and jOOQ 3.21.10
-    // beside the 3.19.x line the generated models and the codegen configuration
-    // here are written for.
+    // GH-247: the 4.0.x line, whose managed versions meet the security floors
+    // recorded in `DependencyVersionsTest` without any BOM property override.
+    // 4.1/4.2 are blocked by their Flyway CLI, which fails in `generateJooq`
+    // with the `org.flywaydb` exclude on the generator classpath below.
     id("org.springframework.boot") version "4.0.11"
     id("io.spring.dependency-management") version "1.1.7"
 }
