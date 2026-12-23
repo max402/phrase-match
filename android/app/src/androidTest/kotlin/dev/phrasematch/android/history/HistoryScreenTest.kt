@@ -529,16 +529,16 @@ class HistoryScreenTest {
                 scope = HistoryScope.SERVER,
                 serverRows = listOf(serverItem("42", "tighten the screws", CARD_B)),
                 offline = true,
-                hasMore = false,
+                hasMore = true,
             ),
             callbacks,
         )
 
         // The cached rows stay readable beside the device's own fact, and
-        // nothing offers to page into a network that is not there.
+        // Load more cannot page into a network that is not there.
         composeRule.onNodeWithTag("history.offline").assertExists()
         composeRule.onNodeWithText("tighten the screws").assertExists()
-        composeRule.onNodeWithTag("history.loadMore").assertDoesNotExist()
+        composeRule.onNodeWithTag("history.loadMore").assertIsNotEnabled()
     }
 
     @Test
