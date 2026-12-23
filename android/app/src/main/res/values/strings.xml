@@ -85,4 +85,17 @@
     <string name="failure_http">The backend answered the request with an error.</string>
     <string name="failure_invalid_response">The backend\'s answer could not be read.</string>
     <string name="failure_storage">The result arrived, but this device could not save its copy.</string>
+
+    <!-- The shared-lookup entry points (GH-58.11, issue #85). The label is what
+         the Share sheet and the text-selection menu show; the refusals name the
+         situation only — another app\'s selection never appears in them, the
+         same rule the settings and lookup failures follow. -->
+    <string name="share_lookup_label">Look up in PhraseMatch</string>
+    <string name="share_done">Done</string>
+    <string name="share_error_missing_text">No text came with this. Share or select the phrase you want to look up.</string>
+    <string name="share_error_not_plain_text">Only plain text can be looked up. Attachments, links and other files are not supported.</string>
+    <string name="share_error_multiple_items">Share one piece of text at a time.</string>
+    <string name="share_error_unsupported_action">PhraseMatch looks up text you share or select.</string>
+    <string name="share_error_unsupported_mime">Only plain text can be looked up.</string>
+    <string name="share_error_unreadable">The shared text could not be read. Share it as plain text.</string>
 </resources>

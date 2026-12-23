@@ -29,6 +29,33 @@
             android:name=".settings.SettingsActivity"
             android:exported="false"
             android:parentActivityName=".MainActivity" />
+
+        <!-- The compact lookup a Share sheet or a text-selection menu opens
+             (GH-58.11, issue #85). Two independent DEFAULT-category filters,
+             because the two platform entry points are separate contracts that
+             happen to accept the same thing: each action carries its text in an
+             extra of its own name, and each is matched on `text/plain` alone.
+             DEFAULT rather than LAUNCHER: this is opened by another app's
+             request, never from the home screen. singleTop is what lets a repeat
+             share arrive as a new hand-off on the running instance instead of
+             stacking a second copy of the same screen. Exported because the
+             whole point is to be reachable from other apps. -->
+        <activity
+            android:name=".sharing.TextLookupActivity"
+            android:exported="true"
+            android:label="@string/share_lookup_label"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
     </application>
 
 </manifest>
