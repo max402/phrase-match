@@ -63,10 +63,14 @@ enum SharedTextLoader {
             }
             // The item's own attributed text, which is the only representation a plain Notes
             // selection carries. Content text first: it is the body, and a title is a label on it.
-            let attributed = (item.attributedContentText?.string ?? item.attributedTitle?.string)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            // Kept exactly as shared, like the attachment's bytes — whitespace decides only whether
+            // this item carries anything at all, and the writer's selection reaches the field as it was.
+            let attributed = item.attributedContentText?.string ?? item.attributedTitle?.string
+            let isBlank = attributed.map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            } ?? true
 
-            guard attachments.first != nil || !(attributed ?? "").isEmpty else { continue }
+            guard attachments.first != nil || !isBlank else { continue }
             carriers.append(TextCarrier(attachment: attachments.first, attributedText: attributed))
         }
 

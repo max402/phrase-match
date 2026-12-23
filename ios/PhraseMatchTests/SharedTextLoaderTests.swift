@@ -711,6 +711,12 @@ struct SharedTextLoaderTests {
     func attributedContentTextLoadsWhenNothingIsAttached() async throws {
         let text = try await SharedTextLoader.load(from: [attributedItem(sharedPhrase)])
         #expect(text == sharedPhrase)
+
+        // Returned as shared, like the attachment's bytes: whitespace only decides that the item
+        // carries something, it does not rewrite the selection the field then shows.
+        let withNewline = try await SharedTextLoader.load(from: [attributedItem("ёж\t\n")])
+        #expect(withNewline == "ёж\t\n",
+                "the loader must not trim the attributed selection while leaving an attachment's alone")
     }
 
     /// The same attributed-text rule for the other attributed field an item carries: a title is a
@@ -1526,8 +1532,8 @@ struct ShareViewControllerTests {
 struct ShareExtensionDeclarationTests {
 
     /// AC1: the host embeds `PhraseMatchShare`, and what it embeds is a share extension whose
-    /// principal class is this ticket's view controller, with a text-only activation rule — all of
-    /// it from a simulator build signed with no team.
+    /// principal class is this ticket's view controller, with a text-only activation rule and the
+    /// containing app's own transport settings — all of it from a simulator build signed with no team.
     @Test("AC1 The host embeds a share extension declared for the text it accepts")
     func embeddedExtensionIsDeclaredForTheSharePoint() throws {
         let appex = Bundle.main.bundleURL
@@ -1555,6 +1561,33 @@ struct ShareExtensionDeclarationTests {
         #expect(!rule.contains("public.image") && !rule.contains("public.url"),
                 "a text-only rule must not admit an image or a link")
         #expect(rule.contains("SUBQUERY"), "the rule must hold for the items a share carries")
+
+        // The transport rules, because the extension is a separate bundle and iOS reads only its own
+        // Info.plist: without these keys a backend the app may reach — a development build's
+        // loopback backend, or a Mac's plain-http .local or LAN address that the endpoint policy
+        // accepts — is refused in the sheet the moment the writer presses Look up. Same scope as the
+        // app's own, which is the address that has to keep working here.
+        let transport = try #require(info["NSAppTransportSecurity"] as? [String: Any],
+                                     "the embedded extension gets no transport exception by inheritance")
+        let appTransport = try #require(Bundle.main.infoDictionary?["NSAppTransportSecurity"] as? [String: Any],
+                                        "the app bundle must carry the exception the extension copies")
+        #expect((transport as NSDictionary) == (appTransport as NSDictionary),
+                "the sheet must accept exactly the backend addresses the app accepts")
+        #expect(transport["NSAllowsArbitraryLoads"] == nil,
+                "and must not re-admit plain http for every host")
+        #expect(transport["NSAllowsLocalNetworking"] as? Bool == true,
+                "simulator LAN http that the endpoint policy accepts must not fail at ATS in the sheet")
+        let domains = try #require(transport["NSExceptionDomains"] as? [String: Any],
+                                   "no exception domains for the development hosts")
+        #expect(Set(domains.keys) == Set(["127.0.0.1", "localhost"]))
+        for host in ["127.0.0.1", "localhost"] {
+            let domain = try #require(domains[host] as? [String: Any], "no domain for \(host)")
+            #expect(domain["NSExceptionAllowsInsecureHTTPLoads"] as? Bool == true)
+        }
+
+        let reason = try #require(info["NSLocalNetworkUsageDescription"] as? String,
+                                  "the extension needs its own explanation for local network access")
+        #expect(!reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     /// AC1's entitlement half, and the reason one group string matters: the app and the extension

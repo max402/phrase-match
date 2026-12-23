@@ -156,7 +156,11 @@ really is in the bundle.
 class `PhraseMatchShare.ShareViewController`, and an activation rule that takes
 a share only when it carries plain text — an attachment conforming to
 `public.plain-text`, or the item's own attributed text — so a photo-only or
-link-only share never opens it.
+link-only share never opens it. The same file carries the app's own
+`NSAppTransportSecurity` and `NSLocalNetworkUsageDescription`: an extension is a
+separate bundle and iOS reads only its own Info.plist, so without them a backend
+the app may reach — a loopback backend, or a plain-http `.local` or LAN address
+the endpoint policy accepts — would be refused in the sheet.
 
 `./ios/scripts/test.sh build` builds the app and the extension for the selected
 simulator with no developer account: no build configuration names a

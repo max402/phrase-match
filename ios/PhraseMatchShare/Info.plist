@@ -15,8 +15,36 @@
 
   No NSExtensionJavaScriptPreprocessingFile and no storyboard: the principal class is a view
   controller, and the sheet's content is the SwiftUI screen that controller hosts.
+
+  The two transport keys are the app's own, copied rather than relied on by inheritance: an
+  extension is a separate bundle and iOS reads only its own Info.plist, so a backend address the
+  endpoint policy accepts and the app can reach — a development build's http://127.0.0.1:8080, a
+  Mac's http://<name>.local or LAN address — would otherwise be refused at the transport layer or
+  by the missing local-network permission the moment the writer presses Look up in the sheet. Same
+  scope as the app's: NSAllowsLocalNetworking for the local hosts, loopback exception domains, no
+  NSAllowsArbitraryLoads, so a public host still needs https here exactly as it does in the app.
 -->
 <dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Phrase Match asks for local network access so a development build on the iOS simulator can reach a backend running on your Mac. Traffic goes only to the backend address you enter in Settings.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>127.0.0.1</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
+			<key>localhost</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
+		</dict>
+	</dict>
 	<key>CFBundleDisplayName</key>
 	<string>Phrase Match</string>
 	<key>NSExtension</key>
