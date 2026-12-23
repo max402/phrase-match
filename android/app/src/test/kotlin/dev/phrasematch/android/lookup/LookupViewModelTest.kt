@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.test.TestDispatcher
@@ -320,6 +321,12 @@ internal class FakeStore : CardStore {
     private val byId = mutableMapOf<String, CardEnvelope>()
     private val deviceHistory = MutableStateFlow(emptyList<DeviceHistoryEntry>())
 
+    /** The id-keyed snapshots as a flow source, so [observeCard] answers with every
+     *  later change and not only with the card that happened to be cached when a
+     *  collector arrived. A save the test makes after a completion has to reach the
+     *  screen the way the real store's own flow reaches it. */
+    private val changes = MutableStateFlow(emptyMap<String, CardEnvelope>())
+
     var reads = 0
         private set
     var cacheWrites = 0
@@ -338,6 +345,7 @@ internal class FakeStore : CardStore {
     fun seed(phrase: String, card: CardEnvelope) {
         snapshots[PhraseKey.normalize(phrase)] = card
         byId[card.id] = card
+        changes.value = byId.toMap()
     }
 
     /** The snapshot this scope holds for [phrase]. */
@@ -354,7 +362,7 @@ internal class FakeStore : CardStore {
         return snapshots[PhraseKey.normalize(phrase)]
     }
 
-    override fun observeCard(id: UUID): Flow<CardEnvelope?> = flowOf(byId[id.toString()])
+    override fun observeCard(id: UUID): Flow<CardEnvelope?> = changes.map { it[id.toString()] }
 
     override suspend fun recordCompletion(card: CardEnvelope, submittedPhrase: String, completedAt: Instant) {
         completions += Completion(card, submittedPhrase, completedAt)
@@ -387,6 +395,7 @@ internal class FakeStore : CardStore {
             byId[card.id] = card
             snapshots[PhraseKey.normalize(phrase)] = card
         }
+        changes.value = byId.toMap()
     }
 
     override fun deviceHistory(): Flow<List<DeviceHistoryEntry>> = deviceHistory
@@ -914,6 +923,98 @@ class LookupViewModelTest {
         assertEquals(newer.revision, harness.store.snapshotOf(delivered.id)!!.revision)
     }
 
+    /** AC11 with the read and the delivery the other way round: the newer revision is
+     *  already in the store when the `complete` lands, because the read that would have
+     *  said so is still in flight. Comparing against the card in hand is then not
+     *  enough — the store holds a newer copy of the very card being displayed, and a
+     *  screen that only ever looked at what the stream handed it would show the
+     *  pre-correction revision for as long as the user stayed on it. The displayed card
+     *  is therefore watched in the store. */
+    @Test
+    fun aNewerRevisionAlreadyInTheStoreReplacesADeliveryThatBeatTheCacheRead() = lookupTest { harness ->
+        val delivered = completeCard(wireEvents("generated.sse"))!!
+        val newer = corrected(delivered, "The correction saved while this lookup was still running.")
+        harness.store.seed(submittedPhrase, newer)
+        harness.store.readGate = Gate()
+
+        harness.viewModel.submit(submittedPhrase)
+        advanceUntilIdle()
+        assertEquals("the cache read never parked on the gate", 1, harness.store.readGate!!.waits)
+        assertNull("the gated read answered before anything could hold it back", harness.state.cachedCard)
+
+        harness.deliverAll(wireEvents("generated.sse"))
+        harness.client.streams.single().finish()
+        advanceUntilIdle()
+
+        val landedFirst = harness.state.lookup
+        assertTrue("the completion did not land: $landedFirst", landedFirst is LookupState.Complete)
+        assertEquals(
+            "the older delivered revision stayed on screen over the newer one the store holds",
+            newer,
+            (landedFirst as LookupState.Complete).result.card,
+        )
+        assertSame(newer, harness.state.cachedCard)
+
+        // Only now does the read that knows about the newer card finish — after its own
+        // request already answered, which is why it is the watch and not this read that
+        // put the newer card up.
+        harness.store.readGate!!.openNow()
+        advanceUntilIdle()
+
+        assertTrue(
+            "the late read overwrote the answer its own request had already given: ${harness.log.lines}",
+            harness.log.lines.contains("cache snapshot ignored -> late"),
+        )
+        assertSame("the newer revision is still what the user reads", newer, (harness.state.lookup as LookupState.Complete).result.card)
+        assertSame("and the snapshot beside it", newer, harness.state.cachedCard)
+        assertEquals(newer.revision, harness.store.snapshotOf(delivered.id)!!.revision)
+        assertEquals("the completion is still the only recordCompletion call", 1, harness.store.completions.size)
+        assertEquals("the store's own guard suppressed the older snapshot", 0, harness.store.cacheWrites)
+        assertEquals("the history row is appended either way", 1, harness.store.historyWrites)
+        assertEquals(listOf(submittedPhrase), harness.client.posts)
+    }
+
+    /** AC11 the third way: the newer revision is saved *after* this lookup completed,
+     *  which is what saving from the editor or from history does to a card a lookup
+     *  just resolved to. The screen follows the store, and following it writes nothing:
+     *  the store call is the test's own, so any row beyond the one it performed came
+     *  from the projection. */
+    @Test
+    fun aRevisionSavedAfterTheLookupCompletedReplacesTheCardOnScreen() = lookupTest { harness ->
+        val delivered = completeCard(wireEvents("generated.sse"))!!
+
+        harness.viewModel.submit(submittedPhrase)
+        harness.deliverAll(wireEvents("generated.sse"))
+        harness.client.streams.single().finish()
+        advanceUntilIdle()
+
+        assertEquals(LookupState.Complete(CompleteEvent(delivered, "generated")), harness.state.lookup)
+        assertEquals(delivered, harness.state.cachedCard)
+
+        val newer = corrected(delivered, "Saved from the editor after this lookup completed.")
+        harness.store.upsert(newer)
+        advanceUntilIdle()
+        // `upsert` performs a store write of its own, and this fake counts a store write
+        // in its history count; anything beyond the count taken here came from the
+        // projection and not from the store.
+        val writesFromTheStoreWrite = harness.store.historyWrites
+
+        val shown = harness.state.lookup
+        assertTrue("the newer saved revision never reached the screen: $shown", shown is LookupState.Complete)
+        assertSame("the screen still shows the pre-save revision", newer, (shown as LookupState.Complete).result.card)
+        assertSame("the snapshot beside it moved too", newer, harness.state.cachedCard)
+        assertEquals("the screen disagrees with the store", newer, harness.store.snapshotFor(submittedPhrase))
+
+        assertEquals("observing the store wrote device history", writesFromTheStoreWrite, harness.store.historyWrites)
+        assertEquals("the submission's own completion remains the only recordCompletion", 1, harness.store.completions.size)
+        assertEquals("following the store sent a lookup", listOf(submittedPhrase), harness.client.posts)
+        assertEquals(
+            "following the store published a state the delivery never reached",
+            listOf("submitting", "provisional", "complete"),
+            harness.log.stateNames(),
+        )
+    }
+
     // ---- retirement: cancellation, supersession and clearance ---------------
 
     /** AC12: cancelling retires the request, and retiring means *cancelling the
@@ -1303,6 +1404,47 @@ class LookupViewModelTest {
         harness.viewModel.applyCorrection(corrected(saved, "Yet another revision."))
         advanceUntilIdle()
         assertEquals(writes, harness.store.historyWrites)
+    }
+
+    /** The card the user corrects is the card on screen, and a cached snapshot is on
+     *  screen beside a *failed* refresh too — which is exactly the case that sends the
+     *  user to the editor, since the refresh gave them nothing new. Saving that
+     *  correction replaces the snapshot and leaves the verdict the lookup reached alone:
+     *  the failure is what this submission decided, and a projection is not a new
+     *  decision. Nothing is written, for either collection. */
+    @Test
+    fun applyCorrectionUpdatesACachedCardBesideAFailedLookupAndKeepsTheFailure() = lookupTest { harness ->
+        val snapshot = cachedSnapshot()
+        harness.store.seed(submittedPhrase, snapshot)
+
+        harness.viewModel.submit(submittedPhrase)
+        advanceUntilIdle()
+        assertSame("the snapshot never reached the screen", snapshot, harness.state.cachedCard)
+        assertEquals(LookupState.Submitting, harness.state.lookup)
+
+        harness.client.streams.single().fail(ClientFailure.Timeout)
+        advanceUntilIdle()
+
+        assertEquals(LookupState.Failed(MobileFailure.Timeout), harness.state.lookup)
+        assertSame(MobileFailure.Timeout, harness.state.failure)
+        assertSame("a failed refresh keeps the snapshot beside it", snapshot, harness.state.cachedCard)
+
+        val saved = corrected(snapshot, "The correction saved while the refresh had failed.")
+        harness.viewModel.applyCorrection(saved)
+        advanceUntilIdle()
+
+        assertSame("the saved correction did not replace the displayed cached card", saved, harness.state.cachedCard)
+        assertEquals(
+            "a correction rewrote the verdict this lookup reached",
+            LookupState.Failed(MobileFailure.Timeout),
+            harness.state.lookup,
+        )
+        assertSame("and dropped the failure beside the corrected card", MobileFailure.Timeout, harness.state.failure)
+        assertTrue("the failure keeps its explicit retry", harness.state.failure!!.retryable)
+        assertFalse(harness.state.isRefreshing)
+        assertEquals("a correction wrote device history", 0, harness.store.historyWrites)
+        assertEquals("a correction wrote a snapshot", 0, harness.store.cacheWrites)
+        assertEquals(listOf("submitting", "failed"), harness.log.stateNames())
     }
 
     // ---- silence: no automatic anything ------------------------------------

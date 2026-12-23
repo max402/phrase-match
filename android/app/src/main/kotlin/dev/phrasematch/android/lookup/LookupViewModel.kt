@@ -11,6 +11,7 @@ import dev.phrasematch.android.contract.PhraseKey
 import dev.phrasematch.android.network.ClientFailure
 import java.time.Clock
 import java.time.Instant
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,6 +21,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -169,6 +171,18 @@ class LookupViewModel(
     private var cacheJob: Job? = null
     private var lookupJob: Job? = null
 
+    /** The job watching the card currently on screen for a newer saved revision.
+     *
+     *  A correction saved from the editor or from history is written to the store
+     *  while a lookup that resolves to the same card is still running, and a
+     *  completion that beats this scope's own cache read is older than what the
+     *  store already holds. Both cases are invisible to a screen that compares only
+     *  against what it is showing, so the displayed card's id is observed for as long
+     *  as it is displayed: a submission replaces the observation, and [close] ends
+     *  it. Retirement and [cancel] deliberately leave it running, because the card
+     *  stays on screen through both. */
+    private var observeJob: Job? = null
+
     /** The in-flight completion write.
      *
      *  Deliberately not cancelled when the request is retired: the write was
@@ -193,8 +207,12 @@ class LookupViewModel(
      *  backend's business, not this type's.
      *
      *  The previous request is retired before validation, so an invalid or
-     *  unconfigured replacement also silences the lookup it replaced. */
+     *  unconfigured replacement also silences the lookup it replaced. The card
+     *  observation goes with it: the card it was watching is no longer the one this
+     *  submission puts on screen. */
     fun submit(phrase: String) {
+        observeJob?.cancel()
+        observeJob = null
         retireActiveRequest()
         submittedPhrase = phrase
         val id = beginRequest()
@@ -242,8 +260,13 @@ class LookupViewModel(
      *  completed card or a failure survives until the next submission, and the
      *  frames the cancelled stream still sends land nowhere — the retired identity
      *  took them away when it went, and cancelling the collection cancels the
-     *  transport underneath it. */
+     *  transport underneath it.
+     *
+     *  A lookup that already completed is not in flight: its only outstanding work is
+     *  the save its completion claimed, and retiring the request here would silence
+     *  that save's own warning while the card it belongs to is still on screen. */
     fun cancel() {
+        if (_state.value.lookup is LookupState.Complete) return
         retireActiveRequest()
         publish { current ->
             when (current.lookup) {
@@ -278,18 +301,24 @@ class LookupViewModel(
      *  this device saw one lookup complete for this phrase and correcting the card it
      *  resolved to is a second look at that lookup, not a second lookup (item 10).
      *
+     *  The card it replaces is the card the user is looking at, which is not always
+     *  a completed result: a cached snapshot stays on screen beside a submitting,
+     *  provisional, failed or idle lookup, and a failed refresh is exactly the case
+     *  where the user reaches for the editor on the card the device already has. In
+     *  that case only the snapshot half of the screen moves, because the delivery half
+     *  is the verdict the lookup actually reached.
+     *
      *  A card for another id is left alone: saving from history must not replace an
      *  unrelated lookup's result. An older revision is left alone, because a late
      *  arrival may not overwrite a newer one (item 9). */
     fun applyCorrection(card: CardEnvelope) {
         publish { current ->
-            val shown = current.lookup
-            if (shown !is LookupState.Complete ||
-                shown.result.card.id != card.id ||
-                card.revision < shown.result.card.revision
-            ) {
+            val complete = current.lookup as? LookupState.Complete
+            val shown = complete?.result?.card ?: current.cachedCard
+            if (shown == null || shown.id != card.id || card.revision < shown.revision) {
                 return@publish current
             }
+            if (complete == null) return@publish current.copy(cachedCard = card)
             val replacement = preferredCard(card, current.cachedCard)
             current.copy(
                 lookup = LookupState.Complete(CompleteEvent(replacement, SERVED_FROM_STORED)),
@@ -313,6 +342,8 @@ class LookupViewModel(
         cacheJob = null
         lookupJob = null
         completionJob = null
+        observeJob?.cancel()
+        observeJob = null
         workScope.cancel()
     }
 
@@ -430,6 +461,7 @@ class LookupViewModel(
         }
         if (!landed) return
         answeredRequestId = id
+        observeShownCard(captured, result.card.id)
         claimCompletion(id, captured, result.card)
     }
 
@@ -489,6 +521,7 @@ class LookupViewModel(
         val lateToken = if (snapshot == null) "" else "cache snapshot ignored -> late"
         if (land(id, captured, true, lateToken) { current -> current.copy(cachedCard = snapshot) }) {
             emitLog(if (snapshot == null) "cache read -> miss" else "cache read -> hit")
+            if (snapshot != null) observeShownCard(captured, snapshot.id)
         }
     }
 
@@ -511,6 +544,43 @@ class LookupViewModel(
         if (!landed) return
         answeredRequestId = id
         emitLog(if (snapshot == null) "lookup offline -> no snapshot" else "lookup offline -> snapshot")
+        if (snapshot != null) observeShownCard(captured, snapshot.id)
+    }
+
+    // ---- the card observation ---------------------------------------------------
+
+    /** Watch [cardId] in this scope for a revision newer than the one on screen.
+     *
+     *  The store keeps the newest revision of a card it has seen (item 9), and a
+     *  correction saved from the editor or from history lands there while a lookup is
+     *  still running — a local-model lookup takes tens of seconds. A completion that
+     *  beats this scope's own cache read is therefore older than what the store holds,
+     *  and a save made after that read is newer than anything this screen was ever
+     *  told about; neither is visible to a comparison against the card in hand, which
+     *  is why the displayed card is observed for as long as it is displayed and handed
+     *  to [applyCorrection], the one place a saved card may replace a shown one.
+     *
+     *  Strictly newer only: an equal revision says nothing new, and re-applying it
+     *  would rewrite `servedFrom` and clear a [MobileFailure.Storage] warning beside a
+     *  card that has not moved. A submission replaces the watch, because the card it
+     *  starts watching is a different card; [cancel] keeps it, because cancelling ends
+     *  the delivery and not the snapshot. A watch the store cannot answer is a lost
+     *  watch and not a verdict: the screen keeps showing what it already had. */
+    private fun observeShownCard(captured: BackendSession, cardId: String) {
+        observeJob?.cancel()
+        observeJob = workScope.launch {
+            captured.store
+                .observeCard(UUID.fromString(cardId))
+                .catch { emitLog("card observation refused -> storage") }
+                .collect { stored ->
+                    if (stored == null) return@collect
+                    val current = _state.value
+                    val shown = (current.lookup as? LookupState.Complete)?.result?.card ?: current.cachedCard
+                    if (shown != null && shown.id == stored.id && stored.revision > shown.revision) {
+                        applyCorrection(stored)
+                    }
+                }
+        }
     }
 
     // ---- the completion write -------------------------------------------------
