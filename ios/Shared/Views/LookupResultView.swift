@@ -21,11 +21,10 @@ import PhraseMatchCore
 /// `FailureView` only when `MobileFailure.isRetryable` is true, so a non-
 /// retryable failure renders no retry control at all (AC8).
 ///
-/// The editor is the one action gated on a ticket that has not landed: the
-/// `card.edit` control appears for a completed card only — never for a
-/// provisional preview, never for a cached snapshot — and stays disabled until
-/// GH-57.10 connects an editor presenter. The UUID it would pass is the card's
-/// own (AC6).
+/// The editor action is gated on the card's own state: the `card.edit` control
+/// appears for a completed card only — never for a provisional preview, never
+/// for a cached snapshot — and carries the card's own UUID to the editor
+/// presenter `RootView` holds (AC6, GH-122).
 ///
 /// Extension-safe: no `UIApplication`, no window or scene state.
 struct LookupResultView: View {
@@ -128,11 +127,10 @@ struct LookupResultView: View {
             if let onEdit {
                 Button("Edit", action: { onEdit(complete.card.id) })
                     .accessibilityIdentifier("card.edit")
-                    // Disabled until GH-57.10 connects the editor presenter:
-                    // the action exists, carries the card's UUID, and is never
-                    // enabled for a provisional or offline-only result because
-                    // those never render this control.
-                    .disabled(true)
+                    // The editor presenter is connected (GH-122): the action
+                    // carries the card's UUID, and only a completed card ever
+                    // renders this control — a provisional or offline-only
+                    // result never reaches it.
             }
         }
     }

@@ -1,0 +1,124 @@
+import SwiftUI
+import PhraseMatchCore
+
+/// The conflict comparison inside the card editor (GH-122): the retained draft
+/// beside the persisted card the next PUT would replace, in two distinct
+/// read-only sections.
+///
+/// This view decides nothing and acts on nothing. Every action the writer can
+/// take from a conflict — resubmit the retained draft, reload the current
+/// values — belongs to the coordinator, and the editor renders those controls
+/// from the coordinator's own gates (`canSubmit`, `canReload`). What this view
+/// owes the writer is the comparison itself: after a stale revision the draft
+/// is kept exactly as edited and the re-read card is put on review, so both
+/// documents are shown in full — every field the PUT would overwrite — and a
+/// diverged list structure is named as the reason Save is blocked.
+///
+/// Presentation only: no navigation, HTTP or storage, and no visibility
+/// filtering — the comparison shows both target sections whatever the display
+/// preference says, because a conflict is about the card's full content.
+struct ConflictReviewView: View {
+    /// The draft the editor holds: what the next PUT would submit, retained
+    /// through the conflict exactly as the writer last edited it.
+    let draft: CardContent
+
+    /// The persisted card on review — the client's post-conflict re-read —
+    /// whose revision the next resubmission carries.
+    let current: CardEnvelope
+
+    /// Whether the draft's list structure still matches the card on review.
+    /// False means the next PUT would replace lists the form cannot represent,
+    /// which is why the coordinator blocks the resubmission.
+    let structureMatches: Bool
+
+    init(draft: CardContent, current: CardEnvelope, structureMatches: Bool) {
+        self.draft = draft
+        self.current = current
+        self.structureMatches = structureMatches
+    }
+
+    /// The explanation appended when a persisted comparison's list structure
+    /// blocks the resubmission: the next PUT replaces the full content and the
+    /// form cannot add, remove, or reorder entries, so the writer needs to know
+    /// why Save is disabled — and that the draft survives for manual recovery.
+    static let structureMismatchNote =
+        "The current card's entries differ in count from your draft's, "
+        + "so Save is blocked until you close the editor and reopen the "
+        + "card. Your draft stays visible for manual recovery."
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Your draft — kept as edited")
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityIdentifier("review.draft.heading")
+                contentRows(of: draft, tag: "draft")
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("editor.review.draft")
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Current saved values (revision \(current.revision)) — read-only")
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityIdentifier("review.persisted.heading")
+                contentRows(of: current.content, tag: "persisted")
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("editor.review.persisted")
+
+            if !structureMatches {
+                Text(Self.structureMismatchNote)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .accessibilityIdentifier("editor.structureNote")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // The container carries the identifier naming the comparison itself;
+        // its children keep their own identifiers and stay individually
+        // visible inside it.
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("editor.conflictReview")
+    }
+
+    /// One document's every stored value, read-only: the meaning, each
+    /// variant's phrase, register, closeness note and example, each warning's
+    /// phrase and note, the usage notes, and the origin status and note. The
+    /// PUT replaces the *full* content, so reviewing only the ranked phrases
+    /// would hide the fields it silently overwrites.
+    @ViewBuilder
+    private func contentRows(of content: CardContent, tag: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Meaning: \(content.meaning)")
+                .accessibilityIdentifier("review.\(tag).meaning")
+
+            ForEach(Array(content.targets.enumerated()), id: \.offset) { _, target in
+                Text("\(CardPresentation.languageName(target.language)) — read-only")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                ForEach(Array(target.variants.enumerated()), id: \.offset) { index, variant in
+                    Text("\(index + 1). \(variant.phrase) — \(variant.register)")
+                        .accessibilityIdentifier(
+                            "review.\(tag).variant.\(target.language).\(index + 1)")
+                    Text("Closeness note: \(variant.closenessNote)")
+                    Text("Example: \(variant.example)")
+                }
+                ForEach(Array(target.warnings.enumerated()), id: \.offset) { index, warning in
+                    Text("⚠︎ \(warning.phrase): \(warning.note)")
+                        .accessibilityIdentifier(
+                            "review.\(tag).warning.\(target.language).\(index + 1)")
+                }
+            }
+
+            ForEach(Array(content.usageNotes.enumerated()), id: \.offset) { index, note in
+                Text("Usage note: • \(note)")
+                    .accessibilityIdentifier("review.\(tag).usage.\(index + 1)")
+            }
+
+            Text("Origin (\(CardPresentation.originLabel(content.origin.status))): "
+                + "\(content.origin.note)")
+                .accessibilityIdentifier("review.\(tag).origin")
+        }
+        .font(.caption)
+    }
+}

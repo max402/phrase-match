@@ -1,5 +1,6 @@
 import Network
 import SwiftUI
+import PhraseMatchCore
 
 /// Root of the iOS scene: the only place that owns navigation.
 ///
@@ -30,6 +31,13 @@ import SwiftUI
 /// coordinator is, retired with the session it was built on — and the card route is opened by
 /// the selection itself and its selection cleared when the route is left, so going back to the
 /// list ends the open card instead of leaving one behind (see `historyRouteContent`).
+///
+/// The card editor (GH-122) hangs off the selection both entry points' `onEdit` carry: a sheet
+/// over one `CardEditorCoordinator` built for the active session and held by the same rebuild
+/// rule, opened on the card's UUID and dismissed — with its coordinator retired — when the
+/// sheet's own close path ends. A successful save is handed to both the lookup and the history
+/// coordinators, each of which replaces the card on its screen only when it is that card
+/// (see `rebuildEditorCoordinatorIfNeeded`).
 struct RootView: View {
     let model: AppModel
 
@@ -53,10 +61,16 @@ struct RootView: View {
     @State private var historyPath: [HistoryRoute] = []
 
     /// The card whose editor the user asked for, by the UUID the lookup and
-    /// history screens' `onEdit` carry. Nothing presents an editor yet —
-    /// GH-57.10 connects the presenter and starts consuming this selection —
-    /// so the stored value is the whole of what this screen does with it today.
-    @State private var selectedCardID: UUID?
+    /// history screens' `onEdit` carry (GH-122): while it holds a value, the
+    /// editor sheet is up over the stack, and clearing it — the sheet's own
+    /// close path — dismisses the editor and retires its coordinator.
+    @State private var editorSelection: EditorSelection?
+
+    /// The editor coordinator for the active session, held and rebuilt by the
+    /// same rule as the lookup and history coordinators above: one coordinator
+    /// per session, replaced — and the old one retired with its session — when
+    /// the backend changes (GH-122).
+    @State private var editorHolder = EditorCoordinatorHolder()
 
     var body: some View {
         NavigationStack(path: $historyPath) {
@@ -73,11 +87,17 @@ struct RootView: View {
             }
         }
         .id(model.session?.id)
+        .sheet(item: $editorSelection) { selection in
+            editorSheet(cardID: selection.id)
+        }
         .onChange(of: model.session?.id) { _, _ in
             // The stack above is keyed to the session's identity and is
             // discarded with it; the path is RootView's own state and would
-            // otherwise re-apply a stale route to the rebuilt stack.
+            // otherwise re-apply a stale route to the rebuilt stack. The
+            // editor selection goes with them: it named a card of the
+            // replaced backend, and its sheet is dismissed with it (GH-122).
             historyPath = []
+            editorSelection = nil
         }
         .onChange(of: historyPath) { _, path in
             // Leaving the card detail route — by its back control or by
@@ -87,7 +107,13 @@ struct RootView: View {
             Self.rebuildHistoryCoordinatorIfNeeded(session, in: historyHolder).clearSelection()
         }
         .overlay(alignment: .bottomTrailing) {
-            fixtureStageControls
+            // The editor sheet carries its own copy of the stage controls
+            // while it is up (see `editorSheet`), and this one is covered by
+            // the sheet anyway; dropping it then keeps every control's
+            // identifier unique for a test driving the open editor.
+            if editorSelection == nil {
+                fixtureStageControls
+            }
         }
     }
 
@@ -113,7 +139,7 @@ struct RootView: View {
         let cardState = historyCoordinator.cardState
         return LookupView(coordinator: coordinator,
                           targets: model.settings.targets,
-                          onEdit: { cardID in selectedCardID = cardID })
+                          onEdit: { cardID in editorSelection = EditorSelection(id: cardID) })
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("History") {
@@ -142,10 +168,47 @@ struct RootView: View {
             }
     }
 
+    /// The editor sheet (GH-122) the `editorSelection` selection opens: the
+    /// card's editor over the coordinator the active session holds, opened on
+    /// the card's own UUID the moment the sheet appears.
+    ///
+    /// A fixture launch also carries the stage controls over the sheet: the
+    /// sheet covers the stack's own copy of them, and a test driving an open
+    /// editor needs the controls — including the out-of-band card change that
+    /// makes its next save stale — while the editor is up.
+    @MainActor
+    @ViewBuilder
+    private func editorSheet(cardID: UUID) -> some View {
+        if let session = model.session {
+            let coordinator = Self.rebuildEditorCoordinatorIfNeeded(session,
+                                                                    in: editorHolder,
+                                                                    lookupHolder: coordinatorHolder,
+                                                                    historyHolder: historyHolder)
+            VStack(spacing: 0) {
+                fixtureStageControls
+                CardEditorView(coordinator: coordinator, onClose: { dismissEditor() })
+            }
+            .task { coordinator.open(cardID: cardID) }
+        }
+    }
+
+    /// Close the editor sheet and retire its coordinator: the sheet's close
+    /// path — a clean close, or an explicit discard decision — ends here. The
+    /// persisted card is untouched; a close issues no save.
+    @MainActor
+    private func dismissEditor() {
+        if let session = model.session {
+            Self.rebuildEditorCoordinatorIfNeeded(session,
+                                                  in: editorHolder,
+                                                  lookupHolder: coordinatorHolder,
+                                                  historyHolder: historyHolder).cancel()
+        }
+        editorSelection = nil
+    }
+
     /// The content of one history route (GH-121), over the coordinator the
     /// active session holds: the list, or the card detail the open selection
-    /// opened. Both hand the session's edit action to the card's own UUID;
-    /// nothing presents an editor yet (GH-57.10).
+    /// opened. Both hand the session's edit action to the card's own UUID.
     @MainActor
     @ViewBuilder
     private func historyRouteContent(_ route: HistoryRoute) -> some View {
@@ -156,11 +219,11 @@ struct RootView: View {
             case .list:
                 HistoryView(coordinator: coordinator,
                             targets: model.settings.targets,
-                            onEdit: { cardID in selectedCardID = cardID })
+                            onEdit: { cardID in editorSelection = EditorSelection(id: cardID) })
             case .cardDetail:
                 HistoryCardView(coordinator: coordinator,
                                 targets: model.settings.targets,
-                                onEdit: { cardID in selectedCardID = cardID })
+                                onEdit: { cardID in editorSelection = EditorSelection(id: cardID) })
             }
         }
     }
@@ -237,13 +300,54 @@ struct RootView: View {
         return coordinator
     }
 
-    /// The two stage gates a fixture-backed launch is holding, identified the way a UI test
-    /// reaches them: `fixture.releasePreview` and `fixture.releaseTerminal`.
+    /// Return the editor coordinator the holder already holds for `session`,
+    /// building a new one only when the held coordinator belongs to another
+    /// session (or there is none) — the same rebuild rule the lookup and
+    /// history coordinators follow, for the same reason (GH-122).
+    ///
+    /// The new coordinator is the one the editor form drives: built over the
+    /// session's own client and store, gated on the device's own reachability
+    /// exactly like the history surface's edit action, and registered with the
+    /// session's cancellations so replacing the backend retires it with the
+    /// lookup. Its `onSaved` is the "update the active lookup or history"
+    /// hand-off: the coordinator has already PUT the correction and upserted
+    /// the snapshot by then, so the saved card is pushed into both surfaces —
+    /// each of which applies it only when the card on its screen is that card
+    /// at an equal or older revision, and ignores it otherwise.
+    @MainActor
+    static func rebuildEditorCoordinatorIfNeeded(_ session: BackendSession,
+                                                 in holder: EditorCoordinatorHolder,
+                                                 lookupHolder: CoordinatorHolder,
+                                                 historyHolder: HistoryCoordinatorHolder)
+        -> CardEditorCoordinator {
+        if let coordinator = holder.coordinator, holder.sessionID == session.id {
+            return coordinator
+        }
+        let reachability = Reachability.shared
+        let coordinator = CardEditorCoordinator(
+            client: session.client,
+            store: session.store,
+            isOffline: { !reachability.isOnline },
+            onSaved: { card in
+                rebuildCoordinatorIfNeeded(session, in: lookupHolder).applyCorrection(card)
+                rebuildHistoryCoordinatorIfNeeded(session, in: historyHolder)
+                    .applyCorrection(card)
+            })
+        session.registerCancellation { coordinator.cancel() }
+        holder.coordinator = coordinator
+        holder.sessionID = session.id
+        return coordinator
+    }
+
+    /// The stage controls a fixture-backed launch is holding, identified the way a UI test
+    /// reaches them: `fixture.releasePreview`, `fixture.releaseTerminal`, and the out-of-band
+    /// card change `fixture.changeCard` (GH-122).
     ///
     /// Tapping one opens that gate in this process, which is the only way a test driving the app
     /// from outside can let a held frame through — the transport that is waiting lives here, not
-    /// in the test runner's process. For a launch that installed no fixture, and for every
-    /// Release build, this is nothing.
+    /// in the test runner's process. "Change card" moves the served card behind any editor that
+    /// is still open on an older revision, so its next save is genuinely stale. For a launch that
+    /// installed no fixture, and for every Release build, this is nothing.
     @ViewBuilder
     private var fixtureStageControls: some View {
         #if DEBUG
@@ -258,6 +362,28 @@ struct RootView: View {
                     FixtureURLProtocol.releaseTerminal()
                 }
                 .accessibilityIdentifier("fixture.releaseTerminal")
+
+                Button("Change card") {
+                    FixtureURLProtocol.advanceCurrentCard { envelope in
+                        var changed = envelope
+                        changed.revision += 1
+                        // The out-of-band write also changes the structure: one
+                        // more English variant than the card an open editor
+                        // holds, which is what blocks its resubmission after
+                        // the conflict.
+                        if let index = changed.content.targets.firstIndex(where: {
+                            $0.language == CardPresentation.englishLanguage
+                        }) {
+                            changed.content.targets[index].variants.append(
+                                CardVariant(phrase: "to make a big deal of it",
+                                            register: "informal",
+                                            closenessNote: "Added out of band.",
+                                            example: "An out-of-band example."))
+                        }
+                        return changed
+                    }
+                }
+                .accessibilityIdentifier("fixture.changeCard")
             }
             .padding()
         }
@@ -282,6 +408,22 @@ final class CoordinatorHolder {
 final class HistoryCoordinatorHolder {
     var sessionID: UUID?
     var coordinator: HistoryCoordinator?
+}
+
+/// The card the editor sheet is open for (GH-122): the UUID the lookup and
+/// history screens' `onEdit` carry, wrapped so the sheet's `item:` binding has
+/// an identity to dismiss by.
+struct EditorSelection: Identifiable {
+    let id: UUID
+}
+
+/// The editor coordinator RootView holds, tagged with the session identity it
+/// was built for, and held and rebuilt by exactly the rule `CoordinatorHolder`
+/// follows: one coordinator for the active session, replaced when the backend
+/// changes (GH-122).
+final class EditorCoordinatorHolder {
+    var sessionID: UUID?
+    var coordinator: CardEditorCoordinator?
 }
 
 /// Whether the device has a network path. A Debug `-PMOffline YES` launch is always offline.
