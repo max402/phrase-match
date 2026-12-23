@@ -11,7 +11,7 @@
 		AA0000000000000000000011 /* PhraseMatchCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA000000000000000000000E /* PhraseMatchCore */; };
 		AA0000000000000000000012 /* fixtures in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000008 /* fixtures */; };
 		AA0000000000000000000064 /* PhraseMatchCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA000000000000000000006F /* PhraseMatchCore */; };
-		AA0000000000000000000065 /* PhraseMatchShare.app in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000060 /* PhraseMatchShare.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AA0000000000000000000065 /* PhraseMatchShare.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000060 /* PhraseMatchShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -45,7 +45,7 @@
 			dstPath = "";
 			dstSubfolderSpec = 13;
 			files = (
-				AA0000000000000000000065 /* PhraseMatchShare.app in Embed App Extensions */,
+				AA0000000000000000000065 /* PhraseMatchShare.appex in Embed App Extensions */,
 			);
 			name = "Embed App Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -57,7 +57,7 @@
 		AA0000000000000000000009 /* PhraseMatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PhraseMatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA000000000000000000000A /* PhraseMatchTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.plug-in; includeInIndex = 0; path = PhraseMatchTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA000000000000000000000B /* PhraseMatchUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.plug-in; includeInIndex = 0; path = PhraseMatchUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
-		AA0000000000000000000060 /* PhraseMatchShare.app */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = PhraseMatchShare.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA0000000000000000000060 /* PhraseMatchShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = PhraseMatchShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -149,7 +149,7 @@
 				AA0000000000000000000009 /* PhraseMatch.app */,
 				AA000000000000000000000A /* PhraseMatchTests.xctest */,
 				AA000000000000000000000B /* PhraseMatchUITests.xctest */,
-				AA0000000000000000000060 /* PhraseMatchShare.app */,
+				AA0000000000000000000060 /* PhraseMatchShare.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -253,7 +253,7 @@
 				AA000000000000000000006F /* PhraseMatchCore */,
 			);
 			productName = PhraseMatchShare;
-			productReference = AA0000000000000000000060 /* PhraseMatchShare.app */;
+			productReference = AA0000000000000000000060 /* PhraseMatchShare.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
