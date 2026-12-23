@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import dev.phrasematch.android.onboarding.SUPPORTED_SOURCE_LANGUAGES
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -20,8 +21,8 @@ import kotlinx.coroutines.runBlocking
  *  nothing but the settings value.
  *
  *  First launch and an explicit clear are distinct states and the store is
- *  what tells them apart. Nothing ever saved leaves the three stored keys
- *  empty, and an empty store means *first launch*: [settings] then emits the
+ *  what tells them apart. Nothing ever saved leaves the stored keys empty,
+ *  and an empty store means *first launch*: [settings] then emits the
  *  injected [defaults] (a Debug emulator's loopback URL; null everywhere
  *  else). The first save writes a marker alongside the value, so a later
  *  `AppSettings(null)` save is an explicit clear that survives every
@@ -57,6 +58,8 @@ class DataStoreSettingsStore(
                 preferences[KeyBaseUrl] = baseUrl
             }
             preferences[KeyTargets] = settings.targets.name
+            preferences[KeySourceLanguage] = settings.sourceLanguage
+            preferences[KeyOnboardingDone] = settings.onboardingDone
         }
     }
 
@@ -78,14 +81,24 @@ class DataStoreSettingsStore(
     }
 
     /** The stored settings, or null when nothing has ever been saved —
-     *  first launch, which is where [defaults] apply instead. */
+     *  first launch, which is where [defaults] apply instead. A store saved
+     *  before the onboarding fields existed carries only the old keys: the
+     *  missing source language reads as the first supported one and the
+     *  missing flag as onboarding done, so an existing installation is never
+     *  sent back through onboarding. A stored source this build no longer
+     *  supports reads as the first supported one, the same rule a saved
+     *  value that no longer parses follows. */
     private fun decode(preferences: Preferences): AppSettings? {
         if (preferences[KeySaved] != true) return null
         val storedTargets = preferences[KeyTargets]
+        val storedSource = preferences[KeySourceLanguage]
         return AppSettings(
             baseUrl = preferences[KeyBaseUrl],
             targets = TargetVisibility.entries.firstOrNull { it.name == storedTargets }
                 ?: TargetVisibility.BOTH,
+            sourceLanguage = SUPPORTED_SOURCE_LANGUAGES.firstOrNull { it == storedSource }
+                ?: SUPPORTED_SOURCE_LANGUAGES.first(),
+            onboardingDone = preferences[KeyOnboardingDone] ?: true,
         )
     }
 
@@ -94,6 +107,8 @@ class DataStoreSettingsStore(
         private val KeySaved = booleanPreferencesKey("settings_saved")
         private val KeyBaseUrl = stringPreferencesKey("base_url")
         private val KeyTargets = stringPreferencesKey("targets")
+        private val KeySourceLanguage = stringPreferencesKey("source_language")
+        private val KeyOnboardingDone = booleanPreferencesKey("onboarding_done")
 
         /** The file [createDefault] opens, in the same
          *  `filesDir/datastore/` location the `preferencesDataStore` delegate

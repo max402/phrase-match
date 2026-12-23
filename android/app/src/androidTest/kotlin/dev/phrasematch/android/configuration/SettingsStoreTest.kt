@@ -13,9 +13,13 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextClearance
+import androidx.compose.ui.test.hasTestTag
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -159,13 +163,24 @@ class SettingsStoreTest {
             runBlocking {
                 store.save(AppSettings("https://pilot.example.org", TargetVisibility.BOTH))
                 assertEquals(
-                    setOf("settings_saved", "base_url", "targets"),
+                    setOf(
+                        "settings_saved",
+                        "base_url",
+                        "targets",
+                        "source_language",
+                        "onboarding_done",
+                    ),
                     dataStore.data.first().asMap().keys.map { it.name }.toSet(),
                 )
                 store.save(AppSettings(null, TargetVisibility.GERMAN))
-                // AC16: even a cleared URL keeps only the three settings keys.
+                // AC16: even a cleared URL keeps only the settings keys.
                 assertEquals(
-                    setOf("settings_saved", "targets"),
+                    setOf(
+                        "settings_saved",
+                        "targets",
+                        "source_language",
+                        "onboarding_done",
+                    ),
                     dataStore.data.first().asMap().keys.map { it.name }.toSet(),
                 )
             }
@@ -312,9 +327,136 @@ class SettingsStoreTest {
     @Test
     fun launchedMainActivityOffersSettingsAlongsideTheLookupField() {
         ActivityScenario.launch(MainActivity::class.java).use {
+            // A fresh install meets the first-launch onboarding (GH-256);
+            // an installation that already completed it goes straight to
+            // the lookup screen. Both end at the same place.
+            clickContinueIfOnboardingIsShown()
             composeRule.onNodeWithTag("lookup.input").assertExists()
             composeRule.onNodeWithTag("settings.open").assertExists()
         }
+    }
+
+    // ---- the onboarding fields --------------------------------------------------
+
+    @Test
+    fun sourceLanguageAndOnboardingFlagSurviveReopen() {
+        val file = newStoreFile()
+        val defaults = AppSettings("http://127.0.0.1:8080")
+        try {
+            val first = DataStoreSettingsStore.create(file, defaults)
+            runBlocking {
+                first.save(
+                    AppSettings(
+                        baseUrl = "https://pilot.example.org",
+                        targets = TargetVisibility.GERMAN,
+                        sourceLanguage = "ru",
+                        onboardingDone = false,
+                    ),
+                )
+            }
+            first.close()
+
+            // Reopening is only possible because the first instance was
+            // closed — DataStore permits one live instance per file.
+            val second = DataStoreSettingsStore.create(file, defaults)
+            runBlocking {
+                // AC8: the source language and the onboarding flag come
+                // back exactly as they were saved.
+                assertEquals(
+                    AppSettings(
+                        baseUrl = "https://pilot.example.org",
+                        targets = TargetVisibility.GERMAN,
+                        sourceLanguage = "ru",
+                        onboardingDone = false,
+                    ),
+                    second.settings.first(),
+                )
+            }
+            second.close()
+        } finally {
+            deleteStoreFiles(file)
+        }
+    }
+
+    @Test
+    fun storeSavedBeforeOnboardingReadsAsDone() {
+        val file = newStoreFile()
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob())
+        val dataStore: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+            scope = scope,
+            produceFile = { file },
+        )
+        val store = DataStoreSettingsStore(
+            dataStore,
+            AppSettings("http://127.0.0.1:8080"),
+            scope,
+        )
+        try {
+            runBlocking {
+                // A save from a build that predates the onboarding fields:
+                // only the old keys exist in the file.
+                dataStore.edit { preferences ->
+                    preferences[booleanPreferencesKey("settings_saved")] = true
+                    preferences[stringPreferencesKey("base_url")] = "https://legacy.example.org"
+                    preferences[stringPreferencesKey("targets")] = TargetVisibility.GERMAN.name
+                }
+                val settings = store.settings.first()
+                // AC9: the missing source language reads as the first
+                // supported one and the missing flag as onboarding done —
+                // an existing installation is never sent back through
+                // onboarding, and its stored URL and targets survive.
+                assertEquals("ru", settings.sourceLanguage)
+                assertTrue(settings.onboardingDone)
+                assertEquals("https://legacy.example.org", settings.baseUrl)
+                assertEquals(TargetVisibility.GERMAN, settings.targets)
+            }
+        } finally {
+            store.close()
+            deleteStoreFiles(file)
+        }
+    }
+
+    @Test
+    fun settingsScreenSaveKeepsOnboardingFields() {
+        val saved = mutableListOf<AppSettings>()
+        composeRule.setContent {
+            SettingsScreen(
+                settings = AppSettings(
+                    baseUrl = "https://pilot.example.org",
+                    targets = TargetVisibility.GERMAN,
+                    sourceLanguage = "ru",
+                    onboardingDone = false,
+                ),
+                onSave = { saved += it },
+                onBack = {},
+            )
+        }
+
+        // AC10: Save hands over the settings it was given, the onboarding
+        // fields untouched.
+        composeRule.onNodeWithTag("settings.save").performClick()
+        assertEquals(
+            AppSettings(
+                baseUrl = "https://pilot.example.org",
+                targets = TargetVisibility.GERMAN,
+                sourceLanguage = "ru",
+                onboardingDone = false,
+            ),
+            saved.last(),
+        )
+
+        // The explicit Clear action nulls only the URL — the onboarding
+        // fields stay exactly as they were given.
+        composeRule.onNodeWithTag("settings.clear").performClick()
+        assertEquals(
+            AppSettings(
+                baseUrl = null,
+                targets = TargetVisibility.GERMAN,
+                sourceLanguage = "ru",
+                onboardingDone = false,
+            ),
+            saved.last(),
+        )
     }
 
     @Test
@@ -382,6 +524,29 @@ class SettingsStoreTest {
     }
 
     // ---- helpers ----------------------------------------------------------------
+
+    /** Completes the first-launch onboarding when the launched activity is
+     *  showing it, and waits for the lookup screen either way: a fresh
+     *  install meets onboarding, an installation that already completed it
+     *  goes straight to lookup, and which of the two this is depends only
+     *  on what ran before. */
+    private fun clickContinueIfOnboardingIsShown() {
+        composeRule.waitUntil(10_000) {
+            composeRule.onAllNodes(hasTestTag("onboarding.continue"))
+                .fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodes(hasTestTag("lookup.input"))
+                    .fetchSemanticsNodes().isNotEmpty()
+        }
+        val onboardingShown = composeRule.onAllNodes(hasTestTag("onboarding.continue"))
+            .fetchSemanticsNodes().isNotEmpty()
+        if (onboardingShown) {
+            composeRule.onNodeWithTag("onboarding.continue").performClick()
+            composeRule.waitUntil(10_000) {
+                composeRule.onAllNodes(hasTestTag("lookup.input"))
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+        }
+    }
 
     /** Clicks a node through its OnClick accessibility action.
      *

@@ -9,6 +9,7 @@ import dev.phrasematch.android.configuration.DataStoreSettingsStore
 import dev.phrasematch.android.configuration.NetworkPolicy
 import dev.phrasematch.android.network.ClientConfiguration
 import dev.phrasematch.android.network.OkHttpPhraseMatchClient
+import dev.phrasematch.android.onboarding.detectDefaultSource
 import dev.phrasematch.android.persistence.PhraseMatchDatabase
 import dev.phrasematch.android.persistence.RoomCardStore
 
@@ -42,6 +43,8 @@ class PhraseMatchApplication : Application() {
                     isDebugBuild = BuildConfig.DEBUG,
                     isEmulatorHardware = isEmulatorHardware(),
                 ),
+                sourceLanguage = detectDefaultSource(application),
+                onboardingDone = false,
             )
             return AppContainer(
                 settingsStore = DataStoreSettingsStore.createDefault(application, defaults),

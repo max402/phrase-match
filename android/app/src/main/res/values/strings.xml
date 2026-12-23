@@ -3,6 +3,17 @@
     <string name="app_name">PhraseMatch</string>
     <string name="lookup_input">Search a phrase</string>
 
+    <!-- The first-launch onboarding (GH-256): the source language the
+         writer composes in and the target languages they want to see. -->
+    <string name="onboarding_title">Choose your languages</string>
+    <string name="onboarding_source_label">I write in</string>
+    <string name="onboarding_source_russian">Russian</string>
+    <string name="onboarding_target_label">Show me results in</string>
+    <string name="onboarding_target_german">German</string>
+    <string name="onboarding_target_english">English</string>
+    <string name="onboarding_continue">Continue</string>
+    <string name="onboarding_error">The choices could not be saved. Nothing has changed.</string>
+
     <string name="settings_open">Settings</string>
     <string name="settings_unconfigured">No backend configured yet. Open Settings to choose one.</string>
     <string name="settings_title">Backend settings</string>
