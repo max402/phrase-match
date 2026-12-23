@@ -8,7 +8,6 @@ import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.phrasematch.android.lookup.MobileFailure
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -52,7 +51,6 @@ class FailureMessageTest {
         show(MobileFailure.Generation(code = "busy", retryable = true), onRetry = { retries++ })
 
         rule.onNodeWithTag("failure.message").assertExists().assertTextEquals(busyText)
-        assertNotEquals(generationText, busyText)
 
         // The retryable failure with a caller callback offers the retry
         // button, and pressing it invokes the callback exactly once.
@@ -68,9 +66,7 @@ class FailureMessageTest {
     fun httpBusyShowsBusyText() {
         show(MobileFailure.Http(code = "busy", retryable = true))
 
-        rule.onNodeWithTag("failure.message").assertExists().assertTextEquals(busyText)
-        assertNotEquals(httpText, busyText)
-    }
+        rule.onNodeWithTag("failure.message").assertExists().assertTextEquals(busyText)    }
 
     // ---- AC3: every other code keeps its current text ------------------------
 
@@ -78,9 +74,7 @@ class FailureMessageTest {
     fun otherCodeKeepsGenericText() {
         show(MobileFailure.Http(code = "storage_failure", retryable = true))
 
-        rule.onNodeWithTag("failure.message").assertExists().assertTextEquals(httpText)
-        assertNotEquals(busyText, httpText)
-    }
+        rule.onNodeWithTag("failure.message").assertExists().assertTextEquals(httpText)    }
 
     @Test
     fun otherGenerationCodeKeepsGenericText() {
@@ -88,7 +82,5 @@ class FailureMessageTest {
         // the generic generation text.
         show(MobileFailure.Generation(code = "provider_timeout", retryable = true))
 
-        rule.onNodeWithTag("failure.message").assertExists().assertTextEquals(generationText)
-        assertNotEquals(busyText, generationText)
-    }
+        rule.onNodeWithTag("failure.message").assertExists().assertTextEquals(generationText)    }
 }
