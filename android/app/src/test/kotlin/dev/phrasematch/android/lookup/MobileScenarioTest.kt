@@ -302,7 +302,7 @@ class MobileScenarioTest {
             if (offline) {
                 assertEquals("$id: an offline submission reported another kind of failure", MobileFailure.Offline, failure)
             }
-            if (scenario.stimulus == "interrupted") {
+            if (scenario.stimulus == "eof-after-preview") {
                 assertEquals("$id: a stream that stopped before its result is not an interrupted lookup", MobileFailure.Interrupted, failure)
                 assertTrue("$id: an interrupted lookup refused a retry", failure!!.retryable)
             }
