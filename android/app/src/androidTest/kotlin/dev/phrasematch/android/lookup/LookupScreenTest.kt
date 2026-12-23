@@ -14,7 +14,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -674,9 +674,9 @@ class LookupScreenTest {
         backend.releaseTerminal()
         composeRule.waitUntil(10_000) { exists("lookup.complete") }
 
-        // The History action stays disabled until GH-58.9 connects the
-        // history destination.
-        composeRule.onNodeWithTag("navigation.history").assertIsNotEnabled()
+        // The History action is live: GH-127 connected the history
+        // destination.
+        composeRule.onNodeWithTag("navigation.history").assertIsEnabled()
 
         // The completed card's editor action carries the card's UUID — and
         // it reaches the next screen as that destination's argument, never

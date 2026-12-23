@@ -56,11 +56,23 @@
 
     <string name="navigation_history">History</string>
 
-    <!-- Reserved destinations: the routes are contracted now, the screens
-         arrive with their implementation tickets (history: GH-58.9, editor:
-         GH-58.10). -->
-    <string name="reserved_history">History is not connected yet.</string>
-    <string name="reserved_history_card">History card %1$s</string>
+    <!-- The history surface (GH-127, part of #58). The two scopes are named
+         as the two collections they are: this device\'s own submissions and
+         the server\'s history cached on this device. -->
+    <string name="history_scope_device">On this device</string>
+    <string name="history_scope_server">On the server</string>
+    <string name="history_offline">Offline — showing the history saved on this device.</string>
+    <string name="history_empty_device">Nothing has been looked up on this device yet.</string>
+    <string name="history_empty_server">No server history is saved on this device yet.</string>
+    <string name="history_loading">Loading history…</string>
+    <string name="history_loading_more">Loading more…</string>
+    <string name="history_load_more">Load more</string>
+    <string name="history_back">Back</string>
+    <string name="history_card_loading">Loading the card…</string>
+    <string name="history_card_unavailable">This card is not saved on this device.</string>
+
+    <!-- Reserved destination: the route is contracted now, the screen
+         arrives with its implementation ticket (editor: GH-58.10). -->
     <string name="reserved_editor">Editor for %1$s</string>
 
     <string name="failure_invalid_input">Type a phrase to look up.</string>
