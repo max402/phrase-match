@@ -47,6 +47,7 @@ fun LookupScreen(
     onRetry: () -> Unit,
     onEdit: (UUID) -> Unit,
     onSettings: () -> Unit,
+    onTargetsChange: ((TargetVisibility) -> Unit)? = null,
 ) {
     Column(
         modifier = Modifier
@@ -74,6 +75,7 @@ fun LookupScreen(
             targets = targets,
             onRetry = onRetry,
             onEdit = onEdit,
+            onTargetsChange = onTargetsChange,
         )
 
         if (state.failure is MobileFailure.NotConfigured) {

@@ -45,6 +45,13 @@ import java.util.UUID
  *  action exactly when the caller supplied [onEdit] — a host with no editor route
  *  passes null and shows no control that would do nothing.
  *
+ *  The target selector (GH-251) appears exactly when the caller supplied
+ *  [onTargetsChange] *and* a card is on screen to filter — a preview, a
+ *  completed card, or the cached snapshot. One selector serves the whole
+ *  surface: the visibility it switches is the surface's, not one card's, so a
+ *  completed card beside a cached snapshot never shows two. A host with no
+ *  switch of its own passes null and sees no control that would do nothing.
+ *
  *  Stateless: everything it shows comes from [state], and every action is a
  *  callback the caller supplied. */
 @Composable
@@ -53,11 +60,17 @@ fun LookupResult(
     targets: TargetVisibility,
     onRetry: () -> Unit,
     onEdit: ((UUID) -> Unit)?,
+    onTargetsChange: ((TargetVisibility) -> Unit)? = null,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        val switchTargets = onTargetsChange
+        if (switchTargets != null && showsACard(state)) {
+            TargetSelector(targets = targets, onSelect = switchTargets)
+        }
+
         when (val lookup = state.lookup) {
             is LookupState.Idle -> Unit
 
@@ -137,8 +150,7 @@ private fun ProgressRow() {
  *  beside it. */
 @Composable
 private fun CachedSection(state: LookupScreenState, targets: TargetVisibility) {
-    val cached = state.cachedCard ?: return
-    if (isShownAsComplete(cached, state.lookup)) return
+    if (!showsCachedCard(state)) return
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -152,8 +164,22 @@ private fun CachedSection(state: LookupScreenState, targets: TargetVisibility) {
             color = MaterialTheme.colorScheme.secondary,
             modifier = Modifier.testTag("lookup.cached"),
         )
-        CardDetail(card = cached, targets = targets)
+        CardDetail(card = requireNotNull(state.cachedCard), targets = targets)
     }
+}
+
+/** Whether any card is on screen for the target selector to filter: a
+ *  preview, a completed card, or the cached snapshot when it is not the
+ *  completed card itself. */
+private fun showsACard(state: LookupScreenState): Boolean =
+    state.lookup is LookupState.Provisional ||
+        state.lookup is LookupState.Complete ||
+        showsCachedCard(state)
+
+/** Whether the cached snapshot is on screen as its own readable card. */
+private fun showsCachedCard(state: LookupScreenState): Boolean {
+    val cached = state.cachedCard ?: return false
+    return !isShownAsComplete(cached, state.lookup)
 }
 
 /** Whether the on-screen completed card *is* this snapshot. */

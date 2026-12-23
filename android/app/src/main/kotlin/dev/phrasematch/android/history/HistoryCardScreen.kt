@@ -23,6 +23,7 @@ import dev.phrasematch.android.R
 import dev.phrasematch.android.configuration.TargetVisibility
 import dev.phrasematch.android.ui.CardDetail
 import dev.phrasematch.android.ui.FailureMessage
+import dev.phrasematch.android.ui.TargetSelector
 import java.util.UUID
 
 /** The opened history card (GH-127, part of #58): the selected card rendered
@@ -43,6 +44,7 @@ fun HistoryCardScreen(
     targets: TargetVisibility,
     onEdit: (UUID) -> Unit,
     onBack: () -> Unit,
+    onTargetsChange: ((TargetVisibility) -> Unit)? = null,
 ) {
     Column(
         modifier = Modifier
@@ -71,6 +73,12 @@ fun HistoryCardScreen(
                     targets = targets,
                     modifier = Modifier.testTag("history.card"),
                 )
+                // The target switch (GH-251) appears only with a card to
+                // filter and only where the host supplied the callback; with
+                // no selection there is nothing on screen to switch.
+                if (onTargetsChange != null) {
+                    TargetSelector(targets = targets, onSelect = onTargetsChange)
+                }
                 // Edit only for an online completed selection (AC3): the card
                 // is shown and the backend is there to save over.
                 if (!state.offline) {

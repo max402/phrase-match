@@ -54,6 +54,12 @@
     <string name="lookup_cached_refreshing">Saved copy — refreshing</string>
     <string name="card_edit">Edit</string>
 
+    <!-- The target switch on a card (GH-251): the same three choices
+         Settings offers, right beside the result. -->
+    <string name="target_selector_both">Both</string>
+    <string name="target_selector_german">German</string>
+    <string name="target_selector_english">English</string>
+
     <string name="navigation_history">History</string>
 
     <!-- The history surface (GH-127, part of #58). The two scopes are named
