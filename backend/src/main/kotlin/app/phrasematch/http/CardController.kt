@@ -57,6 +57,20 @@ import org.springframework.web.bind.annotation.RestController
  * routes pick it up from there and nothing here duplicates it. The 32 KiB cap
  * applied below is the part §4 places on the correction body itself, checked
  * before decoding.
+ *
+ * **Who may save (GH-163).** The `GET` reads published knowledge and is open to
+ * every caller §2 admits, in both development modes: reading a card needs no
+ * account and needs no administrator. The `PUT` is a direct edit of stored
+ * knowledge, and its access rule is the deployment's mode, applied by
+ * [AdminAccessFilter] before this controller is reached — in
+ * [app.phrasematch.identity.DevelopmentMode.POC] the local installation the
+ * route was built for, whose own loopback origin *is* the trust boundary, and in
+ * [app.phrasematch.identity.DevelopmentMode.SHARED] an enrolled administrator
+ * only. That is why an ordinary account's save in shared mode is answered `401`
+ * or `403` rather than with the precondition and body verdicts above: the caller
+ * was refused before any of this ran, and the stored card's revision did not
+ * move. Nothing here duplicates that check — the §4 contract verdicts below stay
+ * this controller's, and they are what an admitted caller can still provoke.
  */
 @RestController
 @RequestMapping("/api/v1/cards")

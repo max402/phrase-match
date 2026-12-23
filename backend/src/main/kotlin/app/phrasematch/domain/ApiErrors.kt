@@ -4,9 +4,10 @@ import com.fasterxml.jackson.annotation.JsonProperty
 
 /**
  * The before-the-stream error envelope (§4): every non-SSE failure — a bad
- * request body, a disallowed origin, a missing card, a stale or absent edit
- * precondition, an oversized or wrong-type body, overload, or a storage
- * failure — answers with exactly this JSON shape and one of these codes.
+ * request body, a disallowed origin, an absent session credential, a missing
+ * administrator grant, a missing card, a stale or absent edit precondition, an
+ * oversized or wrong-type body, overload, or a storage failure — answers with
+ * exactly this JSON shape and one of these codes.
  * The code carries its own HTTP [status] and default [retryable] behavior,
  * so no route can accidentally promise a retry the contract forbids.
  * "Never include SQL, stack traces, or provider responses in user-facing
@@ -42,6 +43,17 @@ enum class ApiErrorCode(val wireValue: String, val status: Int, val retryable: B
 
     @JsonProperty("forbidden_origin")
     FORBIDDEN_ORIGIN("forbidden_origin", 403, false),
+
+    // GH-163: the administrator authorization refusal — a caller whose session
+    // resolved and whose principal holds no current administrator grant. §4's
+    // table had no 403 for a credential at all: `forbidden_origin` answers the
+    // network boundary's Host and Origin rule, which is a different permission
+    // question from this one and stays separate from it. Like GH-155's
+    // `unauthorized`, this code belongs to the authenticated surface and is
+    // therefore not in §4's v1 table as the shared contract's `envelopeError`
+    // schema lists it — PoC mode answers its v1 routes with §4's codes alone.
+    @JsonProperty("admin_required")
+    ADMIN_REQUIRED("admin_required", 403, false),
 
     @JsonProperty("not_found")
     NOT_FOUND("not_found", 404, false),

@@ -24,6 +24,19 @@ import org.springframework.web.bind.annotation.RestController
  *
  * T-008's general request guard for the api/v1 route tree applies to this
  * route once it lands; nothing here duplicates it.
+ *
+ * **Who may read (GH-163).** This is the *unscoped* history: [CardLibrary]'s
+ * page carries every completed lookup the installation recorded, including
+ * #156's legacy rows that name no principal, so it is installation-local data
+ * rather than the caller's own. [AdminAccessFilter] applies the deployment's
+ * mode to this route before it is reached — open in
+ * [app.phrasematch.identity.DevelopmentMode.POC], where one owner's machine is
+ * the whole audience, and administrator-only in
+ * [app.phrasematch.identity.DevelopmentMode.SHARED], where one account reading
+ * another's lookups is exactly what the shared deployment must not do. An
+ * ordinary account's own history is `GET /api/v2/history`, which #156 already
+ * scopes to the caller; nothing here duplicates the check, and a refused read
+ * reports nothing at all.
  */
 @RestController
 @RequestMapping("/api/v1/history")
