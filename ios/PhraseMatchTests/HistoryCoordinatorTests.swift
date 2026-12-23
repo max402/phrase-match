@@ -1136,6 +1136,10 @@ struct HistoryCoordinatorTests {
             // A relaunch: the rows and the snapshot are the file's, not this object's.
             let relaunched = try Harness(databaseURL: harness.databaseURL)
             relaunched.coordinator.refresh(scope: .server)
+            // The cache read and the page request run side by side, and the cached rows are
+            // on screen before the request has left: wait for the call itself — a value the
+            // relaunch did not have before — so the count assertion below cannot race it.
+            try await relaunched.awaitHistoryCall(1)
             try await waitUntil("the cached rows to reach the reopened screen") {
                 relaunched.coordinator.serverRows.count == 1
             }
