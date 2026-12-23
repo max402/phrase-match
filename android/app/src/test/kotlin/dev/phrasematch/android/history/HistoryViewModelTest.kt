@@ -21,6 +21,8 @@ import dev.phrasematch.android.persistence.CardStore
 import dev.phrasematch.android.persistence.DeviceHistoryEntry
 import java.time.Instant
 import java.util.UUID
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.suspendCoroutine
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -65,8 +67,12 @@ import org.junit.Test
 /** A parked client call a test releases by hand: it records abandonment the way a
  *  parked stream does, so "the request really arrived and was then retired" is a
  *  comparison and not an assumption. */
-private class Call<T> {
+private class Call<T>(private val ignoresCancellation: Boolean = false) {
     private var waiter: CancellableContinuation<T>? = null
+
+    /** Set instead of [waiter] for a call that answers even after its caller was
+     *  cancelled, so a late result really reaches the view model's own guards. */
+    private var stubborn: Continuation<T>? = null
     private var settled: Result<T>? = null
 
     /** Whether the collecting coroutine went away before the call settled. */
@@ -76,6 +82,7 @@ private class Call<T> {
     suspend fun await(): T {
         val done = settled
         if (done != null) return done.getOrThrow()
+        if (ignoresCancellation) return suspendCoroutine { stubborn = it }
         return suspendCancellableCoroutine { continuation ->
             waiter = continuation
             continuation.invokeOnCancellation {
@@ -86,6 +93,11 @@ private class Call<T> {
     }
 
     fun complete(value: T) {
+        stubborn?.let {
+            stubborn = null
+            it.resumeWith(Result.success(value))
+            return
+        }
         val waiting = waiter
         if (waiting != null) {
             waiter = null
@@ -107,8 +119,8 @@ private class Call<T> {
 }
 
 /** One `history` call, with the arguments it was made with. */
-private class HistoryCall(val limit: Int, val before: String?) {
-    private val call = Call<HistoryPage>()
+private class HistoryCall(val limit: Int, val before: String?, ignoresCancellation: Boolean) {
+    private val call = Call<HistoryPage>(ignoresCancellation)
     val abandoned: Boolean get() = call.abandoned
     fun complete(page: HistoryPage) = call.complete(page)
     fun fail(error: Throwable) = call.fail(error)
@@ -116,8 +128,8 @@ private class HistoryCall(val limit: Int, val before: String?) {
 }
 
 /** One `fetchCard` call, with the id it was made for. */
-private class CardCall(val id: UUID) {
-    private val call = Call<FetchedCard>()
+private class CardCall(val id: UUID, ignoresCancellation: Boolean) {
+    private val call = Call<FetchedCard>(ignoresCancellation)
     val abandoned: Boolean get() = call.abandoned
     fun complete(card: FetchedCard) = call.complete(card)
     fun fail(error: Throwable) = call.fail(error)
@@ -132,17 +144,20 @@ private class FakeHistoryClient : PhraseMatchClient {
     val historyCallCount: Int get() = historyCalls.size
     val cardCallCount: Int get() = cardCalls.size
 
+    /** Calls made while this is set answer even after their caller was cancelled. */
+    var ignoresCancellation = false
+
     override fun lookup(phrase: String): Flow<LookupEvent> =
         throw UnsupportedOperationException("the history surface streams no lookups")
 
     override suspend fun history(limit: Int, before: String?): HistoryPage {
-        val call = HistoryCall(limit, before)
+        val call = HistoryCall(limit, before, ignoresCancellation)
         historyCalls += call
         return call.await()
     }
 
     override suspend fun fetchCard(id: UUID): FetchedCard {
-        val call = CardCall(id)
+        val call = CardCall(id, ignoresCancellation)
         cardCalls += call
         return call.await()
     }
@@ -173,6 +188,9 @@ private class FakeHistoryStore : CardStore {
 
     /** A completion is the only writer of device history; history must never invoke it. */
     val completedCards = mutableListOf<String>()
+
+    /** Makes every merge and upsert throw, as a full disk does. */
+    var failWrites = false
 
     fun seedDevice(entries: List<DeviceHistoryEntry>) {
         deviceFlow.value = entries
@@ -216,6 +234,7 @@ private class FakeHistoryStore : CardStore {
     }
 
     override suspend fun upsert(card: CardEnvelope) {
+        check(!failWrites) { "disk full" }
         upserts += 1
         val held = cards[card.id]
         if (held == null || held.revision <= card.revision) {
@@ -229,6 +248,7 @@ private class FakeHistoryStore : CardStore {
     override fun deviceHistory(): Flow<List<DeviceHistoryEntry>> = deviceFlow
 
     override suspend fun mergeServerHistory(page: HistoryPage) {
+        check(!failWrites) { "disk full" }
         merges += 1
         for (item in page.items) serverById[item.id] = item
         serverFlow.value = orderedServer()
@@ -793,6 +813,100 @@ class HistoryViewModelTest {
             advanceUntilIdle()
             assertNull("a cleared selection's card repainted", harness.state.selectedCard)
         }
+
+    /** A retired card fetch that answers anyway is refused by the selection
+     *  identity, not only by cancellation. */
+    @Test
+    fun aRetiredCardThatStillAnswersIsRefused() =
+        historyTest(dispatcher = StandardTestDispatcher()) { harness ->
+            harness.client.ignoresCancellation = true
+            harness.viewModel.select(CARD_A_ID)
+            advanceUntilIdle()
+            harness.viewModel.select(CARD_B_ID)
+            advanceUntilIdle()
+
+            harness.client.cardCalls[0].complete(fetchedCard(cardAt(CARD_A, revision = 5, meaning = "A stale success.")))
+            advanceUntilIdle()
+
+            assertNull("a retired card was shown", harness.state.selectedCard)
+            assertTrue("a retired card ended the newer selection's load", harness.state.loadingCard)
+            assertEquals("a retired card was cached", 0, harness.store.upserts)
+        }
+
+    /** A retired page that answers anyway is refused by the list generation. */
+    @Test
+    fun aRetiredPageThatStillAnswersMergesNothing() =
+        historyTest(dispatcher = StandardTestDispatcher()) { harness ->
+            harness.client.ignoresCancellation = true
+            harness.viewModel.refresh(HistoryScope.SERVER)
+            advanceUntilIdle()
+            harness.viewModel.refresh(HistoryScope.SERVER)
+            advanceUntilIdle()
+
+            harness.client.historyCalls[0].complete(pageOf(listOf(item("19", CARD_A, "поздняя")), "19"))
+            advanceUntilIdle()
+
+            assertEquals("a retired page merged into the store", 0, harness.store.merges)
+            assertTrue("a retired page ended the newer load", harness.state.loading)
+            assertFalse(harness.state.hasMore)
+        }
+
+    // ---- storage and offline failures ----------------------------------------
+
+    /** A page the store refuses is a retryable failure that keeps the cursor. */
+    @Test
+    fun aFailedMergeReportsStorageAndRetryReissuesTheSameCursor() = historyTest { harness ->
+        harness.viewModel.refresh(HistoryScope.SERVER)
+        advanceUntilIdle()
+        harness.client.historyCalls[0].complete(pageOf(listOf(item("20", CARD_A, "альфа")), "20"))
+        advanceUntilIdle()
+
+        harness.store.failWrites = true
+        harness.viewModel.loadMore()
+        advanceUntilIdle()
+        harness.client.historyCalls[1].complete(pageOf(listOf(item("19", CARD_B, "бета")), null))
+        advanceUntilIdle()
+
+        assertEquals(MobileFailure.Storage, harness.state.listFailure)
+        assertFalse(harness.state.loadingMore)
+        assertTrue("the failed page is still there to load", harness.state.hasMore)
+
+        harness.viewModel.retry()
+        advanceUntilIdle()
+        assertEquals("20", harness.client.historyCalls[2].before)
+    }
+
+    /** A card the store refuses is still shown, with the failure beside it. */
+    @Test
+    fun aFailedUpsertShowsTheFetchedCardAndReportsStorage() = historyTest { harness ->
+        harness.store.failWrites = true
+        harness.viewModel.select(CARD_A_ID)
+        advanceUntilIdle()
+        val card = cardAt(CARD_A, revision = 3, meaning = "Fetched but not cached.")
+        harness.client.cardCalls[0].complete(fetchedCard(card))
+        advanceUntilIdle()
+
+        assertEquals(card, harness.state.selectedCard)
+        assertEquals(MobileFailure.Storage, harness.state.cardFailure)
+        assertFalse(harness.state.loadingCard)
+    }
+
+    /** Offline, an uncached selection says why it has no card, until one arrives. */
+    @Test
+    fun offlineUncachedSelectionReportsOfflineUntilTheCardIsCached() = historyTest(connected = false) { harness ->
+        harness.viewModel.select(CARD_A_ID)
+        advanceUntilIdle()
+
+        assertEquals(MobileFailure.Offline, harness.state.cardFailure)
+        assertNull(harness.state.selectedCard)
+        assertEquals(0, harness.client.cardCallCount)
+
+        harness.store.seedCard(cardAt(CARD_A, revision = 1, meaning = "Saved later."))
+        advanceUntilIdle()
+
+        assertEquals(1, harness.state.selectedCard!!.revision)
+        assertNull(harness.state.cardFailure)
+    }
 
     // ---- corrections and scope/session changes ------------------------------
 

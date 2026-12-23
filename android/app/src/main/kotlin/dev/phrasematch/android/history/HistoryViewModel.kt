@@ -158,8 +158,16 @@ class HistoryViewModel(
 
     init {
         _state.update { current -> current.copy(offline = !networkMonitor.connected.value) }
-        workScope.launch { session.store.deviceHistory().collect { rows -> publishDeviceRows(rows) } }
-        workScope.launch { session.store.serverHistory().collect { rows -> publishServerRows(rows) } }
+        workScope.launch {
+            session.store.deviceHistory()
+                .catch { emitLog("history observation refused -> storage") }
+                .collect { rows -> publishDeviceRows(rows) }
+        }
+        workScope.launch {
+            session.store.serverHistory()
+                .catch { emitLog("history observation refused -> storage") }
+                .collect { rows -> publishServerRows(rows) }
+        }
         workScope.launch {
             networkMonitor.connected.collect { connected ->
                 publish { current -> if (current.offline == !connected) current else current.copy(offline = !connected) }
@@ -285,7 +293,7 @@ class HistoryViewModel(
             )
         }
 
-        observeSelectedCard(cardId, selectionId)
+        observeSelectedCard(cardId, selectionId, offline)
         if (!offline) cardJob = workScope.launch { runCardFetch(selectionId, cardId) }
     }
 
@@ -380,7 +388,20 @@ class HistoryViewModel(
             return
         }
 
-        session.store.mergeServerHistory(page)
+        try {
+            session.store.mergeServerHistory(page)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (failure: Exception) {
+            // The cursor stays where it was, so a retry asks for this page again.
+            if (listLive(generation)) {
+                publish { current ->
+                    current.copy(loading = false, loadingMore = false, listFailure = MobileFailure.Storage)
+                }
+                emitLog("server page -> failed storage")
+            }
+            return
+        }
         nextCursor = page.nextBefore
         publish { current ->
             current.copy(
@@ -411,14 +432,27 @@ class HistoryViewModel(
     /** Watch [cardId] for as long as [selectionId] is the active selection, so a
      *  newer cached revision of the selected card — saved from the editor, from
      *  history, or by this selection's own fetch — replaces what is shown, and an
-     *  older one never downgrades it. A retired selection's emission lands nowhere. */
-    private fun observeSelectedCard(cardId: UUID, selectionId: Int) {
+     *  older one never downgrades it. A retired selection's emission lands nowhere.
+     *  Offline, a card the cache does not have is reported as
+     *  [MobileFailure.Offline], because no fetch will bring it. */
+    private fun observeSelectedCard(cardId: UUID, selectionId: Int, offline: Boolean) {
         observeJob = workScope.launch {
             session.store
                 .observeCard(cardId)
                 .catch { emitLog("card observation refused -> storage") }
                 .collect { stored ->
-                    if (stored == null) return@collect
+                    if (stored == null) {
+                        if (offline) {
+                            publish { current ->
+                                if (activeSelectionId != selectionId || current.selectedCard != null) {
+                                    current
+                                } else {
+                                    current.copy(cardFailure = MobileFailure.Offline)
+                                }
+                            }
+                        }
+                        return@collect
+                    }
                     val landed = publish { current ->
                         if (activeSelectionId != selectionId || current.selectedId?.toString() != stored.id) {
                             current
@@ -427,7 +461,12 @@ class HistoryViewModel(
                             if (shown != null && shown.id == stored.id && stored.revision < shown.revision) {
                                 current
                             } else {
-                                current.copy(selectedCard = stored)
+                                // A card that arrived answers "offline and not cached".
+                                val answered = shown == null && current.cardFailure == MobileFailure.Offline
+                                current.copy(
+                                    selectedCard = stored,
+                                    cardFailure = if (answered) null else current.cardFailure,
+                                )
                             }
                         }
                     }
@@ -465,14 +504,23 @@ class HistoryViewModel(
         }
 
         val card = fetched.card
-        session.store.upsert(card)
+        // A card that could not be cached is still shown, with the failure beside it.
+        val storageFailure: MobileFailure? = try {
+            session.store.upsert(card)
+            null
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (failure: Exception) {
+            emitLog("selection -> failed storage")
+            MobileFailure.Storage
+        }
         publish { current ->
             if (activeSelectionId != selectionId || current.selectedId?.toString() != card.id) {
                 current
             } else {
                 val shown = current.selectedCard
                 val best = if (shown != null && shown.id == card.id && shown.revision > card.revision) shown else card
-                current.copy(selectedCard = best, cardFailure = null, loadingCard = false)
+                current.copy(selectedCard = best, cardFailure = storageFailure, loadingCard = false)
             }
         }
         emitLog("selection -> fetched")
