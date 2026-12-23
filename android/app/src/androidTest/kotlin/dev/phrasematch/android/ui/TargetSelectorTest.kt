@@ -30,6 +30,8 @@ import dev.phrasematch.android.contract.CompleteEvent
 import dev.phrasematch.android.contract.Provenance
 import dev.phrasematch.android.fixture.FixtureBackend
 import dev.phrasematch.android.fixture.TestAppContainer
+import dev.phrasematch.android.history.HistoryCardScreen
+import dev.phrasematch.android.history.HistoryScreenState
 import dev.phrasematch.android.lookup.LookupState
 import dev.phrasematch.android.lookup.LookupScreenState
 import java.util.UUID
@@ -274,6 +276,25 @@ class TargetSelectorTest {
         composeRule.onNodeWithTag("target.both").assertDoesNotExist()
         composeRule.onNodeWithTag("target.german").assertDoesNotExist()
         composeRule.onNodeWithTag("target.english").assertDoesNotExist()
+    }
+
+    // ---- The history card carries the same switch -------------------------------
+
+    @Test
+    fun historyCardShowsSelector() {
+        composeRule.setContent {
+            MaterialTheme {
+                HistoryCardScreen(
+                    state = HistoryScreenState(selectedCard = sampleCard()),
+                    targets = TargetVisibility.BOTH,
+                    onEdit = {},
+                    onBack = {},
+                    onTargetsChange = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("target.both").assertExists()
     }
 
     private companion object {

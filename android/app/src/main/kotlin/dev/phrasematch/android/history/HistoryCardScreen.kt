@@ -68,17 +68,18 @@ fun HistoryCardScreen(
         val card = state.selectedCard
         when {
             card != null -> {
+                // The target switch (GH-251) appears only with a card to
+                // filter and only where the host supplied the callback; with
+                // no selection there is nothing on screen to switch. It sits
+                // above the card, as on the lookup screen.
+                if (onTargetsChange != null) {
+                    TargetSelector(targets = targets, onSelect = onTargetsChange)
+                }
                 CardDetail(
                     card = card,
                     targets = targets,
                     modifier = Modifier.testTag("history.card"),
                 )
-                // The target switch (GH-251) appears only with a card to
-                // filter and only where the host supplied the callback; with
-                // no selection there is nothing on screen to switch.
-                if (onTargetsChange != null) {
-                    TargetSelector(targets = targets, onSelect = onTargetsChange)
-                }
                 // Edit only for an online completed selection (AC3): the card
                 // is shown and the backend is there to save over.
                 if (!state.offline) {
