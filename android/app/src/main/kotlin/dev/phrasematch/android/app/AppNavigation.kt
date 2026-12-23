@@ -118,10 +118,17 @@ fun AppNavigation(
     val session by container.session.collectAsStateWithLifecycle()
 
     // A replaced backend clears the previous session's navigation state:
-    // wherever the stack has wandered, it comes back to lookup. A no-op while
-    // lookup is already the only entry, which is the common case.
+    // wherever the stack has wandered, it comes back to lookup. An activity
+    // recreation keeps the current destination — rememberSaveable carries the
+    // last seen session id across the recreation, and only a *changed* id
+    // pops the stack back to lookup.
+    var seenSessionId by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(session?.id) {
-        navController.popBackStack(AppRoutes.LOOKUP, inclusive = false)
+        val current = session?.id?.toString()
+        if (seenSessionId != null && seenSessionId != current) {
+            navController.popBackStack(AppRoutes.LOOKUP, inclusive = false)
+        }
+        seenSessionId = current
     }
 
     Column(
@@ -198,7 +205,9 @@ private fun AppTopBar(
         ) { Text(stringResource(R.string.navigation_history)) }
 
         Button(
-            onClick = onOpenSettings ?: { navController.navigate(AppRoutes.SETTINGS) },
+            onClick = onOpenSettings ?: {
+                navController.navigate(AppRoutes.SETTINGS) { launchSingleTop = true }
+            },
             modifier = Modifier.testTag("settings.open"),
         ) { Text(stringResource(R.string.settings_open)) }
     }
@@ -271,7 +280,9 @@ private fun LookupDestination(
             onCancel = lookupViewModel::cancel,
             onRetry = lookupViewModel::retry,
             onEdit = { cardId -> navController.navigate(AppRoutes.editor(cardId)) },
-            onSettings = { navController.navigate(AppRoutes.SETTINGS) },
+            onSettings = {
+                navController.navigate(AppRoutes.SETTINGS) { launchSingleTop = true }
+            },
         )
     }
 }

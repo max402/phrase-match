@@ -559,6 +559,21 @@ class LookupScreenTest {
         assertEquals(1, backend.requestCount)
     }
 
+    @Test
+    fun activityRecreationStaysOnSettings() {
+        startFixture()
+        val scenario = launchApp()
+        composeRule.onNodeWithTag("settings.open").performClick()
+        composeRule.waitUntil(10_000) { exists("settings.url") }
+
+        scenario.recreate()
+        composeRule.waitForIdle()
+
+        // The recreation keeps the current destination: the session id is
+        // unchanged, so nothing pops the restored stack back to lookup.
+        composeRule.onNodeWithTag("settings.url").assertExists()
+    }
+
     // ---- AC12: target visibility keeps the active ViewModel --------------------
 
     @Test
