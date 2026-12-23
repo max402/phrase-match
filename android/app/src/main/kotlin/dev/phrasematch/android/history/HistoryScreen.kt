@@ -149,7 +149,7 @@ fun HistoryScreen(
             if (state.scope == HistoryScope.SERVER && state.hasMore) {
                 Button(
                     onClick = onLoadMore,
-                    enabled = !state.loadingMore,
+                    enabled = !state.loadingMore && !state.offline,
                     modifier = Modifier.testTag("history.loadMore"),
                 ) { Text(stringResource(R.string.history_load_more)) }
             }

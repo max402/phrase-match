@@ -233,7 +233,7 @@ private fun AppTopBar(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Button(
-            onClick = { navController.navigate(AppRoutes.HISTORY) },
+            onClick = { navController.navigate(AppRoutes.HISTORY) { launchSingleTop = true } },
             modifier = Modifier.testTag("navigation.history"),
         ) { Text(stringResource(R.string.navigation_history)) }
 
@@ -340,6 +340,9 @@ private fun HistoryDestination(
                     .testTag("history.unconfigured"),
             )
         } else {
+            // Back on the list, no card is open: a selection left behind would
+            // let its card failure take the list's Retry.
+            LaunchedEffect(viewModel) { viewModel.clearSelection() }
             val state by viewModel.state.collectAsStateWithLifecycle()
             HistoryScreen(
                 state = state,
