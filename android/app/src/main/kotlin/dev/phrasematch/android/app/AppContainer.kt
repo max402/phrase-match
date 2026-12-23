@@ -1,5 +1,6 @@
 package dev.phrasematch.android.app
 
+import dev.phrasematch.android.account.AccountSessionManager
 import dev.phrasematch.android.configuration.AppSettings
 import dev.phrasematch.android.configuration.BackendEndpoint
 import dev.phrasematch.android.configuration.BackendSession
@@ -83,7 +84,13 @@ import kotlinx.coroutines.sync.withLock
  *      dispatcher's scope to drive changes deterministically.
  *  @param sessionScopeFactory makes the cancellable scope of each new
  *      session.
- *  @param newSessionId makes each session's identity. */
+ *  @param newSessionId makes each session's identity.
+ *  @param accountFactory builds the [AccountSessionManager] that owns one
+ *      backend's stored session (GH-255, part of #4). It is called once per new
+ *      session, with that session's validated endpoint, so an owner never sees
+ *      another backend's stored credential. Null — the default — wires no
+ *      session owner, which is what a test that exercises no session feature
+ *      gets. */
 class AppContainer(
     private val settingsStore: SettingsStore,
     val networkMonitor: NetworkMonitor,
@@ -94,6 +101,7 @@ class AppContainer(
     private val containerScope: CoroutineScope = CoroutineScope(SupervisorJob()),
     private val sessionScopeFactory: () -> CoroutineScope = { CoroutineScope(SupervisorJob()) },
     private val newSessionId: () -> UUID = { UUID.randomUUID() },
+    private val accountFactory: (BackendEndpoint) -> AccountSessionManager? = { null },
 ) {
 
     private val _settings = MutableStateFlow(AppSettings(null))
@@ -225,5 +233,6 @@ class AppContainer(
             client = clientFactory(endpoint),
             store = storeFactory(database, endpoint.backendKey),
             scope = sessionScopeFactory(),
+            account = accountFactory(endpoint),
         )
 }
