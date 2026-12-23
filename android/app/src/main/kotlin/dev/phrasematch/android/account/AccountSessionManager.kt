@@ -1,0 +1,238 @@
+package dev.phrasematch.android.account
+
+import dev.phrasematch.android.network.ClientFailure
+import java.time.Clock
+import java.time.DateTimeException
+import java.time.Instant
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+// The per-backend session owner (GH-255, part of #4), on top of GH-253's
+// SessionCredentialStore and GH-254's IdentityClient.
+//
+// One session per backend, kept in the store across restarts and turned into an
+// account by the Google exchange — never a new visitor per app start. The
+// session is created lazily: nothing here runs at app start, and lookup and
+// reading work without a session at all. A backend session lasts the 30 days
+// the backend gave it and is never renewed; once its `expiresAt` is not after
+// "now", the next feature that needs a session gets a fresh anonymous one.
+//
+// Every failure is handed back to the caller as the [ClientFailure] the client
+// produced and is never retried here: the app makes exactly the requests the
+// named method makes.
+
+/** Whose session this app is using on one backend.
+ *
+ *  [SignedIn] only ever names a stored, unexpired session whose principal is an
+ *  account: an expired account session, a session that is this installation's
+ *  anonymous one, and having no session at all are all [Anonymous]. */
+sealed interface AccountState {
+
+    /** The backend sees this installation's anonymous session, or none yet. */
+    data object Anonymous : AccountState
+
+    /** The backend sees the stored account session of a signed-in user. */
+    data object SignedIn : AccountState
+}
+
+/** The one owner of this app's session on the backend named by [backendKey]
+ *  (GH-255, part of #4).
+ *
+ *  ## What it guarantees
+ *
+ *  [session], [signIn] and [invalidate] all take one [Mutex], so concurrent
+ *  callers cannot race into two sessions: the first [session] call on an empty
+ *  store creates the one anonymous session and every other caller waits for it
+ *  and gets that same credential from the store instead of POSTing again. The
+ *  mutex is not reentrant, which is why [signIn] reaches the session through
+ *  its own locked path rather than calling [session] from inside the lock.
+ *
+ *  A stored session is reused while it is still live — its `expiresAt` is after
+ *  [clock]'s instant — and no request is made to reuse it. A session whose
+ *  `expiresAt` equals the current instant is already gone: the backend's
+ *  sessions are valid *until* that instant, so equality means replaced, and the
+ *  next caller gets a fresh anonymous session stored with `isAccount = false`.
+ *  A stored `expiresAt` this build cannot read as an instant is treated the
+ *  same way, as expired, so an unreadable file is replaced rather than trusted.
+ *
+ *  ## Sign-in
+ *
+ *  [signIn] walks the backend's own route order on the session [session]
+ *  settled on: mint a nonce, hand it to the Google SDK through [idToken],
+ *  exchange the credential and the ID token for an account session, and store
+ *  it with `isAccount = true`. A failure leaves the stored session exactly as
+ *  it was — a rejected exchange keeps the session the user can still keep
+ *  using — with one exception: a `401` from the nonce route means the backend no
+ *  longer knows the credential this app holds, so that credential is cleared
+ *  and the next [session] starts a new anonymous session. Nothing is retried
+ *  automatically on any failure.
+ *
+ *  ## State
+ *
+ *  [state] is recomputed from the session every method just settled on, so it
+ *  can only describe a session that is actually stored and still live. It
+ *  starts at [AccountState.Anonymous] — before anything has been read, the app
+ *  has no session to call its own.
+ *
+ *  @param backendKey the normalized `BackendEndpoint.backendKey` whose session
+ *      this instance owns; sessions are never mixed across backends.
+ *  @param client the identity client of the same backend.
+ *  @param store the session store, keyed by [backendKey].
+ *  @param clock the source of "now" the expiry comparison runs against. */
+class AccountSessionManager(
+    private val backendKey: String,
+    private val client: IdentityClient,
+    private val store: SessionCredentialStore,
+    private val clock: Clock = Clock.systemUTC(),
+) {
+
+    private val _state = MutableStateFlow<AccountState>(AccountState.Anonymous)
+
+    /** Whether this backend's session is the caller's account or this
+     *  installation's anonymous one. */
+    val state: StateFlow<AccountState> = _state.asStateFlow()
+
+    /** Serializes every session decision for this backend, so concurrent
+     *  callers share one session and one view of the store. */
+    private val mutex = Mutex()
+
+    /** Re-read the stored session and republish [state]. Makes no request.
+     *  Like every other method it waits for the [Mutex], so a refresh can
+     *  never publish a state older than an operation already in flight — at the
+     *  cost of waiting behind a slow sign-in. */
+    suspend fun refresh() {
+        mutex.withLock {
+            publish(store.read(backendKey))
+        }
+    }
+
+    /** The session to authenticate as on this backend.
+     *
+     *  Returns the stored session when it is still live, making no request at
+     *  all; otherwise creates one anonymous session, stores it as this
+     *  installation's (`isAccount = false`), and returns it. Concurrent callers
+     *  get the same session: only the first one creates it. */
+    suspend fun session(): StoredSession = mutex.withLock { obtainSession() }
+
+    /** Turn this backend's session into the caller's account session.
+     *
+     *  [session] first, then the nonce for that credential, then [idToken] with
+     *  the nonce, then the exchange; the account session the backend answers
+     *  with is stored with `isAccount = true` and [state] becomes
+     *  [AccountState.SignedIn].
+     *
+     *  Any failure is rethrown as it came, with the stored session left alone —
+     *  except a `401` from the nonce route, which clears the stored credential
+     *  because the backend no longer recognizes it. A failure is never retried
+     *  here: each route is called at most once per [signIn].
+     *
+     *  @param idToken hands the minted nonce to the identity provider and
+     *      returns the Google ID token for it. */
+    suspend fun signIn(idToken: suspend (nonce: String) -> String): StoredSession =
+        mutex.withLock {
+            val base = obtainSession()
+
+            val nonce = try {
+                client.googleNonce(base.credential)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                if (failure is ClientFailure.Http && failure.status == HTTP_UNAUTHORIZED) {
+                    // The backend does not know this credential any more, so it
+                    // is dropped; the next session() mints a fresh anonymous one.
+                    store.clear(backendKey)
+                    publish(null)
+                }
+                throw failure
+            }
+
+            val token = idToken(nonce.nonce)
+            // A failure here — a 401 included — keeps the session the caller
+            // already has: only the nonce route's 401 clears anything, and the
+            // exchange is not retried.
+            val issued = client.exchangeGoogle(base.credential, token)
+
+            val account = StoredSession(
+                principalId = issued.principalId,
+                credential = issued.credential,
+                expiresAt = issued.expiresAt,
+                isAccount = true,
+            )
+            store.write(backendKey, account)
+            publish(account)
+            account
+        }
+
+    /** Drop the stored session, but only when [credential] is the one stored.
+     *
+     *  A credential from a session this backend no longer holds — a stale
+     *  callback arriving after a newer session — changes nothing at all, not
+     *  even [state]. */
+    suspend fun invalidate(credential: String) {
+        mutex.withLock {
+            val stored = store.read(backendKey)
+            if (stored != null && stored.credential == credential) {
+                store.clear(backendKey)
+                publish(null)
+            } else {
+                publish(stored)
+            }
+        }
+    }
+
+    // ---- the locked paths --------------------------------------------------
+
+    /** The live stored session, or a fresh anonymous one. The caller must hold
+     *  [mutex]; [signIn] uses this so its base session cannot be replaced by
+     *  another caller between the read and the exchange. */
+    private suspend fun obtainSession(): StoredSession {
+        val now = clock.instant()
+        val stored = store.read(backendKey)
+        if (stored != null && isLive(stored, now)) {
+            publish(stored)
+            return stored
+        }
+        val issued = client.createAnonymous()
+        val created = StoredSession(
+            principalId = issued.principalId,
+            credential = issued.credential,
+            expiresAt = issued.expiresAt,
+            isAccount = false,
+        )
+        store.write(backendKey, created)
+        publish(created)
+        return created
+    }
+
+    /** Publish [state] for [session]: [AccountState.SignedIn] only for a stored,
+     *  live session that belongs to an account. */
+    private fun publish(session: StoredSession?) {
+        _state.value = if (session != null && session.isAccount && isLive(session)) {
+            AccountState.SignedIn
+        } else {
+            AccountState.Anonymous
+        }
+    }
+
+    /** True while [session]'s expiry still lies ahead of the current instant.
+     *  The backend's sessions are valid *until* `expiresAt`, so an instant
+     *  equal to now is not live; an `expiresAt` that is not an instant this
+     *  build can read is not live either. */
+    private fun isLive(session: StoredSession, now: Instant = clock.instant()): Boolean {
+        val expiresAt = try {
+            Instant.parse(session.expiresAt)
+        } catch (unreadable: DateTimeException) {
+            null
+        } ?: return false
+        return expiresAt.isAfter(now)
+    }
+
+    private companion object {
+
+        /** The status that says the credential this app held is no longer known. */
+        const val HTTP_UNAUTHORIZED = 401
+    }
+}
