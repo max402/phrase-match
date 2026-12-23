@@ -95,6 +95,22 @@ class SecurityResultsTest(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("PASS:", stdout)
 
+        # The committed exception list next to the checker is empty, and the
+        # same clean reports pass against that committed file itself.
+        committed_exceptions = CHECKER_PATH.parent / "security-exceptions.json"
+        committed_errors: list[str] = []
+        self.assertEqual(
+            checker.load_exceptions(committed_exceptions, committed_errors), {}
+        )
+        self.assertEqual(committed_errors, [])
+        status, stdout, _ = self.evaluate_paths(
+            self.write("committed-dependency.json", dependency_report()),
+            self.write("committed-secret.json", []),
+            committed_exceptions,
+        )
+        self.assertEqual(status, 0)
+        self.assertIn("PASS:", stdout)
+
         # A Trivy result whose Vulnerabilities key is null or absent is
         # clean as well, and an empty Results list passes.
         self.assertEqual(
@@ -249,6 +265,24 @@ class SecurityResultsTest(unittest.TestCase):
         object_root = self.write("object-root.json", {})
         self.assertEqual(self.evaluate_paths(object_root, secret_path, exceptions_path)[0], 1)
         self.assertEqual(self.evaluate_paths(dependency_path, object_root, exceptions_path)[0], 1)
+
+        # A report whose whole JSON is null is not a clean report: a null
+        # root is structurally incompatible and fails closed, even when the
+        # other inputs are clean.
+        null_dependency = self.write("null-dependency.json", "null")
+        null_secret = self.write("null-secret.json", "null")
+        null_exceptions = self.write("null-exceptions.json", "null")
+        status, _, stderr = self.evaluate_paths(
+            null_dependency, secret_path, exceptions_path
+        )
+        self.assertEqual(status, 1)
+        self.assertIn("dependency report: incompatible report root", stderr)
+        self.assertEqual(
+            self.evaluate_paths(dependency_path, null_secret, exceptions_path)[0], 1
+        )
+        self.assertEqual(
+            self.evaluate_paths(dependency_path, secret_path, null_exceptions)[0], 1
+        )
 
         # A dependency object without a Results list.
         no_results = self.write("no-results.json", {"SchemaVersion": 2})

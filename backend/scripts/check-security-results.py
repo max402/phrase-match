@@ -42,6 +42,13 @@ _EXCEPTION_FIELDS = frozenset({"id", "reason", "expires"})
 _EXACT_CALENDAR_DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _VULNERABILITY_FIELDS = ("VulnerabilityID", "PkgName", "InstalledVersion", "Severity")
 
+# Sentinel for "this input failed to parse and an error was recorded". It is
+# distinct from every JSON value — including ``null`` — so a report whose
+# whole content is ``null`` reaches the loaders' root type checks instead of
+# being mistaken for a parse failure, and a null root fails closed as
+# structurally incompatible rather than counting as a clean pass.
+_PARSE_FAILED = object()
+
 
 def _dependency_identity(vulnerability_id: str, package: str, version: str) -> str:
     """The committed exception ID for a dependency finding."""
@@ -56,20 +63,21 @@ def _parse_expiry(value: str) -> datetime.date:
 
 def _read_json(path: pathlib.Path, label: str, errors: list[str]):
     """Parse one required JSON input, appending a sanitized error and
-    returning None when the input is missing, unreadable or malformed."""
+    returning ``_PARSE_FAILED`` when the input is missing, unreadable or
+    malformed. A parsed value — including ``null`` — is returned as is."""
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         errors.append(f"{label}: missing")
-        return None
+        return _PARSE_FAILED
     except OSError:
         errors.append(f"{label}: unreadable")
-        return None
+        return _PARSE_FAILED
     try:
         return json.loads(text)
     except json.JSONDecodeError:
         errors.append(f"{label}: malformed JSON")
-        return None
+        return _PARSE_FAILED
 
 
 def load_exceptions(path: pathlib.Path, errors: list[str]):
@@ -77,7 +85,7 @@ def load_exceptions(path: pathlib.Path, errors: list[str]):
     when the list is missing, unreadable, malformed or contains an invalid
     or duplicate entry."""
     document = _read_json(path, "exception list", errors)
-    if document is None:
+    if document is _PARSE_FAILED:
         return None
     if not isinstance(document, list):
         errors.append("exception list: incompatible report root (expected a list)")
@@ -121,7 +129,7 @@ def load_dependency_findings(path: pathlib.Path, errors: list[str]):
     incompatible. A Results entry whose Vulnerabilities key is absent or
     null contributes no findings."""
     document = _read_json(path, "dependency report", errors)
-    if document is None:
+    if document is _PARSE_FAILED:
         return None
     if not isinstance(document, dict):
         errors.append("dependency report: incompatible report root (expected an object)")
@@ -174,7 +182,7 @@ def load_secret_findings(path: pathlib.Path, errors: list[str]):
     report is missing, unreadable, malformed or structurally incompatible.
     An empty list is a clean secret report."""
     document = _read_json(path, "secret report", errors)
-    if document is None:
+    if document is _PARSE_FAILED:
         return None
     if not isinstance(document, list):
         errors.append("secret report: incompatible report root (expected a list)")
