@@ -26,7 +26,10 @@ import PhraseMatchCore
 /// Reload controls stay the coordinator's. Closing a *dirty* editor — any edit
 /// the saved content has not absorbed — requires an explicit discard decision:
 /// an alert offers Keep editing or Discard, and the sheet's own swipe dismissal
-/// is disabled while the draft is dirty, so no path leaves without one.
+/// is disabled while the draft is dirty, so no path leaves without one. No
+/// dismissal path — the close button included — is offered while a save is in
+/// flight: the PUT may already have committed, and cancelling it would drop
+/// the snapshot upsert and the `onSaved` delivery.
 struct CardEditorView: View {
     let coordinator: CardEditorCoordinator
 
@@ -67,8 +70,13 @@ struct CardEditorView: View {
             }
         }
         // A dirty draft cannot be swiped away: leaving requires the explicit
-        // discard decision the close button asks for (AC4).
-        .interactiveDismissDisabled(isDirty)
+        // discard decision the close button asks for (AC4). A save in flight
+        // cannot be interrupted either: the PUT may already have committed on
+        // the backend, and cancelling now would drop the snapshot upsert and
+        // the onSaved delivery while the writer believes the correction was
+        // rejected. Dismissal is blocked until the save succeeds or fails —
+        // the same guard the Mac editor's dismissal carries.
+        .interactiveDismissDisabled(isDirty || coordinator.state.phase == .saving)
         .onAppear(perform: recordPristine)
         .onChange(of: coordinator.state.phase) { _, _ in recordPristine() }
         .alert("Discard changes?", isPresented: $confirmingDiscard) {
@@ -89,8 +97,13 @@ struct CardEditorView: View {
             Text("Correct card")
                 .font(.headline)
             Spacer()
+            // Disabled while a save is in flight: the close button — like
+            // every other dismissal path — must not offer a discard decision
+            // for a PUT that may still commit, whose upsert and onSaved a
+            // cancellation would then drop.
             Button(coordinator.state.phase == .saved ? "Done" : "Close",
                    action: requestClose)
+                .disabled(coordinator.state.phase == .saving)
                 .accessibilityIdentifier("editor.close")
         }
         .padding()
@@ -252,9 +265,11 @@ struct CardEditorView: View {
 
     private var meaningSection: some View {
         editorSection("Meaning") {
-            TextField("Meaning",
-                      text: textBinding({ $0.meaning }, { $0.meaning = $1 }))
-                .accessibilityIdentifier("editor.meaning")
+            labeledField("Meaning") {
+                TextField("",
+                          text: textBinding({ $0.meaning }, { $0.meaning = $1 }))
+                    .accessibilityIdentifier("editor.meaning")
+            }
         }
     }
 
@@ -271,26 +286,34 @@ struct CardEditorView: View {
                         Text("Variant \(variantIndex + 1)")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        TextField("Phrase", text: textBinding(
-                            { $0.targets[targetIndex].variants[variantIndex].phrase },
-                            { $0.targets[targetIndex].variants[variantIndex].phrase = $1 }))
-                            .accessibilityIdentifier(
-                                "editor.variant.\(language).\(variantIndex + 1).phrase")
-                        TextField("Register", text: textBinding(
-                            { $0.targets[targetIndex].variants[variantIndex].register },
-                            { $0.targets[targetIndex].variants[variantIndex].register = $1 }))
-                            .accessibilityIdentifier(
-                                "editor.variant.\(language).\(variantIndex + 1).register")
-                        TextField("Closeness note", text: textBinding(
-                            { $0.targets[targetIndex].variants[variantIndex].closenessNote },
-                            { $0.targets[targetIndex].variants[variantIndex].closenessNote = $1 }))
-                            .accessibilityIdentifier(
-                                "editor.variant.\(language).\(variantIndex + 1).closeness")
-                        TextField("Example", text: textBinding(
-                            { $0.targets[targetIndex].variants[variantIndex].example },
-                            { $0.targets[targetIndex].variants[variantIndex].example = $1 }))
-                            .accessibilityIdentifier(
-                                "editor.variant.\(language).\(variantIndex + 1).example")
+                        labeledField("Phrase") {
+                            TextField("", text: textBinding(
+                                { $0.targets[targetIndex].variants[variantIndex].phrase },
+                                { $0.targets[targetIndex].variants[variantIndex].phrase = $1 }))
+                                .accessibilityIdentifier(
+                                    "editor.variant.\(language).\(variantIndex + 1).phrase")
+                        }
+                        labeledField("Register") {
+                            TextField("", text: textBinding(
+                                { $0.targets[targetIndex].variants[variantIndex].register },
+                                { $0.targets[targetIndex].variants[variantIndex].register = $1 }))
+                                .accessibilityIdentifier(
+                                    "editor.variant.\(language).\(variantIndex + 1).register")
+                        }
+                        labeledField("Closeness note") {
+                            TextField("", text: textBinding(
+                                { $0.targets[targetIndex].variants[variantIndex].closenessNote },
+                                { $0.targets[targetIndex].variants[variantIndex].closenessNote = $1 }))
+                                .accessibilityIdentifier(
+                                    "editor.variant.\(language).\(variantIndex + 1).closeness")
+                        }
+                        labeledField("Example") {
+                            TextField("", text: textBinding(
+                                { $0.targets[targetIndex].variants[variantIndex].example },
+                                { $0.targets[targetIndex].variants[variantIndex].example = $1 }))
+                                .accessibilityIdentifier(
+                                    "editor.variant.\(language).\(variantIndex + 1).example")
+                        }
                     }
                 }
                 ForEach(Array(target.warnings.indices), id: \.self) { warningIndex in
@@ -298,16 +321,20 @@ struct CardEditorView: View {
                         Text("Warning \(warningIndex + 1)")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        TextField("Phrase", text: textBinding(
-                            { $0.targets[targetIndex].warnings[warningIndex].phrase },
-                            { $0.targets[targetIndex].warnings[warningIndex].phrase = $1 }))
-                            .accessibilityIdentifier(
-                                "editor.warning.\(language).\(warningIndex + 1).phrase")
-                        TextField("Note", text: textBinding(
-                            { $0.targets[targetIndex].warnings[warningIndex].note },
-                            { $0.targets[targetIndex].warnings[warningIndex].note = $1 }))
-                            .accessibilityIdentifier(
-                                "editor.warning.\(language).\(warningIndex + 1).note")
+                        labeledField("Phrase") {
+                            TextField("", text: textBinding(
+                                { $0.targets[targetIndex].warnings[warningIndex].phrase },
+                                { $0.targets[targetIndex].warnings[warningIndex].phrase = $1 }))
+                                .accessibilityIdentifier(
+                                    "editor.warning.\(language).\(warningIndex + 1).phrase")
+                        }
+                        labeledField("Note") {
+                            TextField("", text: textBinding(
+                                { $0.targets[targetIndex].warnings[warningIndex].note },
+                                { $0.targets[targetIndex].warnings[warningIndex].note = $1 }))
+                                .accessibilityIdentifier(
+                                    "editor.warning.\(language).\(warningIndex + 1).note")
+                        }
                     }
                 }
             }
@@ -320,10 +347,12 @@ struct CardEditorView: View {
         editorSection("Usage notes (read-only count)") {
             if let draft = coordinator.draft, !draft.usageNotes.isEmpty {
                 ForEach(Array(draft.usageNotes.indices), id: \.self) { noteIndex in
-                    TextField("Note \(noteIndex + 1)", text: textBinding(
-                        { $0.usageNotes[noteIndex] },
-                        { $0.usageNotes[noteIndex] = $1 }))
-                        .accessibilityIdentifier("editor.usage.\(noteIndex + 1)")
+                    labeledField("Note \(noteIndex + 1)") {
+                        TextField("", text: textBinding(
+                            { $0.usageNotes[noteIndex] },
+                            { $0.usageNotes[noteIndex] = $1 }))
+                            .accessibilityIdentifier("editor.usage.\(noteIndex + 1)")
+                    }
                 }
             }
         }
@@ -339,9 +368,11 @@ struct CardEditorView: View {
                 Text("Unknown origin").tag("unknown")
             }
             .accessibilityIdentifier("editor.originStatus")
-            TextField("Origin note", text: textBinding({ $0.origin.note },
-                                                       { $0.origin.note = $1 }))
-                .accessibilityIdentifier("editor.originNote")
+            labeledField("Origin note") {
+                TextField("", text: textBinding({ $0.origin.note },
+                                                { $0.origin.note = $1 }))
+                    .accessibilityIdentifier("editor.originNote")
+            }
         }
     }
 
@@ -379,6 +410,23 @@ struct CardEditorView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// One editable field under its own caption: a placeholder disappears
+    /// once a field is prefilled, so every field carries a persistent label
+    /// above it, the way the Mac editor captions each field. The field keeps
+    /// its own accessibility identifier.
+    private func labeledField<Content: View>(
+        _ caption: String,
+        @ViewBuilder _ field: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(caption)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            field()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     // MARK: - Draft bindings
 
     /// One draft field as a binding: reads through the coordinator's live
@@ -411,11 +459,19 @@ struct CardEditorView: View {
 
     /// Record the content a dirty comparison starts from: the seeded draft on
     /// a fresh open of a card, and the saved content after every successful
-    /// save. The idle state clears it, so a reopen starts from nothing.
+    /// save. The idle state clears it, so a reopen starts from nothing. A
+    /// fresh open's loading state clears it too: a swipe-dismissed clean
+    /// editor never cancels the coordinator, so the reused coordinator can
+    /// still hold the previous card's state — and the old pristine content
+    /// must not survive into the new open. A reload keeps its draft, so it
+    /// is unaffected.
     private func recordPristine() {
         let state = coordinator.state
         switch state.phase {
         case .idle:
+            pristine = nil
+            pristineCardID = nil
+        case .loading where state.draft == nil:
             pristine = nil
             pristineCardID = nil
         case .editing:
