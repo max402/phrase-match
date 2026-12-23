@@ -26,6 +26,7 @@ import dev.phrasematch.android.persistence.CardStore
 import dev.phrasematch.android.persistence.DeviceHistoryEntry
 import java.util.UUID
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -334,6 +335,9 @@ internal class FakeEditorStore : CardStore {
      *  editor's own half of a save. */
     var upsertFailure: Throwable? = null
 
+    /** Set to park the snapshot write until the test completes it. */
+    var upsertGate: CompletableDeferred<Unit>? = null
+
     fun seed(card: CardEnvelope) {
         snapshots[card.id] = card
         changes.value = snapshots.toMap()
@@ -350,6 +354,7 @@ internal class FakeEditorStore : CardStore {
 
     override suspend fun upsert(card: CardEnvelope) {
         upserts += card
+        upsertGate?.await()
         upsertFailure?.let { throw it }
         val held = snapshots[card.id]
         if (held == null || held.revision <= card.revision) {
@@ -661,6 +666,10 @@ class CardEditorViewModelTest {
             harness.client.calls,
         )
         assertEquals(1, harness.client.puts.size)
+        // A reload now would only cancel the automatic GET and start another.
+        assertFalse(harness.viewModel.canReload)
+        harness.viewModel.reloadCurrent()
+        assertEquals(2, harness.client.gets.size)
 
         // The one automatic re-read answers with the card the stored one is at now.
         val current = editorCard(revision = 4, content = seedContent.copy(meaning = "Someone else rewrote the meaning."))
@@ -939,6 +948,66 @@ class CardEditorViewModelTest {
         assertEquals(4L, harness.state.submitRevision)
         assertFalse(harness.viewModel.isDirty)
         assertTrue(harness.viewModel.canSubmit)
+    }
+
+    /**
+     * AC4: the save reached the backend, so closing the editor while the snapshot
+     * write is still running does not lose the snapshot.
+     */
+    @Test
+    fun aSnapshotWriteSurvivesTheEditorBeingCancelled() = editorTest { harness ->
+        val opened = harness.openToEditing(editorCard(revision = 3))
+        val edit = editedDraft(opened)
+        harness.type(edit)
+        val gate = CompletableDeferred<Unit>()
+        harness.store.upsertGate = gate
+        harness.pressSave()
+        val returned = savedAs(opened, revision = 4, content = edit)
+        harness.acceptSave(returned)
+
+        harness.viewModel.cancel()
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(returned, harness.store.snapshotOf(editorCardId))
+        assertEquals(CardEditPhase.IDLE, harness.state.phase)
+    }
+
+    /** Typing after a save reopens the editor; the saved content itself does not. */
+    @Test
+    fun editingAfterASaveLeavesTheSavedPhase() = editorTest { harness ->
+        val opened = harness.openToEditing(editorCard(revision = 3))
+        val edit = editedDraft(opened)
+        harness.type(edit)
+        harness.pressSave()
+        harness.acceptSave(savedAs(opened, revision = 4, content = edit))
+
+        harness.type(edit)
+        assertEquals(CardEditPhase.SAVED, harness.state.phase)
+
+        harness.type(edit.copy(meaning = "${edit.meaning} | more"))
+        assertEquals(CardEditPhase.EDITING, harness.state.phase)
+
+        harness.pressSave()
+        harness.acceptSave(savedAs(opened, revision = 5, content = edit))
+        harness.type(edit.copy(meaning = "   "))
+        assertEquals(CardEditPhase.INVALID, harness.state.phase)
+    }
+
+    /** A retired session runs no job, so no action may leave the editor waiting. */
+    @Test
+    fun actionsOnARetiredSessionLeaveTheEditorWhereItWas() = editorTest { harness ->
+        val opened = harness.openToEditing(editorCard(revision = 3))
+        harness.type(editedDraft(opened))
+        harness.session.scope.cancel()
+
+        harness.pressSave()
+        harness.viewModel.reloadCurrent()
+        harness.startOpen(otherCardId)
+
+        assertEquals(CardEditPhase.EDITING, harness.state.phase)
+        assertEquals(editorCardId, harness.state.cardId)
+        assertEquals(1, harness.client.calls.size)
     }
 
     /**

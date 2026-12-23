@@ -17,6 +17,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 
 /** The body cap §4 puts on every JSON request: the backend refuses a larger one
@@ -175,6 +177,10 @@ class CardEditorViewModel(
      *  client call underneath it is what stops a request nobody will read. */
     private var workJob: Job? = null
 
+    /** Whether the automatic re-read after a `412` is still on its way. The phase
+     *  is already [CardEditPhase.CONFLICT] by then, so it cannot say this. */
+    private var rereadInFlight = false
+
     /** The latest card this editor read from the server: the document the draft is
      *  compared against when nothing is on review, and the source of the revision a
      *  save submits against. It only ever moves with a card the client actually
@@ -247,6 +253,8 @@ class CardEditorViewModel(
      *  [CardEditPhase.LOADING_FAILED] with [MobileFailure.Offline] beside it, which
      *  [retryOpen] answers once the device has a network again. */
     fun open(cardId: UUID) {
+        // A job launched on a retired session never runs, so LOADING would never end.
+        if (!session.scope.isActive) return
         retireWork()
         comparisonCard = null
         loadedContent = null
@@ -350,7 +358,7 @@ class CardEditorViewModel(
         publish { before ->
             val issues = editIssues(draft, comparisonOf(before))
             before.copy(
-                phase = revalidatedPhase(before.phase, issues),
+                phase = revalidatedPhase(before.phase, draft, issues),
                 draft = draft,
                 validationErrors = issues,
             )
@@ -359,14 +367,22 @@ class CardEditorViewModel(
 
     /** Keep the phase that names the writer's situation and move only an open
      *  editor between [CardEditPhase.EDITING] and [CardEditPhase.INVALID] as its
-     *  draft passes or fails the edit checks. */
-    private fun revalidatedPhase(phase: CardEditPhase, issues: List<ValidationIssue>): CardEditPhase =
-        when (phase) {
-            CardEditPhase.EDITING, CardEditPhase.INVALID ->
-                if (issues.isEmpty()) CardEditPhase.EDITING else CardEditPhase.INVALID
-
-            else -> phase
+     *  draft passes or fails the edit checks. A [CardEditPhase.SAVED] editor is
+     *  open again as soon as the draft differs from the saved content. */
+    private fun revalidatedPhase(
+        phase: CardEditPhase,
+        draft: CardContent,
+        issues: List<ValidationIssue>,
+    ): CardEditPhase {
+        val open = phase == CardEditPhase.EDITING ||
+            phase == CardEditPhase.INVALID ||
+            (phase == CardEditPhase.SAVED && draft != loadedContent)
+        return when {
+            !open -> phase
+            issues.isEmpty() -> CardEditPhase.EDITING
+            else -> CardEditPhase.INVALID
         }
+    }
 
     // ---- save ---------------------------------------------------------------
 
@@ -385,6 +401,7 @@ class CardEditorViewModel(
         val revision = current.submitRevision ?: return
         val draft = current.draft ?: return
         if (!canSubmit(current)) return
+        if (!session.scope.isActive) return
 
         val issues = editIssues(draft, comparisonOf(current))
         if (issues.isNotEmpty()) {
@@ -450,7 +467,7 @@ class CardEditorViewModel(
      *  adopted all the same and [MobileFailure.Storage] is reported *beside* it. */
     private suspend fun onSaved(id: Int, captured: BackendSession, fetched: FetchedCard) {
         val storageRefusal: Throwable? = try {
-            captured.store.upsert(fetched.card)
+            withContext(NonCancellable) { captured.store.upsert(fetched.card) }
             null
         } catch (cancellation: CancellationException) {
             throw cancellation
@@ -494,6 +511,7 @@ class CardEditorViewModel(
         // answers: the writer's card moved the moment the backend said so. Whatever was
         // on review comes off it at that moment — it is no longer known to be current,
         // and Save stays disabled until a read says what is.
+        rereadInFlight = true
         val announced = land(id, captured) { current ->
             current.copy(
                 phase = CardEditPhase.CONFLICT,
@@ -504,7 +522,9 @@ class CardEditorViewModel(
         }
         if (!announced) return
 
-        when (val outcome = read(captured, cardId)) {
+        val outcome = read(captured, cardId)
+        rereadInFlight = false
+        when (outcome) {
             is ReadOutcome.Found -> {
                 val card = outcome.fetched.card
                 val heldComparison = comparisonCard
@@ -542,6 +562,7 @@ class CardEditorViewModel(
         val current = _state.value
         val cardId = current.cardId ?: return
         if (!canReload(current)) return
+        if (!session.scope.isActive) return
 
         retireWork()
         publish { before -> before.copy(phase = CardEditPhase.LOADING, failure = null) }
@@ -673,6 +694,7 @@ class CardEditorViewModel(
      *  [retryOpen]. */
     private fun canReload(candidate: CardEditState): Boolean {
         if (candidate.cardId == null || candidate.draft == null) return false
+        if (rereadInFlight) return false
         return when (candidate.phase) {
             CardEditPhase.EDITING,
             CardEditPhase.INVALID,
@@ -713,6 +735,7 @@ class CardEditorViewModel(
         activeOperationId = null
         workJob?.cancel()
         workJob = null
+        rereadInFlight = false
     }
 
     /** Start one operation and return its identity. */
