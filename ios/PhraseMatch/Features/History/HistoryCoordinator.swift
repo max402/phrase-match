@@ -422,10 +422,26 @@ final class HistoryCoordinator {
     /// on the wire — which is the right answer when what failed was a disk read, and the
     /// wrong thing to do to a device that cannot reach its backend.
     ///
+    /// An offline retry of a *request* that failed re-reads the cached rows and leaves that
+    /// request's cursor where the view model kept it, so the first retry after the device
+    /// reconnects asks again for the page that failed rather than starting the list over.
+    ///
     /// Nothing here retries by itself: a failed page, an offline refresh and a refused
     /// read all wait for the writer to ask again.
     func retry() {
         guard !isRetired else { return }
+        if scope == .server, !isOnline(), listOperationWentToViewModel,
+           let failure = listState.failure, failure.code != "storage" {
+            // A failed request is still pending: re-read the cache and keep its cursor.
+            retireListWork()
+            let generation = listGeneration
+            publishListFlags(isLoading: true, isLoadingMore: false,
+                             hasMore: listState.hasMore, failure: failure)
+            rowsTask = Task { @MainActor [weak self] in
+                await self?.readCachedRows(generation: generation, ownsFlags: true)
+            }
+            return
+        }
         if scope == .server, isOnline() {
             isListMirrored = true
             if listOperationWentToViewModel, listState.failure?.code != "storage" {
