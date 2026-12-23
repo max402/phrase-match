@@ -70,9 +70,11 @@ class PhraseMatchTestRunner : AndroidJUnitRunner() {
  *
  *  The seam is attached from [PhraseMatchTestRunner] after the app's own
  *  `onCreate`, and [install] and [uninstall] belong to [TestAppContainer]:
- *  opening a container makes its session the application's, and closing it
- *  restores the container the app built. A leaked container can therefore
- *  never hand a later test a closed database. */
+ *  opening a container makes its session the application's, and closing the
+ *  container that owns the seam restores the container the app built — a
+ *  closing container that no longer owns it publishes nothing, so it cannot
+ *  evict a newer test's session. A leaked container can therefore never hand a
+ *  later test a closed database. */
 object TestApplicationSeam {
 
     private val lock = Any()
@@ -120,12 +122,19 @@ object TestApplicationSeam {
     }
 
     /** Return the application to its own container, but only if [container] is
-     *  what is installed: a closing older container must not evict a newer one. */
+     *  what is installed: a closing older container must not evict a newer one.
+     *
+     *  Anything else — a newer container took the seam, or this one already
+     *  uninstalled and is being closed again, which [TestAppContainer.close]
+     *  allows — publishes nothing. The container that owns the seam is still
+     *  open, and the app must keep the session that test chose rather than be
+     *  handed the production one behind its back. */
     internal fun uninstall(container: TestAppContainer) {
         val owner: PhraseMatchApplication
         val fallback: AppContainer
         synchronized(lock) {
-            if (installed === container) installed = null
+            if (installed !== container) return
+            installed = null
             owner = application ?: return
             fallback = productionContainer ?: return
         }

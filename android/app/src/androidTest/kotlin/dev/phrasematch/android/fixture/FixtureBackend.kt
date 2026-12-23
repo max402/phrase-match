@@ -30,7 +30,10 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 // the iOS fixture transport settled on, which is why `stored.sse` (no preview)
 // and `error.sse` (a terminal `lookup_error`) need no special case here
 // either. The gates decide *when* a frame is written, so a test releases the
-// stage it is asserting on and nothing else can run ahead of it.
+// stage it is asserting on and nothing else can run ahead of it. They are the
+// server's own gates rather than one queued fixture's, which is what makes the
+// server a one-staged-exchange-at-a-time server: see the `enqueueFixture`
+// contract.
 //
 // The server is small on purpose. One accept thread, one worker thread per
 // exchange, and one watcher thread per exchange that notices the client going
@@ -50,6 +53,11 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
  * breaks every exchange in flight so a real client sees a real interruption;
  * [requestCount] reports how many requests arrived; and [close] shuts the
  * listener, the workers and the queued fixtures down.
+ *
+ * The two gates belong to the server rather than to a queued fixture, so it
+ * stages **one exchange at a time**: enqueue the next fixture once the previous
+ * exchange has ended, and release a stage only while the exchange that needs it
+ * is the one the gate is holding (see [enqueueFixture]).
  *
  * ## What is modelled, and what happens to anything else
  *
@@ -177,13 +185,22 @@ class FixtureBackend(
 
     /** Queue the asset at [relativePath] (relative to the wired fixture root,
      *  e.g. `wire/generated.sse`) as the answer to the next lookup, and arm
-     *  both gates closed.
+     *  both of the server's gates closed.
      *
      *  The bytes are read here rather than when the request arrives: an
      *  unreadable fixture fails the test that queued it instead of leaving a
-     *  client waiting on a stream that can never start. Both gates are re-armed
-     *  on every enqueue, so each queued stream is stageable from scratch and a
-     *  release from the previous exchange cannot pre-open this one. */
+     *  client waiting on a stream that can never start.
+     *
+     *  The gates are the server's, not this fixture's, so one staged exchange
+     *  at a time is all this server supports, and keeping that exchange
+     *  stageable is the caller's rule: **enqueue only after the previous
+     *  exchange has ended**, and release a stage while the exchange that wants
+     *  it is under way. A release opens whichever exchange the gate is holding
+     *  — the one in flight, or the next one served — so enqueueing while
+     *  another exchange is parked re-arms a gate that release was meant for and
+     *  can put that writer back to sleep before its next poll, and fixtures
+     *  queued while the gates are already open are served with those stages
+     *  already released. */
     fun enqueueFixture(relativePath: String) {
         val segments = cutFrames(relativePath, readAsset(relativePath))
         synchronized(lock) {
@@ -194,10 +211,15 @@ class FixtureBackend(
         }
     }
 
-    /** Open the preview gate: the queued stream's `preview` frame may go out. */
+    /** Open the preview gate, so the `preview` frame of the exchange that gate
+     *  is holding — the one in flight, or the next one served — may go out.
+     *
+     *  It stays open until the next [enqueueFixture] re-arms it, which is what
+     *  makes the next exchange stageable from scratch. */
     fun releasePreview() = release(previewGate)
 
-    /** Open the terminal gate: the queued stream's terminal frame may go out.
+    /** Open the terminal gate, so the terminal frame of the exchange that gate
+     *  is holding may go out.
      *
      *  Releasing it does not release a preview — the terminal frame waits
      *  behind its own gate, and a preview that was never released never

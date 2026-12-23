@@ -49,8 +49,9 @@ import kotlinx.coroutines.flow.asStateFlow
  * The test-owned backend session a launched activity and a test body share.
  *
  * Construct one per test with a database name that test owns alone, and
- * [close] it when the test is done: the session's scope is cancelled, the
- * Room handles are closed, and the application is put back the way it was
+ * [close] it when the test is done: the settings collector is ended, the
+ * session's scope is cancelled, the Room handles are closed, and — when this
+ * container was the installed one — the application is put back the way it was
  * found. Reopening the same file is the same constructor called again with the
  * same [databaseName] after the first container closed — which is how a test
  * exercises "close the dependencies and come back offline to the same
@@ -61,7 +62,9 @@ import kotlinx.coroutines.flow.asStateFlow
  * its [appContainer] as the container of the Application the instrumentation
  * runner created, so an activity a test launches — `MainActivity` through a
  * Compose rule, or any other — builds its ViewModel from this session and
- * reads and writes this database. Closing uninstalls it.
+ * reads and writes this database. Closing uninstalls it, and only the
+ * container the seam still holds restores what the application built — closing
+ * an older one while a newer one is open changes nothing.
  *
  * @param databaseName the file this container opens, through
  *     [PhraseMatchDatabase.open] in the application under test. Supply a name
@@ -98,13 +101,23 @@ class TestAppContainer(
     private val connectivity = ControlledNetworkMonitor(online = !initiallyOffline)
     private val settingsStore = InMemorySettingsStore(AppSettings(endpoint.baseUrl.toString()))
 
+    /** The scope that hosts [AppContainer]'s settings collector.
+     *
+     *  Unconfined on purpose: the stored endpoint is what the injected store
+     *  holds from the first emission, so [session] is a session — not a
+     *  placeholder waiting for a dispatcher to get round to the store. This
+     *  container owns the scope, so [close] ends it: a collector left alive
+     *  behind a closed container rebuilds a session — over a database it has
+     *  already closed — the moment anything that outlived the test saves
+     *  another endpoint. */
+    private val containerScope: CoroutineScope =
+        CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+
     /** The production [AppContainer], wired to this test's endpoint, database
      *  and connectivity.
      *
-     *  Its settings are collected on an unconfined scope on purpose: the
-     *  stored endpoint is what the injected store holds from the first
-     *  emission, so [session] is a session — not a placeholder waiting for a
-     *  dispatcher to get round to the store. */
+     *  Its settings are collected on [containerScope], which this container
+     *  ends when it closes. */
     val appContainer: AppContainer = AppContainer(
         settingsStore = settingsStore,
         networkMonitor = connectivity,
@@ -116,7 +129,7 @@ class TestAppContainer(
             RoomCardStore(requireNotNull(scopedDatabase), backendKey)
         },
         database = database,
-        containerScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+        containerScope = containerScope,
     )
 
     init {
@@ -145,14 +158,19 @@ class TestAppContainer(
         connectivity.setOnline(!offline)
     }
 
-    /** Cancel what this container was running, close its database, and
+    /** Cancel everything this container was running, close its database, and
      *  uninstall it from the application.
+     *
+     *  The container's own scope goes first — it is what hosts the settings
+     *  collector, and a closed container must not react to a later save — then
+     *  the current session's scope, then the database.
      *
      *  Idempotent. It closes handles rather than deleting files: the test that
      *  named the file decides when the file goes, and a reopen needs it
      *  present. */
     override fun close() {
         TestApplicationSeam.uninstall(this)
+        containerScope.cancel()
         appContainer.session.value?.scope?.cancel()
         runCatching { database.close() }
     }
