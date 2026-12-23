@@ -19,8 +19,9 @@ import PhraseMatchCore
 /// provisional half — so the gate that decides is connectivity alone, read off
 /// the device's own reachability: a card the screen holds in either scope is a
 /// card the editor can save while the device is online, and an offline device
-/// has nothing to save a correction against. The control stays disabled until
-/// the editor presenter lands (GH-57.10); the UUID it carries is the card's own.
+/// has nothing to save a correction against. The action opens the editor sheet
+/// over the session's `CardEditorCoordinator` (GH-122); the UUID it carries is
+/// the card's own.
 struct HistoryCardView: View {
     let coordinator: HistoryCoordinator
     let targets: TargetVisibility
@@ -66,10 +67,9 @@ struct HistoryCardView: View {
                 if offersEdit {
                     Button("Edit", action: { onEdit(card.id) })
                         .accessibilityIdentifier("card.edit")
-                        // Disabled until GH-57.10 connects the editor
-                        // presenter: the action exists and carries the card's
-                        // UUID, and connectivity is the only gate on it.
-                        .disabled(true)
+                        // Connected to the editor sheet (GH-122): the action
+                        // carries the card's UUID, and connectivity is the
+                        // only gate on it.
                 }
                 CardDetailView(card: card, targets: targets)
             }

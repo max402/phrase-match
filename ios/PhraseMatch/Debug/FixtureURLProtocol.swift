@@ -89,8 +89,8 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
 
     /// Everything the transport has done since the last install, oldest first, one line per event:
     /// `request <METHOD> <path>`, `respond <status>[ <code>]`, `deliver <event>`,
-    /// `pause <event>`, `pause after commit <event>`, `fail offline`, `stop`. The trace makes route
-    /// and cancellation ordering observable to the tests.
+    /// `pause <event>`, `pause after commit <event>`, `advance card rev <n>`, `fail offline`,
+    /// `stop`. The trace makes route and cancellation ordering observable to the tests.
     static var trace: [String] {
         Self.state.trace
     }
@@ -109,6 +109,20 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
     /// Release the gate in front of the terminal frame — `complete` or `lookup_error`.
     static func releaseTerminal() {
         Self.state.release(.terminal)
+    }
+
+    /// Move the served card the way an out-of-band write would (GH-122): the
+    /// test changes the stored card *behind* an editor that is still open on
+    /// an older revision, so the next PUT that editor sends is stale and the
+    /// contract's 412 path — the client's one automatic re-read and the typed
+    /// conflict — is exercised for real.
+    ///
+    /// `transform` receives the currently served envelope and returns the new
+    /// one; the served body, `ETag` and revision are derived from it, and a
+    /// later save compares against the new validator. A no-op when the
+    /// installed fixture carries no card.
+    static func advanceCurrentCard(applying transform: (CardEnvelope) -> CardEnvelope) {
+        Self.state.advanceCard(applying: transform)
     }
 
     // MARK: - URLProtocol
@@ -912,6 +926,26 @@ private final class FixtureState: @unchecked Sendable {
         guard card?.etag == expected else { return false }
         card = saved
         return true
+    }
+
+    /// Replace the served card with the transformed one, the way
+    /// ``FixtureURLProtocol/advanceCurrentCard(applying:)`` describes: one
+    /// operation under the lock, so a save that overlaps the mutation compares
+    /// against exactly one of the two validators.
+    func advanceCard(applying transform: (CardEnvelope) -> CardEnvelope) {
+        lock.lock()
+        guard let current = card else {
+            lock.unlock()
+            return
+        }
+        let next = transform(current.envelope)
+        let rebuilt = ServedCard(body: (try? WireCoding.makeEncoder().encode(next)) ?? current.body,
+                                 etag: "\"\(next.revision)\"",
+                                 revision: next.revision,
+                                 envelope: next)
+        card = rebuilt
+        lines.append("advance card rev \(next.revision)")
+        lock.unlock()
     }
 
     func isReleased(_ stage: FixtureURLProtocol.Stage) -> Bool {
