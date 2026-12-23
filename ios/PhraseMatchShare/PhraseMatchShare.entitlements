@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  The same App Group `PhraseMatch.entitlements` grants the app and `DatabaseLocation.appGroupIdentifier`
+  names: the extension reads the settings value and opens the SQLite file the app writes, and it does
+  that only while both processes ask for the same group by the same string. `DatabaseLocation.resolveStorage`
+  reports whether the container is really available, and `ShareFlowFactory` refuses to run on a private
+  container rather than build a cache the app would never see.
+
+  No team id and no provisioning profile are committed, exactly as in the app. A simulator build signs
+  ad-hoc and needs neither; registering and provisioning the group for a paid team is the deployment
+  half of GH-57.11, and a physical device is where sharing has still to be confirmed.
+-->
+<dict>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.dev.phrasematch.ios</string>
+	</array>
+</dict>
+</plist>

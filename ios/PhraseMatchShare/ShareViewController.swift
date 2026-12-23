@@ -1,0 +1,405 @@
+import PhraseMatchCore
+import SwiftUI
+import UIKit
+
+/// Why this run has no lookup to show, and what to say about it.
+///
+/// Three answers because the writer has three different fixes. The two setup ones are the device's
+/// state rather than the share's, and both are fixed in the main app: nothing has been configured
+/// yet, or the container the app and the extension are meant to share is not open to this process.
+/// The third is about the share itself and carries the loader's own typed reason.
+///
+/// A missing backend is called "unavailable" rather than "unset" on purpose: `AppModel` comes up the
+/// same way in the app when the stored address cannot be validated, and the stored text stays put
+/// for the writer to fix. The extension does not invent a backend of its own and does not rewrite
+/// what the app stored.
+enum ShareProblem: Error, Equatable, Sendable {
+    /// The shared settings hold no backend this build can look up against — nothing stored, or a
+    /// stored address the endpoint policy refuses. The writer fixes it in the app's Settings.
+    case backendUnavailable
+
+    /// The App Group container is not available to this process, so the extension would read and
+    /// write a cache the app never sees. Running anyway would be the divergence this ticket exists
+    /// to avoid, so the extension stops and says so instead.
+    case sharedStorageUnavailable
+
+    /// The share itself carried nothing usable, for the reason the loader gives.
+    case sharedText(SharedTextError)
+
+    /// The line the writer sees first.
+    var headline: String {
+        switch self {
+        case .backendUnavailable: return "No backend configured"
+        case .sharedStorageUnavailable: return "Shared storage unavailable"
+        case .sharedText(.missingText): return "No text shared"
+        case .sharedText(.multipleItems): return "Too much text shared"
+        case .sharedText(.unsupportedAttachment): return "That is not text"
+        case .sharedText(.unreadableText): return "Could not read the text"
+        }
+    }
+
+    /// The one thing the writer can do about it.
+    var detail: String {
+        switch self {
+        case .backendUnavailable:
+            return "Open PhraseMatch on this iPhone and choose a backend in Settings, then share the text again."
+        case .sharedStorageUnavailable:
+            return "Phrase Match keeps its card cache in a container the Share extension cannot open on this device yet. Open PhraseMatch, then share the text again — the app's own lookups still work."
+        case .sharedText(.missingText):
+            return "Select the text you want to look up, then choose PhraseMatch."
+        case .sharedText(.multipleItems):
+            return "Share one piece of text at a time: Phrase Match looks up one phrase."
+        case .sharedText(.unsupportedAttachment):
+            return "Phrase Match looks up plain text. Share selected text instead of a file or an image."
+        case .sharedText(.unreadableText):
+            return "The shared text did not come through. Share it again, or copy it into PhraseMatch."
+        }
+    }
+}
+
+/// Where one extension request ends.
+///
+/// The two acts `NSExtensionContext` performs for the host, taken as a seam so a simulator test can
+/// record a run's ending instead of asking a host to dismiss a sheet it cannot see. Production
+/// installs `HostRequests`; a test installs a recorder.
+@MainActor
+protocol ShareRequests: AnyObject {
+    /// Return to the writer's app: `completeRequest(returningItems:completionHandler:)` with no
+    /// result items, which is what tells the host to dismiss the sheet.
+    func complete()
+
+    /// Back out: `cancelRequest(withError:)`, which is what tells the host the writer abandoned the
+    /// request.
+    func cancel(with error: any Error)
+}
+
+/// The production half of `ShareRequests`: the host's own extension context.
+///
+/// The context is read when the act runs, not when this object is made: UIKit puts the principal
+/// view controller into the extension's responder chain only after it has created it, so a context
+/// captured at init time could be the nil the chain had not filled in yet.
+@MainActor
+final class HostRequests: ShareRequests {
+    private let context: () -> NSExtensionContext?
+
+    init(_ context: @escaping () -> NSExtensionContext?) {
+        self.context = context
+    }
+
+    func complete() {
+        context()?.completeRequest(returningItems: nil, completionHandler: nil)
+    }
+
+    func cancel(with error: any Error) {
+        context()?.cancelRequest(withError: error)
+    }
+}
+
+/// What one Share-extension run resolved to: the session the shared settings and the shared
+/// container produced, the lookup surface's coordinator built over it, and the visibility the
+/// writer chose in the app.
+struct ShareFlow {
+    let session: BackendSession
+    let coordinator: LookupCoordinator
+    let targets: TargetVisibility
+}
+
+/// The extension's own composition, reached the same way the app reaches its session: settings read
+/// through `SettingsStore`, the database location resolved through `DatabaseLocation` for the same
+/// container, and the endpoint validated by `BackendSession.make`.
+///
+/// There is no second settings file and no second database here on purpose. The two processes share
+/// one App Group container and one versioned settings key, so the extension looks up against the
+/// backend the writer configured in the app, in the cache the app fills (AC8). When the group is
+/// unavailable the extension reports it instead of opening a private store: a lookup on private
+/// storage would complete, save a card no one else will ever read, and report sharing a cache it
+/// does not share.
+@MainActor
+enum ShareFlowFactory {
+    /// Resolve `storage` into the session and coordinator for this run.
+    ///
+    /// - Parameters:
+    ///   - configuration: the endpoint validator, injected so a test can carry a physical device's
+    ///     answers on the simulator it runs on, exactly as `AppModel` does.
+    ///   - transport: the transport the session's client runs on, or nil to let the client build its
+    ///     own. A test hands in the Debug fixture transport to make the extension's own POST a
+    ///     deterministic one.
+    ///   - isOffline: what this device knows about its own connection, read once per submission.
+    ///     Production knows nothing — the same answer `LookupCoordinator`'s own convenience
+    ///     initializer gives the app — so an offline verdict arrives from the transport, and the
+    ///     cached snapshot beside it is what a known-offline submission answers with.
+    static func make(storage: StorageLocations,
+                     configuration: BackendSession.EndpointConfiguration =
+                         BackendSession.productionConfiguration,
+                     transport: URLSession? = nil,
+                     isOffline: @escaping @MainActor () -> Bool = Self.reachable) throws(ShareProblem)
+        -> ShareFlow {
+        guard storage.isSharedAcrossProcesses else { throw .sharedStorageUnavailable }
+
+        let settings = SettingsStore(defaults: storage.defaults).load()
+        guard let rawEndpoint = settings.baseURL else { throw .backendUnavailable }
+
+        let databaseURL: URL
+        do {
+            databaseURL = try DatabaseLocation.databaseURL(containerURL: storage.containerURL)
+        } catch {
+            throw .sharedStorageUnavailable
+        }
+
+        let session: BackendSession
+        do {
+            session = try BackendSession.make(rawEndpoint: rawEndpoint,
+                                              databaseURL: databaseURL,
+                                              configuration: configuration,
+                                              session: transport)
+        } catch is ClientConfigurationError {
+            // The stored address is not usable here. `AppModel` reads the same refusal as
+            // "unconfigured" and leaves the text for the writer to fix; this does the same.
+            throw .backendUnavailable
+        } catch {
+            throw .sharedStorageUnavailable
+        }
+
+        return ShareFlow(session: session,
+                         coordinator: LookupCoordinator(client: session.client,
+                                                        store: session.store,
+                                                        isOffline: isOffline),
+                         targets: settings.targets)
+    }
+
+    /// What production knows about the device's connection: nothing known to say otherwise.
+    nonisolated static let reachable: @MainActor () -> Bool = { false }
+}
+
+/// The Share extension's view controller: the extension's own lifecycle, over the app's own lookup
+/// machinery.
+///
+/// It is the principal class named in `Info.plist`, so it is the whole extension: read what the host
+/// shared (`SharedTextLoader`), resolve the shared settings and container into a session
+/// (`ShareFlowFactory`), and host the lookup screen in a `UIHostingController`. The extension is a
+/// separate process from the app, so nothing here shares a coordinator or a session with it — the
+/// two share the settings value and the SQLite file, and everything else each one builds for itself.
+///
+/// # What ends the run
+///
+/// Two acts, both taking the writer back to their app: **Done** calls
+/// `completeRequest(returningItems:completionHandler:)`, and **Cancel** calls
+/// `cancelRequest(withError:)`. Either one retires the active lookup first, and retirement happens
+/// at most once per run — a run that reaches Done with a provisional card on screen leaves that
+/// preview as content it never persisted, because `LookupCoordinator` writes only for a lookup that
+/// actually completed (AC11). The host can also take the sheet away itself, which is what
+/// `viewDidDisappear` covers.
+///
+/// # Injected for the simulator
+///
+/// `storage`, `transport`, `configuration` and `isOffline` come from the initialisers: production
+/// resolves the App Group and lets the client build its transport, a test hands in one common
+/// container so two store instances really are two views of one file, and the Debug fixture
+/// transport makes the extension's POST a known exchange. `requests` is the seam that records where
+/// the run ended, and `sharedItems` is how a test states what the host shared.
+final class ShareViewController: UIViewController {
+    /// Where this run's two terminal acts go. Production installs `HostRequests`, which reads the
+    /// view controller's own extension context when the act runs; a simulator test installs a
+    /// recorder so "Done called completeRequest" is an assertion in the test process.
+    ///
+    /// Optional because the production host needs the controller, and `self` is not available until
+    /// `super.init` has run: it is set in the same breath, so nil only ever means "this controller
+    /// has not finished being made", and an act on a run with no host goes nowhere.
+    var requests: ShareRequests?
+
+    /// The storage this run resolves its settings and database from. Production answers
+    /// `DatabaseLocation.resolveStorage()`; a test injects one container shared with the "app"
+    /// store it reads back.
+    let storage: StorageLocations
+
+    /// The endpoint validator and the transport the session is built with, both injected for tests.
+    private let configuration: BackendSession.EndpointConfiguration
+    private let transport: URLSession?
+    private let isOffline: @MainActor () -> Bool
+
+    /// The items to read the shared text from. A test sets them before the view loads; production
+    /// leaves them nil and reads the host's `inputItems`, which is where the share sheet puts them.
+    var sharedItems: [NSExtensionItem]?
+
+    /// What this run resolved to look up with, once the shared settings and container are in hand —
+    /// and nil for a run that has nothing to look up with, which is what `problem` then says.
+    private(set) var flow: ShareFlow?
+
+    /// The text the writer shared, once it has been read: what the phrase field starts from.
+    private(set) var sharedText: String?
+
+    /// Why there is no lookup to show: the device has nothing configured, the shared container is
+    /// not available, or the share carried nothing usable.
+    private(set) var problem: ShareProblem?
+
+    /// The one hosting controller this controller owns, replaced when the screen it shows changes.
+    /// Read-only outside the class so a test can reach the screen the run installed — and check that
+    /// replacing a screen leaves exactly one.
+    private(set) var hosted: UIHostingController<AnyView>?
+
+    /// Whether this run's lookup has already been retired, so Done, Cancel and a host-side
+    /// dismissal cannot each cancel the same request.
+    private var hasRetiredWork = false
+
+    /// The error the host is told when the writer backs out: the standard user-cancelled error, in
+    /// the domain `cancelRequest(withError:)` expects.
+    static let cancellationError = NSError(domain: NSCocoaErrorDomain,
+                                           code: NSUserCancelledError,
+                                           userInfo: nil)
+
+    /// The designated initialiser: everything this run needs, so a test can state the whole
+    /// environment of a share instead of approximating it with process-wide defaults.
+    init(storage: StorageLocations,
+         configuration: @escaping BackendSession.EndpointConfiguration =
+             BackendSession.productionConfiguration,
+         transport: URLSession? = nil,
+         isOffline: @escaping @MainActor () -> Bool = ShareFlowFactory.reachable) {
+        self.storage = storage
+        self.configuration = configuration
+        self.transport = transport
+        self.isOffline = isOffline
+        super.init(nibName: nil, bundle: nil)
+        self.requests = HostRequests { [weak self] in self?.extensionContext }
+    }
+
+    /// The initialiser UIKit uses for a principal class named in `NSExtensionPrincipalClass`: the
+    /// production answers, resolved from the process's own container.
+    override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
+        self.storage = DatabaseLocation.resolveStorage()
+        self.configuration = BackendSession.productionConfiguration
+        self.transport = nil
+        self.isOffline = ShareFlowFactory.reachable
+        super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
+        self.requests = HostRequests { [weak self] in self?.extensionContext }
+    }
+
+    required convenience init?(coder: NSCoder) {
+        self.init(storage: DatabaseLocation.resolveStorage())
+    }
+
+    // MARK: - The run
+
+    /// Read the shared text and resolve the shared storage, then show whichever screen the two
+    /// answers say.
+    ///
+    /// The order is what AC6 asks for: the settings read and the text read are both local, and no
+    /// request goes out until the writer presses Look up. Resolving the run first is also the
+    /// cheap failure first — a device with no backend has nothing to load the text *for*.
+    override func viewDidLoad() {
+        super.viewDidLoad()
+
+        let flow: ShareFlow
+        do {
+            flow = try ShareFlowFactory.make(storage: storage,
+                                             configuration: configuration,
+                                             transport: transport,
+                                             isOffline: isOffline)
+        } catch {
+            presentProblem(error)
+            return
+        }
+        self.flow = flow
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // Read the host's items here rather than passing them in: an `NSExtensionItem` is a
+            // plain ObjC class and the task is a `@Sendable` closure, so the array has to be made
+            // inside the task's own isolation to move without a data-race warning. What it reads is
+            // the same thing either way — the test's `sharedItems`, or the share sheet's own items.
+            let items = self.sharedItems ?? ((self.extensionContext?.inputItems as? [NSExtensionItem]) ?? [])
+            do {
+                let text = try await SharedTextLoader.load(from: items)
+                self.sharedText = text
+                self.presentLookup(initialPhrase: text, flow: flow)
+            } catch let failure as SharedTextError {
+                self.presentProblem(.sharedText(failure))
+            } catch {
+                // The loader types every answer it knows; anything else is the same dead end for
+                // the writer — the text did not come through.
+                self.presentProblem(.sharedText(.unreadableText))
+            }
+        }
+    }
+
+    /// Retirement on the paths no button runs: the host took the sheet away.
+    ///
+    /// Unconditional, because this extension has exactly one screen and no navigation: a Share
+    /// view controller that has disappeared is at the end of its run whichever way it got there, so
+    /// a drag-down that never touched either button retires the lookup just the same. The guard
+    /// inside `retireActiveWorkOnce` is what keeps the button paths and this one from each cancelling
+    /// the same request.
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        retireActiveWorkOnce()
+    }
+
+    // MARK: - The two ways out
+
+    /// Done: retire whatever is still running, then hand the request back to the host.
+    func finishWithCompletion() {
+        retireActiveWorkOnce()
+        requests?.complete()
+    }
+
+    /// Cancel: retire whatever is still running, then tell the host the writer backed out.
+    func finishWithCancellation() {
+        retireActiveWorkOnce()
+        requests?.cancel(with: Self.cancellationError)
+    }
+
+    /// Stop this run's lookup, at most once however many doors are walked through.
+    ///
+    /// Retirement is `LookupCoordinator.cancel()`, which retires the request and its cache read and
+    /// leaves a provisional preview unpersisted. A write a completed lookup already claimed is not
+    /// cancelled — that row belongs to the lookup that earned it — so Done a moment after a card
+    /// arrives does not lose the history entry the writer just earned.
+    private func retireActiveWorkOnce() {
+        guard !hasRetiredWork else { return }
+        hasRetiredWork = true
+        flow?.coordinator.cancel()
+    }
+
+    // MARK: - Screens
+
+    /// The lookup screen, over the run's own coordinator and the visibility the app stores beside
+    /// the backend.
+    private func presentLookup(initialPhrase: String, flow: ShareFlow) {
+        install(ShareLookupView(initialPhrase: initialPhrase,
+                                coordinator: flow.coordinator,
+                                targets: flow.targets,
+                                onDone: finishWithCompletion,
+                                onCancel: finishWithCancellation))
+    }
+
+    /// The screen for a run with no lookup: the reason, and Done.
+    private func presentProblem(_ problem: ShareProblem) {
+        self.problem = problem
+        install(ShareProblemView(problem: problem, onDone: finishWithCompletion))
+    }
+
+    /// Show `content` in this controller's own hosting controller, replacing whatever it showed.
+    ///
+    /// The child-controller dance is the ordinary one, because a `UIHostingController` is a view
+    /// controller: adding it as a child keeps the appearance callbacks honest, and pinning its view
+    /// to the container's edges is what fills the sheet at any size. Only one hosting controller is
+    /// ever installed, so the text-read failure that replaces a loading screen leaves exactly one
+    /// SwiftUI tree behind.
+    private func install(_ content: some View) {
+        hosted?.willMove(toParent: nil)
+        hosted?.view.removeFromSuperview()
+        hosted?.removeFromParent()
+
+        let hosting = UIHostingController(rootView: AnyView(content))
+        addChild(hosting)
+        hosting.view.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(hosting.view)
+        NSLayoutConstraint.activate([
+            hosting.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            hosting.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            hosting.view.topAnchor.constraint(equalTo: view.topAnchor),
+            hosting.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+        hosting.didMove(toParent: self)
+        hosted = hosting
+    }
+}

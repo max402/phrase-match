@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  The whole of the extension's declaration: which extension point it is, which shares it accepts,
+  and which class the host instantiates. Everything else the extension needs — bundle identity, the
+  minimum system version — is generated (GENERATE_INFOPLIST_FILE = YES), so this file adds to the
+  generated Info.plist rather than replacing it, exactly as the app target's Info.plist does.
+
+  The activation rule is text-only. A plain-text attachment is the ordinary case; the item's own
+  attributed content text is what a share of a selection carries when the host attaches nothing, and
+  a rule that looked only at attachments would keep the extension out of the share sheet for it. The
+  two together are still one logical text item — SharedTextLoader is what decides whether the text
+  is exactly one, and it refuses more.
+
+  No NSExtensionJavaScriptPreprocessingFile and no storyboard: the principal class is a view
+  controller, and the sheet's content is the SwiftUI screen that controller hosts.
+-->
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>Phrase Match</string>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionAttributes</key>
+		<dict>
+			<key>NSExtensionActivationRule</key>
+			<string>SUBQUERY (
+    extensionItems,
+    $extensionItem,
+    (
+        SUBQUERY (
+            $extensionItem.attachments,
+            $attachment,
+            ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text"
+        ).@count &gt;= 1
+        OR $extensionItem.attributedContentText != NULL
+    ).@count &gt;= 1
+).@count &gt;= 1</string>
+		</dict>
+		<key>NSExtensionPointIdentifier</key>
+		<string>com.apple.share-services</string>
+		<key>NSExtensionPrincipalClass</key>
+		<string>$(PRODUCT_MODULE_NAME).ShareViewController</string>
+	</dict>
+</dict>
+</plist>

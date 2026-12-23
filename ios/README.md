@@ -6,9 +6,10 @@ Xcode GUI and no Apple developer account.
 
 The app is a `NavigationStack` around the lookup screen: type or paste a phrase,
 submit it explicitly, follow progress or cancel, and read the card. The editor
-is not connected yet; later GH-57 tickets add the remaining screens. The project
-also carries the shared scheme, the core dependency, the fixture reference and
-the repeatable simulator commands.
+is not connected yet; later GH-57 tickets add the remaining screens. The
+embedded `PhraseMatchShare` extension looks up text shared from another app
+inside the share sheet. The project also carries the shared scheme, the core
+dependency, the fixture reference and the repeatable simulator commands.
 
 ## Prerequisites
 
@@ -111,25 +112,30 @@ Git-ignored, so a checkout never carries build output.
 
 | Path | Role |
 | --- | --- |
-| `PhraseMatch.xcodeproj` | The project: targets `PhraseMatch` (app), `PhraseMatchTests` (unit, hosted by the app) and `PhraseMatchUITests` (XCUITest). Bundle id `dev.phrasematch.ios`, deployment target iOS 17, Swift 6. |
+| `PhraseMatch.xcodeproj` | The project: targets `PhraseMatch` (app), `PhraseMatchShare` (app extension, embedded in the app), `PhraseMatchTests` (unit, hosted by the app) and `PhraseMatchUITests` (XCUITest). Bundle ids `dev.phrasematch.ios` (app) and `dev.phrasematch.ios.share` (extension), deployment target iOS 17, Swift 6. |
 | `PhraseMatch.xcodeproj/xcshareddata/xcschemes/PhraseMatch.xcscheme` | The shared `PhraseMatch` scheme, committed with **both** test targets enabled so `all` runs both. |
 | `PhraseMatch/App/` | App scene and `RootView`; `RootView` owns the `NavigationStack`. |
-| `Shared/` | Compiled into the app today and into the future Share extension target. Keep it extension-safe: no `UIApplication`, no window or scene state, no app-only lifecycle code. It is empty right now (the `.gitkeep` only keeps the folder in Git). |
+| `Shared/` | Compiled into the app **and** into the Share extension: `Configuration/` (settings, backend session), `Persistence/` (card store, migrations, `DatabaseLocation` and `StorageLocations`), `Lookup/` (coordinator, screen state, phrase rule) and `Views/` (the phrase field, the result surface, the failure screen). Keep it extension-safe: no `UIApplication`, no window or scene state, no app-only lifecycle code. |
+| `PhraseMatchShare/` | The Share extension's own sources: `SharedTextLoader` (the shared text, and the typed refusals for more than one item, for non-text, and for text that will not decode), `ShareViewController` (one run: shared settings and database through the `Shared/` factories, the host's `Done`/`Cancel`, retirement of active work once) and `ShareLookupView` (the app's own field and result surface, with no history, settings or editing). Its `Info.plist` and `PhraseMatchShare.entitlements` are membership exceptions in both targets, so neither build copies the other's file. |
 | `PhraseMatchTests/` | Unit tests with swift-testing, matching the macOS test style. |
 | `PhraseMatchUITests/` | XCUITest launch smoke test. |
 | `scripts/test.sh` | The commands above. |
 | `scripts/test-simulator-selection.sh` | Headless regression for `test.sh`'s simulator selection and result bundles. |
 
-`PhraseMatch`, `Shared`, `PhraseMatchTests` and `PhraseMatchUITests` are Xcode
-**synchronized source folders**: adding a file to one of them is enough, no
-`project.pbxproj` edit and no membership bookkeeping. Nothing had to be
-excluded from a folder yet, so the project carries no membership exceptions;
-add one when a future file genuinely needs it.
+`PhraseMatch`, `Shared`, `PhraseMatchShare`, `PhraseMatchTests` and
+`PhraseMatchUITests` are Xcode **synchronized source folders**: adding a file to
+one of them is enough, no `project.pbxproj` edit and no membership bookkeeping.
+`Shared/` belongs to the app and the extension, and `PhraseMatchShare/` belongs
+to the extension **and** to the app — see *Two targets, one copy of the sources*
+below. Membership exceptions are the one kind of bookkeeping the folders need,
+and only for the files a build must read by path instead of compiling:
+each of the two targets excludes its own `Info.plist` and its own
+`.entitlements` file from its synchronized folders.
 
-**Core reuse.** The app and the unit-test target depend on the
-`PhraseMatchCore` product of `../macos` through a local Swift package reference,
-so wire models, the SSE parser and the HTTP client are compiled from the same
-sources the macOS client uses. Only that product is linked: the package's
+**Core reuse.** The app, the Share extension and the unit-test target depend on
+the `PhraseMatchCore` product of `../macos` through a local Swift package
+reference, so wire models, the SSE parser and the HTTP client are compiled from
+the same sources the macOS client uses. Only that product is linked: the package's
 `PhraseMatchApp` executable and its AppKit views stay outside the iOS
 dependency graph (the manifest lists `.iOS(.v17)` beside `.macOS(.v14)` for
 exactly this reason). The macOS commands keep working unchanged:
@@ -141,3 +147,94 @@ fixtures straight out of the test bundle —
 `Bundle(for:).resourceURL` plus `fixtures/wire/generated.sse`,
 `fixtures/seed/…` — with no copies to keep in sync. One test asserts the folder
 really is in the bundle.
+
+## Share extension
+
+`PhraseMatchShare` is an app-extension target embedded in the app: bundle id
+`dev.phrasematch.ios.share`, `APPLICATION_EXTENSION_API_ONLY = YES`, and an
+`Info.plist` that declares the `com.apple.share-services` point, the principal
+class `PhraseMatchShare.ShareViewController`, and an activation rule that takes
+a share only when it carries plain text — an attachment conforming to
+`public.plain-text`, or the item's own attributed text — so a photo-only or
+link-only share never opens it.
+
+`./ios/scripts/test.sh build` builds the app and the extension for the selected
+simulator with no developer account: no build configuration names a
+`DEVELOPMENT_TEAM` or a provisioning profile, and the product is
+`PhraseMatch.app/PlugIns/PhraseMatchShare.appex`.
+
+**Inside the sheet.** A run reads the shared settings and the shared database
+location through the `Shared/` factories, loads what the host shared with
+`SharedTextLoader.load(from:)` — exactly one logical text item, a typed refusal
+otherwise — and presents the app's own `PhraseInputView` over the app's own
+`LookupResultView`, with the shared text already in the field and editable.
+Nothing is submitted until the writer presses Look up, and the submission goes
+through the app's own `LookupCoordinator` under the app's own phrase rule, so
+progress, cancellation, a provisional preview, a cached card beside an offline
+failure and a terminal failure all read exactly as they do in the app. The sheet
+holds no history list, no settings and no editing. **Done** ends the request with
+`completeRequest(returningItems:)`, **Cancel** ends it with
+`cancelRequest(withError:)` and the user-cancelled error, and a lookup still
+running is retired once — including when the host app takes the sheet away. A run
+with no backend configured, with no shared container, or with a share the loader
+refused shows its own reason and the same **Done** control instead of starting a
+lookup.
+
+**Shared container.** Both processes ask for the App Group
+`group.dev.phrasematch.ios` — `PhraseMatch/PhraseMatch.entitlements` and
+`PhraseMatchShare/PhraseMatchShare.entitlements` carry nothing else — so the
+settings value and `phrasematch.sqlite` the app writes are the ones the extension
+reads. The run resolves the group through `StorageLocations` and refuses to look
+anything up when it has only a container of its own, rather than building a
+private cache the app would never show.
+
+**Two targets, one copy of the sources.** The `PhraseMatchShare/` folder belongs
+to the extension target **and** to the app target, so `PhraseMatch.app` — which
+hosts `PhraseMatchTests` — carries the extension's sources as well as
+`PlugIns/PhraseMatchShare.appex`, and the unit tests install the extension's own
+view controller and view tree through `@testable import PhraseMatch`. The
+extension's build configurations define `PHRASEMATCH_SHARE_TARGET`, and
+`Shared/Configuration/BackendSession.swift` guards its Debug
+`fixtureSessionConfiguration()` with `#if DEBUG && !PHRASEMATCH_SHARE_TARGET`
+because that seam names `FixtureURLProtocol`, which only the app target compiles.
+
+**Running it on the simulator.**
+
+1. `./ios/scripts/test.sh build`, then install and launch what it built:
+   `xcrun simctl install booted ios/.build/DerivedData/Build/Products/Debug-iphonesimulator/PhraseMatch.app`
+   and `xcrun simctl launch booted dev.phrasematch.ios`.
+2. In the app, open the toolbar's **Settings** action and confirm the endpoint
+   the extension will be asked to use. A Debug simulator install defaults to
+   `http://127.0.0.1:8080`; a device that has never been configured has no
+   endpoint, which is what makes the extension say it is unconfigured.
+3. Start that backend so a lookup has something to answer — `./gradlew bootRun`
+   in `backend/` binds `127.0.0.1:8080`, and the simulator shares the Mac's
+   loopback.
+4. In any simulator app that shares selected text, select the text, open the
+   share sheet and pick **Phrase Match**. A share sheet lists an extension only
+   after its `⋯` / **More…** (or **Edit Actions…**) reveals it; pinning it there
+   keeps it on the first row afterwards.
+5. The sheet shows the phrase in the field, editable. Press **Look up**, follow
+   the progress, the preview or the card, then press **Done** to hand the sheet
+   back — a completed lookup lands in the same device-history store the app
+   reads, in the same file and under the same backend scope as one the app ran
+   itself. **Cancel** goes back the same way and stores nothing.
+
+**What the automated run covers.** `./ios/scripts/test.sh unit` runs the
+extension's suites inside the app process: the loader's accept and refuse cases,
+the screen the extension presents, and `ShareViewController` driven with recorded
+host acts and a per-run fixture transport that replays `contract/fixtures/wire`
+frames behind gates, so delayed generation, a terminal failure, a host dismissal
+mid-generation and a Done mid-generation are each exercised deterministically,
+and no two runs share fixture state. One test proves the container is really
+shared: it runs the extension's lookup against one container, then opens that
+same container with a store instance of the app's own and reads back the history
+row and the card the extension completed. The share sheet itself is host-driven
+UI and is exercised by hand, as above.
+
+**Pending on a physical device (GH-70 AC13).** Running the extension on a device
+needs a development team and profiles that carry the App Group for both bundle
+ids, which this project does not have yet. Once it is enrolled, repeat the steps
+above on that device and confirm the two processes really do share one container:
+the history row and the card a lookup completed in the sheet are the ones the
+app's own store reads back, and that card opens with no connection.
