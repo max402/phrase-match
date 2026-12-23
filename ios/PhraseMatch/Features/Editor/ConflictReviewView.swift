@@ -41,15 +41,14 @@ struct ConflictReviewView: View {
     /// blocks the resubmission: the next PUT replaces the full content and the
     /// form cannot add, remove, or reorder entries, so the writer needs to know
     /// why Save is disabled — and that the draft survives for manual recovery.
+    /// The wording is the catalog's (GH-71), resolved in the device's language.
     static let structureMismatchNote =
-        "The current card's entries differ in count from your draft's, "
-        + "so Save is blocked until you close the editor and reopen the "
-        + "card. Your draft stays visible for manual recovery."
+        LocalizedStringResource("review.structureMismatch").resolved
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Your draft — kept as edited")
+                Text(LocalizedStringResource("review.draft.heading").resolved)
                     .font(.subheadline.weight(.semibold))
                     .accessibilityIdentifier("review.draft.heading")
                 contentRows(of: draft, tag: "draft")
@@ -58,7 +57,8 @@ struct ConflictReviewView: View {
             .accessibilityIdentifier("editor.review.draft")
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Current saved values (revision \(current.revision)) — read-only")
+                Text(LocalizedStringResource(
+                    "review.persisted.heading \(current.revision)").resolved)
                     .font(.subheadline.weight(.semibold))
                     .accessibilityIdentifier("review.persisted.heading")
                 contentRows(of: current.content, tag: "persisted")
@@ -89,34 +89,44 @@ struct ConflictReviewView: View {
     @ViewBuilder
     private func contentRows(of content: CardContent, tag: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Meaning: \(content.meaning)")
+            // Every label is a catalog key and every stored value is an
+            // interpolated argument (GH-71): the comparison re-labels with the
+            // device's language and shows both documents' content verbatim.
+            Text(LocalizedStringResource("review.meaning \(content.meaning)").resolved)
                 .accessibilityIdentifier("review.\(tag).meaning")
 
             ForEach(Array(content.targets.enumerated()), id: \.offset) { _, target in
-                Text("\(CardPresentation.languageName(target.language)) — read-only")
+                Text(LocalizedStringResource(
+                    "review.language.readOnly \(CardPresentation.localizedLanguageName(target.language))")
+                    .resolved)
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.secondary)
                 ForEach(Array(target.variants.enumerated()), id: \.offset) { index, variant in
-                    Text("\(index + 1). \(variant.phrase) — \(variant.register)")
+                    Text(LocalizedStringResource(
+                        "review.variant \(index + 1) \(variant.phrase) \(variant.register)")
+                        .resolved)
                         .accessibilityIdentifier(
                             "review.\(tag).variant.\(target.language).\(index + 1)")
-                    Text("Closeness note: \(variant.closenessNote)")
-                    Text("Example: \(variant.example)")
+                    Text(LocalizedStringResource(
+                        "review.closeness \(variant.closenessNote)").resolved)
+                    Text(LocalizedStringResource("review.example \(variant.example)").resolved)
                 }
                 ForEach(Array(target.warnings.enumerated()), id: \.offset) { index, warning in
-                    Text("⚠︎ \(warning.phrase): \(warning.note)")
+                    Text(LocalizedStringResource(
+                        "review.warning \(warning.phrase) \(warning.note)").resolved)
                         .accessibilityIdentifier(
                             "review.\(tag).warning.\(target.language).\(index + 1)")
                 }
             }
 
             ForEach(Array(content.usageNotes.enumerated()), id: \.offset) { index, note in
-                Text("Usage note: • \(note)")
+                Text(LocalizedStringResource("review.usage \(note)").resolved)
                     .accessibilityIdentifier("review.\(tag).usage.\(index + 1)")
             }
 
-            Text("Origin (\(CardPresentation.originLabel(content.origin.status))): "
-                + "\(content.origin.note)")
+            Text(LocalizedStringResource(
+                "review.origin \(CardPresentation.localizedOriginLabel(content.origin.status)) \(content.origin.note)")
+                .resolved)
                 .accessibilityIdentifier("review.\(tag).origin")
         }
         .font(.caption)

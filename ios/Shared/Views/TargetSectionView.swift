@@ -17,7 +17,7 @@ struct TargetSectionView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(CardPresentation.languageName(target.language))
+            Text(CardPresentation.localizedLanguageName(target.language))
                 .font(.title2.weight(.semibold))
                 .accessibilityIdentifier("target.name.\(target.language)")
 
@@ -26,7 +26,7 @@ struct TargetSectionView: View {
             }
 
             if !target.warnings.isEmpty {
-                Text(CardPresentation.avoidHeading)
+                Text(LocalizedStringResource("card.avoid").resolved)
                     .font(.headline)
                     .accessibilityIdentifier("warnings.heading")
 

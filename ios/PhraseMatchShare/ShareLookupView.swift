@@ -56,10 +56,10 @@ struct ShareLookupView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Button("Cancel", action: onCancel)
+                Button(LocalizedStringResource("common.cancel").resolved, action: onCancel)
                     .accessibilityIdentifier("share.cancel")
                 Spacer()
-                Button("Done", action: onDone)
+                Button(LocalizedStringResource("common.done").resolved, action: onDone)
                     .accessibilityIdentifier("share.done")
             }
 
@@ -103,7 +103,7 @@ struct ShareProblemView: View {
             Text(problem.detail)
                 .font(.body)
                 .foregroundStyle(.secondary)
-            Button("Done", action: onDone)
+            Button(LocalizedStringResource("common.done").resolved, action: onDone)
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("share.done")
         }

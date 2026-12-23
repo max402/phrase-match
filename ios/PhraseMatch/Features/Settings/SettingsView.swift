@@ -30,32 +30,37 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Section("Backend") {
-                TextField("https://backend.example.org", text: $address)
+            Section(LocalizedStringResource("settings.backend").resolved) {
+                TextField(LocalizedStringResource("settings.address.placeholder").resolved,
+                          text: $address)
                     .keyboardType(.URL)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .accessibilityIdentifier("settings.address")
-                Text("The address of the backend this device looks up against. A physical device needs https. On the simulator, plain http is allowed only for a development backend on your own machine — loopback, a private network address, or a .local name. Leave it empty and save to retire the backend.")
+                Text(LocalizedStringResource("settings.backend.help").resolved)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
 
-            Section("Target languages") {
-                Picker("Visible target languages", selection: $visibility) {
-                    Text("Both").tag(TargetVisibility.both)
-                    Text("German").tag(TargetVisibility.german)
-                    Text("English").tag(TargetVisibility.english)
+            Section(LocalizedStringResource("settings.targets.title").resolved) {
+                Picker(LocalizedStringResource("settings.targets.label").resolved,
+                       selection: $visibility) {
+                    Text(LocalizedStringResource("settings.targets.both").resolved)
+                        .tag(TargetVisibility.both)
+                    Text(LocalizedStringResource("settings.targets.german").resolved)
+                        .tag(TargetVisibility.german)
+                    Text(LocalizedStringResource("settings.targets.english").resolved)
+                        .tag(TargetVisibility.english)
                 }
                 .pickerStyle(.segmented)
                 .accessibilityIdentifier("settings.visibility")
-                Text("Visibility changes only what is shown. Every lookup still asks the backend for both languages, and every card keeps both.")
+                Text(LocalizedStringResource("settings.targets.help").resolved)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
 
             Section {
-                Button("Save") { save() }
+                Button(LocalizedStringResource("common.save").resolved) { save() }
                     .accessibilityIdentifier("settings.save")
                 if let validationMessage {
                     Text(validationMessage)
@@ -64,7 +69,7 @@ struct SettingsView: View {
                 }
             }
         }
-        .navigationTitle("Settings")
+        .navigationTitle(LocalizedStringResource("settings.title").resolved)
     }
 
     /// Commit what is on the screen.
@@ -82,36 +87,44 @@ struct SettingsView: View {
             validationMessage = Self.message(for: error)
             return
         } catch {
-            validationMessage = "The settings could not be saved: \(error.localizedDescription)"
+            validationMessage = LocalizedStringResource(
+                "settings.error.unknown \(error.localizedDescription)").resolved
             return
         }
         validationMessage = nil
         dismiss()
     }
 
-    /// The user-facing reason for a refusal, wording the fix rather than the rule.
+    /// The user-facing reason for a refusal, wording the fix rather than the
+    /// rule. Every message is a catalog key with the refused value as an
+    /// interpolated argument (GH-71): the wording is localized, and the
+    /// value the validator refused travels verbatim.
     private static func message(for error: ClientConfigurationError) -> String {
         switch error {
         case let .invalidBaseURL(value):
-            "Enter a full address beginning with https://, such as https://backend.example.org. Refused: \(value)"
+            LocalizedStringResource("settings.error.invalidBaseURL \(value)").resolved
         case let .schemeNotAllowed(scheme) where scheme == "http":
-            "On a physical device the backend address must be https. On the simulator plain http works only for a backend on your own machine. Refused: \(scheme)"
+            LocalizedStringResource("settings.error.hostNotAllowedByPolicy \(scheme)").resolved
         case let .schemeNotAllowed(scheme):
-            "Only http and https are supported. Refused scheme: \(scheme)."
+            LocalizedStringResource("settings.error.schemeNotAllowed \(scheme)").resolved
         case let .invalidHost(host):
-            "That address has no usable host name. Refused: \(host)"
+            LocalizedStringResource("settings.error.invalidHost \(host)").resolved
         case let .invalidPort(port):
-            "The port “\(port)” is not a number between 1 and 65535."
+            LocalizedStringResource("settings.error.invalidPort \(port)").resolved
         case .credentialsNotAllowed:
-            "Remove the user name and password from the address."
+            LocalizedStringResource("settings.error.credentialsNotAllowed").resolved
         case .queryNotAllowed:
-            "Remove the query (the part after ?) from the address."
+            LocalizedStringResource("settings.error.queryNotAllowed").resolved
         case .fragmentNotAllowed:
-            "Remove the part after # from the address."
+            LocalizedStringResource("settings.error.fragmentNotAllowed").resolved
         case let .hostNotAllowedByPolicy(host):
-            "On a physical device the backend address must be https. On the simulator plain http works only for a backend on your own machine. Refused: \(host)"
+            LocalizedStringResource("settings.error.hostNotAllowedByPolicy \(host)").resolved
         case let .invalidDeadline(field, value):
-            "The \(field) of \(value) seconds is not a usable deadline."
+            // The deadline travels as the string the sentence always carried,
+            // so the localized composition cannot reformat it.
+            LocalizedStringResource(
+                "settings.error.invalidDeadline \(field) \(String(describing: value))")
+                .resolved
         }
     }
 }

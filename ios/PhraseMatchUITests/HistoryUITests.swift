@@ -51,8 +51,9 @@ final class HistoryUITests: XCTestCase {
 
     /// The offline failure the shared client types for a request the device
     /// could not put on the wire — the message the list's failure state carries
-    /// in an offline launch.
-    private static let offlineMessage = "You appear to be offline. Reconnect, then try again."
+    /// in an offline launch. The wording is the catalog's `lookup.offline` key
+    /// (GH-71), whose English value the screen shows.
+    private static let offlineMessage = "No network connection"
 
     /// The failure of a selection whose card this device has never saved: the
     /// row is here and its card is not, which is what a namespace with no

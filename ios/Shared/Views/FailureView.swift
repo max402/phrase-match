@@ -31,7 +31,7 @@ struct FailureView: View {
                 .accessibilityIdentifier("failure.message")
 
             if let onRetry {
-                Button("Try again", action: onRetry)
+                Button(LocalizedStringResource("common.retry").resolved, action: onRetry)
                     .accessibilityIdentifier("lookup.retry")
             }
         }
@@ -39,29 +39,11 @@ struct FailureView: View {
     }
 
     /// The user-facing reason for a failure, wording the situation and — for the
-    /// retryable ones — that trying again is a real option. The backend's own
-    /// code stays out of the sentence: the log carries it, and a screen reader
-    /// should hear the situation, not a token.
+    /// retryable ones — that trying again is a real option. The wording lives in
+    /// the shared string catalog (GH-71) and resolves in the device's language;
+    /// the backend's own code stays out of the sentence: the log carries it, and
+    /// a screen reader should hear the situation, not a token.
     static func message(for failure: MobileFailure) -> String {
-        switch failure {
-        case .invalidInput:
-            "Type a phrase to look up."
-        case .notConfigured:
-            "No backend is configured. Choose one in Settings."
-        case .offline:
-            "You appear to be offline. Reconnect, then try again."
-        case .unreachable:
-            "The backend could not be reached. Trying again may work."
-        case .timeout:
-            "The lookup ran out of time. Trying again may work."
-        case .interrupted:
-            "The connection ended before the result arrived. Trying again may work."
-        case .generation:
-            "The backend could not complete this lookup."
-        case .invalidResponse:
-            "The backend’s answer could not be read."
-        case .storage:
-            "The result could not be saved on this device."
-        }
+        LocalizedFailure.message(for: failure).resolved
     }
 }

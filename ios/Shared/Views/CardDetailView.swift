@@ -49,7 +49,7 @@ struct CardDetailView: View {
             }
 
             if !content.usageNotes.isEmpty {
-                Text(CardPresentation.usageNotesHeading)
+                Text(LocalizedStringResource("card.usageNotes").resolved)
                     .font(.headline)
                     .accessibilityIdentifier("usage.heading")
 
@@ -61,7 +61,7 @@ struct CardDetailView: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(CardPresentation.originLabel(content.origin.status))
+                Text(CardPresentation.localizedOriginLabel(content.origin.status))
                     .font(.headline)
                     .accessibilityIdentifier("origin.status")
                 Text(content.origin.note)

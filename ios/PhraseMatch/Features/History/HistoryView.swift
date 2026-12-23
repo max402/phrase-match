@@ -65,7 +65,7 @@ struct HistoryView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .padding()
-        .navigationTitle("History")
+        .navigationTitle(LocalizedStringResource("history.title").resolved)
         .onAppear {
             guard !hasOpened else { return }
             hasOpened = true
@@ -81,9 +81,10 @@ struct HistoryView: View {
     /// new scope; the coordinator's own default is the device's, which is what
     /// opens the screen on (AC1).
     private var scopePicker: some View {
-        Picker("History scope", selection: scopeBinding) {
-            Text("On this device").tag(HistoryScope.device)
-            Text("Server").tag(HistoryScope.server)
+        Picker(LocalizedStringResource("history.scope.label").resolved,
+               selection: scopeBinding) {
+            Text(LocalizedStringResource("history.device").resolved).tag(HistoryScope.device)
+            Text(LocalizedStringResource("history.server").resolved).tag(HistoryScope.server)
         }
         .pickerStyle(.segmented)
         .accessibilityIdentifier("history.scope")
@@ -117,10 +118,10 @@ struct HistoryView: View {
 
     private var cachedIndicatorLabel: String? {
         if coordinator.scope == .device {
-            return "Saved on this device"
+            return LocalizedStringResource("cached.savedOnDevice").resolved
         }
         if coordinator.listState.failure?.code == "offline" {
-            return "Saved copy — this device could not reach its backend"
+            return LocalizedStringResource("cached.serverUnreachable").resolved
         }
         return nil
     }
@@ -141,7 +142,7 @@ struct HistoryView: View {
             if state.isLoading {
                 HStack(spacing: 8) {
                     ProgressView()
-                    Text("Loading…")
+                    Text(LocalizedStringResource("common.loading").resolved)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -152,7 +153,7 @@ struct HistoryView: View {
             rows
 
             if rowsAreEmpty && !state.isLoading && state.failure == nil {
-                Text("No lookups yet.")
+                Text(LocalizedStringResource("history.empty").resolved)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("history.empty")
@@ -162,7 +163,8 @@ struct HistoryView: View {
 
             if coordinator.scope == .server, state.hasMore,
                !state.isLoading, !state.isLoadingMore {
-                Button("Load more", action: { coordinator.loadMore() })
+                Button(LocalizedStringResource("history.loadMore").resolved,
+                       action: { coordinator.loadMore() })
                     .accessibilityIdentifier("history.loadMore")
             }
         }
@@ -224,12 +226,13 @@ struct HistoryView: View {
     @ViewBuilder
     private func listFailure(_ state: HistoryListState) -> some View {
         if let failure = state.failure {
-            Text(failure.message)
+            Text(LocalizedFailure.message(for: failure).resolved)
                 .font(.callout)
                 .foregroundStyle(.red)
                 .accessibilityIdentifier("history.list.failure")
             if failure.retryable {
-                Button("Try again", action: { coordinator.retry() })
+                Button(LocalizedStringResource("common.retry").resolved,
+                       action: { coordinator.retry() })
                     .accessibilityIdentifier("history.list.retry")
             }
         }

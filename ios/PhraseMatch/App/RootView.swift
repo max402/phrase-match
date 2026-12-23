@@ -81,7 +81,7 @@ struct RootView: View {
                     unconfiguredBackend
                 }
             }
-            .navigationTitle("Phrase Match")
+            .navigationTitle(LocalizedStringResource("app.title").resolved)
             .navigationDestination(for: HistoryRoute.self) { route in
                 historyRouteContent(route)
             }
@@ -142,7 +142,7 @@ struct RootView: View {
                           onEdit: { cardID in editorSelection = EditorSelection(id: cardID) })
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("History") {
+                    Button(LocalizedStringResource("app.history").resolved) {
                         if !historyPath.contains(.list) {
                             historyPath.append(.list)
                         }
@@ -153,7 +153,7 @@ struct RootView: View {
                     NavigationLink {
                         SettingsView(model: model)
                     } label: {
-                        Text("Settings")
+                        Text(LocalizedStringResource("app.settings").resolved)
                     }
                     .accessibilityIdentifier("settings.action")
                 }
@@ -236,13 +236,13 @@ struct RootView: View {
         VStack(alignment: .leading, spacing: 12) {
             // Identified so a UI test can name the screen it is on rather than infer it from
             // which actions happen to be visible: the Settings action exists in both states.
-            Text("No backend configured")
+            Text(LocalizedStringResource("app.unconfigured.title").resolved)
                 .accessibilityIdentifier("unconfigured.message")
-            Text("Choose the address Phrase Match looks up against. Nothing leaves this device until you submit a phrase.")
+            Text(LocalizedStringResource("app.unconfigured.body").resolved)
             NavigationLink {
                 SettingsView(model: model)
             } label: {
-                Text("Settings")
+                Text(LocalizedStringResource("app.settings").resolved)
             }
             .accessibilityIdentifier("settings.action")
         }
@@ -353,17 +353,17 @@ struct RootView: View {
         #if DEBUG
         if FixtureURLProtocol.isInstalled {
             HStack(spacing: 12) {
-                Button("Release preview") {
+                Button(LocalizedStringResource("debug.releasePreview").resolved) {
                     FixtureURLProtocol.releasePreview()
                 }
                 .accessibilityIdentifier("fixture.releasePreview")
 
-                Button("Release terminal") {
+                Button(LocalizedStringResource("debug.releaseTerminal").resolved) {
                     FixtureURLProtocol.releaseTerminal()
                 }
                 .accessibilityIdentifier("fixture.releaseTerminal")
 
-                Button("Change card") {
+                Button(LocalizedStringResource("debug.changeCard").resolved) {
                     FixtureURLProtocol.advanceCurrentCard { envelope in
                         var changed = envelope
                         changed.revision += 1

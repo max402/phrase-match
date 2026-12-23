@@ -43,7 +43,8 @@ struct LookupView: View {
             }
 
             if isActive {
-                Button("Cancel", action: { coordinator.cancel() })
+                Button(LocalizedStringResource("common.cancel").resolved,
+                       action: { coordinator.cancel() })
                     .accessibilityIdentifier("lookup.cancel")
             }
 

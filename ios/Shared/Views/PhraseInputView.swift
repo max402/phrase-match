@@ -28,7 +28,10 @@ struct PhraseInputView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("Russian phrase", text: $phrase)
+            // The placeholder and the submit label are catalog-backed (GH-71);
+            // the identifiers stay literal, independent of any language.
+            TextField(LocalizedStringResource("lookup.input.placeholder").resolved,
+                      text: $phrase)
                 .textFieldStyle(.roundedBorder)
                 .submitLabel(.search)
                 .autocorrectionDisabled()
@@ -36,7 +39,7 @@ struct PhraseInputView: View {
                 .accessibilityIdentifier("lookup.input")
                 .onSubmit(onSubmit)
 
-            Button("Look up", action: onSubmit)
+            Button(LocalizedStringResource("lookup.submit").resolved, action: onSubmit)
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("lookup.submit")
         }
