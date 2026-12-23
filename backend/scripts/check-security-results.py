@@ -73,6 +73,9 @@ def _read_json(path: pathlib.Path, label: str, errors: list[str]):
     except OSError:
         errors.append(f"{label}: unreadable")
         return _PARSE_FAILED
+    except UnicodeDecodeError:
+        errors.append(f"{label}: malformed JSON")
+        return _PARSE_FAILED
     try:
         return json.loads(text)
     except json.JSONDecodeError:
