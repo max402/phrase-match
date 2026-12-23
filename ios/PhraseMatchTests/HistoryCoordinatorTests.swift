@@ -965,6 +965,74 @@ struct HistoryCoordinatorTests {
         }
     }
 
+    /// A writer who loses the connection while a later page is on its way, and taps Retry
+    /// before it comes back, is still asking for that same page — so the offline retry may
+    /// re-read the store to put rows back on screen, but it must not turn the pending request
+    /// into a fresh reopen. Paging from page one here would show the writer a newest page they
+    /// already have and skip the older rows they were waiting for.
+    @Test("AC2 An offline retry keeps the failed page's cursor")
+    func offlineRetryKeepsFailedPageCursor() async throws {
+        try await withHarness { harness in
+            let cursor = "9007199254740993"
+            let newest = wireItem(id: "9007199254740994", cardID: cardIDA, phrase: phraseA)
+            let oldest = wireItem(id: cursor, cardID: cardIDB, phrase: phraseB)
+
+            harness.coordinator.refresh(scope: .server)
+            try await harness.awaitHistoryCall(1)
+            harness.client.completeHistory(wirePage([newest, oldest], nextBefore: cursor))
+            try await waitUntilPageLands(harness.coordinator, rows: 2)
+            #expect(rowIDs(harness.coordinator.serverRows) ==
+                    ["9007199254740994", "9007199254740993"])
+
+            // Load more is in flight when the connection goes, and the page fails.
+            harness.coordinator.loadMore()
+            try await harness.awaitHistoryCall(2)
+            harness.connectivity.isOnline = false
+            harness.client.failHistory(pageTimeout, call: 1)
+            try await waitUntil("the failed page to be reported") {
+                harness.coordinator.listState.failure != nil
+            }
+
+            // Retry while still offline: the rows are re-read from the store, and nothing
+            // goes on the wire — and the failed request's cursor stays where it is.
+            harness.coordinator.retry()
+            try await waitUntil("the offline retry to re-read the cached rows") {
+                harness.coordinator.listState.failure?.code == "offline"
+                    && !harness.coordinator.listState.isLoading
+            }
+            #expect(harness.client.historyCallCount == 2,
+                    "an offline retry sent a request")
+            #expect(harness.store.count(of: .serverRows) == 3,
+                    "an offline retry must re-read the rows the device has")
+            #expect(rowIDs(harness.coordinator.serverRows) ==
+                    ["9007199254740994", "9007199254740993"],
+                    "an offline retry must keep the rows already accumulated")
+            #expect(harness.coordinator.listState.items == harness.coordinator.serverRows)
+            #expect(!harness.coordinator.listState.isLoadingMore)
+
+            // Reconnect and tap Retry again: that is still the page that failed.
+            harness.connectivity.isOnline = true
+            harness.coordinator.retry()
+            try await harness.awaitHistoryCall(3)
+            let thirdCall = try #require(recordedCall(harness.client.historyCalls, at: 2))
+            let retryBefore = thirdCall.before ?? "nil"
+            #expect(thirdCall.before == cursor,
+                    "the retry after reconnecting must re-request the failed page, got \(retryBefore)")
+
+            let older = wireItem(id: "9007199254740992", cardID: cardIDA,
+                                 phrase: phraseA,
+                                 lookedUpAt: epoch.addingTimeInterval(-100))
+            harness.client.completeHistory(wirePage([older], nextBefore: "9007199254740991"),
+                                           call: 2)
+            try await waitUntilPageLands(harness.coordinator, rows: 3)
+            #expect(rowIDs(harness.coordinator.serverRows) ==
+                    ["9007199254740994", "9007199254740993", "9007199254740992"])
+            #expect(harness.coordinator.listState.failure == nil)
+            #expect(harness.store.acceptedPages.count == 2,
+                    "one merge per accepted page")
+        }
+    }
+
     /// A first page that fails is retried as a first page: with no cursor left, the retry
     /// cannot be a page-two request, because the list on screen is not page one of anything.
     @Test("AC2 A failed first page is retried as the first page")
