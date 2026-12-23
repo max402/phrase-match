@@ -102,9 +102,10 @@ class FixtureBackendTest {
         // goes. Then the servers, whose close is what reports an unclaimed
         // unexpected route — deliberately not swallowed, because that failure
         // is a test that asked the fixture for something it does not model.
-        containers.forEach { it.close() }
+        // It is rethrown only once everything else has been released.
+        val closed = containers.map { runCatching { it.close() } } +
+            backends.map { runCatching { it.close() } }
         containers.clear()
-        backends.forEach { it.close() }
         backends.clear()
         databaseNames.forEach { name ->
             val path = instrumentation.targetContext.getDatabasePath(name)
@@ -114,6 +115,7 @@ class FixtureBackendTest {
             runCatching { java.io.File(path.parentFile, "$name-journal").delete() }
         }
         databaseNames.clear()
+        closed.forEach { it.getOrThrow() }
     }
 
     // ---- AC1: the shipped client and the shipped database ----------------------
@@ -163,6 +165,7 @@ class FixtureBackendTest {
                 backend.releasePreview()
                 await("the preview event") { run.events.size >= 2 }
                 assertEquals(listOf("accepted", "preview"), run.events.stageNames())
+                staysQuiet(run, 2, "releasing the preview must not release the terminal frame")
 
                 backend.releaseTerminal()
                 await("the complete event") { run.events.size >= 3 }
