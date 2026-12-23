@@ -6,14 +6,20 @@ package dev.phrasematch.android.configuration
 enum class TargetVisibility { BOTH, GERMAN, ENGLISH }
 
 /** Everything the user configures: the backend base URL as they typed it (or
- *  null when unconfigured) and the visible targets.
+ *  null when unconfigured), the visible targets, the source language to write
+ *  in, and whether the first-launch onboarding has been completed.
  *
  *  [baseUrl] is stored verbatim so the Settings field can show exactly what
  *  was entered; it is validated and normalized only when a session is built
- *  from it (see [BackendEndpoint.parse]). Defaults to showing both targets. */
+ *  from it (see [BackendEndpoint.parse]). Defaults to showing both targets.
+ *  [sourceLanguage] defaults to the only supported source today and
+ *  [onboardingDone] to true so every caller that is not the first-launch
+ *  path starts past onboarding. */
 data class AppSettings(
     val baseUrl: String?,
     val targets: TargetVisibility = TargetVisibility.BOTH,
+    val sourceLanguage: String = "ru",
+    val onboardingDone: Boolean = true,
 ) {
 
     companion object {

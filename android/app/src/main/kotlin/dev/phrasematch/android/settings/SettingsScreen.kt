@@ -102,13 +102,18 @@ fun SettingsScreen(
                     Button(
                         onClick = {
                             val trimmed = urlText.trim()
-                            onSave(AppSettings(baseUrl = trimmed.ifEmpty { null }, targets = targets))
+                            onSave(
+                                settings.copy(
+                                    baseUrl = trimmed.ifEmpty { null },
+                                    targets = targets,
+                                ),
+                            )
                         },
                         modifier = Modifier.testTag("settings.save"),
                     ) { Text(stringResource(R.string.settings_save)) }
 
                     Button(
-                        onClick = { onSave(AppSettings(baseUrl = null, targets = targets)) },
+                        onClick = { onSave(settings.copy(baseUrl = null, targets = targets)) },
                         modifier = Modifier.testTag("settings.clear"),
                     ) { Text(stringResource(R.string.settings_clear)) }
 
