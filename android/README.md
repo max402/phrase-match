@@ -198,12 +198,87 @@ stays on the selected emulator even when other adb devices are connected. A
 non-`emulator-*` serial is rejected before Gradle runs, and an emulator this
 run did not launch is never claimed or stopped.
 
+## Real-backend acceptance scenario
+
+`scripts/android-backend-acceptance.py` is a scenario of the disposable PoC harness
+(`scripts/poc-smoke.sh`): the harness owns the stack — its own Compose database, the
+Boot JAR, the backend process, its own listener checks and its own teardown — and the
+scenario supplies the device half. It routes the emulator's loopback to the backend the
+harness started, runs the one instrumentation case that needs a real backend
+(`BackendAcceptanceTest.healthStoredAndGeneratedAgainstBackend`), reads the fresh
+Gradle XML for exactly that class and method, and removes the route it created.
+
+```sh
+ANDROID_SERIAL=emulator-5554 ./scripts/poc-smoke.sh scripts/android-backend-acceptance.py
+```
+
+**Prerequisites.** Everything the harness needs (Docker, a JDK for the Boot JAR,
+`curl`, `lsof`, `python3`, `unzip`, both disposable ports free — HTTP 18081 and DB
+55433 by default), plus:
+
+* a booted **API 36** emulator whose serial is named explicitly in `ANDROID_SERIAL`.
+  The scenario starts no emulator and stops none; it accepts only an
+  `emulator-<digits>` serial, and a physical-device serial or a missing one is refused
+  before anything is sent to adb. `./android/scripts/emulator.sh start <token>` boots
+  one and `stop <token>` puts that same launch down;
+* `adb` at `$ANDROID_HOME/platform-tools/adb` (bare `adb` from `PATH` only when
+  `ANDROID_HOME` is unset). Every adb call is scoped to the selected serial with `-s`;
+* a JDK 21 in the environment Gradle inherits: the scenario calls
+  `android/gradlew :app:connectedDebugAndroidTest` itself, so it carries the same JDK
+  requirement as the driver above.
+
+**Parameters.** Exactly one argument — the disposable backend's base URL, which
+`poc-smoke.sh` passes as `argv[1]`. It must be plain `http` to the IPv4 loopback
+(`127.0.0.1`, or `localhost`) with an explicit decimal port in 1…65535, because the
+same URL is the host port the mapping forwards to and the URL the app is pointed at:
+it travels unchanged as the `phraseMatchBackendUrl` instrumentation argument, where
+`BackendEndpoint.parse` applies its local-only-`http` rule to it. `http://[::1]:…` is
+refused even though the app's own parser accepts it: `adb reverse` listens on the
+emulator's IPv4 loopback, so an IPv6 spelling would reach nothing behind the mapping.
+The device is chosen only by `ANDROID_SERIAL` from the environment, never from the
+command line.
+
+**The route, and who owns it.** The scenario runs
+`adb -s <serial> reverse --no-rebind tcp:<port> tcp:<port>`, so the emulator's
+`127.0.0.1:<port>` becomes the host's `127.0.0.1:<port>` and the device reaches the
+disposable backend at exactly the URL the harness printed. `--no-rebind` is what makes
+a port another run already mapped an event rather than an overwrite: the mapping is
+recorded as owned only after adb created it, it is removed in a `finally`, and a run
+that lost the race removes nothing — the pre-existing mapping stays and the run fails
+its setup. A removal adb will not confirm is a failed `android-reverse-cleanup` check,
+never an exception that skips the evidence line.
+
+**What the case proves, and how it is skipped.** The case reads
+`phraseMatchBackendUrl` from the instrumentation arguments, opens a `TestAppContainer`
+on it — its own database name, online — and then drives only the production session and
+client: `GET /health` on the endpoint must answer 200 with `{"status":"ok"}`; the
+curated seed phrase must arrive `stored` with no preview frame; the phrase the packaged
+fake provider can generate must arrive `generated` on the fresh database and, looked up
+again, `stored` under the same card UUID, with the leading variant of each target
+matching the curated fixtures both times. With no `phraseMatchBackendUrl` argument the
+case skips itself: an ordinary `connectedDebugAndroidTest` run has no backend behind the
+emulator's loopback, and it must neither contact one nor fail. The skip lands in the
+Gradle XML as a `<skipped>` case, which no report here counts as an executed test.
+
+**Evidence.** The scenario prints exactly one
+`poc-smoke-evidence: {"checks":[…]}` line — the shape `poc-smoke.sh --check-evidence`
+audits and `.github/scripts/report-smoke.py` reads — with two checks:
+`android-backend-acceptance` (the Gradle exit *and* the fresh XML: this class and
+method, exactly once, with no `skipped`, `failure` or `error` child) and
+`android-reverse-cleanup`. Either one failing makes the scenario exit nonzero. Its own
+unit tests use a fake adb, a fake Gradle wrapper and temporary XML:
+
+```sh
+python3 -m unittest discover -s scripts/tests -p test_android_backend_acceptance.py -v
+```
+
 ## Continuous integration
 
 The `CI / Android` job (`.github/workflows/ci.yml`) runs this project's
-suites on every change that selects it: anything under `android/`, and the
-shared paths that select every component (`.github/`, `contract/`). The
-selection lives in `.github/scripts/ci_scope.py`; its unit tests and the
+suites on every change that selects it: anything under `android/`, the
+backend-acceptance scenario and its tests under `scripts/`, and the shared
+paths that select every component (`.github/`, `contract/`). The selection
+lives in `.github/scripts/ci_scope.py`; its unit tests and the
 job-selection/gate tests run in the always-on `CI / Workflows` job.
 
 **Hosted toolchain.** `ubuntu-24.04`, 40-minute job timeout, Temurin JDK 21
@@ -236,7 +311,27 @@ kill: the driver's launch-token ownership check and EXIT trap stop only the
 emulator that this run started, and a device owned by another run is left
 alone. Test discovery has no per-method allowlist — every case in the
 existing `BootstrapTest` and `BootstrapUiTest` classes runs, and cases added
-later are picked up automatically.
+later are picked up automatically. The one exception is the acceptance
+case described above: with no `phraseMatchBackendUrl` argument it skips
+itself, so the ordinary suite never needs a backend and never counts it as
+executed.
+
+**Real-backend scenario mode.** After the ordinary suite and its reporter,
+the job owns a second emulator lifetime for the acceptance scenario. It
+generates a launch token, writes that token and `ANDROID_SERIAL=emulator-5554`
+to `GITHUB_ENV`, boots the device with `emulator.sh start <token>`, and runs
+`./scripts/poc-smoke.sh scripts/android-backend-acceptance.py`: the harness
+needs its own database and backend process, `ANDROID_SERIAL` is how the
+scenario chooses its device, and AGP restricts the connected test and its
+install tasks to that same variable. The scenario then owns only its adb
+reverse mapping. A step guarded by `if: always()` stops exactly that launch:
+an empty token means the start step never ran, and the step stops nothing in
+that case rather than signalling a device this job did not start. The
+scenario clears and rewrites the connected-report directory, which is why it
+runs *after* `report-android-tests.py`; its own evidence line is reported by
+`report-smoke.py`, and its captured log joins the failure artifact. The
+scenario's fake-subprocess fixtures run earlier in the same job, in verbose
+mode, from `scripts/tests`.
 
 **Report locations and the results reporter.** The driver refreshes two
 fresh XML report directories before each run:

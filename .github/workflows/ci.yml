@@ -263,6 +263,14 @@ jobs:
         # the Ran/OK summary, so the job log names every fixture case and
         # its actual outcome.
         run: python3 -m unittest discover -s .github/scripts -p test_report_android_tests.py -v
+      - name: Test the backend acceptance scenario
+        # The scenario wrapper's fixtures in verbose mode: python unittest -v
+        # prints one "... ok" / "... FAIL" line per case with its full name, so
+        # the job log names every fake-adb, fake-Gradle and temporary-XML case
+        # and its actual outcome. They need no device: they pin the report
+        # requirement, the reverse-mapping ownership rule and the smoke evidence
+        # contract the real run below is audited against.
+        run: python3 -m unittest discover -s scripts/tests -p test_android_backend_acceptance.py -v
       - name: Provision the Android SDK
         # CI=true lets sdk.sh answer the sdkmanager license prompts; every
         # already-installed component is reused, so this is idempotent.
@@ -324,10 +332,55 @@ jobs:
         # <testcase> elements only, and never trusts a suite header count.
         if: always()
         run: python3 .github/scripts/report-android-tests.py
+      - name: Start the emulator the backend scenario owns
+        # A lifetime of its own, beside the full suite's: the driver above started and
+        # stopped its own launch, and this one belongs to the real-backend scenario
+        # below. The token is written to GITHUB_ENV before the start, so the teardown
+        # step can name this exact launch even when the start or the scenario fails —
+        # emulator.sh signals nothing under a token it did not record.
+        shell: bash
+        run: |
+          set -euo pipefail
+          token="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+          printf 'PHRASEMATCH_BACKEND_SCENARIO_TOKEN=%s\n' "$token" >> "$GITHUB_ENV"
+          # The scenario refuses every serial but an emulator one, and AGP restricts
+          # the connected test and its install tasks to ANDROID_SERIAL.
+          printf 'ANDROID_SERIAL=emulator-5554\n' >> "$GITHUB_ENV"
+          EMULATOR_PORT=5554 bash android/scripts/emulator.sh start "$token"
+      - name: Exercise the Android transport against the disposable backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The disposable harness owns the compose database, the Boot JAR, the backend
+          # process and its own teardown. The scenario it runs owns the adb reverse
+          # route and the one instrumentation case, and answers with the same evidence
+          # line the CI / Smoke job audits.
+          ./scripts/poc-smoke.sh scripts/android-backend-acceptance.py 2>&1 |
+            tee "$RUNNER_TEMP/android-backend-acceptance.log"
+      - name: Report the backend scenario evidence
+        # Runs even when the scenario failed, so both of its checks are still named in
+        # the log: the instrumentation case, and the reverse mapping this run created.
+        if: always()
+        run: python3 .github/scripts/report-smoke.py "$RUNNER_TEMP/android-backend-acceptance.log"
+      - name: Stop the emulator the backend scenario owns
+        # Guaranteed after failure, and scoped to this job's launch token: an empty
+        # token means the start step never ran, and `emulator.sh stop` with no argument
+        # authorizes itself for whatever launch is recorded — so the empty case stops
+        # nothing at all rather than signalling a device this job did not start.
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          token="${PHRASEMATCH_BACKEND_SCENARIO_TOKEN:-}"
+          if [ -z "$token" ]; then
+            echo "this job recorded no emulator launch; nothing to stop"
+            exit 0
+          fi
+          EMULATOR_PORT=5554 bash android/scripts/emulator.sh stop "$token"
       - name: Upload failure reports
-        # Only on failure: the JVM, instrumentation and lint reports plus
-        # the selected emulator's diagnostic log. A path that a failed run
-        # never produced warns instead of failing the upload.
+        # Only on failure: the JVM, instrumentation and lint reports, the captured
+        # backend-scenario log and the selected emulator's diagnostic log. A path
+        # that a failed run never produced warns instead of failing the upload.
         if: failure()
         uses: actions/upload-artifact@v4
         with:
@@ -337,6 +390,7 @@ jobs:
             android/app/build/outputs/androidTest-results/connected
             android/app/build/reports/lint-results-debug.xml
             android/app/build/reports/lint-results-debug.html
+            ${{ runner.temp }}/android-backend-acceptance.log
             ${{ env.ANDROID_HOME }}/phrasematch-runner/emulator-5554.log
           if-no-files-found: warn
 
