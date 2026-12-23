@@ -9,10 +9,12 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.runBlocking
 
 /** The one application-owned [SettingsStore]: a Preferences DataStore holding
  *  nothing but the settings value.
@@ -61,9 +63,18 @@ class DataStoreSettingsStore(
     /** Release this store's DataStore instance so a test can delete the file
      *  or re-open it: DataStore expects one live instance per file, and an
      *  instance whose scope is still running is still using it. Cancelling
-     *  the scope this store was created with detaches the instance. */
+     *  the scope this store was created with detaches the instance — but
+     *  cancelling alone does not: DataStore removes the file from its set of
+     *  active files only when the scope's job has *completed*, which happens
+     *  asynchronously after `cancel()` returns, on whichever thread finishes
+     *  the last child. A re-open that reads the file before that moment sees
+     *  the stale entry and fails with "multiple DataStores active for the
+     *  same file". So [close] also waits for the job to complete: when it
+     *  returns, the file is released and the next instance can open it. */
     fun close() {
+        val job = dataStoreScope.coroutineContext[Job]
         dataStoreScope.cancel()
+        runBlocking { job?.join() }
     }
 
     /** The stored settings, or null when nothing has ever been saved —
