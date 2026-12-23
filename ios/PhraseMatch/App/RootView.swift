@@ -22,6 +22,13 @@ import SwiftUI
 /// has to be able to release the stage its stream is waiting on. An ordinary launch has no
 /// fixture installed, so the overlay holds nothing and the scene draws exactly what it drew
 /// before; a Release build compiles the controls out with the rest of the seam (AC4).
+///
+/// The history surface (GH-121) hangs off the same stack as two routes: the list, which the
+/// toolbar's History action pushes, and the card detail a row selection opens. One
+/// `HistoryCoordinator` serves the active session — built and held exactly the way the lookup
+/// coordinator is, retired with the session it was built on — and the card route is opened by
+/// the selection itself and its selection cleared when the route is left, so going back to the
+/// list ends the open card instead of leaving one behind (see `historyRouteContent`).
 struct RootView: View {
     let model: AppModel
 
@@ -32,14 +39,26 @@ struct RootView: View {
     /// visibility change keeps the instance the running lookup belongs to.
     @State private var coordinatorHolder = CoordinatorHolder()
 
-    /// The card whose editor the user asked for, by the UUID `LookupView`'s
-    /// `onEdit` carries. Nothing presents an editor yet — GH-57.10 connects the
-    /// presenter and starts consuming this selection — so the stored value is
-    /// the whole of what this screen does with it today.
+    /// The history coordinator for the active session, held and rebuilt by the
+    /// same rule as the lookup coordinator above: one coordinator per session,
+    /// kept across a visibility-only change, replaced — and the old one retired
+    /// with its session — when the backend changes.
+    @State private var historyHolder = HistoryCoordinatorHolder()
+
+    /// The history routes currently on the navigation stack (GH-121): the list
+    /// the History action pushed, and the card detail the open selection
+    /// opened. Empty on every ordinary launch, and cleared whenever the session
+    /// changes, because the stack below is keyed to the session's identity.
+    @State private var historyPath: [HistoryRoute] = []
+
+    /// The card whose editor the user asked for, by the UUID the lookup and
+    /// history screens' `onEdit` carry. Nothing presents an editor yet —
+    /// GH-57.10 connects the presenter and starts consuming this selection —
+    /// so the stored value is the whole of what this screen does with it today.
     @State private var selectedCardID: UUID?
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $historyPath) {
             Group {
                 if let session = model.session {
                     lookupScreen(for: session)
@@ -48,8 +67,24 @@ struct RootView: View {
                 }
             }
             .navigationTitle("Phrase Match")
+            .navigationDestination(for: HistoryRoute.self) { route in
+                historyRouteContent(route)
+            }
         }
         .id(model.session?.id)
+        .onChange(of: model.session?.id) { _, _ in
+            // The stack above is keyed to the session's identity and is
+            // discarded with it; the path is RootView's own state and would
+            // otherwise re-apply a stale route to the rebuilt stack.
+            historyPath = []
+        }
+        .onChange(of: historyPath) { _, path in
+            // Leaving the card detail route — by its back control or by
+            // popping past it — clears the open selection, so the list the
+            // writer lands on holds no card that is no longer on screen.
+            guard !path.contains(.cardDetail), let session = model.session else { return }
+            Self.rebuildHistoryCoordinatorIfNeeded(session, in: historyHolder).clearSelection()
+        }
         .overlay(alignment: .bottomTrailing) {
             fixtureStageControls
         }
@@ -59,13 +94,34 @@ struct RootView: View {
     /// when the session's identity changed — a fresh backend gets a fresh
     /// coordinator and a fresh cancellation registration, and the same backend
     /// keeps the coordinator its running lookup belongs to.
+    ///
+    /// The history surface rides along with this screen (GH-121): the toolbar's
+    /// History action pushes the list route, and the selection the list opens —
+    /// a change of the history coordinator's own `cardState` — pushes the card
+    /// detail route. Watching that state here, on the screen that stays under
+    /// the pushed routes, is what ties the route to the selection rather than
+    /// to a tap this screen never sees.
     @MainActor
     private func lookupScreen(for session: BackendSession) -> some View {
         let coordinator = Self.rebuildCoordinatorIfNeeded(session, in: coordinatorHolder)
+        let historyCoordinator = Self.rebuildHistoryCoordinatorIfNeeded(session,
+                                                                        in: historyHolder)
+        // Read here so the observation follows the coordinator: a selection
+        // starting anywhere on the history surface repaints this screen's
+        // `onChange`, which is what opens the card detail route.
+        let cardState = historyCoordinator.cardState
         return LookupView(coordinator: coordinator,
                           targets: model.settings.targets,
                           onEdit: { cardID in selectedCardID = cardID })
             .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("History") {
+                        if !historyPath.contains(.list) {
+                            historyPath.append(.list)
+                        }
+                    }
+                    .accessibilityIdentifier("history.action")
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     NavigationLink {
                         SettingsView(model: model)
@@ -75,6 +131,37 @@ struct RootView: View {
                     .accessibilityIdentifier("settings.action")
                 }
             }
+            .onChange(of: cardState) { _, newState in
+                // A selection that has started — loading, loaded or failed —
+                // owns the card detail route; one that has been cleared owns
+                // nothing, and the route's own leaving clears the selection.
+                if newState != .idle, !historyPath.contains(.cardDetail) {
+                    historyPath.append(.cardDetail)
+                }
+            }
+    }
+
+    /// The content of one history route (GH-121), over the coordinator the
+    /// active session holds: the list, or the card detail the open selection
+    /// opened. Both hand the session's edit action to the card's own UUID;
+    /// nothing presents an editor yet (GH-57.10).
+    @MainActor
+    @ViewBuilder
+    private func historyRouteContent(_ route: HistoryRoute) -> some View {
+        if let session = model.session {
+            let coordinator = Self.rebuildHistoryCoordinatorIfNeeded(session,
+                                                                     in: historyHolder)
+            switch route {
+            case .list:
+                HistoryView(coordinator: coordinator,
+                            targets: model.settings.targets,
+                            onEdit: { cardID in selectedCardID = cardID })
+            case .cardDetail:
+                HistoryCardView(coordinator: coordinator,
+                                targets: model.settings.targets,
+                                onEdit: { cardID in selectedCardID = cardID })
+            }
+        }
     }
 
     /// The state a device with no configured backend starts in: no lookup, and
@@ -121,6 +208,32 @@ struct RootView: View {
         return coordinator
     }
 
+    /// Return the history coordinator the holder already holds for `session`,
+    /// building a new one only when the held coordinator belongs to another
+    /// session (or there is none) — the same rebuild rule the lookup
+    /// coordinator above follows, for the same reason (GH-121).
+    ///
+    /// The new coordinator ties itself to the session in its own initializer:
+    /// `HistoryCoordinator(session:isOnline:)` registers its retirement with
+    /// `BackendSession.registerCancellation`, so retiring the backend stops
+    /// every read and request this surface has in flight. The connectivity
+    /// answer is a device with a connection — the app has no reachability
+    /// monitor to inject yet — which is the coordinator's own documented
+    /// default: a request that goes out while the connection dies is answered
+    /// by the client's typed offline failure instead.
+    @MainActor
+    static func rebuildHistoryCoordinatorIfNeeded(_ session: BackendSession,
+                                                  in holder: HistoryCoordinatorHolder)
+        -> HistoryCoordinator {
+        if let coordinator = holder.coordinator, holder.sessionID == session.id {
+            return coordinator
+        }
+        let coordinator = HistoryCoordinator(session: session, isOnline: { true })
+        holder.coordinator = coordinator
+        holder.sessionID = session.id
+        return coordinator
+    }
+
     /// The two stage gates a fixture-backed launch is holding, identified the way a UI test
     /// reaches them: `fixture.releasePreview` and `fixture.releaseTerminal`.
     ///
@@ -157,4 +270,22 @@ struct RootView: View {
 final class CoordinatorHolder {
     var sessionID: UUID?
     var coordinator: LookupCoordinator?
+}
+
+/// The history coordinator RootView holds, tagged with the session identity it
+/// was built for, and held and rebuilt by exactly the rule
+/// `CoordinatorHolder` follows: one coordinator for the active session, kept
+/// across a visibility-only change, replaced when the backend changes (GH-121).
+final class HistoryCoordinatorHolder {
+    var sessionID: UUID?
+    var coordinator: HistoryCoordinator?
+}
+
+/// One route of the history surface on the scene's navigation stack (GH-121):
+/// the list the History action pushes, and the card detail the open selection
+/// opened. Both routes read the same session-held coordinator; what tells them
+/// apart is only which one the stack is on.
+enum HistoryRoute: Hashable {
+    case list
+    case cardDetail
 }
