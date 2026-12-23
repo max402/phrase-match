@@ -208,10 +208,18 @@ class OkHttpIdentityClient(
      *  a 2xx with the wrong status is [ClientFailure.InvalidResponse]. */
     private fun successBody(response: Response, expectedStatus: Int): String {
         if (!response.isSuccessful) {
-            throw ClientFailure.Http(response.code, decodeError(response.body.string()))
+            throw ClientFailure.Http(response.code, readError(response))
         }
         if (response.code != expectedStatus) throw ClientFailure.InvalidResponse
         return response.body.string()
+    }
+
+    /** The failure body's envelope error. A body that cannot be read carries
+     *  none, so the status already received is still reported. */
+    private fun readError(response: Response): ApiError? = try {
+        decodeError(response.body.string())
+    } catch (failure: IOException) {
+        null
     }
 
     /** The envelope error when the failure body carries one this contract
@@ -250,26 +258,26 @@ class OkHttpIdentityClient(
     // shared WireJson applies to the card contract.
 
     @Serializable
-    internal data class IssuedSessionWire(
+    private data class IssuedSessionWire(
         val principalId: String,
         val credential: String,
         val expiresAt: String,
     )
 
     @Serializable
-    internal data class CurrentSessionWire(
+    private data class CurrentSessionWire(
         val principalId: String,
         val expiresAt: String,
     )
 
     @Serializable
-    internal data class IssuedNonceWire(
+    private data class IssuedNonceWire(
         val nonce: String,
         val expiresAt: String,
     )
 
     @Serializable
-    internal data class ExchangeBody(val idToken: String)
+    private data class ExchangeBody(val idToken: String)
 
     private companion object {
         const val ANONYMOUS_PATH = "api/v2/sessions/anonymous"
