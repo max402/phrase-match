@@ -41,8 +41,9 @@ import java.util.UUID
  *  A failure is said *beside* the completed card, never instead of it: a
  *  storage warning means the lookup succeeded and only this device's copy did
  *  not land, so the card stays fully readable under its own warning (AC9).
- *  Retry is offered exactly when the failure is retryable (AC7); the caller
- *  decides whether to supply a callback at all.
+ *  Retry is offered exactly when the failure is retryable (AC7), and the editor
+ *  action exactly when the caller supplied [onEdit] — a host with no editor route
+ *  passes null and shows no control that would do nothing.
  *
  *  Stateless: everything it shows comes from [state], and every action is a
  *  callback the caller supplied. */
@@ -51,7 +52,7 @@ fun LookupResult(
     state: LookupScreenState,
     targets: TargetVisibility,
     onRetry: () -> Unit,
-    onEdit: (UUID) -> Unit,
+    onEdit: ((UUID) -> Unit)?,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -83,12 +84,16 @@ fun LookupResult(
                     targets = targets,
                     modifier = Modifier.testTag("lookup.complete"),
                 )
-                // Only a completed card is editable, and the UUID it carries is
-                // the card's own — passed to the caller and nothing else.
-                Button(
-                    onClick = { onEdit(UUID.fromString(lookup.result.card.id)) },
-                    modifier = Modifier.testTag("card.edit"),
-                ) { Text(stringResource(R.string.card_edit)) }
+                // Only a completed card is editable, and only where the caller has
+                // an editor to open: the UUID it carries is the card's own — passed
+                // to the caller and nothing else.
+                if (onEdit != null) {
+                    val openEditor = onEdit
+                    Button(
+                        onClick = { openEditor(UUID.fromString(lookup.result.card.id)) },
+                        modifier = Modifier.testTag("card.edit"),
+                    ) { Text(stringResource(R.string.card_edit)) }
+                }
             }
 
             is LookupState.Failed -> {

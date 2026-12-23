@@ -53,11 +53,10 @@ import dev.phrasematch.android.ui.PhraseInput
  *    `NotConfigured` refusal — the same door [LookupScreen][dev.phrasematch.android.lookup.LookupScreen]
  *    offers, and the host opens the app's real Settings activity through it.
  *
- *  The result surface is reused whole, including the editor action a completed
- *  card carries. That action belongs to the main activity's editor route (GH-58.10
- *  connects the editor screen itself): editing a card *inside* this compact
- *  screen is out of this ticket's scope, so the host that has no editor route
- *  simply has nothing to do when it fires. */
+ *  The result surface is reused whole, with its editor action withheld: this host
+ *  passes `onEdit = null`, so a completed shared card shows no Edit control at
+ *  all. Editing a card *inside* the compact screen is out of this ticket's scope,
+ *  and a control that fired into no editor route would only mislead. */
 @Composable
 fun SharedLookupScreen(
     state: LookupScreenState,
@@ -103,7 +102,7 @@ fun SharedLookupScreen(
             targets = targets,
             onRetry = onRetry,
             // The compact host has no editor route; see the KDoc above.
-            onEdit = { },
+            onEdit = null,
         )
 
         if (state.failure is MobileFailure.NotConfigured) {
