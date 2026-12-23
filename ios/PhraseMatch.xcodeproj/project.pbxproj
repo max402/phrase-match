@@ -10,6 +10,8 @@
 		AA0000000000000000000010 /* PhraseMatchCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA000000000000000000000D /* PhraseMatchCore */; };
 		AA0000000000000000000011 /* PhraseMatchCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA000000000000000000000E /* PhraseMatchCore */; };
 		AA0000000000000000000012 /* fixtures in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000008 /* fixtures */; };
+		AA0000000000000000000064 /* PhraseMatchCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA000000000000000000006F /* PhraseMatchCore */; };
+		AA0000000000000000000065 /* PhraseMatchShare.app in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000060 /* PhraseMatchShare.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -27,13 +29,35 @@
 			remoteGlobalIDString = AA0000000000000000000013;
 			remoteInfo = PhraseMatch;
 		};
+		AA0000000000000000000075 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA0000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AA0000000000000000000070;
+			remoteInfo = PhraseMatchShare;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		AA0000000000000000000074 /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				AA0000000000000000000065 /* PhraseMatchShare.app in Embed App Extensions */,
+			);
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		AA0000000000000000000008 /* fixtures */ = {isa = PBXFileReference; lastKnownFileType = folder; name = fixtures; path = ../contract/fixtures; sourceTree = SOURCE_ROOT; };
 		AA0000000000000000000009 /* PhraseMatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PhraseMatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA000000000000000000000A /* PhraseMatchTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.plug-in; includeInIndex = 0; path = PhraseMatchTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA000000000000000000000B /* PhraseMatchUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.plug-in; includeInIndex = 0; path = PhraseMatchUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA0000000000000000000060 /* PhraseMatchShare.app */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = PhraseMatchShare.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -45,6 +69,22 @@
 			);
 			target = AA0000000000000000000013 /* PhraseMatch */;
 		};
+		AA0000000000000000000062 /* Exceptions for "PhraseMatchShare" folder in "PhraseMatchShare" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+				PhraseMatchShare.entitlements,
+			);
+			target = AA0000000000000000000070 /* PhraseMatchShare */;
+		};
+		AA0000000000000000000063 /* Exceptions for "PhraseMatchShare" folder in "PhraseMatch" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+				PhraseMatchShare.entitlements,
+			);
+			target = AA0000000000000000000013 /* PhraseMatch */;
+		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -52,6 +92,7 @@
 		AA0000000000000000000005 /* Shared */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = Shared; sourceTree = "<group>"; };
 		AA0000000000000000000006 /* PhraseMatchTests */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = PhraseMatchTests; sourceTree = "<group>"; };
 		AA0000000000000000000007 /* PhraseMatchUITests */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = PhraseMatchUITests; sourceTree = "<group>"; };
+		AA0000000000000000000061 /* PhraseMatchShare */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (AA0000000000000000000062 /* Exceptions for "PhraseMatchShare" folder in "PhraseMatchShare" target */, AA0000000000000000000063 /* Exceptions for "PhraseMatchShare" folder in "PhraseMatch" target */); explicitFileTypes = {}; explicitFolders = (); path = PhraseMatchShare; sourceTree = "<group>"; };
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -78,6 +119,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AA0000000000000000000072 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000000000000000000064 /* PhraseMatchCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -86,6 +135,7 @@
 			children = (
 				AA0000000000000000000004 /* PhraseMatch */,
 				AA0000000000000000000005 /* Shared */,
+				AA0000000000000000000061 /* PhraseMatchShare */,
 				AA0000000000000000000006 /* PhraseMatchTests */,
 				AA0000000000000000000007 /* PhraseMatchUITests */,
 				AA0000000000000000000008 /* fixtures */,
@@ -99,6 +149,7 @@
 				AA0000000000000000000009 /* PhraseMatch.app */,
 				AA000000000000000000000A /* PhraseMatchTests.xctest */,
 				AA000000000000000000000B /* PhraseMatchUITests.xctest */,
+				AA0000000000000000000060 /* PhraseMatchShare.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -114,14 +165,17 @@
 				AA0000000000000000000017 /* Frameworks */,
 				AA0000000000000000000018 /* Resources */,
 				AA0000000000000000000050 /* Copy contract fixtures (Debug only) */,
+				AA0000000000000000000074 /* Embed App Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				AA0000000000000000000076 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				AA0000000000000000000004 /* PhraseMatch */,
 				AA0000000000000000000005 /* Shared */,
+				AA0000000000000000000061 /* PhraseMatchShare */,
 			);
 			name = PhraseMatch;
 			packageProductDependencies = (
@@ -178,6 +232,30 @@
 			productReference = AA000000000000000000000B /* PhraseMatchUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
+		AA0000000000000000000070 /* PhraseMatchShare */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0000000000000000000077 /* Build configuration list for PBXNativeTarget "PhraseMatchShare" */;
+			buildPhases = (
+				AA0000000000000000000071 /* Sources */,
+				AA0000000000000000000072 /* Frameworks */,
+				AA0000000000000000000073 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				AA0000000000000000000061 /* PhraseMatchShare */,
+				AA0000000000000000000005 /* Shared */,
+			);
+			name = PhraseMatchShare;
+			packageProductDependencies = (
+				AA000000000000000000006F /* PhraseMatchCore */,
+			);
+			productName = PhraseMatchShare;
+			productReference = AA0000000000000000000060 /* PhraseMatchShare.app */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -196,6 +274,9 @@
 						CreatedByLanguage = swift;
 					};
 					AA0000000000000000000015 = {
+						CreatedByLanguage = swift;
+					};
+					AA0000000000000000000070 = {
 						CreatedByLanguage = swift;
 					};
 				};
@@ -218,6 +299,7 @@
 				AA0000000000000000000013 /* PhraseMatch */,
 				AA0000000000000000000014 /* PhraseMatchTests */,
 				AA0000000000000000000015 /* PhraseMatchUITests */,
+				AA0000000000000000000070 /* PhraseMatchShare */,
 			);
 		};
 /* End PBXProject section */
@@ -239,6 +321,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		AA000000000000000000001E /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA0000000000000000000073 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -289,6 +378,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AA0000000000000000000071 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -301,6 +397,11 @@
 			isa = PBXTargetDependency;
 			target = AA0000000000000000000013 /* PhraseMatch */;
 			targetProxy = AA0000000000000000000022 /* PBXContainerItemProxy */;
+		};
+		AA0000000000000000000076 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AA0000000000000000000070 /* PhraseMatchShare */;
+			targetProxy = AA0000000000000000000075 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -477,6 +578,58 @@
 			};
 			name = Release;
 		};
+		AA0000000000000000000078 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = PhraseMatchShare/PhraseMatchShare.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = PhraseMatchShare/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.phrasematch.ios.share;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) PHRASEMATCH_SHARE_TARGET";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		AA0000000000000000000079 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = PhraseMatchShare/PhraseMatchShare.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = PhraseMatchShare/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.phrasematch.ios.share;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) PHRASEMATCH_SHARE_TARGET";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -516,6 +669,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
+		AA0000000000000000000077 /* Build configuration list for PBXNativeTarget "PhraseMatchShare" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0000000000000000000078 /* Debug */,
+				AA0000000000000000000079 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
@@ -532,6 +694,11 @@
 			productName = PhraseMatchCore;
 		};
 		AA000000000000000000000E /* PhraseMatchCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA000000000000000000000C /* XCLocalSwiftPackageReference "../macos" */;
+			productName = PhraseMatchCore;
+		};
+		AA000000000000000000006F /* PhraseMatchCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = AA000000000000000000000C /* XCLocalSwiftPackageReference "../macos" */;
 			productName = PhraseMatchCore;

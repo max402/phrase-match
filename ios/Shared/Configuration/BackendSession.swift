@@ -64,7 +64,7 @@ final class BackendSession {
                                 requestDeadline: BackendSession.requestDeadline)
     }
 
-    #if DEBUG
+    #if DEBUG && !PHRASEMATCH_SHARE_TARGET
     /// A session configuration whose only transport is the Debug fixture protocol (Debug only).
     ///
     /// `UITestConfiguration` builds a launched app's session from this, and a unit test hands the
@@ -73,6 +73,11 @@ final class BackendSession {
     /// does not model fails inside the process instead of reaching a network (AC3) — the reason this
     /// replaces the transport list rather than adding to it. Ephemeral because a fixture launch must
     /// not inherit another launch's cached responses.
+    ///
+    /// The Share extension target sets `PHRASEMATCH_SHARE_TARGET`, which keeps this seam out of it:
+    /// the seam names the app target's `FixtureURLProtocol`, a type the extension does not compile,
+    /// and the extension has no fixture of its own to replay — a deterministic extension run comes
+    /// from the transport its tests inject, not from a launch flag inside the extension.
     nonisolated static func fixtureSessionConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [FixtureURLProtocol.self]
