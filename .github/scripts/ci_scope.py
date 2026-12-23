@@ -23,6 +23,11 @@ RULES = (
     ("compose.yaml", ("backend", "smoke")),
     ("scripts/poc-smoke.sh", ("smoke",)),
     ("scripts/poc-smoke.py", ("smoke",)),
+    # The Android backend-acceptance scenario is a hook of the disposable harness, but
+    # everything it verifies needs the emulator: CI / Android runs the case and its
+    # fake-subprocess tests, so both paths select that job.
+    ("scripts/android-backend-acceptance.py", ("android",)),
+    ("scripts/tests/test_android_backend_acceptance.py", ("android",)),
     ("scripts/", ()),                    # diagnostics; no job runs them
     ("macos/", ("macos", "ios")),        # the iOS project builds the macos Swift package
     ("ios/", ("ios",)),

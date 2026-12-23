@@ -23,6 +23,8 @@ class SelectTest(unittest.TestCase):
             "backend/src/main/kotlin/A.kt": {"backend", "smoke"},
             "compose.yaml": {"backend", "smoke"},
             "scripts/poc-smoke.py": {"smoke"},
+            "scripts/android-backend-acceptance.py": {"android"},
+            "scripts/tests/test_android_backend_acceptance.py": {"android"},
             "scripts/live/evaluate.py": set(),
             "web/server.mjs": {"web"},
             "ios/PhraseMatch/App.swift": {"ios"},
@@ -121,6 +123,44 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("if: failure()", android_job)
         self.assertIn("actions/upload-artifact@v4", android_job)
         self.assertIn("emulator-", android_job)
+
+    # AC3/AC4/AC5/AC6 of GH-157 as wiring: the job runs the scenario's own unit
+    # fixtures, then owns a second, token-scoped emulator lifetime for the
+    # real-backend scenario — ordinary suite first (its reporter reads the report
+    # directory the scenario clears), scenario after — reports the scenario's
+    # evidence even when the scenario failed, and guarantees a stop that only this
+    # job's launch token can authorize.
+    def test_the_android_job_wires_the_backend_scenario(self):
+        with open(os.path.join(HERE, "..", "workflows", "ci.yml")) as f:
+            text = f.read()
+        android_job = text.split("\n  android:\n", 1)[1].split("\n  workflows:\n", 1)[0]
+
+        def step_block(name):
+            return android_job.split("- name: %s\n" % name, 1)[1].split("- name: ", 1)[0]
+
+        self.assertIn("scripts/tests -p test_android_backend_acceptance.py -v", android_job)
+        self.assertIn("./scripts/poc-smoke.sh scripts/android-backend-acceptance.py", android_job)
+        self.assertIn("report-smoke.py", android_job)
+        self.assertIn("bash android/scripts/emulator.sh start", android_job)
+        self.assertIn("bash android/scripts/emulator.sh stop", android_job)
+
+        # The ordinary suite and its reporter run before the scenario, which
+        # replaces the connected-report directory; the scenario is the one that
+        # names an emulator serial, and the suite still runs with none.
+        order = [
+            android_job.index("android/scripts/test.sh all"),
+            android_job.index("Report Android test results"),
+            android_job.index("scripts/poc-smoke.sh scripts/android-backend-acceptance.py"),
+        ]
+        self.assertEqual(sorted(order), order)
+        self.assertIn("env -u ANDROID_SERIAL bash android/scripts/test.sh all", android_job)
+        self.assertIn("ANDROID_SERIAL=emulator-5554", step_block("Start the emulator the backend scenario owns"))
+
+        stop = step_block("Stop the emulator the backend scenario owns")
+        self.assertIn("if: always()", stop)
+        self.assertIn('token="${PHRASEMATCH_BACKEND_SCENARIO_TOKEN:-}"', stop)
+        self.assertIn("nothing to stop", stop)
+        self.assertIn("if: always()", step_block("Report the backend scenario evidence"))
 
 
 if __name__ == "__main__":
