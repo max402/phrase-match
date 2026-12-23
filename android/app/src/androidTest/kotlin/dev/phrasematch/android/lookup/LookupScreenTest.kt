@@ -172,6 +172,7 @@ class LookupScreenTest {
         val input = composeRule.onNodeWithTag("lookup.input")
         input.performClick()
         input.performSemanticsAction(SemanticsActions.PasteText) { it() }
+        composeRule.waitUntil(10_000) { editableText() == phrase }
     }
 
     /** The editable text of the single `lookup.input` field, as the
