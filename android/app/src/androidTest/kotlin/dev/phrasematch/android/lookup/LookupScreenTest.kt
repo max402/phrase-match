@@ -16,6 +16,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
@@ -30,6 +31,7 @@ import androidx.test.espresso.Espresso
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.phrasematch.android.MainActivity
+import dev.phrasematch.android.app.AppNavigation
 import dev.phrasematch.android.configuration.AppSettings
 import dev.phrasematch.android.configuration.BackendEndpoint
 import dev.phrasematch.android.configuration.TargetVisibility
@@ -571,6 +573,28 @@ class LookupScreenTest {
 
         // The recreation keeps the current destination: the session id is
         // unchanged, so nothing pops the restored stack back to lookup.
+        composeRule.onNodeWithTag("settings.url").assertExists()
+    }
+
+    @Test
+    fun restorationWithANewSessionOfTheSameBackendStaysOnSettings() {
+        val (_, first) = startFixture()
+        // A second container over the same backend stands in for a new
+        // process: the same backend key under a fresh session id.
+        val name = "lookup-screen-test-${UUID.randomUUID()}"
+        databaseNames += name
+        val second = TestAppContainer(name, first.endpoint, initiallyOffline = false)
+        containers += second
+        var container = first.appContainer
+        val restoration = StateRestorationTester(composeRule)
+        restoration.setContent { AppNavigation(container) }
+        composeRule.onNodeWithTag("settings.open").performClick()
+        composeRule.waitUntil(10_000) { exists("settings.url") }
+
+        container = second.appContainer
+        restoration.emulateSavedInstanceStateRestore()
+        composeRule.waitForIdle()
+
         composeRule.onNodeWithTag("settings.url").assertExists()
     }
 
