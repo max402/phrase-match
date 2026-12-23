@@ -49,9 +49,16 @@ class KeystoreSessionCredentialStore(
     override suspend fun read(backendKey: String): StoredSession? =
         withContext(Dispatchers.IO) {
             val file = File(directory, fileName(backendKey))
-            if (!file.isFile) return@withContext null
+            val bytes = try {
+                // AtomicFile's readFully recovers a write that was
+                // interrupted before finishWrite, so a stale .bak is read
+                // instead of a half-written file.
+                AtomicFile(file).readFully()
+            } catch (missing: java.io.FileNotFoundException) {
+                // No file for this backend: nothing to delete, nothing to read.
+                return@withContext null
+            }
             try {
-                val bytes = file.readBytes()
                 if (bytes.size <= IV_LENGTH_BYTES) {
                     // Not even a full IV: the file cannot hold a ciphertext.
                     error("session file ${file.name} is ${bytes.size} bytes, too short")
@@ -72,9 +79,10 @@ class KeystoreSessionCredentialStore(
                 throw cancellation
             } catch (failure: Exception) {
                 // GeneralSecurityException (a GCM tag mismatch from altered
-                // bytes), IOException, or a SerializationException: the file
-                // is untrustworthy, so it goes.
-                file.delete()
+                // bytes) or a SerializationException: the file is
+                // untrustworthy, so it goes — through AtomicFile, so a stale
+                // .bak goes with it.
+                AtomicFile(file).delete()
                 null
             }
         }
@@ -112,7 +120,9 @@ class KeystoreSessionCredentialStore(
 
     override suspend fun clear(backendKey: String): Unit =
         withContext(Dispatchers.IO) {
-            File(directory, fileName(backendKey)).delete()
+            // AtomicFile.delete removes the session file and any .bak or
+            // .new side file an interrupted write may have left behind.
+            AtomicFile(File(directory, fileName(backendKey))).delete()
             Unit
         }
 
