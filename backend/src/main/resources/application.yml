@@ -10,6 +10,25 @@ server:
 phrasematch:
   lookup:
     mode: ${PHRASEMATCH_LOOKUP_MODE:poc}
+  # The development mode (#163): `poc` is the single-owner local installation,
+  # where the v1 direct correction and the unscoped history read keep the
+  # same-origin loopback trust they were designed for; `shared` is a development
+  # deployment where several accounts reach one service, and there those two
+  # legacy routes require an administrator, because both act on or report
+  # installation-local data that belongs to no signed-in principal. Bound
+  # through `phrasematch.development.mode`; the environment setting is
+  # `PHRASEMATCH_DEVELOPMENT_MODE` and unset means `poc`, which is what every
+  # existing client, the PoC smoke, and the packaged jar run with.
+  development:
+    mode: ${PHRASEMATCH_DEVELOPMENT_MODE:poc}
+  # The administrator grant list (#163): a comma-separated list of the account
+  # principal ids a sign-in (#159) returned, whose environment setting is
+  # `PHRASEMATCH_ADMIN_PRINCIPAL_IDS`. Enrollment and revocation are both this
+  # setting — list an id to enrol it, remove it to revoke — and an unset list
+  # enrols nobody, the `phrasematch.google.client-ids` rule: no route grants an
+  # administrator to a caller that asks.
+  admin:
+    principal-ids: ${PHRASEMATCH_ADMIN_PRINCIPAL_IDS:}
 
 spring:
   # The compose database (compose.yaml, loopback 127.0.0.1:55432). Only the URL
