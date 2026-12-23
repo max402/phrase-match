@@ -239,8 +239,8 @@ jobs:
             echo '### Backend security scans'
             echo ''
             echo "- Commit: ${{ github.sha }}"
-            echo '- Dependency scanner: Trivy 0.77.0 (pinned release, digest-verified)'
-            echo '- Secret scanner: Gitleaks 8.30.1 (pinned release, digest-verified)'
+            echo '- Dependency scanner: Trivy 0.77.0 (pinned version)'
+            echo '- Secret scanner: Gitleaks 8.30.1 (pinned version)'
             echo ''
             echo '#### Sanitized finding dispositions'
             echo ''

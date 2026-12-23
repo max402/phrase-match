@@ -95,12 +95,13 @@ class SecurityResultsTest(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("PASS:", stdout)
 
-        # The committed exception list next to the checker is empty, and the
-        # same clean reports pass against that committed file itself.
+        # The committed exception list next to the checker is valid, and the
+        # same clean reports pass against that committed file itself. Its
+        # entries are not pinned: the owner may add reviewed exceptions.
         committed_exceptions = CHECKER_PATH.parent / "security-exceptions.json"
         committed_errors: list[str] = []
-        self.assertEqual(
-            checker.load_exceptions(committed_exceptions, committed_errors), {}
+        self.assertIsNotNone(
+            checker.load_exceptions(committed_exceptions, committed_errors)
         )
         self.assertEqual(committed_errors, [])
         status, stdout, _ = self.evaluate_paths(
@@ -258,6 +259,15 @@ class SecurityResultsTest(unittest.TestCase):
         self.assertEqual(self.evaluate_paths(self.directory, secret_path, exceptions_path)[0], 1)
         self.assertEqual(self.evaluate_paths(dependency_path, self.directory, exceptions_path)[0], 1)
         self.assertEqual(self.evaluate_paths(dependency_path, secret_path, self.directory)[0], 1)
+
+        # A non-UTF-8 input is reported as malformed, not raised.
+        not_utf8 = self.directory / "not-utf8.json"
+        not_utf8.write_bytes(b"\xff\xfe[]")
+        status, _, stderr = self.evaluate_paths(not_utf8, secret_path, exceptions_path)
+        self.assertEqual(status, 1)
+        self.assertIn("error: dependency report: malformed JSON", stderr)
+        self.assertEqual(self.evaluate_paths(dependency_path, not_utf8, exceptions_path)[0], 1)
+        self.assertEqual(self.evaluate_paths(dependency_path, secret_path, not_utf8)[0], 1)
 
         # Incompatible report roots.
         list_root = self.write("list-root.json", [{"Results": []}])
