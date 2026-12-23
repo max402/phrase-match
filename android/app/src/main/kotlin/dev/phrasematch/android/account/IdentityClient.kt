@@ -1,0 +1,61 @@
+package dev.phrasematch.android.account
+
+// The backend session surface (GH-254, part of #4): the four `/api/v2`
+// identity routes of backend http/IdentityController.kt as one interface.
+//
+// - POST /api/v2/sessions/anonymous -> 201 {"principalId","credential","expiresAt"}
+// - GET  /api/v2/sessions/current   -> 200 {"principalId","expiresAt"} (Bearer)
+// - POST /api/v2/sessions/google/nonce -> 201 {"nonce","expiresAt"} (Bearer)
+// - POST /api/v2/sessions/google    -> 201 like anonymous (Bearer + {"idToken":…})
+//
+// Every method ends either as its decoded value or as a
+// [dev.phrasematch.android.network.ClientFailure]: OkHttp, Okio, and
+// serialization exceptions never reach the caller. Timestamps travel and are
+// returned as the exact strings the backend sent — this client neither parses
+// nor reformats them.
+
+/** A session the backend just issued: the anonymous creation and the Google
+ *  exchange answer 201 with these three values, and the credential is its one
+ *  and only appearance on the wire. */
+data class IssuedSession(
+    val principalId: String,
+    val credential: String,
+    val expiresAt: String,
+)
+
+/** The caller's resolved session: what GET /api/v2/sessions/current answers
+ *  200 with for a presented credential. */
+data class CurrentSession(
+    val principalId: String,
+    val expiresAt: String,
+)
+
+/** The single-use sign-in nonce minted for the caller's current session, with
+ *  how long it is spendable. */
+data class IssuedNonce(
+    val nonce: String,
+    val expiresAt: String,
+)
+
+/** Obtains and resolves backend sessions over the four `/api/v2` identity
+ *  routes. Failures surface as
+ *  [dev.phrasematch.android.network.ClientFailure] — a non-success status as
+ *  [dev.phrasematch.android.network.ClientFailure.Http], a success that does
+ *  not carry the route's exact shape as
+ *  [dev.phrasematch.android.network.ClientFailure.InvalidResponse]. */
+interface IdentityClient {
+
+    /** POST /api/v2/sessions/anonymous: issues one anonymous session. */
+    suspend fun createAnonymous(): IssuedSession
+
+    /** GET /api/v2/sessions/current: resolves [credential] to its principal. */
+    suspend fun current(credential: String): CurrentSession
+
+    /** POST /api/v2/sessions/google/nonce: mints one sign-in nonce for the
+     *  session [credential] holds, for the Google exchange below. */
+    suspend fun googleNonce(credential: String): IssuedNonce
+
+    /** POST /api/v2/sessions/google: exchanges the session [credential] holds
+     *  and Google ID token [idToken] for an account session. */
+    suspend fun exchangeGoogle(credential: String, idToken: String): IssuedSession
+}
