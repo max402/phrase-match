@@ -101,6 +101,11 @@ final class HistoryUITests: XCTestCase {
                       "the server history must show the fixture's newest row")
         XCTAssertTrue(olderRow.waitForExistence(timeout: 10),
                       "the server history must show the fixture's older row")
+        let list = app.scrollViews["history.list"]
+        XCTAssertTrue(list.exists, "the history list must be scrollable")
+        XCTAssertTrue(list.descendants(matching: .any)
+            .matching(identifier: "history.row.\(Self.olderRowID)").firstMatch.exists,
+            "the rows must be inside the scrollable list")
         XCTAssertTrue(app.staticTexts[Self.lowerCaseSpelling].firstMatch.waitForExistence(timeout: 5),
                       "the server history must show the original lower-case spelling")
         XCTAssertTrue(app.staticTexts[Self.capitalisedSpelling].firstMatch.waitForExistence(timeout: 5),

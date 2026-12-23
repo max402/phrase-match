@@ -52,7 +52,16 @@ struct HistoryView: View {
         VStack(alignment: .leading, spacing: 12) {
             scopePicker
             cachedIndicator
-            listContent
+            // The rows are unbounded — the device keeps its history and the
+            // server publishes every cached row — so the list scrolls and its
+            // failure, Retry and Load more stay reachable past the screen
+            // height. The scope picker and the cached caption stay pinned
+            // above it.
+            ScrollView {
+                listContent
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("history.list")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .padding()
