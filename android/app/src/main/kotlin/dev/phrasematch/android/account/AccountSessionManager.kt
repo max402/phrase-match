@@ -4,7 +4,6 @@ import dev.phrasematch.android.network.ClientFailure
 import java.time.Clock
 import java.time.DateTimeException
 import java.time.Instant
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -138,9 +137,8 @@ class AccountSessionManager(
 
             val nonce = try {
                 client.googleNonce(base.credential)
-            } catch (failure: Exception) {
-                if (failure is CancellationException) throw failure
-                if (failure is ClientFailure.Http && failure.status == HTTP_UNAUTHORIZED) {
+            } catch (failure: ClientFailure.Http) {
+                if (failure.status == HTTP_UNAUTHORIZED) {
                     // The backend does not know this credential any more, so it
                     // is dropped; the next session() mints a fresh anonymous one.
                     store.clear(backendKey)
@@ -195,6 +193,9 @@ class AccountSessionManager(
             publish(stored)
             return stored
         }
+        // Published before the request: if creation fails, an expired account
+        // session must not stay SignedIn.
+        publish(stored)
         val issued = client.createAnonymous()
         val created = StoredSession(
             principalId = issued.principalId,
@@ -222,12 +223,11 @@ class AccountSessionManager(
      *  equal to now is not live; an `expiresAt` that is not an instant this
      *  build can read is not live either. */
     private fun isLive(session: StoredSession, now: Instant = clock.instant()): Boolean {
-        val expiresAt = try {
-            Instant.parse(session.expiresAt)
+        return try {
+            Instant.parse(session.expiresAt).isAfter(now)
         } catch (unreadable: DateTimeException) {
-            null
-        } ?: return false
-        return expiresAt.isAfter(now)
+            false
+        }
     }
 
     private companion object {
