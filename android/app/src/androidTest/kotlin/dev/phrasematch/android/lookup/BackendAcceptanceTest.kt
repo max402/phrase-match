@@ -108,7 +108,7 @@ class BackendAcceptanceTest {
         // AC1 — the route works, and what answers on it is this backend.
         val health = requestHealth(endpoint)
         assertEquals(
-            "GET ${healthUrl(endpoint)} answered $health.status with ${health.body}",
+            "GET ${healthUrl(endpoint)} answered ${health.status} with ${health.body}",
             HttpURLConnection.HTTP_OK,
             health.status,
         )
