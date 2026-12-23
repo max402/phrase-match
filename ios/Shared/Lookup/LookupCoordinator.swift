@@ -76,6 +76,18 @@ final class LookupCoordinator {
     private(set) var state = LookupScreenState(lookup: .idle, cachedCard: nil,
                                                failure: nil, isRefreshing: false)
 
+    /// The completion write this coordinator claimed and the store has not finished, or nil
+    /// when nothing is being saved.
+    ///
+    /// Retirement leaves a claimed write running on purpose (see `retireActiveRequest`), so an
+    /// owner with a short life has to be able to see it: the host may suspend or terminate an
+    /// extension process as soon as the request is handed back, which would lose the card and the
+    /// history row a completion just earned. Read this **before** retiring the request — retirement
+    /// drops the coordinator's reference — and await what you read, and the run ends with its own
+    /// write committed. The save clears this slot itself when it lands, so a nil answer means there
+    /// is nothing left to wait for rather than "a write happened".
+    var pendingCompletionSave: Task<Void, Never>? { completionTask }
+
     private let viewModel: LookupViewModel
     private let store: any CardStore
     private let isOffline: @MainActor () -> Bool
@@ -90,8 +102,17 @@ final class LookupCoordinator {
     /// Not cancelled when the request is retired: a write this request already
     /// claimed is that lookup's own, and it commits as itself even after a newer
     /// submission took the screen away (AC9). Dropping the reference is enough to
-    /// stop caring about it.
+    /// stop caring about it. The save clears this slot itself once it is over, so
+    /// the slot only ever names a write that is still running — see
+    /// `pendingCompletionSave`.
     private var completionTask: Task<Void, Never>?
+
+    /// How many completion writes have been claimed, which is how a finished save tells
+    /// whether the slot still belongs to it. A save that lands after its request was
+    /// superseded has its own row to commit and nothing to clear: by then a newer claim may
+    /// have taken the slot, and emptying it from the older save would hide a write that is
+    /// still on its way to the store.
+    private var completionSaves = 0
 
     /// The coordinator's own request identity: the id of the submission whose
     /// asynchronous work may still land on the screen. nil once the submission
@@ -333,6 +354,11 @@ final class LookupCoordinator {
     /// check after its `await` keeps a retired request's outcome off the newer
     /// screen (AC9). A write nobody claimed yet is claimed by nobody, because the
     /// mirror closed and `recordCompletion` is reached only through it.
+    ///
+    /// Dropping `completionTask` here stops the coordinator from caring about the write; it does
+    /// not stop the write. An owner that cannot afford to be suspended underneath it — a Share
+    /// extension whose process the host may tear down the moment the request is handed back — reads
+    /// `pendingCompletionSave` *before* retiring, and waits for what it read.
     private func retireActiveRequest() {
         isStreamMirrored = false
         activeRequestID = nil
@@ -432,8 +458,14 @@ final class LookupCoordinator {
         guard let phrase = savedPhrase else { return }
         let card = complete.card
 
+        completionSaves += 1
+        let saveCount = completionSaves
         completionTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            // Give the slot back once this write is over, unless a newer claim took it while
+            // this one was still committing: `pendingCompletionSave` must name a save that is
+            // really still running, and an older save has no right to empty a newer one's slot.
+            defer { if self.completionSaves == saveCount { self.completionTask = nil } }
             do {
                 try await self.store.recordCompletion(card: card, submittedPhrase: phrase,
                                                       completedAt: Date())

@@ -179,10 +179,15 @@ failure and a terminal failure all read exactly as they do in the app. The sheet
 holds no history list, no settings and no editing. **Done** ends the request with
 `completeRequest(returningItems:)`, **Cancel** ends it with
 `cancelRequest(withError:)` and the user-cancelled error, and a lookup still
-running is retired once — including when the host app takes the sheet away. A run
-with no backend configured, with no shared container, or with a share the loader
-refused shows its own reason and the same **Done** control instead of starting a
-lookup.
+running is retired once — including when the host app takes the sheet away. Both
+acts wait for a completion the run already claimed before telling the host: the
+host may end the extension process the moment it is handed the request, which
+would lose a card and history row still on their way to the shared database, so
+`LookupCoordinator` exposes its unfinished write as `pendingCompletionSave` and
+the controller awaits it first. A run with nothing still writing answers the host
+in the same turn. A run with no backend configured, with no shared container, or
+with a share the loader refused shows its own reason and the same **Done** control
+instead of starting a lookup.
 
 **Shared container.** Both processes ask for the App Group
 `group.dev.phrasematch.ios` — `PhraseMatch/PhraseMatch.entitlements` and
@@ -222,7 +227,8 @@ because that seam names `FixtureURLProtocol`, which only the app target compiles
    the progress, the preview or the card, then press **Done** to hand the sheet
    back — a completed lookup lands in the same device-history store the app
    reads, in the same file and under the same backend scope as one the app ran
-   itself. **Cancel** goes back the same way and stores nothing.
+   itself. **Cancel** goes back the same way, and a lookup it retires stores
+   nothing: only a completed lookup writes, and the row it earned is kept.
 
 **What the automated run covers.** `./ios/scripts/test.sh unit` runs the
 extension's suites inside the app process: the loader's accept and refuse cases,
@@ -230,7 +236,12 @@ the screen the extension presents, and `ShareViewController` driven with recorde
 host acts and a per-run fixture transport that replays `contract/fixtures/wire`
 frames behind gates, so delayed generation, a terminal failure, a host dismissal
 mid-generation and a Done mid-generation are each exercised deterministically,
-and no two runs share fixture state. One test proves the container is really
+and no two runs share fixture state. Done and Cancel are also driven with the
+run's own completion write held behind a store gate, so the host act is shown to
+land after the write rather than underneath it. The declaration test reads the
+embedded `.appex` and parses its activation rule as an `NSPredicate`, evaluating
+it against share-shaped items, because the host reads that rule before the
+extension starts. One test proves the container is really
 shared: it runs the extension's lookup against one container, then opens that
 same container with a store instance of the app's own and reads back the history
 row and the card the extension completed. The share sheet itself is host-driven
