@@ -1,0 +1,218 @@
+import SwiftUI
+import PhraseMatchCore
+
+/// The history list screen (GH-121): the two collections kept apart, the rows
+/// the device has, and the list half of the surface's state.
+///
+/// The screen renders `HistoryCoordinator` and decides nothing: the scope it
+/// opens on is the coordinator's own (the device's submissions, which need no
+/// backend to be reachable — AC1), a scope tap is `refresh(scope:)`, a row tap
+/// is `select(cardID:)`, and Retry and Load more are `retry()` and
+/// `loadMore()` — each of which the coordinator itself refuses when the
+/// operation behind it does not permit it.
+///
+/// Rows carry the original phrase as the writer typed or the backend recorded
+/// it, and the lookup time in the device's locale (AC2); the row's identity is
+/// the history row's own — the store's entry id for a device submission, the
+/// decimal id the server sent for a cached server row — while the selection a
+/// row opens is always the *card's* UUID, so two spellings that point at one
+/// card are two rows and one selection. The list's failure and the selection's
+/// failure are separate elements with separate identities: a failed list says
+/// nothing about the open card, and a failed card leaves the list's own state —
+/// message, rows and Retry — exactly where it was (AC4).
+///
+/// The cached/offline caption says when the rows on screen are the copy this
+/// device saved rather than a fresh page: always in device scope, whose rows
+/// are the device's own record, and in server scope whenever the last list
+/// operation could not reach the backend and the rows shown are the cache's.
+struct HistoryView: View {
+    let coordinator: HistoryCoordinator
+    let targets: TargetVisibility
+
+    /// Where a completed card's editor action goes, carried for the route's
+    /// edit action: the list itself never edits, and `HistoryCardView` — the
+    /// route a selection opens — is the screen that offers the action.
+    let onEdit: (UUID) -> Void
+
+    init(coordinator: HistoryCoordinator,
+         targets: TargetVisibility,
+         onEdit: @escaping (UUID) -> Void) {
+        self.coordinator = coordinator
+        self.targets = targets
+        self.onEdit = onEdit
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            scopePicker
+            cachedIndicator
+            listContent
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .padding()
+        .navigationTitle("History")
+        .onAppear { coordinator.refresh(scope: coordinator.scope) }
+    }
+
+    // MARK: - The scope
+
+    /// The two collections, as a segmented control: **On this device** — what
+    /// this device submitted, read from its own store — and **Server** — the
+    /// backend's history for this device. Switching scope is a `refresh` on the
+    /// new scope; the coordinator's own default is the device's, which is what
+    /// opens the screen on (AC1).
+    private var scopePicker: some View {
+        Picker("History scope", selection: scopeBinding) {
+            Text("On this device").tag(HistoryScope.device)
+            Text("Server").tag(HistoryScope.server)
+        }
+        .pickerStyle(.segmented)
+        .accessibilityIdentifier("history.scope")
+    }
+
+    /// Reading the picker reads the coordinator's scope; choosing a segment is
+    /// the coordinator's `refresh(scope:)` and nothing else.
+    private var scopeBinding: Binding<HistoryScope> {
+        Binding(
+            get: { coordinator.scope },
+            set: { coordinator.refresh(scope: $0) }
+        )
+    }
+
+    // MARK: - The cached / offline caption
+
+    /// The caption saying the rows on screen are this device's saved copy, or
+    /// nil when a fresh page is what the screen holds. Device scope always
+    /// carries it — its rows are the device's own record, never a page — and
+    /// server scope carries it whenever the list's last operation reported the
+    /// device offline and the rows shown are the cache's.
+    @ViewBuilder
+    private var cachedIndicator: some View {
+        if let label = cachedIndicatorLabel {
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("history.cached")
+        }
+    }
+
+    private var cachedIndicatorLabel: String? {
+        if coordinator.scope == .device {
+            return "Saved on this device"
+        }
+        if coordinator.listState.failure?.code == "offline" {
+            return "Saved copy — this device could not reach its backend"
+        }
+        return nil
+    }
+
+    // MARK: - The list
+
+    /// The rows of the scope on screen, with the list half of the state around
+    /// them: the loading indicator, the empty state, the list's failure with
+    /// its Retry, and Load more while the coordinator says another page is
+    /// coming.
+    @ViewBuilder
+    private var listContent: some View {
+        let state = coordinator.listState
+        let rowsAreEmpty = coordinator.scope == .device
+            ? coordinator.deviceRows.isEmpty
+            : state.items.isEmpty
+        VStack(alignment: .leading, spacing: 8) {
+            if state.isLoading {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Loading…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("history.loading")
+            }
+
+            rows
+
+            if rowsAreEmpty && !state.isLoading && state.failure == nil {
+                Text("No lookups yet.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("history.empty")
+            }
+
+            listFailure(state)
+
+            if coordinator.scope == .server, state.hasMore,
+               !state.isLoading, !state.isLoadingMore {
+                Button("Load more", action: { coordinator.loadMore() })
+                    .accessibilityIdentifier("history.loadMore")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// One list per scope, in the coordinator's own row types: the device's
+    /// submissions newest first, or the cached server rows. The row's identity
+    /// is the history row's own id; what a row *opens* is the card's UUID.
+    @ViewBuilder
+    private var rows: some View {
+        if coordinator.scope == .device {
+            ForEach(coordinator.deviceRows) { entry in
+                historyRow(id: entry.id.uuidString,
+                           phrase: entry.phrase,
+                           lookedUpAt: entry.completedAt) {
+                    coordinator.select(cardID: entry.cardID)
+                }
+            }
+        } else {
+            ForEach(coordinator.listState.items, id: \.id) { item in
+                historyRow(id: item.id,
+                           phrase: item.phrase,
+                           lookedUpAt: item.lookedUpAt) {
+                    coordinator.select(cardID: item.cardId)
+                }
+            }
+        }
+    }
+
+    /// One history row: the original phrase and the lookup time, and the tap
+    /// that selects the entry's card. The container is the accessibility
+    /// element carrying the row's identity, so a UI test can name the row
+    /// itself while its phrase and time stay individually visible.
+    private func historyRow(id: String, phrase: String, lookedUpAt: Date,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(phrase)
+                    .font(.body)
+                    .accessibilityIdentifier("history.row.phrase.\(id)")
+                Text(lookedUpAt.formatted(date: .abbreviated, time: .shortened))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("history.row.time.\(id)")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("history.row.\(id)")
+    }
+
+    /// The list's failure: its own message element and, when the failure is
+    /// retryable, its own Retry. This element exists and disappears with
+    /// `listState.failure` alone — a selection's failure has its own state on
+    /// the card's route and never touches it (AC4).
+    @ViewBuilder
+    private func listFailure(_ state: HistoryListState) -> some View {
+        if let failure = state.failure {
+            Text(failure.message)
+                .font(.callout)
+                .foregroundStyle(.red)
+                .accessibilityIdentifier("history.list.failure")
+            if failure.retryable {
+                Button("Try again", action: { coordinator.retry() })
+                    .accessibilityIdentifier("history.list.retry")
+            }
+        }
+    }
+}
