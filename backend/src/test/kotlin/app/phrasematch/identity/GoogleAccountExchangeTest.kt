@@ -683,6 +683,22 @@ class GoogleAccountExchangeTest {
         )
     }
 
+    @Test
+    fun aStorageFailureWhileStoringANonceIsTheRetryableStorageVerdict() {
+        val app = startApp()
+        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+
+        executeDdl("ALTER TABLE google_sign_in_nonces RENAME TO google_sign_in_nonces_away")
+        try {
+            val failed = postBearer(app.port, "/api/v2/sessions/google/nonce", installation.credential)
+            assertEquals(503, failed.status.value(), "a failed nonce write is the storage verdict, got: $failed")
+            assertEquals("storage_failure", failed.body.path("code").asText())
+            assertEquals(true, failed.body.path("retryable").asBoolean())
+        } finally {
+            executeDdl("ALTER TABLE google_sign_in_nonces_away RENAME TO google_sign_in_nonces")
+        }
+    }
+
     // ── the route refuses what it cannot read, before writing anything ───────
 
     @Test
