@@ -21,6 +21,24 @@
 -- session stays the single GH-155 path. For the same reason there is no
 -- foreign key from `anonymous_sessions.principal_id` here — that column names
 -- installation principals as well.
+--
+-- `google_sign_in_nonces` is the second table: the server-issued nonce a
+-- sign-in must present. One row is one outstanding nonce, bound to the
+-- principal it was issued to, and the exchange consumes the row in its own
+-- transaction — a nonce that is unknown, expired, already used, or issued to
+-- somebody else matches no row and the sign-in is refused. Like
+-- `anonymous_sessions.credential_verifier`, it stores only a SHA-256 digest of
+-- the value the client holds, so the bearer value itself is in no stored field.
+-- `expires_at` is short-lived by policy (`GoogleAccountExchange.NONCE_TTL`);
+-- the exchange deletes expired rows as it issues, so nothing accumulates.
+
+CREATE TABLE google_sign_in_nonces (
+    nonce_verifier text PRIMARY KEY,
+    principal_id uuid NOT NULL,
+    created_at timestamptz NOT NULL,
+    expires_at timestamptz NOT NULL,
+    CONSTRAINT google_sign_in_nonces_expiry CHECK (expires_at > created_at)
+);
 
 CREATE TABLE google_accounts (
     principal_id uuid PRIMARY KEY,

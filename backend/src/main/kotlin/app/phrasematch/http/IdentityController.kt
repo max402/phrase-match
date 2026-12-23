@@ -32,6 +32,9 @@ import org.springframework.web.bind.annotation.RestController
  *   an absent header, a wrong scheme, an unknown credential, and an expired
  *   session all answer 401 `unauthorized` with one identical envelope, so a
  *   refused caller cannot tell which failure it hit.
+ * - `POST /api/v2/sessions/google/nonce` (#159) mints one short-lived sign-in
+ *   nonce for the caller's current session, so that the sign-in below can prove
+ *   it is presenting something this server just issued to this installation.
  * - `POST /api/v2/sessions/google` (#159) exchanges the caller's session and a
  *   Google ID token for an account session. The credential it returns resolves
  *   through the current route like any other, and its `principalId` is the
@@ -80,26 +83,69 @@ class IdentityController(
     }
 
     /**
+     * GH-159: mints one sign-in nonce for the caller's current session,
+     * answering 201 with `{"nonce", "expiresAt"}`. The nonce is the exchange
+     * route's proof that this installation is the one signing in: the client
+     * signs in with the Google account and gets the ID token back with this
+     * exact value in its `nonce` claim, and only the token carrying it is
+     * accepted. It is spendable once, for the principal it was issued to, for
+     * [GoogleAccountExchange.NONCE_TTL] — the value, not its digest, appears on
+     * the wire exactly once here. No body.
+     *
+     * - 201 `{"nonce", "expiresAt"}`.
+     * - 401 `unauthorized` — the same envelope and the same condition as the
+     *   exchange route: no current session credential in the Bearer header.
+     * - 503 `storage_failure` — the nonce could not be recorded.
+     */
+    @PostMapping("/google/nonce")
+    fun issueGoogleSignInNonce(
+        @RequestHeader(name = "Authorization", required = false) authorization: String?,
+    ): ResponseEntity<String> {
+        val installation = bearerPrincipal(authorization)
+            ?: return apiErrorEnvelope(
+                ApiErrorCode.UNAUTHORIZED,
+                "this route needs the signing-in installation's session credential in the Authorization: Bearer header",
+            )
+        val issued = try {
+            googleAccounts.issueNonce(installation)
+        } catch (failure: DataAccessException) {
+            return storageFailure()
+        } catch (failure: TransactionException) {
+            return storageFailure()
+        }
+        return ResponseEntity
+            .status(201)
+            .contentType(MediaType.APPLICATION_JSON)
+            .body(wireBody(IssuedNonceWire(issued.nonce, issued.expiresAt)))
+    }
+
+    /**
      * GH-159: exchanges the caller's session for an account session belonging
      * to the account the submitted Google ID token is verified for.
      *
      * The caller must already hold a current session — an anonymous one from
      * the route above, or any session the installation is signed into — because
-     * the exchange migrates the data that session's principal owns. The body is
-     * `{"idToken": "…"}`: one `idToken` string, no more and no other property
-     * ([DomainJson]'s strict rules refuse the rest), concrete JSON media type,
-     * and at most [MAX_ID_TOKEN_CHARACTERS] characters — a Google ID token is
-     * roughly 1–2 KB and the cap refuses anything larger before the token is
-     * verified or any row is written.
+     * the exchange migrates the data that session's principal owns, and the ID
+     * token must carry the nonce that session was just issued above: a token
+     * without it, or with somebody else's, is refused like any other bad
+     * credential.
+     *
+     * The body is `{"idToken": "…"}`: one `idToken` string, no more and no
+     * other property ([DomainJson]'s strict rules refuse the rest), concrete
+     * JSON media type, and at most [MAX_ID_TOKEN_CHARACTERS] characters — a
+     * Google ID token is roughly 1–2 KB and the cap refuses anything larger
+     * before the token is verified or any row is written.
      *
      * - 201 `{"principalId", "credential", "expiresAt"}` — the same success
      *   body as an anonymous creation, with the account principal. A repeat for
      *   one verified subject answers 201 the same way with the same
      *   `principalId` and a new credential.
-     * - 401 `unauthorized` — no session credential, or a token the verifier
-     *   refused: bad signature, wrong audience or issuer, expired, no subject.
-     *   The same envelope the session routes already use, with the check that
-     *   refused, never the token.
+     * - 401 `unauthorized` — no session credential; a token the verifier
+     *   refused: bad signature, wrong audience or issuer, expired, no subject;
+     *   or a nonce that is absent from the token, never issued, issued to
+     *   another principal, expired, or already spent. The same envelope the
+     *   session routes already use, with the check that refused, never the
+     *   token.
      * - 400 `invalid_request`, 415 `unsupported_media_type` — the §4 envelope
      *   for a body this route cannot read.
      * - 503 `storage_failure` — the exchange's transaction failed; nothing was
@@ -210,6 +256,9 @@ class IdentityController(
     private data class IssuedSessionWire(val principalId: UUID, val credential: String, val expiresAt: Instant)
 
     private data class CurrentSessionWire(val principalId: UUID, val expiresAt: Instant)
+
+    /** The nonce route's body: the value, once, and how long it is spendable. */
+    private data class IssuedNonceWire(val nonce: String, val expiresAt: Instant)
 
     /** The exchange route's request body: one ID token, nothing else. */
     private data class GoogleExchangeRequest(val idToken: String)

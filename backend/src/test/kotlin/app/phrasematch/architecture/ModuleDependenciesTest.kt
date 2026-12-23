@@ -85,8 +85,10 @@ class ModuleDependenciesTest {
             // owner identifier, the resolved principal, and the typed
             // preferences value. GH-159 adds the account-link seam the sign-in
             // exchange works through, which JooqSessionStore implements in the
-            // same unit of work as the session rows, and the verified identity
-            // value that seam is typed with.
+            // same unit of work as the session rows and the caller's nonce, the
+            // verified identity value that seam is typed with, and the refusal
+            // the seam's own nonce check raises — which stays that seam's
+            // verdict rather than becoming a storage failure.
             ("storage" to "identity") to listOf(
                 "app.phrasematch.identity.SessionStore",
                 "app.phrasematch.identity.StoredSession",
@@ -96,6 +98,7 @@ class ModuleDependenciesTest {
                 "app.phrasematch.identity.UserPreferences",
                 "app.phrasematch.identity.GoogleAccountStore",
                 "app.phrasematch.identity.VerifiedGoogleIdentity",
+                "app.phrasematch.identity.GoogleTokenRejectedException",
             ),
         )
 
@@ -301,6 +304,13 @@ class ModuleDependenciesTest {
                 "GH-159: JooqSessionStore may depend on VerifiedGoogleIdentity",
                 "app.phrasematch.storage.JooqSessionStore",
                 "app.phrasematch.identity.VerifiedGoogleIdentity",
+                allowed = true,
+            ),
+            Example(
+                "GH-159: JooqSessionStore may depend on the GoogleTokenRejectedException its " +
+                    "nonce check raises: the seam's own verdict, not a storage failure",
+                "app.phrasematch.storage.JooqSessionStore",
+                "app.phrasematch.identity.GoogleTokenRejectedException",
                 allowed = true,
             ),
             Example(

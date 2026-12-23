@@ -25,7 +25,8 @@ import org.springframework.context.annotation.Configuration
  *
  * The verification policy this ticket settles on, recorded as the answers to
  * its open questions (owner decision 2026-12-20, "all defaults" — the simplest
- * reading, restated in the public issue):
+ * reading, restated in the public issue) together with the owner's 2026-12-23
+ * decision on this PR that the sign-in must carry a server-issued nonce:
  *
  * - **Audience.** The token's `aud` must name at least one of the client IDs
  *   the deployment configures: `phrasematch.google.client-ids`, a
@@ -47,11 +48,17 @@ import org.springframework.context.annotation.Configuration
  *   (`email_verified` false) is refused, because the account's display profile
  *   shows that address. A token carrying no email assertion is accepted with a
  *   null profile field: the subject, not the address, is the identity.
- * - **Nonce.** There is no nonce policy. The server issues no nonce for this
- *   exchange, so a token's optional `nonce` has nothing to be compared
- *   against, and `azp`, `hd`, `locale` and `picture` are not evaluated either.
- *   Replaying a still-current token is answered by the exchange's own policy:
- *   a repeat for one subject returns that subject's existing account.
+ * - **Nonce.** Server-issued, single use, and bound to the calling session:
+ *   the caller first asks `POST /api/v2/sessions/google/nonce` for a nonce of
+ *   its own, which lives [GoogleAccountExchange.NONCE_TTL] — five minutes — and
+ *   is spendable once, by the principal it was issued to. The sign-in is
+ *   accepted only when this claim is exactly that nonce. This verifier only
+ *   reads the claim — [VerifiedGoogleIdentity.nonce], null when the token
+ *   carries none — because whether that nonce is still unexpired, still unused
+ *   and issued to the calling principal is a database fact, judged by
+ *   [GoogleAccountExchange] inside its own transaction; `azp`, `hd`, `locale`
+ *   and `picture` are not evaluated. A captured token therefore cannot be
+ *   replayed: the first exchange that used its nonce consumed it.
  * - **Signature.** RS256 only, verified against Google's published key for the
  *   token's `kid` before any claim is read. The algorithm comes from the
  *   signed header and is pinned *before* the key is chosen, so a token asking
@@ -74,12 +81,16 @@ import org.springframework.context.annotation.Configuration
  * The account identity one verified Google ID token asserts. [subject] is the
  * stable verified provider subject the account is keyed on; [email] and
  * [displayName] are the mutable display profile, null when the token asserted
- * nothing.
+ * nothing. [nonce] is the token's `nonce` claim, null when it carries none:
+ * this is the only nonce check a verifier makes, because whether that nonce is
+ * one this server issued — to this caller, unused and unexpired — is answered
+ * from the nonce table, in [GoogleAccountExchange]'s transaction.
  */
 data class VerifiedGoogleIdentity(
     val subject: String,
     val email: String?,
     val displayName: String?,
+    val nonce: String? = null,
 )
 
 /**
@@ -149,6 +160,7 @@ class GoogleIdTokenVerifier(
             subject = claims.subject!!, // checkClaims has already required it non-blank
             email = textClaim(claims, "email"),
             displayName = textClaim(claims, "name"),
+            nonce = textClaim(claims, "nonce"),
         )
     }
 
