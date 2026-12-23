@@ -349,6 +349,10 @@ class AndroidBackendAcceptanceTest(unittest.TestCase):
                 self.assertTrue(run.evidence().startswith(poc_smoke.EVIDENCE_MARKER), run.evidence())
 
         success = runs["successful run"]
+        # The named passing result the CI log has to carry for AC1-AC3, in the format
+        # `report-android-tests.py` prints. Only a run whose case passed prints it.
+        passed_line = f"Test Case '-[{TEST_CLASS} {TEST_METHOD}]' passed."
+        self.assertIn(passed_line, success.output)
         self.assertEqual(0, success.status)
         self.assertEqual(
             '{"checks":[{"name":"android-backend-acceptance","outcome":"pass"},'
@@ -358,6 +362,12 @@ class AndroidBackendAcceptanceTest(unittest.TestCase):
             with self.subTest(label=f"{label} reports a failure"):
                 self.assertEqual(1, runs[label].status)
                 self.assertIn('"outcome":"fail"', runs[label].evidence())
+                # A run that never earned the case prints no passing result. The cleanup
+                # failure is the exception: its case did pass, only the teardown failed.
+                if label != "cleanup failure":
+                    self.assertNotIn(passed_line, runs[label].output)
+                else:
+                    self.assertIn(passed_line, runs[label].output)
 
     # ---- the arguments are refused before the device is touched -----------------------
 
