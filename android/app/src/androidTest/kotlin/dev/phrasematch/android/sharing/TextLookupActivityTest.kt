@@ -361,13 +361,12 @@ class TextLookupActivityTest {
 
         container.setOffline(true)
         submit()
-        composeRule.waitUntil(10_000) { exists("lookup.cached") || exists("lookup.complete") }
+        // Only the offline resubmit produces these two together: the completed card
+        // still on screen before it carries neither the snapshot label nor a failure.
+        composeRule.waitUntil(10_000) { exists("lookup.cached") && exists("failure.message") }
 
         // The device's own copy is what is on screen, and nothing left the device.
-        assertTrue(
-            "the offline resubmit reached the network",
-            exists("lookup.cached") || exists("lookup.complete"),
-        )
+        assertTrue("the first answer is still on screen", !exists("lookup.complete"))
         assertEquals(1, backend.requestCount)
     }
 
