@@ -63,8 +63,12 @@ private fun failureMessage(failure: MobileFailure): String = when (failure) {
     is MobileFailure.Unreachable -> stringResource(R.string.failure_unreachable)
     is MobileFailure.Timeout -> stringResource(R.string.failure_timeout)
     is MobileFailure.Interrupted -> stringResource(R.string.failure_interrupted)
-    is MobileFailure.Generation -> stringResource(R.string.failure_generation)
-    is MobileFailure.Http -> stringResource(R.string.failure_http)
+    is MobileFailure.Generation ->
+        if (failure.code == "busy") stringResource(R.string.failure_busy)
+        else stringResource(R.string.failure_generation)
+    is MobileFailure.Http ->
+        if (failure.code == "busy") stringResource(R.string.failure_busy)
+        else stringResource(R.string.failure_http)
     is MobileFailure.InvalidResponse -> stringResource(R.string.failure_invalid_response)
     is MobileFailure.Storage -> stringResource(R.string.failure_storage)
 }

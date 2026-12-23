@@ -89,6 +89,7 @@
     <string name="failure_interrupted">The connection ended before the result arrived. Trying again may work.</string>
     <string name="failure_generation">The backend could not complete this lookup.</string>
     <string name="failure_http">The backend answered the request with an error.</string>
+    <string name="failure_busy">The server is busy with other lookups. Try again shortly.</string>
     <string name="failure_invalid_response">The backend\'s answer could not be read.</string>
     <string name="failure_storage">The result arrived, but this device could not save its copy.</string>
 
