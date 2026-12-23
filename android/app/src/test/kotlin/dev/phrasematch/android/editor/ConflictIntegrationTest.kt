@@ -15,11 +15,9 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.resetMain
@@ -76,15 +74,6 @@ class ConflictIntegrationTest {
 
         val viewModel = CardEditorViewModel(session, network)
 
-        /** Every state the flow published, in order, including the initial one. */
-        val states = mutableListOf<CardEditState>()
-        lateinit var collector: Job
-
-        fun startCollecting() {
-            val scope = CoroutineScope(Dispatchers.Default)
-            collector = scope.launch { viewModel.state.collect { states += it } }
-        }
-
         val state: CardEditState get() = viewModel.state.value
 
         /** Open the card and wait for the real GET to land. */
@@ -120,7 +109,6 @@ class ConflictIntegrationTest {
         fun close() {
             viewModel.close()
             session.scope.cancel()
-            collector.cancel()
         }
     }
 
@@ -131,7 +119,6 @@ class ConflictIntegrationTest {
         try {
             runBlocking {
                 val harness = Harness(server)
-                harness.startCollecting()
                 try {
                     withTimeout(90.seconds) { body(harness) }
                 } finally {
