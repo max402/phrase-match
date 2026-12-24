@@ -1,5 +1,6 @@
 import AppKit
 import PhraseMatchCore
+import os
 
 /// Virtual key code for the Escape key (`kVK_Escape`).
 private let escapeKeyCode: UInt16 = 53
@@ -70,10 +71,15 @@ final class PanelController: NSObject, NSWindowDelegate {
             // The record is fire-and-forget: a failed write must not fail
             // the lookup that already completed.
             Task {
-                try? await store.record(cardID: card.id,
-                                        phrase: phrase,
-                                        sourceLanguage: card.content.source.language,
-                                        lookedUpAt: Date())
+                do {
+                    try await store.record(cardID: card.id,
+                                           phrase: phrase,
+                                           sourceLanguage: card.content.source.language,
+                                           lookedUpAt: Date())
+                } catch {
+                    Logger(subsystem: AppDefaults.bundleIdentifier, category: "history")
+                        .error("Could not record lookup history: \(error.localizedDescription)")
+                }
             }
         })
         let historyViewModel = remote.map {
