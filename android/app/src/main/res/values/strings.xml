@@ -99,9 +99,35 @@
     <string name="history_card_loading">Loading the card…</string>
     <string name="history_card_unavailable">This card is not saved on this device.</string>
 
-    <!-- Reserved destination: the route is contracted now, the screen
-         arrives with its implementation ticket (editor: GH-58.10). -->
-    <string name="reserved_editor">Editor for %1$s</string>
+    <!-- The card-correction editor (GH-128, part of #58). The source and the
+         list structure are readonly; the form binds every approved editable
+         field of the draft, and the failure wording is shared with the lookup
+         surface. The two comparison sections are named as the two collections
+         they are: the writer's own text and the card the server holds. -->
+    <string name="editor_back">Back</string>
+    <string name="editor_save">Save</string>
+    <string name="editor_reload">Reload</string>
+    <string name="editor_loading">Loading the card…</string>
+    <string name="editor_saving">Saving…</string>
+    <string name="editor_source_label">Source (readonly)</string>
+    <string name="editor_field_phrase">Phrase</string>
+    <string name="editor_field_register">Register</string>
+    <string name="editor_field_closeness">Why it fits</string>
+    <string name="editor_field_example">Example</string>
+    <string name="editor_field_note">Note</string>
+    <string name="editor_usage_note_label">Usage note %1$d</string>
+    <string name="editor_origin_status_label">Origin status</string>
+    <string name="editor_origin_note_label">Origin note</string>
+    <string name="editor_validation_heading">This draft has problems:</string>
+    <string name="editor_validation_issue">%1$s — %2$s</string>
+    <string name="editor_conflict_pending">The stored card changed while you were editing. It is being re-read for review…</string>
+    <string name="editor_draft_section">Your draft</string>
+    <string name="editor_persisted_section">Stored on the server</string>
+    <string name="editor_structure_diverged">The stored card\'s entries no longer match the structure of your draft, so Save stays disabled.</string>
+    <string name="editor_discard_title">Discard unsaved changes?</string>
+    <string name="editor_discard_message">Your corrections are not saved yet. Leaving now discards them.</string>
+    <string name="editor_discard_confirm">Discard</string>
+    <string name="editor_discard_dismiss">Keep editing</string>
 
     <string name="failure_invalid_input">Type a phrase to look up.</string>
     <string name="failure_not_configured">No backend is configured. Choose one in Settings.</string>

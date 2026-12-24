@@ -683,15 +683,19 @@ class LookupScreenTest {
         // it reaches the next screen as that destination's argument, never
         // as part of some other route. The card is taller than the screen,
         // so the action is invoked through its click semantics rather than
-        // a touch that could land below the fold.
+        // a touch that could land below the fold. GH-128 connected the
+        // editor destination: the real card-correction screen opens, and its
+        // own read of the card is a route this fixture does not model — the
+        // contract's refusal stands beside the opened editor, and the test
+        // claims it so the backend can close cleanly.
         composeRule.onNodeWithTag("card.edit")
             .performSemanticsAction(SemanticsActions.OnClick) { it() }
-        composeRule.waitUntil(10_000) {
-            taggedTexts("destination.editor").any { it.contains(CARD_ID) }
-        }
-        assertTrue(
-            "the editor destination showed: ${taggedTexts("destination.editor")}",
-            taggedTexts("destination.editor").any { it.contains(CARD_ID) },
+        composeRule.waitUntil(10_000) { exists("editor.screen") }
+        composeRule.onNodeWithTag("editor.back").assertExists()
+        composeRule.waitUntil(10_000) { exists("failure.message") }
+        assertEquals(
+            listOf("GET /api/v1/cards/$CARD_ID"),
+            backend.takeUnexpectedRoutes(),
         )
 
         // Back is the lookup again, and the settings route carries no card
