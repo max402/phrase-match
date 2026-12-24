@@ -71,6 +71,44 @@ final class BootstrapUITests: XCTestCase {
         )
     }
 
+    /// GH-72 AC5 and AC8: the largest accessibility text size the system
+    /// offers still reaches the lookup field and the primary action — the
+    /// screen scrolls and lays out instead of clipping, and the controls keep
+    /// their unchanged identifiers and localized accessible names.
+    ///
+    /// The size category is forced with the system's own launch argument
+    /// (`-UIPreferredContentSizeCategoryName`), so the test states the
+    /// starting point it needs instead of inheriting the simulator's setting.
+    func testAccessibilityContentSizeKeepsLookupControlsReachable() {
+        let app = XCUIApplication()
+        stopIfRunning(app)
+        app.launchArguments = ["-\(Self.settingsKey)", Self.loopbackSettingsJSON,
+                               "-UIPreferredContentSizeCategoryName",
+                               "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+
+        let input = element(app, "lookup.input")
+        XCTAssertTrue(input.waitForExistence(timeout: 30),
+                      "the accessibility text size must still show the lookup field")
+
+        // The primary action keeps its unchanged identifier, and its
+        // localized accessible name — the visible label is the name a screen
+        // reader announces (GH-72 AC1).
+        let submit = element(app, "lookup.submit")
+        XCTAssertTrue(submit.waitForExistence(timeout: 10),
+                      "the primary action must still exist at the accessibility text size")
+        XCTAssertTrue(app.buttons["Look up"].firstMatch.exists,
+                      "the primary action must carry its localized accessible name")
+        XCTAssertTrue(submit.isHittable,
+                      "the primary action must remain reachable at the accessibility text size")
+
+        // Reachable means usable, not merely present: the field accepts input
+        // at this size.
+        enter(Self.examplePhrase, in: input)
+        XCTAssertEqual(input.value as? String, Self.examplePhrase,
+                       "the accessibility-size field must accept input")
+    }
+
     /// AC2: a device with nothing configured has no lookup to show and one action that leads to
     /// the screen where the backend is chosen.
     func testForcedClearedAddressShowsSettingsAction() {

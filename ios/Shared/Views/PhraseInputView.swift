@@ -29,18 +29,25 @@ struct PhraseInputView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             // The placeholder and the submit label are catalog-backed (GH-71);
-            // the identifiers stay literal, independent of any language.
-            TextField(LocalizedStringResource("lookup.input.placeholder").resolved,
-                      text: $phrase)
+            // the identifiers stay literal, independent of any language. The
+            // field also carries the placeholder as its explicit accessible
+            // name (GH-72), so a screen reader names the field the same way
+            // in every state, placeholder included or not.
+            let placeholder = LocalizedStringResource("lookup.input.placeholder").resolved
+            TextField(placeholder, text: $phrase)
                 .textFieldStyle(.roundedBorder)
                 .submitLabel(.search)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
+                .accessibilityLabel(placeholder)
                 .accessibilityIdentifier("lookup.input")
                 .onSubmit(onSubmit)
 
+            // The submit button keeps a minimum 44 × 44 point hit area (GH-72,
+            // AC4); its visible label is its accessible name.
             Button(LocalizedStringResource("lookup.submit").resolved, action: onSubmit)
                 .buttonStyle(.borderedProminent)
+                .frame(minWidth: 44, minHeight: 44)
                 .accessibilityIdentifier("lookup.submit")
         }
         // The input and its action keep their natural height and sit at the top

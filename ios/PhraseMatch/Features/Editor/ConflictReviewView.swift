@@ -47,9 +47,15 @@ struct ConflictReviewView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            // The two documents being compared are labelled sections: each
+            // heading carries the header trait (GH-72), so a screen reader
+            // names the draft and the persisted card as separate sections and
+            // can jump between them, and every value below carries its own
+            // draft/persisted identity in its identifier.
             VStack(alignment: .leading, spacing: 6) {
                 Text(LocalizedStringResource("review.draft.heading").resolved)
                     .font(.subheadline.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("review.draft.heading")
                 contentRows(of: draft, tag: "draft")
             }
@@ -60,6 +66,7 @@ struct ConflictReviewView: View {
                 Text(LocalizedStringResource(
                     "review.persisted.heading \(current.revision)").resolved)
                     .font(.subheadline.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("review.persisted.heading")
                 contentRows(of: current.content, tag: "persisted")
             }

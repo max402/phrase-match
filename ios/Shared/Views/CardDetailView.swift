@@ -12,6 +12,12 @@ import PhraseMatchCore
 /// notes render no heading (see `TargetSectionView`). The body is a scrollable
 /// column of semantic text styles with no fixed heights, so accessible text
 /// sizes wrap and grow the card instead of clipping it.
+///
+/// Accessibility (GH-72): the card reads in its document order — source,
+/// meaning, the target sections with their ranked variants, warnings, usage
+/// notes, origin — and every section heading (usage notes, origin status, and
+/// the target sections' own language headings) carries the header trait, so a
+/// screen reader can move between headings in that order.
 struct CardDetailView: View {
     let card: CardEnvelope
     let targets: TargetVisibility
@@ -51,6 +57,7 @@ struct CardDetailView: View {
             if !content.usageNotes.isEmpty {
                 Text(LocalizedStringResource("card.usageNotes").resolved)
                     .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("usage.heading")
 
                 ForEach(CardPresentation.usageNoteRows(of: content), id: \.id) { row in
@@ -63,6 +70,7 @@ struct CardDetailView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(CardPresentation.localizedOriginLabel(content.origin.status))
                     .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("origin.status")
                 Text(content.origin.note)
                     .font(.body)

@@ -26,7 +26,11 @@ struct PreviewCardView: View {
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("preview.preliminary")
 
+            // The indicator is named, not just drawn (GH-72): a screen reader
+            // hears that the lookup is still running instead of an unlabelled
+            // spinner.
             ProgressView()
+                .accessibilityLabel(LocalizedStringResource("lookup.progress").resolved)
                 .accessibilityIdentifier("preview.progress")
 
             Text(preview.meaning)
@@ -37,8 +41,9 @@ struct PreviewCardView: View {
                                                   visibility: targets) {
                 Text(CardPresentation.localizedLanguageName(preview.language))
                     .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("preview.language")
-                VariantView(variant: preview.variant, rank: 1)
+                VariantView(variant: preview.variant, rank: 1, language: preview.language)
                     .accessibilityIdentifier("preview.variant")
             }
         }

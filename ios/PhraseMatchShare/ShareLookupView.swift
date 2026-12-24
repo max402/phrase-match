@@ -56,10 +56,14 @@ struct ShareLookupView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
+                // Minimum 44 × 44 point hit areas (GH-72, AC4); the visible
+                // labels are the controls' accessible names.
                 Button(LocalizedStringResource("common.cancel").resolved, action: onCancel)
+                    .frame(minWidth: 44, minHeight: 44)
                     .accessibilityIdentifier("share.cancel")
                 Spacer()
                 Button(LocalizedStringResource("common.done").resolved, action: onDone)
+                    .frame(minWidth: 44, minHeight: 44)
                     .accessibilityIdentifier("share.done")
             }
 
@@ -105,6 +109,8 @@ struct ShareProblemView: View {
                 .foregroundStyle(.secondary)
             Button(LocalizedStringResource("common.done").resolved, action: onDone)
                 .buttonStyle(.borderedProminent)
+                // Minimum 44 × 44 point hit area (GH-72, AC4).
+                .frame(minWidth: 44, minHeight: 44)
                 .accessibilityIdentifier("share.done")
         }
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -146,7 +146,9 @@ struct CardPresentationTests {
                 // hold a variant field that VariantView stopped drawing.
                 // Each VariantView body is the rendered surface of those fields.
                 for (index, variant) in target.variants.enumerated() {
-                    let variantDump = rendered(VariantView(variant: variant, rank: index + 1))
+                    let variantDump = rendered(
+                        VariantView(variant: variant, rank: index + 1,
+                                    language: target.language))
                     for field in [variant.phrase, variant.register,
                                   variant.closenessNote, variant.example] {
                         #expect(variantDump.contains(field),
@@ -186,22 +188,28 @@ struct CardPresentationTests {
             #expect(sectionDump.contains(variant.phrase))
         }
         // Each variant renders with its one-based rank label.
-        let first = rendered(VariantView(variant: german.variants[0], rank: 1))
+        let first = rendered(VariantView(variant: german.variants[0], rank: 1,
+                                         language: german.language))
         #expect(first.contains("1. die Daumenschrauben anziehen"))
         // A zero-based rendering would show "0." before the first variant.
         #expect(!first.contains("0. die Daumenschrauben"),
                 "the first German variant must be ranked 1, not 0")
-        let second = rendered(VariantView(variant: german.variants[1], rank: 2))
+        let second = rendered(VariantView(variant: german.variants[1], rank: 2,
+                                          language: german.language))
         #expect(second.contains("2. die Zügel straffer ziehen"))
-        let third = rendered(VariantView(variant: german.variants[2], rank: 3))
+        let third = rendered(VariantView(variant: german.variants[2], rank: 3,
+                                         language: german.language))
         #expect(third.contains("3. Verschärfung"))
 
         let english = content.targets[1]
-        #expect(rendered(VariantView(variant: english.variants[0], rank: 1))
+        #expect(rendered(VariantView(variant: english.variants[0], rank: 1,
+                                     language: english.language))
                     .contains("1. to tighten the screws"))
-        #expect(rendered(VariantView(variant: english.variants[1], rank: 2))
+        #expect(rendered(VariantView(variant: english.variants[1], rank: 2,
+                                     language: english.language))
                     .contains("2. to crack down"))
-        #expect(rendered(VariantView(variant: english.variants[2], rank: 3))
+        #expect(rendered(VariantView(variant: english.variants[2], rank: 3,
+                                     language: english.language))
                     .contains("3. to tighten the reins"))
 
         // ForEach closure content is invisible to reflection, so the section
@@ -214,8 +222,9 @@ struct CardPresentationTests {
                 .appendingPathComponent("Shared/Views/TargetSectionView.swift"),
             encoding: .utf8
         )
-        #expect(sectionSource.contains("VariantView(variant: row.variant, rank: row.rank)"),
-                "TargetSectionView must pass each ranked row's rank into VariantView")
+        #expect(sectionSource.contains("VariantView(variant: row.variant, rank: row.rank, "
+                                            + "language: target.language)"),
+                "TargetSectionView must pass each ranked row's rank and language into VariantView")
     }
 
     // MARK: - AC3: both keeps German before English
@@ -443,7 +452,8 @@ struct CardPresentationTests {
         let dumps = [
             String(describing: cardView.cardContent),
             rendered(TargetSectionView(target: content.targets[0])),
-            rendered(VariantView(variant: content.targets[0].variants[0], rank: 1)),
+            rendered(VariantView(variant: content.targets[0].variants[0], rank: 1,
+                                 language: content.targets[0].language)),
             rendered(PreviewCardView(preview: preview, targets: .both)),
         ]
         for dump in dumps {
