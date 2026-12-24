@@ -63,7 +63,7 @@ fun SettingsScreen(
                 TextField(
                     value = urlText,
                     onValueChange = { urlText = it },
-                    label = { Text(stringResource(R.string.settings_url_label)) },
+                    label = { Text(stringResource(R.string.settings_backend)) },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()

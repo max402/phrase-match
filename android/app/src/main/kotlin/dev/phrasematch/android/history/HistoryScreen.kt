@@ -66,13 +66,13 @@ fun HistoryScreen(
             FilterChip(
                 selected = state.scope == HistoryScope.DEVICE,
                 onClick = { onScopeChange(HistoryScope.DEVICE) },
-                label = { Text(stringResource(R.string.history_scope_device)) },
+                label = { Text(stringResource(R.string.history_device)) },
                 modifier = Modifier.testTag("history.device"),
             )
             FilterChip(
                 selected = state.scope == HistoryScope.SERVER,
                 onClick = { onScopeChange(HistoryScope.SERVER) },
-                label = { Text(stringResource(R.string.history_scope_server)) },
+                label = { Text(stringResource(R.string.history_server)) },
                 modifier = Modifier.testTag("history.server"),
             )
         }

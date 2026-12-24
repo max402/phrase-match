@@ -216,7 +216,7 @@ class CardEditorScreenTest {
     // ---- The renderer harness's fakes ------------------------------------------
 
     /** One card read or save parked until the test answers it. */
-    private class Gate {
+    internal class Gate {
         val deferred = CompletableDeferred<FetchedCard>()
         var answered = false
     }
@@ -225,7 +225,7 @@ class CardEditorScreenTest {
      *  answers the oldest open one, exactly as the ViewModel's own test
      *  harness does — a conflict, a re-read and a save are steps the test
      *  performs, never a window it hopes to hit. */
-    private class GatedClient : PhraseMatchClient {
+    internal class GatedClient : PhraseMatchClient {
 
         private val lock = Any()
         private val pending = ArrayDeque<Gate>()
@@ -275,7 +275,7 @@ class CardEditorScreenTest {
     }
 
     /** The store half of the seam: a counting snapshot cache. */
-    private open class RecordingStore : CardStore {
+    internal open class RecordingStore : CardStore {
 
         private val snapshots = mutableMapOf<String, CardEnvelope>()
 
@@ -310,20 +310,20 @@ class CardEditorScreenTest {
     }
 
     /** The connectivity the editor is told about. */
-    private class FixedNetwork(private val online: Boolean) : NetworkMonitor {
+    internal class FixedNetwork(private val online: Boolean) : NetworkMonitor {
         private val state = MutableStateFlow(online)
         override val connected: StateFlow<Boolean> = state.asStateFlow()
     }
 
     /** The callback counters the renderer tests assert against. */
-    private class Callbacks {
+    internal class Callbacks {
         val backs = AtomicInteger()
         val saved = CopyOnWriteArrayList<CardEnvelope>()
     }
 
     /** Build one editor over fresh fakes: a gated client, a counting store,
      *  an online monitor and a session whose scope this test owns. */
-    private class RendererHarness {
+    internal class RendererHarness {
         val client = GatedClient()
         val store = RecordingStore()
         val callbacks = Callbacks()
@@ -369,85 +369,6 @@ class CardEditorScreenTest {
             harness.viewModel.state.value.phase == CardEditPhase.EDITING
         }
         composeRule.waitUntil(10_000) { exists("editor.meaning") }
-    }
-
-    // ---- The card every renderer test edits --------------------------------------
-
-    private fun testCard(
-        revision: Long = 1L,
-        meaning: String = MEANING,
-        divergedStructure: Boolean = false,
-    ): CardEnvelope {
-        val content = CardContent(
-            source = CardSource(phrase = SOURCE_PHRASE, language = "ru"),
-            meaning = meaning,
-            targets = listOf(
-                CardTarget(
-                    language = "de",
-                    variants = listOf(
-                        CardVariant(
-                            phrase = "in fremder schmutziger Wäsche wühlen",
-                            register = "idiomatic",
-                            closenessNote = "Closest German idiom.",
-                            example = "Ein deutsches Beispiel.",
-                        ),
-                    ),
-                    warnings = emptyList(),
-                ),
-                CardTarget(
-                    language = "en",
-                    variants = listOf(
-                        CardVariant(
-                            phrase = "dig into someone's dirty laundry",
-                            register = "idiomatic",
-                            closenessNote = "Exact English counterpart.",
-                            example = "An English example sentence.",
-                        ),
-                        CardVariant(
-                            phrase = "to dig up dirt on someone",
-                            register = "informal",
-                            closenessNote = "Looser match.",
-                            example = "Another English example.",
-                        ),
-                    ),
-                    warnings = listOf(
-                        CardWarning(
-                            phrase = "to air one's dirty laundry",
-                            note = "Airing means making it public, by the owners themselves.",
-                        ),
-                    ),
-                ),
-            ),
-            usageNotes = listOf("The Russian verb stresses repeated, fiddling digging."),
-            origin = CardOrigin(status = "unknown", note = "No origin asserted."),
-        )
-        return CardEnvelope(
-            id = CARD_ID_STR,
-            revision = revision,
-            updatedAt = "2026-12-22T12:00:00.000Z",
-            provenance = Provenance.Seed,
-            content = if (divergedStructure) {
-                // The re-read's answer in the ticket's worked example: one
-                // more English warning, so the warning count diverged from
-                // the retained draft's.
-                content.copy(
-                    targets = content.targets.mapIndexed { index, target ->
-                        if (index == 1) {
-                            target.copy(
-                                warnings = target.warnings + CardWarning(
-                                    phrase = "to wash one's own linen",
-                                    note = "A different idiom: one's own business, cleaned in public.",
-                                ),
-                            )
-                        } else {
-                            target
-                        }
-                    },
-                )
-            } else {
-                content
-            },
-        )
     }
 
     // ---- AC2: the ready form binds every approved field, both targets ------------
@@ -1051,7 +972,7 @@ class CardEditorScreenTest {
         assertEquals(listOf("GET /api/v1/cards/$CARD_ID_STR"), editorRoutes)
     }
 
-    private companion object {
+    internal companion object {
         const val CARD_ID_STR = "5c1a7bd4-9e02-4f6b-8d37-2a6c0b5e1f94"
 
         /** The fixture's completed card, from `wire/generated.sse`. */
@@ -1063,6 +984,85 @@ class CardEditorScreenTest {
         const val MEANING = "Prying into other people's hidden, unpleasant affairs."
         const val EDITED_MEANING = "Prying into other people's affairs — the writer's correction."
         const val PERSISTED_MEANING = "Prying into other people's affairs, re-read from the server."
+
+        // ---- The card every renderer test edits --------------------------------------
+
+        internal fun testCard(
+            revision: Long = 1L,
+            meaning: String = MEANING,
+            divergedStructure: Boolean = false,
+        ): CardEnvelope {
+            val content = CardContent(
+                source = CardSource(phrase = SOURCE_PHRASE, language = "ru"),
+                meaning = meaning,
+                targets = listOf(
+                    CardTarget(
+                        language = "de",
+                        variants = listOf(
+                            CardVariant(
+                                phrase = "in fremder schmutziger Wäsche wühlen",
+                                register = "idiomatic",
+                                closenessNote = "Closest German idiom.",
+                                example = "Ein deutsches Beispiel.",
+                            ),
+                        ),
+                        warnings = emptyList(),
+                    ),
+                    CardTarget(
+                        language = "en",
+                        variants = listOf(
+                            CardVariant(
+                                phrase = "dig into someone's dirty laundry",
+                                register = "idiomatic",
+                                closenessNote = "Exact English counterpart.",
+                                example = "An English example sentence.",
+                            ),
+                            CardVariant(
+                                phrase = "to dig up dirt on someone",
+                                register = "informal",
+                                closenessNote = "Looser match.",
+                                example = "Another English example.",
+                            ),
+                        ),
+                        warnings = listOf(
+                            CardWarning(
+                                phrase = "to air one's dirty laundry",
+                                note = "Airing means making it public, by the owners themselves.",
+                            ),
+                        ),
+                    ),
+                ),
+                usageNotes = listOf("The Russian verb stresses repeated, fiddling digging."),
+                origin = CardOrigin(status = "unknown", note = "No origin asserted."),
+            )
+            return CardEnvelope(
+                id = CARD_ID_STR,
+                revision = revision,
+                updatedAt = "2026-12-22T12:00:00.000Z",
+                provenance = Provenance.Seed,
+                content = if (divergedStructure) {
+                    // The re-read's answer in the ticket's worked example: one
+                    // more English warning, so the warning count diverged from
+                    // the retained draft's.
+                    content.copy(
+                        targets = content.targets.mapIndexed { index, target ->
+                            if (index == 1) {
+                                target.copy(
+                                    warnings = target.warnings + CardWarning(
+                                        phrase = "to wash one's own linen",
+                                        note = "A different idiom: one's own business, cleaned in public.",
+                                    ),
+                                )
+                            } else {
+                                target
+                            }
+                        },
+                    )
+                } else {
+                    content
+                },
+            )
+        }
     }
 }
 
