@@ -17,9 +17,8 @@ import Foundation
 /// - There is no entry limit (the ticket's out-of-scope list excludes a
 ///   clear-history control).
 ///
-/// Writes are atomic: the encoded entries go to a temporary file in the same
-/// directory and replace the history file in one step, so an interrupted
-/// write cannot leave a half-written history behind. The parent directory is
+/// Writes are atomic (`Data.WritingOptions.atomic`), so an interrupted write
+/// cannot leave a half-written history behind. The parent directory is
 /// created on the first write.
 public actor LocalHistoryStore {
     /// The default page size, matching the server's default for
@@ -51,7 +50,7 @@ public actor LocalHistoryStore {
     /// atomically. Throws only when the file cannot be written.
     public func record(cardID: UUID, phrase: String, sourceLanguage: String,
                        lookedUpAt: Date) throws {
-        var entries = (try? loadEntries()) ?? []
+        var entries = loadEntries()
         let nextID = (entries.compactMap { Int($0.id) }.max() ?? 0) + 1
         entries.append(HistoryItem(id: String(nextID),
                                    cardId: cardID,
@@ -66,7 +65,7 @@ public actor LocalHistoryStore {
     /// requests the newest page. A nil `limit` reads as the default page
     /// size (20).
     public func page(limit: Int?, before: String?) -> HistoryPage {
-        let entries = (try? loadEntries()) ?? []
+        let entries = loadEntries()
         // Newest first by numeric id: ids are decimal strings, so ordering
         // must compare their values, not their text.
         let descending = entries.sorted { lhs, rhs in
@@ -90,31 +89,20 @@ public actor LocalHistoryStore {
     // MARK: - File access
 
     /// The stored entries; a missing file (or one that cannot be decoded)
-    /// reads as nil — no history yet.
-    private func loadEntries() throws -> [HistoryItem]? {
-        guard let data = try? Data(contentsOf: fileURL) else { return nil }
-        return try? decoder.decode([HistoryItem].self, from: data)
+    /// reads as empty — no history yet.
+    private func loadEntries() -> [HistoryItem] {
+        guard let data = try? Data(contentsOf: fileURL) else { return [] }
+        return (try? decoder.decode([HistoryItem].self, from: data)) ?? []
     }
 
-    /// Encode and replace the history file in one step: a temporary file in
-    /// the same directory is written first, then swapped into place, so a
-    /// reader never observes a partially written history.
+    /// Encode and replace the history file in one step, so a reader never
+    /// observes a partially written history.
     private func writeAtomically(_ entries: [HistoryItem]) throws {
         let data = try encoder.encode(entries)
         let directory = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory,
                                                 withIntermediateDirectories: true)
-        let temporaryURL = directory.appendingPathComponent(
-            ".\(fileURL.lastPathComponent).\(UUID().uuidString).tmp"
-        )
-        try data.write(to: temporaryURL, options: .atomic)
-        do {
-            _ = try FileManager.default.replaceItemAt(fileURL, withItemAt: temporaryURL)
-        } catch {
-            // The destination does not exist yet (the first recorded
-            // entry): place the temporary file directly.
-            try FileManager.default.moveItem(at: temporaryURL, to: fileURL)
-        }
+        try data.write(to: fileURL, options: .atomic)
     }
 }
 
