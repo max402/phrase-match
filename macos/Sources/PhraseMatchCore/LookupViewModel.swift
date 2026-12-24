@@ -78,6 +78,12 @@ public final class LookupViewModel {
     private let clockNanos: @Sendable () -> UInt64
     private let emitLog: @Sendable (String) -> Void
 
+    /// Reports the submitted phrase and the completed card of the active
+    /// lookup, once, when its `complete` event arrives (GH-293): the app
+    /// records the entry in its local history store. Never called for a
+    /// failed, superseded, or cancelled lookup, or from `applyCorrection`.
+    private let onCompleted: (@MainActor @Sendable (String, CardEnvelope) -> Void)?
+
     private var activeTask: Task<Void, Never>?
     private var lastSupersededTask: Task<Void, Never>?
     /// The identity of the lookup whose events may still repaint state.
@@ -108,17 +114,24 @@ public final class LookupViewModel {
     ///   - emitLog: receives the one duration line per lookup. Defaults to
     ///     an `os.Logger` line; the phrase text is never logged (plan §10:
     ///     private writing stays out of logs).
+    ///   - onCompleted: called exactly once, on the main actor, with the
+    ///     submitted phrase unchanged and the completed card, when the
+    ///     active lookup's `complete` event arrives (GH-293). Not called
+    ///     from `applyCorrection`, on failure, or for a superseded or
+    ///     cancelled lookup.
     public init(
         client: (any LookupClient)? = nil,
         clockNanos: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
         emitLog: @escaping @Sendable (String) -> Void = { line in
             Logger(subsystem: AppDefaults.bundleIdentifier, category: "lookup")
                 .debug("\(line, privacy: .public)")
-        }
+        },
+        onCompleted: (@MainActor @Sendable (String, CardEnvelope) -> Void)? = nil
     ) {
         self.client = client
         self.clockNanos = clockNanos
         self.emitLog = emitLog
+        self.onCompleted = onCompleted
     }
 
     /// Submit a phrase: retires any in-flight lookup, resets the timing,
@@ -216,6 +229,12 @@ public final class LookupViewModel {
                     apply(id, .provisional(preview))
                 case .complete(let complete):
                     apply(id, .complete(complete))
+                    // Report the completed lookup for the local history
+                    // (GH-293). The identity guard above already retired
+                    // this lookup's identity on supersede or cancel, so
+                    // only the active lookup reaches here — exactly once,
+                    // `complete` being the terminal event.
+                    onCompleted?(phrase, complete.card)
                 case .lookupError(let envelope):
                     apply(id, .failed(LookupFailure(
                         code: envelope.code,

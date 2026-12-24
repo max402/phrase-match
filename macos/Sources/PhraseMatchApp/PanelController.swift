@@ -59,7 +59,27 @@ final class PanelController: NSObject, NSWindowDelegate {
         // not a valid loopback URL; the view model then fails every submit
         // with a configuration error instead of the panel crashing at
         // launch.
-        self.init(viewModel: LookupViewModel(client: try? PhraseMatchClient()))
+        let remote = try? PhraseMatchClient()
+        // The lookup history stays on this Mac (GH-293): completed
+        // lookups are recorded into the local store, and the history
+        // surface pages through it. Cards are still fetched from the
+        // server by id — that route stays public — so the local client
+        // keeps a reference to the remote client for `fetchCard`.
+        let store = LocalHistoryStore(fileURL: LocalHistoryStore.defaultFileURL())
+        let viewModel = LookupViewModel(client: remote, onCompleted: { phrase, card in
+            // The record is fire-and-forget: a failed write must not fail
+            // the lookup that already completed.
+            Task {
+                try? await store.record(cardID: card.id,
+                                        phrase: phrase,
+                                        sourceLanguage: card.content.source.language,
+                                        lookedUpAt: Date())
+            }
+        })
+        let historyViewModel = remote.map {
+            HistoryViewModel(client: LocalHistoryClient(store: store, remote: $0))
+        }
+        self.init(viewModel: viewModel, historyViewModel: historyViewModel)
     }
 
     /// The application to restore keyboard focus to on dismiss. Refreshed on

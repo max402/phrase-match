@@ -82,6 +82,27 @@ private final class LogBox: @unchecked Sendable {
     }
 }
 
+/// Captures every `onCompleted` report (phrase and card), so the
+/// GH-293 completion hook can be asserted call by call.
+private final class CompletionLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [(phrase: String, card: CardEnvelope)] = []
+
+    func append(_ phrase: String, _ card: CardEnvelope) {
+        lock.lock(); stored.append((phrase, card)); lock.unlock()
+    }
+
+    var entries: [(phrase: String, card: CardEnvelope)] {
+        lock.lock(); defer { lock.unlock() }
+        return stored
+    }
+
+    var count: Int {
+        lock.lock(); defer { lock.unlock() }
+        return stored.count
+    }
+}
+
 // MARK: - Fixture helpers
 
 private let cardID = UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!
@@ -674,5 +695,88 @@ struct LookupViewModelTests {
         await model.lookupTask?.value
         #expect(logs.lines.isEmpty)
         #expect(model.timeToFirstUsefulNanos == nil)
+    }
+
+    // MARK: - Completion hook (GH-293)
+
+    /// A completed lookup reports `onCompleted` exactly once, with the
+    /// submitted phrase unchanged and the completed card. A failed lookup,
+    /// a superseded lookup, a cancelled lookup, and `applyCorrection`
+    /// report nothing.
+    @Test func reportsOnlyACompletedLookup() async throws {
+        let client = GatedLookupClient()
+        let completions = CompletionLog()
+        let model = LookupViewModel(client: client, clockNanos: { 0 },
+                                    emitLog: { _ in },
+                                    onCompleted: { phrase, card in
+                                        completions.append(phrase, card)
+                                    })
+
+        // A completed lookup: reported exactly once, the phrase exactly
+        // as submitted (whitespace included), with the completed card.
+        let complete = makeComplete()
+        model.submit(phrase: "  делать из мухи слона  ")
+        #expect(await waitForStream(client))
+        client.yield(.complete(complete))
+        client.finish()
+        #expect(await waitUntil { model.state == .complete(complete) })
+        await model.lookupTask?.value
+        #expect(completions.count == 1)
+        #expect(completions.entries[0].phrase == "  делать из мухи слона  ")
+        #expect(completions.entries[0].card == complete.card)
+
+        // A failed lookup reports nothing.
+        model.submit(phrase: "копаться в грязном белье")
+        #expect(await waitForStream(client, count: 2))
+        client.fail(PhraseMatchClientError.timeout, toStream: 1)
+        #expect(await waitUntil {
+            if case .failed(let failure) = model.state {
+                return failure.code == "timeout"
+            }
+            return false
+        })
+        await model.lookupTask?.value
+        #expect(completions.count == 1)
+
+        // A superseded lookup reports nothing: a later submit retires its
+        // identity, and its late `complete` is dropped like any other
+        // repaint.
+        model.submit(phrase: "первое")
+        #expect(await waitForStream(client, count: 3))
+        model.submit(phrase: "второе")
+        #expect(await waitForStream(client, count: 4))
+        client.yield(.complete(makeComplete(id: UUID(), sourcePhrase: "первое")),
+                     toStream: 2)
+        client.finish(toStream: 2)
+        // Give the superseded consumer the chance to drop the event.
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(completions.count == 1)
+
+        // A cancelled lookup reports nothing: dismissal retires its
+        // identity too, so a late `complete` cannot report.
+        model.submit(phrase: "третье")
+        #expect(await waitForStream(client, count: 5))
+        model.cancel()
+        client.yield(.complete(makeComplete(id: UUID(), sourcePhrase: "третье")),
+                     toStream: 4)
+        client.finish(toStream: 4)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(completions.count == 1)
+
+        // The next completed lookup reports once more; `applyCorrection`
+        // then replaces the displayed card without a new report.
+        model.submit(phrase: "четвертое")
+        #expect(await waitForStream(client, count: 6))
+        let corrected = makeComplete(id: UUID(), sourcePhrase: "четвертое")
+        client.yield(.complete(corrected), toStream: 5)
+        client.finish(toStream: 5)
+        #expect(await waitUntil { model.state == .complete(corrected) })
+        await model.lookupTask?.value
+        #expect(completions.count == 2)
+        #expect(completions.entries[1].phrase == "четвертое")
+        #expect(completions.entries[1].card == corrected.card)
+
+        model.applyCorrection(corrected.card)
+        #expect(completions.count == 2)
     }
 }
