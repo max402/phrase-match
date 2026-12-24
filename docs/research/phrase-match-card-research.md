@@ -208,7 +208,7 @@ selected; the reason is recorded for honesty.
 - **License / terms.** **CC BY-SA 4.0** (Wiktionary license).
 - **Languages.** The *corpus* covers hundreds of languages; *this file* (the Russian
   dictionary extract) covers Russian-keyed entries only — measured **443,260** lines. Of
-  the 12 cohort expressions the Russian edition documents, **9** appear in kaikki's
+  the 11 cohort expressions the Russian edition documents, **9** appear in kaikki's
   Russian file; `остаться на бобах` and `зарубить на носу` are **absent from it**
   (cross-source disagreement). The variant probe `запудрить мозги`, outside the 12,
   is present as a separate Kaikki headword with three English gloss links.
@@ -905,8 +905,7 @@ scores over that denominator.
   draft review.
 - **Reviewer edit burden (aggregate):** 1 of 3 Flash valid drafts needed a re-rank; 2 of 7
   Qwen valid drafts needed at least one edit (one idiomatic variant drafted; one example
-  rewritten). Median reviewer time-to-publish for a reviewable card on this cohort was on
-  the order of a few minutes (single reviewer).
+  rewritten).
 - **Missing review dimension (labeled):** review is one bilingual reviewer strong in Russian
   and English and at second-language level in German. A German-native fluent pass on DE
   register labels and DE example idiomaticity is the unaddressed dimension; DE-side scores
@@ -985,7 +984,7 @@ view of those records. The experiment shows equal retrieval and ranks from equal
 1. **Deterministic vs editorial split.** Keep deterministic everything the contract already
    pins and everything the dataset already supplies as a *locator or accepted edge*:
    normalization/keys, structural + invariant validation, `source`/`targets[].language`, and
-   any **accepted** counterpart row (project as a ranked variant with evidence). Everything
+   any **accepted** counterpart row of kind `variant` (project as a ranked variant with evidence). Everything
    requiring judgment is editorial: the English `meaning`, variant **ranking**, `register`,
    `closenessNote`, `example`, the false-friend **warnings** for literals the dataset does
    **not** link (H3/H6-style traps), and `origin`. Missing evidence → draft a candidate
