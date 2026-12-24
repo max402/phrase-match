@@ -87,9 +87,10 @@ struct HistoryView: View {
             Text(LocalizedStringResource("history.server").resolved).tag(HistoryScope.server)
         }
         .pickerStyle(.segmented)
-        // Minimum 44 point hit height (GH-72, AC4): the system's segmented
-        // control is shorter than the accessibility minimum on its own.
-        .frame(minHeight: 44)
+        // The system's large control size gives the segmented control its
+        // accessibility hit height (GH-72, AC4); the UI test measures the
+        // rendered control rather than a reflected frame value.
+        .controlSize(.large)
         .accessibilityIdentifier("history.scope")
     }
 
@@ -144,10 +145,11 @@ struct HistoryView: View {
         VStack(alignment: .leading, spacing: 8) {
             if state.isLoading {
                 HStack(spacing: 8) {
-                    // The indicator is named, not just drawn (GH-72).
+                    // The visible text beside the indicator carries the wording
+                    // (GH-72), so the spinner itself is hidden from VoiceOver:
+                    // naming it the same string would announce it twice.
                     ProgressView()
-                        .accessibilityLabel(
-                            LocalizedStringResource("common.loading").resolved)
+                        .accessibilityHidden(true)
                     Text(LocalizedStringResource("common.loading").resolved)
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -169,11 +171,15 @@ struct HistoryView: View {
 
             if coordinator.scope == .server, state.hasMore,
                !state.isLoading, !state.isLoadingMore {
-                Button(LocalizedStringResource("history.loadMore").resolved,
-                       action: { coordinator.loadMore() })
-                    // Minimum 44 × 44 point hit area (GH-72, AC4).
-                    .frame(minWidth: 44, minHeight: 44)
-                    .accessibilityIdentifier("history.loadMore")
+                // The hit area is the frame *inside* the label (GH-72, AC4):
+                // SwiftUI hit-tests a button's label, so a frame outside the
+                // Button would leave the extra space untappable.
+                Button(action: { coordinator.loadMore() }) {
+                    Text(LocalizedStringResource("history.loadMore").resolved)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("history.loadMore")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -241,11 +247,15 @@ struct HistoryView: View {
                 .foregroundStyle(.red)
                 .accessibilityIdentifier("history.list.failure")
             if failure.retryable {
-                Button(LocalizedStringResource("common.retry").resolved,
-                       action: { coordinator.retry() })
-                    // Minimum 44 × 44 point hit area (GH-72, AC4).
-                    .frame(minWidth: 44, minHeight: 44)
-                    .accessibilityIdentifier("history.list.retry")
+                // The hit area is the frame *inside* the label (GH-72, AC4):
+                // SwiftUI hit-tests a button's label, so a frame outside the
+                // Button would leave the extra space untappable.
+                Button(action: { coordinator.retry() }) {
+                    Text(LocalizedStringResource("common.retry").resolved)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("history.list.retry")
             }
         }
     }

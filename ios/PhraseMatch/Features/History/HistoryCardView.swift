@@ -53,10 +53,11 @@ struct HistoryCardView: View {
 
         case .loading:
             VStack(spacing: 8) {
-                // The indicator is named, not just drawn (GH-72).
+                // The visible text beside the indicator carries the wording
+                // (GH-72), so the spinner itself is hidden from VoiceOver:
+                // naming it the same string would announce it twice.
                 ProgressView()
-                    .accessibilityLabel(
-                        LocalizedStringResource("history.card.opening").resolved)
+                    .accessibilityHidden(true)
                 Text(LocalizedStringResource("history.card.opening").resolved)
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -68,14 +69,18 @@ struct HistoryCardView: View {
         case .loaded(_, let card):
             VStack(alignment: .leading, spacing: 12) {
                 if offersEdit {
-                    Button(LocalizedStringResource("common.edit").resolved,
-                           action: { onEdit(card.id) })
-                        // Minimum 44 × 44 point hit area (GH-72, AC4).
-                        .frame(minWidth: 44, minHeight: 44)
-                        .accessibilityIdentifier("card.edit")
-                        // Connected to the editor sheet (GH-122): the action
-                        // carries the card's UUID, and connectivity is the
-                        // only gate on it.
+                    // The hit area is the frame *inside* the label (GH-72,
+                    // AC4): SwiftUI hit-tests a button's label, so a frame
+                    // outside the Button would leave the extra space untappable.
+                    Button(action: { onEdit(card.id) }) {
+                        Text(LocalizedStringResource("common.edit").resolved)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("card.edit")
+                    // Connected to the editor sheet (GH-122): the action
+                    // carries the card's UUID, and connectivity is the
+                    // only gate on it.
                 }
                 CardDetailView(card: card, targets: targets)
             }
@@ -89,11 +94,15 @@ struct HistoryCardView: View {
                     .foregroundStyle(.red)
                     .accessibilityIdentifier("history.card.failure")
                 if failure.retryable {
-                    Button(LocalizedStringResource("common.retry").resolved,
-                           action: { coordinator.select(cardID: cardID) })
-                        // Minimum 44 × 44 point hit area (GH-72, AC4).
-                        .frame(minWidth: 44, minHeight: 44)
-                        .accessibilityIdentifier("history.card.retry")
+                    // The hit area is the frame *inside* the label (GH-72,
+                    // AC4): SwiftUI hit-tests a button's label, so a frame
+                    // outside the Button would leave the extra space untappable.
+                    Button(action: { coordinator.select(cardID: cardID) }) {
+                        Text(LocalizedStringResource("common.retry").resolved)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("history.card.retry")
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)

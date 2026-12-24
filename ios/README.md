@@ -259,13 +259,19 @@ app's own store reads back, and that card opens with no connection.
 The baseline (GH-72): every interactive control carries a localized accessible
 name, the card's target headings and the comparison's section headings carry
 the header trait, a variant is announced with its language, one-based rank and
-phrase together, every custom control keeps a minimum 44 × 44 point hit area,
-the loading, provisional, offline, failure and conflict states are told apart
-by text as well as colour, the surfaces scroll at the largest accessibility
-text size, and every colour is a semantic system colour. The automated checks
-for these live in `PhraseMatchTests/AccessibilityBaselineTests.swift` and in
-`BootstrapUITests`' accessibility-size launch, which runs at
-`UICTContentSizeCategoryAccessibilityXXXL`.
+phrase together, every interactive control's tappable area is at least
+44 × 44 points — each button carries its 44 pt frame and content shape inside
+the Button's label, the text fields get a 44 pt-tall tappable area, and the
+segmented pickers use the system's `.controlSize(.large)` — the loading,
+provisional, offline, failure and conflict states are told apart by text as
+well as colour, the surfaces scroll at the largest accessibility text size,
+and every colour is a semantic system colour. The automated checks for these
+live in `PhraseMatchTests/AccessibilityBaselineTests.swift` and in
+`BootstrapUITests`: one UI test measures the rendered frames of the lookup
+submit, the settings Save and both segmented pickers at the default text size,
+and the accessibility-size launch, which runs at
+`UICTContentSizeCategoryAccessibilityXXXL`, reaches the lookup field and the
+primary action and scrolls the settings form to its Save.
 
 ### Manual VoiceOver checklist
 
@@ -291,22 +297,26 @@ and Russian):
 5. **Share extension** — open the sheet from another app: Cancel, Done, the
    field and Look up are named, and a failed or provisional lookup announces
    its state inside the sheet.
-6. **Largest accessibility text size** — Settings → Accessibility → Display →
-   Text Size → the largest category (or the UI test's launch): every field and
-   action is reachable by scrolling.
+6. **Largest accessibility text size** — Settings → Accessibility → Display &
+   Text Size → Larger Text → the largest category (or the UI test's launch):
+   every field and action is reachable by scrolling.
 7. **Light, dark and increased contrast** — flip the appearance in
-   Settings → Accessibility → Display & Text Size and confirm text and
-   controls stay readable in both.
+   Settings → Display & Brightness and confirm text and controls stay readable
+   in both; check increased contrast in Settings → Accessibility → Display &
+   Text Size.
 
 ### Checks performed
 
 `./ios/scripts/test.sh unit` and `./ios/scripts/test.sh ui` both pass on this
-machine (Xcode 27.2, iPhone 18 Pro simulator, iOS 27.2): the accessibility
+machine (Xcode 27.2, iPhone 17 simulator, iOS 27.2): the accessibility
 baseline suite (accessible names, header traits, the pinned variant
 announcement, text-distinguishable states, the 44 × 44 floor, semantic colours,
-the conflict comparison) and the accessibility-size UI test, which reaches the
-lookup field and the Look up button at
-`UICTContentSizeCategoryAccessibilityXXXL` and types into the field.
+the conflict comparison), the UI test that measures the lookup submit, the
+settings Save and both segmented pickers at the default text size — every one
+of them at or above 44 points — and the accessibility-size UI test, which
+reaches the lookup field and the Look up button at
+`UICTContentSizeCategoryAccessibilityXXXL`, types into the field, and scrolls
+the settings form until its Save is hittable.
 
 ### Checks awaiting a suitable device or host
 

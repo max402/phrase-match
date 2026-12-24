@@ -21,6 +21,10 @@ struct PhraseInputView: View {
     /// button call this.
     private let onSubmit: () -> Void
 
+    /// The field's focus, so a tap anywhere in its 44-point-tall hit area —
+    /// not only on the text itself — brings the keyboard up (GH-72, AC4).
+    @FocusState private var isFocused: Bool
+
     init(phrase: Binding<String>, onSubmit: @escaping () -> Void) {
         self._phrase = phrase
         self.onSubmit = onSubmit
@@ -32,7 +36,9 @@ struct PhraseInputView: View {
             // the identifiers stay literal, independent of any language. The
             // field also carries the placeholder as its explicit accessible
             // name (GH-72), so a screen reader names the field the same way
-            // in every state, placeholder included or not.
+            // in every state, placeholder included or not. Its hit area is a
+            // real 44 points tall (GH-72, AC4): the frame grows the field's
+            // tappable region and a tap anywhere in it focuses the field.
             let placeholder = LocalizedStringResource("lookup.input.placeholder").resolved
             TextField(placeholder, text: $phrase)
                 .textFieldStyle(.roundedBorder)
@@ -42,13 +48,22 @@ struct PhraseInputView: View {
                 .accessibilityLabel(placeholder)
                 .accessibilityIdentifier("lookup.input")
                 .onSubmit(onSubmit)
+                .focused($isFocused)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+                .onTapGesture { isFocused = true }
 
-            // The submit button keeps a minimum 44 × 44 point hit area (GH-72,
-            // AC4); its visible label is its accessible name.
-            Button(LocalizedStringResource("lookup.submit").resolved, action: onSubmit)
-                .buttonStyle(.borderedProminent)
-                .frame(minWidth: 44, minHeight: 44)
-                .accessibilityIdentifier("lookup.submit")
+            // The submit button's hit area is the frame *inside* its label
+            // (GH-72, AC4): SwiftUI hit-tests the button's label, so a frame
+            // applied outside the Button would leave the extra space untappable.
+            // Its visible label is its accessible name.
+            Button(action: onSubmit) {
+                Text(LocalizedStringResource("lookup.submit").resolved)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("lookup.submit")
         }
         // The input and its action keep their natural height and sit at the top
         // of the column, so both stay reachable with the software keyboard open

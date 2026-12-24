@@ -78,11 +78,11 @@ struct LookupResultView: View {
                 Text(LocalizedStringResource("lookup.progress").resolved)
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                // The indicator is named, not just drawn (GH-72), so the
-                // progress state is distinguishable through text as well as
-                // through the spinner's appearance.
+                // The visible text beside the indicator carries the wording
+                // (GH-72), so the spinner itself is hidden from VoiceOver:
+                // naming it the same string would announce "Looking up…" twice.
                 ProgressView()
-                    .accessibilityLabel(LocalizedStringResource("lookup.progress").resolved)
+                    .accessibilityHidden(true)
             }
             // The container is the accessibility element carrying the
             // identifier, so a UI test can name the progress state itself; its
@@ -129,15 +129,19 @@ struct LookupResultView: View {
                 .accessibilityIdentifier("lookup.complete")
 
             if let onEdit {
-                Button(LocalizedStringResource("common.edit").resolved,
-                       action: { onEdit(complete.card.id) })
-                    // Minimum 44 × 44 point hit area (GH-72, AC4).
-                    .frame(minWidth: 44, minHeight: 44)
-                    .accessibilityIdentifier("card.edit")
-                    // The editor presenter is connected (GH-122): the action
-                    // carries the card's UUID, and only a completed card ever
-                    // renders this control — a provisional or offline-only
-                    // result never reaches it.
+                // The hit area is the frame *inside* the label (GH-72, AC4):
+                // SwiftUI hit-tests a button's label, so a frame outside the
+                // Button would leave the extra space untappable.
+                Button(action: { onEdit(complete.card.id) }) {
+                    Text(LocalizedStringResource("common.edit").resolved)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("card.edit")
+                // The editor presenter is connected (GH-122): the action
+                // carries the card's UUID, and only a completed card ever
+                // renders this control — a provisional or offline-only
+                // result never reaches it.
             }
         }
     }

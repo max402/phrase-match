@@ -56,15 +56,23 @@ struct ShareLookupView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                // Minimum 44 × 44 point hit areas (GH-72, AC4); the visible
-                // labels are the controls' accessible names.
-                Button(LocalizedStringResource("common.cancel").resolved, action: onCancel)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .accessibilityIdentifier("share.cancel")
+                // The hit areas are the frames *inside* the labels (GH-72,
+                // AC4): SwiftUI hit-tests a button's label, so a frame outside
+                // the Button would leave the extra space untappable. The
+                // visible labels are the controls' accessible names.
+                Button(action: onCancel) {
+                    Text(LocalizedStringResource("common.cancel").resolved)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("share.cancel")
                 Spacer()
-                Button(LocalizedStringResource("common.done").resolved, action: onDone)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .accessibilityIdentifier("share.done")
+                Button(action: onDone) {
+                    Text(LocalizedStringResource("common.done").resolved)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("share.done")
             }
 
             // One submission path, as in the app: the keyboard's search key and Look up both call
@@ -100,25 +108,35 @@ struct ShareProblemView: View {
     let onDone: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(problem.headline)
-                .font(.headline)
-                .accessibilityIdentifier("share.problem.headline")
-            Text(problem.detail)
-                .font(.body)
-                .foregroundStyle(.secondary)
-            Button(LocalizedStringResource("common.done").resolved, action: onDone)
+        // The sheet shows this screen at the device's text size, which the
+        // largest accessibility categories can push past the screen height, so
+        // the content scrolls and every control stays reachable (GH-72, AC5).
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(problem.headline)
+                    .font(.headline)
+                    .accessibilityIdentifier("share.problem.headline")
+                Text(problem.detail)
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                // The hit area is the frame *inside* the label (GH-72, AC4):
+                // SwiftUI hit-tests a button's label, so a frame outside the
+                // Button would leave the extra space untappable.
+                Button(action: onDone) {
+                    Text(LocalizedStringResource("common.done").resolved)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
                 .buttonStyle(.borderedProminent)
-                // Minimum 44 × 44 point hit area (GH-72, AC4).
-                .frame(minWidth: 44, minHeight: 44)
                 .accessibilityIdentifier("share.done")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding()
+            // The container carries the screen's own identifier so a test can name the state it is on
+            // rather than infer it from which controls happen to be visible, and its children — the
+            // headline and Done — stay individually reachable inside it.
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("share.problem")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding()
-        // The container carries the screen's own identifier so a test can name the state it is on
-        // rather than infer it from which controls happen to be visible, and its children — the
-        // headline and Done — stay individually reachable inside it.
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("share.problem")
     }
 }
