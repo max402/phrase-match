@@ -35,6 +35,9 @@ import dev.phrasematch.android.R
 import dev.phrasematch.android.configuration.BackendSession
 import dev.phrasematch.android.configuration.NetworkMonitor
 import dev.phrasematch.android.configuration.TargetVisibility
+import dev.phrasematch.android.editor.CardEditPhase
+import dev.phrasematch.android.editor.CardEditorScreen
+import dev.phrasematch.android.editor.CardEditorViewModel
 import dev.phrasematch.android.history.HistoryCardScreen
 import dev.phrasematch.android.history.HistoryScreen
 import dev.phrasematch.android.history.HistoryViewModel
@@ -48,10 +51,10 @@ import kotlinx.coroutines.launch
 /** The app's navigation routes (GH-58/8).
  *
  *  The lookup route is the start destination and carries no arguments. The
- *  history and history-card routes are bound for real (GH-127); the editor
- *  route stays a reserved contract for GH-58.10. `cardId` is a UUID string:
- *  a UUID travels only through these destination arguments, never through
- *  any other route (AC14). Settings is bound for real. */
+ *  history, history-card and editor routes are bound for real (GH-127,
+ *  GH-128). `cardId` is a UUID string: a UUID travels only through these
+ *  destination arguments, never through any other route (AC14). Settings is
+ *  bound for real. */
 object AppRoutes {
     const val LOOKUP = "lookup"
     const val HISTORY = "history"
@@ -105,6 +108,26 @@ class HistoryViewModelFactory(
         HistoryViewModel(session, networkMonitor) as T
 }
 
+/** Builds the [CardEditorViewModel] of one card of one backend session: the
+ *  session whose backend it edits against, the device's connectivity, and the
+ *  container's dirty-draft registry (GH-128) — the container-side half of the
+ *  editor's dirty reporting, which holds a backend change while unsaved
+ *  writing exists. One factory instance belongs to one session and one card. */
+class CardEditorViewModelFactory(
+    private val session: BackendSession,
+    private val networkMonitor: NetworkMonitor,
+    private val reportDirtyState: (UUID, Boolean) -> Unit,
+) : ViewModelProvider.Factory {
+
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T =
+        CardEditorViewModel(
+            session = session,
+            networkMonitor = networkMonitor,
+            reportDirtyState = reportDirtyState,
+        ) as T
+}
+
 /** The app's Navigation Compose host, starting at lookup (GH-58/8).
  *
  *  The host is wired to the application-owned [container]: settings, the
@@ -122,8 +145,14 @@ class HistoryViewModelFactory(
  *    and a replaced backend gets a fresh one;
  *  - the **settings** destination is the real Settings screen over the same
  *    container;
- *  - the **editor** route is a reserved contract: its destination holds a
- *    placeholder until GH-58.10 connects it.
+ *  - the **editor** destination (GH-128) builds one [CardEditorViewModel]
+ *    per session identity and card through [CardEditorViewModelFactory] and
+ *    opens it: the instance survives rotation and a re-created destination,
+ *    the card's read starts exactly once per opened card, and a replaced
+ *    backend gets a fresh one. A landed save dispatches its stored snapshot
+ *    into the lookup and history ViewModels before popping back, so the
+ *    surfaces that show the card move even when the device store refused the
+ *    snapshot write.
  *
  *  Replacing the backend clears the previous session's navigation state:
  *  the stack pops back to lookup whenever the session identity changes.
@@ -172,6 +201,21 @@ fun AppNavigation(
         )
     }
 
+    // One lookup ViewModel per backend (GH-80/82), owned by the activity's
+    // store — the same reason the history ViewModel is built here: the editor
+    // destination (GH-128) dispatches a landed save's stored snapshot into it
+    // before popping back. The session identity is the key, so rotation,
+    // navigation and target-only changes keep the running instance and a
+    // replaced backend gets a fresh one.
+    val lookupViewModel: LookupViewModel = viewModel(
+        key = "lookup-${session?.id}",
+        factory = LookupViewModelFactory(
+            session = session,
+            networkMonitor = container.networkMonitor,
+            clock = Clock.systemUTC(),
+        ),
+    )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -187,6 +231,7 @@ fun AppNavigation(
                 LookupDestination(
                     container = container,
                     navController = navController,
+                    lookupViewModel = lookupViewModel,
                     unconfiguredOverride = unconfigured,
                 )
             }
@@ -206,9 +251,12 @@ fun AppNavigation(
                 )
             }
             composable(AppRoutes.EDITOR, arguments = AppRoutes.cardIdArgument) { entry ->
-                ReservedDestination(
-                    tag = "destination.editor",
-                    text = stringResource(R.string.reserved_editor, entry.cardId()),
+                EditorDestination(
+                    container = container,
+                    navController = navController,
+                    lookupViewModel = lookupViewModel,
+                    historyViewModel = historyViewModel,
+                    cardId = entry.cardId(),
                 )
             }
 
@@ -249,8 +297,9 @@ private fun AppTopBar(
     }
 }
 
-/** The lookup destination: one [LookupViewModel] per session identity over
- *  the container's live session, rendered by [LookupScreen].
+/** The lookup destination: the activity-held [LookupViewModel] — one per
+ *  session identity, built in [AppNavigation] so the editor destination can
+ *  dispatch a landed save's snapshot into it — rendered by [LookupScreen].
  *
  *  The ViewModel's key *is* the session identity, which is what makes the
  *  preservation rules fall out of the framework instead of hand-rolled
@@ -271,20 +320,12 @@ private fun AppTopBar(
 private fun LookupDestination(
     container: AppContainer,
     navController: NavController,
+    lookupViewModel: LookupViewModel,
     unconfiguredOverride: Boolean?,
 ) {
     val settings by container.settings.collectAsStateWithLifecycle()
     val settingsLoaded by container.settingsLoaded.collectAsStateWithLifecycle()
     val session by container.session.collectAsStateWithLifecycle()
-
-    val lookupViewModel: LookupViewModel = viewModel(
-        key = "lookup-${session?.id}",
-        factory = LookupViewModelFactory(
-            session = session,
-            networkMonitor = container.networkMonitor,
-            clock = Clock.systemUTC(),
-        ),
-    )
 
     val state by lookupViewModel.state.collectAsStateWithLifecycle()
 
@@ -420,16 +461,76 @@ private fun applyTargetsChange(container: AppContainer): (TargetVisibility) -> U
     }
 }
 
-/** The placeholder a reserved route shows until its implementation ticket
- *  connects the real screen. */
+/** The card-correction destination (GH-128): one [CardEditorViewModel] per
+ *  session identity and card, opened on the card the route carries, rendered
+ *  by [CardEditorScreen].
+ *
+ *  The ViewModel's key *is* the session identity plus the card, so rotation
+ *  and a re-created destination keep the running editor — draft and all —
+ *  while a replaced backend gets a fresh one. The open itself runs exactly
+ *  once per opened card: an activity recreation re-runs the effect, and it is
+ *  a no-op while the ViewModel already holds this card in a phase past the
+ *  idle one, because re-opening would drop the retained draft.
+ *
+ *  A landed save dispatches its stored snapshot before popping back to the
+ *  screen the editor was opened from: the snapshot replaces the shown card on
+ *  the lookup and history ViewModels through their own `applyCorrection`,
+ *  because store observation alone would miss the one save the device store
+ *  refused (the [MobileFailure.Storage][dev.phrasematch.android.lookup.MobileFailure.Storage]
+ *  path) and both surfaces would keep the pre-save card. Unconfigured, there
+ *  is no session to edit against and the destination says so. */
 @Composable
-private fun ReservedDestination(tag: String, text: String) {
-    Text(
-        text = text,
-        modifier = Modifier
-            .padding(16.dp)
-            .testTag(tag),
-    )
+private fun EditorDestination(
+    container: AppContainer,
+    navController: NavController,
+    lookupViewModel: LookupViewModel,
+    historyViewModel: HistoryViewModel?,
+    cardId: String,
+) {
+    val session by container.session.collectAsStateWithLifecycle()
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        val active = session
+        if (active == null) {
+            Text(
+                text = stringResource(R.string.settings_unconfigured),
+                modifier = Modifier
+                    .padding(horizontal = 16.dp)
+                    .testTag("editor.unconfigured"),
+            )
+        } else {
+            val viewModel: CardEditorViewModel = viewModel(
+                key = "editor-${active.id}-$cardId",
+                factory = CardEditorViewModelFactory(
+                    session = active,
+                    networkMonitor = container.networkMonitor,
+                    reportDirtyState = container::registerDirtyDraft,
+                ),
+            )
+
+            LaunchedEffect(viewModel, cardId) {
+                val current = viewModel.state.value
+                if (current.phase == CardEditPhase.IDLE || current.cardId?.toString() != cardId) {
+                    viewModel.open(UUID.fromString(cardId))
+                }
+            }
+
+            CardEditorScreen(
+                viewModel = viewModel,
+                onBack = { navController.popBackStack() },
+                onSaved = { card ->
+                    // The saved snapshot reaches the two surfaces that show
+                    // the card — the lookup result and the opened history
+                    // card — through the ViewModels' own dispatch, and only
+                    // then does the writer go back. Each ignores a card it
+                    // does not show or an older revision than one it shows.
+                    lookupViewModel.applyCorrection(card)
+                    historyViewModel?.applyCorrection(card)
+                    navController.popBackStack()
+                },
+            )
+        }
+    }
 }
 
 /** The `cardId` destination argument, as a string. */
