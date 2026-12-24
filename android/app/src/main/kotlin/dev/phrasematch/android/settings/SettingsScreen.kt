@@ -2,6 +2,8 @@ package dev.phrasematch.android.settings
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +49,7 @@ import dev.phrasematch.android.configuration.TargetVisibility
  *  return to defaults. [error] carries the host-app's already-localized
  *  explanation of a rejected save (validation, installed cleartext policy, or
  *  persistence failure); it names the host at most, never credentials. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
@@ -94,24 +98,29 @@ fun SettingsScreen(
                     text = stringResource(R.string.settings_targets_label),
                     modifier = Modifier.semantics { heading() },
                 )
-                TargetRow(
-                    label = stringResource(R.string.settings_target_both),
-                    selected = targets == TargetVisibility.BOTH,
-                    onSelect = { targets = TargetVisibility.BOTH },
-                    tag = "settings.targets.both",
-                )
-                TargetRow(
-                    label = stringResource(R.string.settings_target_german),
-                    selected = targets == TargetVisibility.GERMAN,
-                    onSelect = { targets = TargetVisibility.GERMAN },
-                    tag = "settings.targets.german",
-                )
-                TargetRow(
-                    label = stringResource(R.string.settings_target_english),
-                    selected = targets == TargetVisibility.ENGLISH,
-                    onSelect = { targets = TargetVisibility.ENGLISH },
-                    tag = "settings.targets.english",
-                )
+                Column(
+                    modifier = Modifier.selectableGroup(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    TargetRow(
+                        label = stringResource(R.string.settings_target_both),
+                        selected = targets == TargetVisibility.BOTH,
+                        onSelect = { targets = TargetVisibility.BOTH },
+                        tag = "settings.targets.both",
+                    )
+                    TargetRow(
+                        label = stringResource(R.string.settings_target_german),
+                        selected = targets == TargetVisibility.GERMAN,
+                        onSelect = { targets = TargetVisibility.GERMAN },
+                        tag = "settings.targets.german",
+                    )
+                    TargetRow(
+                        label = stringResource(R.string.settings_target_english),
+                        selected = targets == TargetVisibility.ENGLISH,
+                        onSelect = { targets = TargetVisibility.ENGLISH },
+                        tag = "settings.targets.english",
+                    )
+                }
 
                 if (error != null) {
                     // The rejection (GH-58/13): named text, never color
@@ -125,7 +134,13 @@ fun SettingsScreen(
                     )
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // GH-58/13: the action row wraps so Save, Clear backend and
+                // Back stay reachable when a 2.0 font scale no longer fits
+                // them on one line of a phone-sized viewport.
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Button(
                         onClick = {
                             val trimmed = urlText.trim()

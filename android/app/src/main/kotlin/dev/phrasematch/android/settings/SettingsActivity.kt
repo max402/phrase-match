@@ -5,6 +5,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -21,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.phrasematch.android.PhraseMatchApplication
 import dev.phrasematch.android.R
@@ -131,13 +133,17 @@ fun SettingsRoute(viewModel: AppViewModel, onBack: () -> Unit) {
                             }
                         }
                     },
-                    modifier = Modifier.testTag("settings.confirm"),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("settings.confirm"),
                 ) { Text(stringResource(R.string.settings_confirm)) }
             },
             dismissButton = {
                 TextButton(
                     onClick = viewModel::cancelBackendChange,
-                    modifier = Modifier.testTag("settings.cancel"),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("settings.cancel"),
                 ) { Text(stringResource(R.string.settings_cancel)) }
             },
         )

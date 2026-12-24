@@ -4,6 +4,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -52,6 +54,7 @@ import java.util.UUID
  *  a retry exactly when the failure is retryable. Load more belongs to the
  *  server scope alone and appears exactly while the ViewModel says another
  *  page is available, pressed out while that page is in flight (AC4). */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HistoryScreen(
     state: HistoryScreenState,
@@ -66,7 +69,13 @@ fun HistoryScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // GH-58/13: the scope chips wrap so both stay reachable when a 2.0
+        // font scale no longer fits them on one line of a phone-sized viewport.
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             // GH-58/13: the 48 × 48 dp minimum interactive target on both
             // scope chips; each stays a named control reporting its selection.
             FilterChip(
