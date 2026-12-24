@@ -46,7 +46,9 @@ fun PreviewCard(preview: PreviewEvent, targets: TargetVisibility, modifier: Modi
             text = stringResource(R.string.lookup_provisional),
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.tertiary,
-            modifier = Modifier.testTag("preview.preliminary"),
+            modifier = Modifier
+                .testTag("preview.preliminary")
+                .semantics { liveRegion = LiveRegionMode.Polite },
         )
 
         Text(

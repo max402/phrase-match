@@ -235,8 +235,9 @@ The screens take every text color from the Material 3 baseline color scheme
 (`lightColorScheme()` / `darkColorScheme()`). `AccessibilityTest` measures
 the WCAG 2.1 contrast ratio of every foreground/background pair the screens
 put text on, in both themes, and fails below 4.5:1 for normal text (large
-text needs only 3:1, which these pairs clear with room to spare). Measured
-on the API 36 emulator:
+text needs only 3:1, which these pairs clear with room to spare). The
+ratios are computed from the Material 3 baseline scheme colors the screens
+use, in the instrumentation suite:
 
 | Pair | Light | Dark |
 |---|---|---|

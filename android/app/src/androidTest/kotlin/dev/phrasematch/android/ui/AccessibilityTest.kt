@@ -38,12 +38,17 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso
+import androidx.test.espresso.matcher.ViewMatchers.isRoot
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.phrasematch.android.MainActivity
+import dev.phrasematch.android.account.AccountSection
+import dev.phrasematch.android.account.AccountUiState
+import dev.phrasematch.android.app.AppViewModel
 import dev.phrasematch.android.configuration.AppSettings
 import dev.phrasematch.android.configuration.BackendEndpoint
 import dev.phrasematch.android.configuration.TargetVisibility
+import dev.phrasematch.android.settings.SettingsRoute
 import dev.phrasematch.android.contract.CompleteEvent
 import dev.phrasematch.android.contract.PreviewEvent
 import dev.phrasematch.android.editor.CardEditPhase
@@ -70,6 +75,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -470,6 +476,27 @@ class AccessibilityTest {
     }
 
     @Test
+    fun theAccountSignInControlExposesALocalizedAccessibleName() {
+        setContentLocalized("en") {
+            AccountSection(
+                state = AccountUiState(configured = true),
+                onSignIn = {},
+            )
+        }
+        assertOperable("account.signIn")
+        assertNamed("account.signIn", "Sign in with Google")
+    }
+
+    @Test
+    fun theBackendChangeDialogControlsExposeALocalizedAccessibleName() {
+        showPendingBackendChangeDialog()
+        assertOperable("settings.confirm")
+        assertNamed("settings.confirm", "Switch backend")
+        assertOperable("settings.cancel")
+        assertNamed("settings.cancel", "Keep draft")
+    }
+
+    @Test
     fun everyHistoryListControlExposesALocalizedAccessibleName() {
         // The list: both scope chips, the row and the Load more control.
         setContentLocalized("en") {
@@ -753,6 +780,7 @@ class AccessibilityTest {
         val diverged = taggedTexts("editor.structure.diverged").single()
         assertEquals("Preliminary result", preliminary)
         assertTrue(diverged.isNotBlank())
+        assertPoliteLiveRegion("preview.preliminary")
         assertPoliteLiveRegion("editor.structure.diverged")
         assertTrue(preliminary != diverged)
     }
@@ -844,6 +872,24 @@ class AccessibilityTest {
         )) {
             assertMinTarget(tag)
         }
+    }
+
+    @Test
+    fun accountSignInMeasuresAtLeast48dp() {
+        setContentLocalized("en") {
+            AccountSection(
+                state = AccountUiState(configured = true),
+                onSignIn = {},
+            )
+        }
+        assertMinTarget("account.signIn")
+    }
+
+    @Test
+    fun backendChangeDialogButtonsMeasureAtLeast48dp() {
+        showPendingBackendChangeDialog()
+        assertMinTarget("settings.confirm")
+        assertMinTarget("settings.cancel")
     }
 
     @Test
@@ -963,6 +1009,62 @@ class AccessibilityTest {
         }
     }
 
+    @Test
+    fun settingsActionsStayReachableAtDoubleFontScale() {
+        setContentAtFontScale("ru", 2.0f) {
+            SettingsScreen(
+                settings = AppSettings("https://backend.example", TargetVisibility.BOTH),
+                onSave = {},
+                onBack = {},
+            )
+        }
+        for (tag in listOf("settings.save", "settings.clear", "settings.back")) {
+            composeRule.waitUntil(10_000) {
+                node(tag).performScrollTo()
+                runCatching { node(tag).assertIsDisplayed() }.isSuccess
+            }
+        }
+    }
+
+    @Test
+    fun historyScopesStayReachableAtDoubleFontScale() {
+        setContentAtFontScale("ru", 2.0f) {
+            HistoryScreen(
+                state = HistoryScreenState(scope = HistoryScope.SERVER),
+                onScopeChange = {},
+                onSelect = {},
+                onLoadMore = {},
+                onRetry = {},
+            )
+        }
+        // The chips sit above the list, outside its scroller: at 2.0 they
+        // must already be on the phone-sized viewport, wrapping if needed.
+        for (tag in listOf("history.device", "history.server")) {
+            composeRule.waitUntil(10_000) {
+                runCatching { node(tag).assertIsDisplayed() }.isSuccess
+            }
+        }
+    }
+
+    @Test
+    fun sharedLookupDoneStaysReachableAtDoubleFontScale() {
+        setContentAtFontScale("ru", 2.0f) {
+            SharedLookupScreen(
+                state = lookupState(),
+                targets = TargetVisibility.BOTH,
+                onPhraseChange = {},
+                onSubmit = {},
+                onCancel = {},
+                onRetry = {},
+                onDone = {},
+            )
+        }
+        composeRule.waitUntil(10_000) {
+            node("shared.done").performScrollTo()
+            runCatching { node("shared.done").assertIsDisplayed() }.isSuccess
+        }
+    }
+
     // ---- AC7: wrapping and the keyboard -------------------------------------------------
 
     @Test
@@ -1022,14 +1124,62 @@ class AccessibilityTest {
 
         // Typing focuses the field and opens the keyboard; the screen pads
         // for it and scrolls, so the field and its Look up button stay
-        // visible and operable (the device-level keyboard check is a manual
-        // step in android/README.md).
+        // visible above the IME inset.
         node("lookup.input").performTextInput("копаться")
+        composeRule.waitUntil(10_000) { imeBottomPx() > 0 }
+        val imeBottom = imeBottomPx()
+        val visibleBottom =
+            composeRule.onRoot().fetchSemanticsNode().boundsInWindow.bottom - imeBottom
         for (tag in listOf("lookup.input", "lookup.submit")) {
             composeRule.waitUntil(10_000) {
                 node(tag).performScrollTo()
                 runCatching { node(tag).assertIsDisplayed() }.isSuccess
             }
+            val bottom = node(tag).fetchSemanticsNode().boundsInWindow.bottom
+            assertTrue(
+                "the control tagged $tag must sit above the keyboard " +
+                    "(bottom $bottom, visible bottom $visibleBottom)",
+                bottom <= visibleBottom + 0.5f,
+            )
+        }
+    }
+
+    /** The software keyboard's height in pixels, or 0 when it is hidden. */
+    private fun imeBottomPx(): Int {
+        var bottom = 0
+        Espresso.onView(isRoot()).check { view, noMatchingView ->
+            if (noMatchingView != null) throw noMatchingView
+            val insets = view.rootWindowInsets
+            bottom = when {
+                insets == null -> 0
+                android.os.Build.VERSION.SDK_INT >= 30 ->
+                    insets.getInsets(android.view.WindowInsets.Type.ime()).bottom
+                else -> {
+                    @Suppress("DEPRECATION")
+                    insets.systemWindowInsetBottom
+                }
+            }
+        }
+        return bottom
+    }
+
+    /** Render SettingsRoute with a dirty draft and a pending backend change
+     *  so the confirm/cancel dialog is on screen. */
+    private fun showPendingBackendChangeDialog() {
+        val (_, container) = startFixture()
+        container.appContainer.registerDirtyDraft(UUID.randomUUID(), true)
+        composeRule.setContent {
+            SettingsRoute(
+                viewModel = AppViewModel(container.appContainer),
+                onBack = {},
+            )
+        }
+        composeRule.waitUntil(10_000) { exists("settings.save") }
+        runBlocking {
+            container.appContainer.apply(AppSettings(baseUrl = null))
+        }
+        composeRule.waitUntil(10_000) {
+            exists("settings.confirm") && exists("settings.cancel")
         }
     }
 

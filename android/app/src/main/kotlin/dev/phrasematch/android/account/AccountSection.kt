@@ -3,6 +3,7 @@ package dev.phrasematch.android.account
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -50,7 +51,9 @@ fun AccountSection(state: AccountUiState, onSignIn: () -> Unit) {
                     Button(
                         onClick = onSignIn,
                         enabled = state.configured && !state.inProgress,
-                        modifier = Modifier.testTag("account.signIn"),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("account.signIn"),
                     ) { Text(stringResource(R.string.account_sign_in)) }
 
                     if (!state.configured) {
