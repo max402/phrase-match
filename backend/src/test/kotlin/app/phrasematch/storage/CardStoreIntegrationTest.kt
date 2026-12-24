@@ -56,8 +56,9 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *
  * The Spring context under test is the production one: the Testcontainers
  * database starts blank, Flyway migrates it during context startup, and
- * [SeedCards] — an `ApplicationRunner`, so it runs after the migration —
- * loads the seed fixtures the way a real start would. Each test then resets
+ * [SeedCards] — a `SmartInitializingSingleton`, so it runs after the
+ * migration and before the web server starts — loads the seed fixtures the
+ * way a real start would. Each test then resets
  * to a freshly seeded baseline (`TRUNCATE ... RESTART IDENTITY CASCADE` plus
  * [SeedCards.seedAll]) so no test depends on another's rows, and history ids
  * restart deterministically at 1. Because that reset would otherwise hide a
@@ -121,7 +122,7 @@ class CardStoreIntegrationTest {
         // seedAll() — the first reset proves that startup itself stored both
         // fixtures. Without the probe the truncate plus seedAll() below would
         // reseed the database for every test, and the suite would still pass
-        // if the ApplicationRunner stopped seeding at startup.
+        // if the SmartInitializingSingleton stopped seeding at startup.
         if (startupStateProbed.compareAndSet(false, true)) {
             assertStartupStoredBothFixtures()
         }
@@ -137,7 +138,7 @@ class CardStoreIntegrationTest {
      * provenance — from context startup alone. This runs on the untouched
      * database Flyway migrated and [SeedCards] seeded, before this suite
      * truncates or calls [SeedCards.seedAll] directly, so what it measures is
-     * the `ApplicationRunner`'s work, not a reseed's.
+     * the `SmartInitializingSingleton`'s work, not a reseed's.
      */
     private fun assertStartupStoredBothFixtures() {
         assertEquals(2, totalCardCount()) { "startup did not seed exactly the two seed fixtures" }
@@ -308,7 +309,7 @@ class CardStoreIntegrationTest {
      * Whether startup stored the fixtures at all is proved by the probe in
      * [resetToSeededState], on the untouched as-started database. This test
      * then verifies in full what that same code path — [SeedCards.seedAll],
-     * which the `ApplicationRunner` calls — writes: the baseline here is one
+     * which `afterSingletonsInstantiated` calls — writes: the baseline here is one
      * reseed of it, so every assertion below is about production seeding.
      */
     @Test
