@@ -8,7 +8,7 @@ Out of scope, like the ticket: schema migration, runtime code, and publishing pr
 
 ## 1. Route strategy and settled defaults
 
-**Routes (owner decision 2026-12-24, superseding the ticket's versioned plan).** The durable job
+**Routes (owner decision 2026-12-24).** The durable job
 routes — `POST /api/v1/lookup-jobs`, `GET /api/v1/lookup-jobs/{jobId}` and
 `GET /api/v1/lookup-jobs/{jobId}/events` — replace `POST /api/v1/lookups` in place. That route,
 its request-tied stream and the cancellation tied to that request are removed; the macOS, web,
@@ -21,8 +21,7 @@ meanings match.
 
 **Settled defaults:**
 
-1. The route strategy above, approved by the owner on 2026-12-24 (the ticket's open questions of
-   2026-12-20 asked for the same three approvals: routes, ownership, retention).
+1. The route strategy above, approved by the owner on 2026-12-24.
 2. Job ownership for local anonymous callers: each installation owns the jobs it submits, proven
    by a client-generated device token it sends on every call (§4). No accounts are needed.
 3. Replay data is retained for 24 hours after the job's terminal event (§6).
@@ -385,7 +384,7 @@ Idempotency-Key: 5c0e7c8c-1f19-4a02-9e0b-2b3c65d1e0f0
 Location: /api/v1/lookup-jobs/0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4
 Content-Type: application/json
 
-{"jobId":"0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4","status":"queued","createdAt":"2026-12-20T12:00:00Z"}
+{"jobId":"0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4","status":"queued","attempt":0,"createdAt":"2026-12-20T12:00:00Z","updatedAt":"2026-12-20T12:00:00Z","terminalAt":null,"result":null,"error":null}
 ```
 
 ```http
