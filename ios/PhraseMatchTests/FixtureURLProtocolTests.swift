@@ -29,10 +29,16 @@ private func cardPath(_ id: UUID) -> String {
 /// installs directly because it wants the transport rather than a launched process. `baseURL` is the
 /// whole setting a device gets, so a test can aim a fixture run at a backend behind a path prefix the
 /// way the Settings override does.
+///
+/// The wait is the GH-73 cooperation with the suites that share this transport's process state:
+/// the streaming and offline suites hold `FixtureTransportLease` while their tests run, and this
+/// helper waits the lease out before it installs, so neither suite resets the other's fixture,
+/// gates or trace mid-run.
 @MainActor
 private func fixtureTransport(fixture name: String = "generated",
                               offline: Bool = false,
-                              baseURL: String = fixtureHost) throws -> FixtureTransport {
+                              baseURL: String = fixtureHost) async throws -> FixtureTransport {
+    await FixtureTransportLease.waitUntilFree()
     try FixtureURLProtocol.install(fixture: name, offline: offline)
     let session = URLSession(configuration: BackendSession.fixtureSessionConfiguration())
     let client = try PhraseMatchClient(
@@ -266,7 +272,7 @@ struct FixtureURLProtocolTests {
     /// its own frames (AC1).
     @Test("Accepted arrives at once and each gated frame decodes after its own release")
     func gatedFramesDecodeThroughTheProductionClient() async throws {
-        let transport = try fixtureTransport()
+        let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
         defer { consumer.cancel() }
@@ -316,7 +322,7 @@ struct FixtureURLProtocolTests {
     /// preview. Opening the preview gate afterwards lets both through, in the fixture's own order.
     @Test("Each gate releases only its own frame, and no frame overtakes the one before it")
     func gatesAreIndependentAndFramesStayInOrder() async throws {
-        let transport = try fixtureTransport()
+        let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
         defer { consumer.cancel() }
@@ -355,7 +361,7 @@ struct FixtureURLProtocolTests {
     /// writer that never looked again is the lost release this case is written against.
     @Test("A preview released during a frame write is delivered by that one release")
     func previewReleasedDuringAWriteIsDelivered() async throws {
-        let transport = try fixtureTransport()
+        let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
         let resumeWrite = FixtureURLProtocol.armWritePause()
         defer { resumeWrite() }
@@ -405,7 +411,7 @@ struct FixtureURLProtocolTests {
     /// them. Releasing a gate with no frame behind it delivers nothing.
     @Test("A stored hit needs only the terminal release because its fixture has no preview")
     func storedHitNeedsOnlyTheTerminalGate() async throws {
-        let transport = try fixtureTransport(fixture: "stored")
+        let transport = try await fixtureTransport(fixture: "stored")
         defer { FixtureURLProtocol.reset() }
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
         defer { consumer.cancel() }
@@ -436,7 +442,7 @@ struct FixtureURLProtocolTests {
     /// typed, so a miss the fake provider cannot serve is as releasable as a success.
     @Test("A lookup_error is held by the terminal gate and arrives typed")
     func lookupErrorIsHeldByTheTerminalGate() async throws {
-        let transport = try fixtureTransport(fixture: "error")
+        let transport = try await fixtureTransport(fixture: "error")
         defer { FixtureURLProtocol.reset() }
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
         defer { consumer.cancel() }
@@ -467,7 +473,7 @@ struct FixtureURLProtocolTests {
     /// here instead of agreeing with itself.
     @Test("The lookup stream replays the shared fixture byte for byte")
     func lookupStreamReplaysFixtureBytes() async throws {
-        let transport = try fixtureTransport()
+        let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
         defer { consumer.cancel() }
@@ -489,7 +495,7 @@ struct FixtureURLProtocolTests {
     /// strong validator for that revision — the value `If-Match` has to echo.
     @Test("The card read serves the fixture's own bytes, card and strong ETag")
     func cardReadServesFixturesOwnBytes() async throws {
-        let transport = try fixtureTransport()
+        let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
 
         let fetched = try await transport.client.fetchCard(id: fixtureCardID)
@@ -508,7 +514,7 @@ struct FixtureURLProtocolTests {
     /// history to that card without a second fixture.
     @Test("History serves the shared page fixture unchanged and records its cursor route")
     func historyServesSharedPageFixture() async throws {
-        let transport = try fixtureTransport()
+        let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
 
         let first = try await transport.client.fetchHistory()
@@ -534,7 +540,7 @@ struct FixtureURLProtocolTests {
     /// that the refused save stored nothing.
     @Test("Every modelled route answers the client's own request, and a stale save is refused")
     func expectedRoutesHeadersAndConditionalSave() async throws {
-        let transport = try fixtureTransport()
+        let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
 
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
@@ -600,7 +606,7 @@ struct FixtureURLProtocolTests {
     func prefixedBackendReachesEveryFixtureRoute() async throws {
         defer { FixtureURLProtocol.reset() }
         let prefixedHost = "\(fixtureHost)/pilot-a"
-        let transport = try fixtureTransport(baseURL: prefixedHost)
+        let transport = try await fixtureTransport(baseURL: prefixedHost)
 
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
         defer { consumer.cancel() }
@@ -648,7 +654,7 @@ struct FixtureURLProtocolTests {
     /// the request rather than about the route.
     @Test("An unmodelled route or a missing header is refused in the process, never sent out")
     func unmodelledRoutesAndMissingHeadersAreRefused() async throws {
-        let transport = try fixtureTransport()
+        let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
 
         let transports = transport.session.configuration.protocolClasses ?? []
@@ -709,7 +715,7 @@ struct FixtureURLProtocolTests {
     /// the abandoned caller leaves behind ends quietly instead of as an error.
     @Test("Cancelling after the preview cancels the queued terminal delivery")
     func cancellingAfterPreviewCancelsQueuedDelivery() async throws {
-        let transport = try fixtureTransport()
+        let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
 
@@ -753,7 +759,7 @@ struct FixtureURLProtocolTests {
     /// about how the scheduler happened to run.
     @Test("Cancelling while a selected terminal frame is held before its write discards it")
     func cancellingWhileTheSelectedTerminalFrameIsHeldDiscardsIt() async throws {
-        let transport = try fixtureTransport()
+        let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
         defer { consumer.cancel() }
@@ -803,6 +809,7 @@ struct FixtureURLProtocolTests {
 
     @Test("Cancellation after the terminal commit traces stop after the committed handoff")
     func cancellingAfterTheTerminalCommitKeepsTheCommittedFrame() async throws {
+        await FixtureTransportLease.waitUntilFree()
         try FixtureURLProtocol.install(fixture: "generated")
         defer { FixtureURLProtocol.reset() }
 
@@ -850,7 +857,7 @@ struct FixtureURLProtocolTests {
     /// after releasing once and looking up again.
     @Test("A gate released with no response waiting is inert, and the next lookup runs through")
     func releasingWithoutAWaitingResponseIsInert() async throws {
-        let transport = try fixtureTransport()
+        let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
 
         FixtureURLProtocol.releasePreview()
@@ -876,7 +883,7 @@ struct FixtureURLProtocolTests {
     /// offline handling is written against.
     @Test("The offline override fails every request as an offline device")
     func offlineOverrideFailsRequestsAsOffline() async throws {
-        let transport = try fixtureTransport(offline: true)
+        let transport = try await fixtureTransport(offline: true)
         defer { FixtureURLProtocol.reset() }
 
         do {
@@ -908,6 +915,7 @@ struct FixtureURLProtocolTests {
     /// against the loopback address the namespaced defaults give it.
     @Test("The launch arguments install the transport, namespace the storage, and compose the session")
     func launchArgumentsComposeAFixtureBackedApp() async throws {
+        await FixtureTransportLease.waitUntilFree()
         defer { FixtureURLProtocol.reset() }
         let namespace = "composition-\(UUID().uuidString)"
         let arguments = [UITestConfiguration.testFlag, UITestConfiguration.affirmativeValue,
@@ -983,7 +991,8 @@ struct FixtureURLProtocolTests {
     /// another case all leave the app on its own transport and its own storage — which is what keeps
     /// an ordinary Debug launch, and this suite's own host process, untouched by the fixture seam.
     @Test("Arguments that do not ask for a fixture run install nothing and move no storage")
-    func ordinaryLaunchesStayOnTheirOwnTransport() throws {
+    func ordinaryLaunchesStayOnTheirOwnTransport() async throws {
+        await FixtureTransportLease.waitUntilFree()
         FixtureURLProtocol.reset()
         #expect(!FixtureURLProtocol.isInstalled)
 
@@ -1035,7 +1044,8 @@ struct FixtureURLProtocolTests {
     /// repository and no network. A name the build does not carry is refused at install rather than
     /// answered later with somebody else's bytes.
     @Test("The transport reads the shared fixtures out of the bundle this build carries")
-    func fixturesRideInTheBundlesThatReadThem() throws {
+    func fixturesRideInTheBundlesThatReadThem() async throws {
+        await FixtureTransportLease.waitUntilFree()
         defer { FixtureURLProtocol.reset() }
 
         let resources = try #require(Bundle.main.resourceURL)
@@ -1070,7 +1080,8 @@ struct FixtureURLProtocolTests {
     /// `fixture.releaseTerminal`) are set on the same buttons and are checked at the UI layer, which
     /// is what the suite's own host process cannot reach from inside.
     @Test("The stage controls are offered only to a launch that installed a fixture")
-    func stageControlsAppearOnlyForAFixtureLaunch() throws {
+    func stageControlsAppearOnlyForAFixtureLaunch() async throws {
+        await FixtureTransportLease.waitUntilFree()
         defer { FixtureURLProtocol.reset() }
         let model = AppModel(storage: testStorage("controls"))
         _ = try #require(model.session)
