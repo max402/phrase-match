@@ -4,76 +4,6 @@ import Testing
 @testable import PhraseMatch
 @testable import PhraseMatchCore
 
-// MARK: - A scripted card backend for the conflict modes
-
-/// One staged card-route answer: a status, headers and a body.
-private struct CardReply {
-    let status: Int
-    let headers: [String: String]
-    let body: Data
-}
-
-/// The transport the conflict modes run over: a real `URLSession` far end that
-/// answers each card request with the next staged ``CardReply`` and records every
-/// request it was handed.
-///
-/// The four edit vectors need a far end that can stage a stale PUT and then make
-/// its single automatic re-read succeed, fail, or come back with a diverged
-/// structure — outcomes the Debug fixture transport models as one fixed story.
-/// Everything between the test and these staged replies stays real:
-/// `PhraseMatchClient` builds the requests and runs the 412 re-read itself, so
-/// the exchange the vectors describe is checked against the requests on record.
-private final class ScriptedCardFeed: URLProtocol {
-    nonisolated(unsafe) static var requests: [URLRequest] = []
-    nonisolated(unsafe) static var bodies: [Data] = []
-    nonisolated(unsafe) static var replies: [CardReply] = []
-
-    static func reset(replies newReplies: [CardReply]) {
-        requests = []
-        bodies = []
-        replies = newReplies
-    }
-
-    override class func canInit(with request: URLRequest) -> Bool {
-        let scheme = request.url?.scheme
-        return scheme == "http" || scheme == "https"
-    }
-
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-    override func startLoading() {
-        ScriptedCardFeed.requests.append(request)
-        ScriptedCardFeed.bodies.append(Self.bodyData(of: request))
-        let reply = ScriptedCardFeed.replies.isEmpty
-            ? CardReply(status: 204, headers: [:], body: Data())
-            : ScriptedCardFeed.replies.removeFirst()
-
-        let url = request.url ?? URL(string: "https://fixture.invalid")!
-        let response = HTTPURLResponse(url: url, statusCode: reply.status,
-                                       httpVersion: "HTTP/1.1", headerFields: reply.headers)!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: reply.body)
-        client?.urlProtocolDidFinishLoading(self)
-    }
-
-    override func stopLoading() {}
-
-    private static func bodyData(of request: URLRequest) -> Data {
-        if let body = request.httpBody { return body }
-        guard let stream = request.httpBodyStream else { return Data() }
-        stream.open()
-        defer { stream.close() }
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 8192)
-        while stream.hasBytesAvailable {
-            let count = stream.read(&buffer, maxLength: buffer.count)
-            guard count > 0 else { break }
-            data.append(contentsOf: buffer[0..<count])
-        }
-        return data
-    }
-}
-
 // MARK: - The fixture-transport lease
 
 /// The cooperation between the suites that share the Debug fixture transport's
@@ -135,10 +65,6 @@ enum FixtureTransportLease {
 /// fixture transport answers for, and the card the revision-and-reopen run saves.
 private let fixtureCardID = UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!
 
-/// The card the conflict modes open: another id, so a run of one can never read
-/// the other's stored state.
-private let conflictCardID = UUID(uuidString: "0B1E0000-0000-4000-8000-000000000073")!
-
 /// A real client over the Debug fixture transport. Internal, because the offline
 /// suite builds the same composition.
 @MainActor
@@ -150,112 +76,6 @@ func fixtureClient() throws -> PhraseMatchClient {
                                            lookupDeadline: 30,
                                            requestDeadline: 10),
         session: session)
-}
-
-/// A real client over a session whose only transport is `ScriptedCardFeed`.
-@MainActor
-private func scriptedCardClient() throws -> PhraseMatchClient {
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.protocolClasses = [ScriptedCardFeed.self]
-    let session = URLSession(configuration: configuration)
-    return try PhraseMatchClient(
-        configuration: ClientConfiguration(baseURLString: "https://fixture.invalid",
-                                           policy: .mobile,
-                                           lookupDeadline: 30,
-                                           requestDeadline: 10),
-        session: session)
-}
-
-/// The card the conflict modes open, in the shape the editor's own tests use:
-/// valid, editable, one German and a countable number of English variants.
-private func conflictCard(revision: Int, englishVariantCount: Int = 1,
-                          meaning: String = "The stored meaning.") -> CardEnvelope {
-    CardEnvelope(
-        id: conflictCardID,
-        revision: revision,
-        updatedAt: Date(timeIntervalSince1970: 1_700_000_000 + Double(revision)),
-        provenance: CardProvenance(origin: .generated, provider: "fake",
-                                   model: "fake-deterministic", promptVersion: "poc-1"),
-        content: CardContent(
-            source: CardSource(phrase: "делать из мухи слона", language: "ru"),
-            meaning: meaning,
-            targets: [
-                CardTarget(language: "de",
-                           variants: [CardVariant(phrase: "German variant 1",
-                                                  register: "neutral",
-                                                  closenessNote: "German closeness 1",
-                                                  example: "German example 1.")],
-                           warnings: []),
-                CardTarget(language: "en",
-                           variants: (1...englishVariantCount).map {
-                               CardVariant(phrase: "English variant \($0)",
-                                           register: "neutral",
-                                           closenessNote: "English closeness \($0)",
-                                           example: "English example \($0).")
-                           },
-                           warnings: []),
-            ],
-            usageNotes: [],
-            origin: CardOrigin(status: "imagery", note: "An origin note.")))
-}
-
-private func cardJSON(_ card: CardEnvelope) throws -> Data {
-    try WireCoding.makeEncoder().encode(card)
-}
-
-/// The generated fixture's card, decoded out of the fixture itself.
-private func generatedFixtureCard() throws -> CardEnvelope {
-    for event in try decodeWireEvents("wire/generated.sse") {
-        if case let .complete(complete) = event { return complete.card }
-    }
-    throw FixtureInstallProblem(reason: "wire/generated.sse carries no complete frame")
-}
-
-private struct FixtureInstallProblem: Error, CustomStringConvertible {
-    let reason: String
-    var description: String { reason }
-}
-
-/// The semantic events one wire fixture carries, decoded through the production
-/// parser — the same `SSEParser` and `ServerEvent` the client runs.
-private func decodeWireEvents(_ relativePath: String) throws -> [ServerEvent] {
-    var parser = SSEParser()
-    let frames = parser.feed(Array(try FixtureLoader.data(relativePath)))
-    parser.finish()
-    return try frames.map { try ServerEvent(frame: $0) }
-}
-
-/// A private container for one test's database, removed when the test finishes.
-private func newScenarioContainer(_ label: String) -> URL {
-    let container = FileManager.default.temporaryDirectory
-        .appendingPathComponent("streaming-integration-\(label)-\(UUID().uuidString)",
-                                isDirectory: true)
-    try? FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
-    return container
-}
-
-/// Run the main actor until `condition` holds, by yielding rather than sleeping a
-/// fixed time, and fail the test when the bounded budget runs out.
-@MainActor
-private func waitUntil(_ what: String, iterations: Int = 2000,
-                       _ condition: @MainActor () async throws -> Bool) async throws {
-    for round in 0..<iterations {
-        if try await condition() { return }
-        await Task.yield()
-        if round % 16 == 15 { try? await Task.sleep(nanoseconds: 2_000_000) }
-    }
-    if try await condition() { return }
-    Issue.record("timed out waiting for \(what)")
-}
-
-/// Let everything already queued on the main actor run, so a callback the harness
-/// queued behind the current turn has landed before the test reads what it changed.
-@MainActor
-private func settle(rounds: Int = 24) async {
-    for round in 0..<rounds {
-        await Task.yield()
-        if round % 4 == 3 { try? await Task.sleep(nanoseconds: 2_000_000) }
-    }
 }
 
 /// Thread-safe collection of what one lookup stream produced.
@@ -316,14 +136,14 @@ private func stop(_ task: Task<Void, Never>) async {
 
 /// The injected fixture session and the real store, exercised together (GH-73):
 /// controlled stream chunking and cancellation over the Debug fixture transport,
-/// revision and reopen behaviour over a real `SQLiteCardStore`, and the four
-/// shared conflict modes through the editor's own test seam over the real client.
+/// and revision and reopen behaviour over a real `SQLiteCardStore`. The four
+/// shared conflict modes run in `ContractFixtureTests`.
 ///
 /// The suite runs serialized: the installed fixture, its gates and its trace are
 /// process state, for the reason `FixtureURLProtocolTests` states.
 @MainActor
 @Suite("StreamingIntegration", .serialized)
-struct StreamingIntegrationTests {
+struct StreamingIntegrationTests: FixtureTestSupport {
 
     // MARK: Task 2 — controlled chunking through the injected fixture session
 
@@ -551,164 +371,6 @@ struct StreamingIntegrationTests {
                 "a reopened store did not read the corrected content")
         #expect((try await reopenedAfterSave.deviceHistory()).count == 1,
                 "the correction wrote a history row")
-    }
-
-    // MARK: Task 2 — the four conflict modes through the editor's seam
-
-    /// All four rows of `mobile/edit-scenarios.json`, through the real client's
-    /// own 412 re-read and the real `CardEditorCoordinator` over a real store:
-    /// a successful save adopts the returned revision, a stale save with a
-    /// successful re-read conflicts onto the re-read card, a stale save whose
-    /// re-read failed holds no card for review, and a stale save onto a diverged
-    /// structure blocks resubmission — with the draft retained and the exchange
-    /// on the wire exactly the requests the contract describes.
-    @Test("The four edit vectors run through the real client, the editor seam and the real store")
-    func conflictModesRunThroughTheRealClientAndStore() async throws {
-        let scenarios = try loadEditScenarioVectors()
-        #expect(scenarios.map(\.id) == [
-            "successful-save",
-            "stale-save-reread-succeeded",
-            "stale-save-reread-failed",
-            "stale-save-structure-changed",
-        ], "the edit vectors are not the four rows the contract pins")
-
-        for scenario in scenarios {
-            try await driveEditScenario(scenario)
-        }
-    }
-
-    @MainActor
-    private func driveEditScenario(_ scenario: EditScenarioVector) async throws {
-        let original = conflictCard(revision: scenario.baseRevision)
-        var edited = original.content
-        edited.meaning = "My correction."
-
-        let container = newScenarioContainer("edit-\(scenario.id)")
-        defer { try? FileManager.default.removeItem(at: container) }
-        let databaseURL = try DatabaseLocation.databaseURL(containerURL: container)
-        let store = try SQLiteCardStore(databaseURL: databaseURL,
-                                        backendKey: "https://fixture.invalid")
-
-        var replies: [CardReply] = [
-            CardReply(status: 200,
-                      headers: ["Content-Type": "application/json",
-                                "ETag": "\"\(scenario.baseRevision)\""],
-                      body: try cardJSON(original)),
-        ]
-        switch (scenario.putStatus, scenario.currentRevision) {
-        case (200, let advanced?):
-            // The save succeeds and returns the card at the next revision, with
-            // content distinct from the submitted edit, so "the draft adopts the
-            // returned content" cannot pass by the editor never re-seeding.
-            let saved = conflictCard(revision: advanced,
-                                     meaning: "Saved elsewhere: \(edited.meaning)")
-            replies.append(CardReply(status: 200,
-                                     headers: ["Content-Type": "application/json",
-                                               "ETag": "\"\(advanced)\""],
-                                     body: try cardJSON(saved)))
-        case (412, let current?):
-            // The client's one automatic re-read finds the current card; the
-            // diverged-structure row is the one whose re-read carries a second
-            // English variant.
-            let reRead = conflictCard(revision: current,
-                                      englishVariantCount: scenario.structureMatches ? 1 : 2,
-                                      meaning: "Someone else rewrote it.")
-            replies.append(CardReply(status: 412,
-                                     headers: ["Content-Type": "application/json"],
-                                     body: Data(#"{"code":"stale_revision","message":"stale","retryable":true}"#.utf8)))
-            replies.append(CardReply(status: 200,
-                                     headers: ["Content-Type": "application/json",
-                                               "ETag": "\"\(current)\""],
-                                     body: try cardJSON(reRead)))
-        case (412, nil):
-            // The conflict is real and the re-read itself fails: the client's
-            // typed conflict carries no card.
-            replies.append(CardReply(status: 412,
-                                     headers: ["Content-Type": "application/json"],
-                                     body: Data(#"{"code":"stale_revision","message":"stale","retryable":true}"#.utf8)))
-            replies.append(CardReply(status: 500,
-                                     headers: ["Content-Type": "application/json"],
-                                     body: Data(#"{"code":"storage_failure","message":"gone","retryable":true}"#.utf8)))
-        default:
-            Issue.record("scenario \(scenario.id): unhandled putStatus \(scenario.putStatus)")
-            return
-        }
-
-        ScriptedCardFeed.reset(replies: replies)
-        let editor = CardEditorCoordinator(
-            client: try scriptedCardClient(), store: store,
-            onSaved: { _ in })
-        defer { editor.cancel() }
-
-        editor.open(cardID: conflictCardID)
-        try await waitUntil("scenario \(scenario.id) to reach editing") {
-            editor.state.phase == .editing
-        }
-        editor.draft = edited
-        editor.save()
-
-        switch scenario.putStatus {
-        case 200:
-            try await waitUntil("scenario \(scenario.id) to save") {
-                editor.state.phase == .saved
-            }
-            await settle()
-            #expect(editor.draft?.meaning == "Saved elsewhere: \(edited.meaning)",
-                    "scenario \(scenario.id): the saved card did not re-seed the draft")
-            #expect(editor.state.submitRevision == scenario.currentRevision,
-                    "scenario \(scenario.id): the revision did not advance")
-            #expect(editor.state.persistedForReview == nil,
-                    "scenario \(scenario.id): a save left a card on review")
-            #expect(try await store.card(id: conflictCardID)?.revision == scenario.currentRevision,
-                    "scenario \(scenario.id): the corrected snapshot did not reach the store")
-            #expect((try await store.deviceHistory()).isEmpty,
-                    "scenario \(scenario.id): the correction wrote history")
-        case 412:
-            try await waitUntil("scenario \(scenario.id) to conflict") {
-                editor.state.phase == .conflict
-            }
-            await settle()
-            #expect(editor.draft == edited,
-                    "scenario \(scenario.id): the conflict did not keep the draft")
-            #expect(editor.structureMatchesPersisted == scenario.structureMatches,
-                    "scenario \(scenario.id): the structure verdict is wrong")
-            if let current = scenario.currentRevision {
-                #expect(editor.state.persistedForReview?.revision == current,
-                        "scenario \(scenario.id): the re-read card is not on review")
-                #expect(editor.state.submitRevision == current,
-                        "scenario \(scenario.id): the submission revision did not follow the re-read")
-            } else {
-                #expect(editor.state.persistedForReview == nil,
-                        "scenario \(scenario.id): a failed re-read put a card on review")
-                #expect(editor.state.submitRevision == scenario.baseRevision,
-                        "scenario \(scenario.id): the submission revision moved without a re-read")
-                #expect(editor.canReload,
-                        "scenario \(scenario.id): a failed re-read offered no reload")
-            }
-            #expect(editor.canSubmit == scenario.canResubmit,
-                    "scenario \(scenario.id): canSubmit is \(editor.canSubmit), the vector says \(scenario.canResubmit)")
-        default:
-            break
-        }
-
-        // The vector's draft-retention verdict, and the exchange on the wire:
-        // one open GET and one PUT, plus the client's one re-read GET on a 412.
-        #expect((editor.draft == edited) == scenario.draftRetained,
-                "scenario \(scenario.id): the draft-retention verdict is wrong")
-        let methods = ScriptedCardFeed.requests.map { $0.httpMethod ?? "none" }
-        let wantedMethods = scenario.putStatus == 200 ? ["GET", "PUT"] : ["GET", "PUT", "GET"]
-        #expect(methods == wantedMethods,
-                "scenario \(scenario.id): the exchange sent \(methods)")
-        if let putIndex = methods.firstIndex(of: "PUT") {
-            #expect(ScriptedCardFeed.requests[putIndex].value(forHTTPHeaderField: "If-Match")
-                        == "\"\(scenario.baseRevision)\"",
-                    "scenario \(scenario.id): the PUT did not carry the base revision")
-            let sent = try WireCoding.makeDecoder()
-                .decode(CardContent.self, from: ScriptedCardFeed.bodies[putIndex])
-            #expect(sent == edited, "scenario \(scenario.id): the PUT did not carry the draft")
-        }
-
-        SharedScenarioLedger.record(scenario.id)
     }
 }
 #endif
