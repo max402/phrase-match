@@ -477,8 +477,12 @@ struct AccessibilityBaselineTests {
             in: HistoryView(coordinator: historyCoordinator, targets: .both, onEdit: { _ in }))
         #expect(historyStrings.contains("затянуть гайки"),
                 "the history row's accessible name must be the phrase it shows")
-        #expect(historyStrings.contains("History scope"),
-                "the scope picker must carry its localized label")
+        // The scope picker is gone (GH-294): the screen shows the device's own
+        // list, whose caption says the rows are this device's saved copy.
+        #expect(historyStrings.contains("Saved on this device"),
+                "the device list must carry its saved-on-device caption")
+        #expect(!historyStrings.contains("History scope"),
+                "the history screen must no longer carry the scope picker's label")
 
         // The row itself is a button built inside a `ForEach` closure —
         // invisible to reflection — so its identity and its full-area hit
@@ -811,12 +815,10 @@ struct AccessibilityBaselineTests {
 
         // The history screen: its rows are buttons built inside `ForEach`
         // closures — invisible to reflection, the way the row's identity is
-        // in the AC1 test — and the scope picker is the system's segmented
-        // control sized by `TallSegmentedControl`, which carries no reflected
-        // frame at all. The screen's hit floor is therefore pinned in the
+        // in the AC1 test. The screen's hit floor is therefore pinned in the
         // source: the row label carries the 44 pt frame and its content shape
-        // inside the Button, and the picker is the tall control, whose size
-        // the next test measures.
+        // inside the Button, and the screen refreshes on the device's own
+        // scope alone (GH-294), which the source pins too.
         // Whatever the built tree does reflect must not fall below 44 either.
         let store = TestCardStore()
         store.seedDeviceHistory([
@@ -846,8 +848,10 @@ struct AccessibilityBaselineTests {
                 ".frame(minWidth: 44, maxWidth: .infinity, minHeight: 44, alignment: .leading)\n"
                     + "            .contentShape(Rectangle())"),
                 "the history row's hit area must be the frame inside its button label")
-        #expect(historySource.contains("TallSegmentedControl("),
-                "the scope picker must be the control sized to the hit floor")
+        #expect(historySource.contains("coordinator.refresh(scope: .device)"),
+                "the history screen must refresh on the device's own scope alone")
+        #expect(!historySource.contains("scopeBinding"),
+                "the scope picker's binding must be gone with the picker")
     }
 
     /// The controls a SwiftUI frame cannot grow take their height from the app,
