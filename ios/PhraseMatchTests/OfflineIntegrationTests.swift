@@ -147,6 +147,14 @@ struct OfflineIntegrationTests: FixtureTestSupport {
         try await waitUntil("the retry's offline failure") {
             FixtureURLProtocol.trace.filter { $0.contains("fail offline") }.count == 2
         }
+        // The transport's trace runs ahead of the main actor: the retry's failure
+        // reaches the screen through the same main-actor hops the first submission
+        // took (URLSession → the client's stream → the view model → this
+        // coordinator), so wait for that state the way the first half does rather
+        // than trust a fixed settle to outlast a loaded run's main actor.
+        try await waitUntil("the retry's offline failure to decide the screen") {
+            coordinator.state.failure == .offline
+        }
         await settle()
         #expect(coordinator.state.failure == .offline,
                 "the retry did not fail the same way")
