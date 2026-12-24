@@ -4,8 +4,10 @@ import androidx.annotation.StringRes
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import dev.phrasematch.android.R
+import dev.phrasematch.android.contract.CardContentValidator
 import dev.phrasematch.android.contract.ValidationIssue
 import dev.phrasematch.android.contract.WireValidation
+import dev.phrasematch.android.editor.CODE_PAYLOAD_TOO_LARGE
 
 /** The one mapping from a [ValidationIssue] to localized words (ticket #86,
  *  GH-58/12): [messageId] for the code's sentence and [fieldDescription] for
@@ -45,18 +47,18 @@ object LocalizedValidation {
      *  [validationIssueMessage]. */
     @StringRes
     fun messageId(issue: ValidationIssue): Int = when (issue.code) {
-        CardContentCodes.REQUIRED -> R.string.validation_required
-        CardContentCodes.BLANK -> R.string.validation_blank
-        CardContentCodes.CONTROL_CHARACTER -> R.string.validation_control_character
-        CardContentCodes.TOO_LONG -> R.string.validation_too_long
-        CardContentCodes.INVALID_LANGUAGE -> R.string.validation_invalid_language
-        CardContentCodes.INVALID_COUNT -> R.string.validation_invalid_count
-        CardContentCodes.INVALID_ORIGIN -> R.string.validation_invalid_origin
-        CardContentCodes.DUPLICATE_VARIANT -> R.string.validation_duplicate_variant
-        CardContentCodes.WARNING_MATCHES_VARIANT -> R.string.validation_warning_matches_variant
-        CardContentCodes.SOURCE_CHANGED -> R.string.validation_source_changed
-        CardContentCodes.STRUCTURE_CHANGED -> R.string.validation_structure_changed
-        CardContentCodes.PAYLOAD_TOO_LARGE -> R.string.validation_payload_too_large
+        CardContentValidator.CODE_REQUIRED -> R.string.validation_required
+        CardContentValidator.CODE_BLANK -> R.string.validation_blank
+        CardContentValidator.CODE_CONTROL_CHARACTER -> R.string.validation_control_character
+        CardContentValidator.CODE_TOO_LONG -> R.string.validation_too_long
+        CardContentValidator.CODE_INVALID_LANGUAGE -> R.string.validation_invalid_language
+        CardContentValidator.CODE_INVALID_COUNT -> R.string.validation_invalid_count
+        CardContentValidator.CODE_INVALID_ORIGIN -> R.string.validation_invalid_origin
+        CardContentValidator.CODE_DUPLICATE_VARIANT -> R.string.validation_duplicate_variant
+        CardContentValidator.CODE_WARNING_MATCHES_VARIANT -> R.string.validation_warning_matches_variant
+        CardContentValidator.CODE_SOURCE_CHANGED -> R.string.validation_source_changed
+        CardContentValidator.CODE_STRUCTURE_CHANGED -> R.string.validation_structure_changed
+        CODE_PAYLOAD_TOO_LARGE -> R.string.validation_payload_too_large
         else -> R.string.validation_unknown
     }
 
@@ -76,7 +78,6 @@ object LocalizedValidation {
     private val USAGE_NOTE = Regex("""usageNotes\[(\d+)]""")
     private val ORIGIN_STATUS = Regex("""origin\.status""")
     private val ORIGIN_NOTE = Regex("""origin\.note""")
-    private val BODY = Regex("""content""")
     private val TARGET_BARE = Regex("""targets\[(\d+)]""")
     private val TARGET_LANGUAGE = Regex("""targets\[(\d+)]\.language""")
     private val TARGET_VARIANTS = Regex("""targets\[(\d+)]\.variants""")
@@ -95,10 +96,6 @@ object LocalizedValidation {
         USAGE_NOTES.matches(path) -> plain(R.string.validation_field_usage_notes)
         ORIGIN_STATUS.matches(path) -> plain(R.string.validation_field_origin_status)
         ORIGIN_NOTE.matches(path) -> plain(R.string.validation_field_origin_note)
-        // The editor's whole-body cap path. Its message names no field and
-        // takes no argument; the generic description is what any other code
-        // on this path would render.
-        BODY.matches(path) -> plain(R.string.validation_field_generic)
         else -> {
             USAGE_NOTE.matchEntire(path)?.let { m ->
                 FieldDescription(R.string.validation_field_usage_note, index = m.groupValues[1].toInt())
@@ -154,27 +151,6 @@ object LocalizedValidation {
             "en" -> R.string.validation_language_english
             else -> null
         }
-}
-
-/** The issue codes, from the two producers: the semantic validator's public
- *  constants and the editor's own body-cap code. Aliased so the mapping above
- *  reads as vocabulary, not string literals, and so a renamed constant breaks
- *  the build instead of silently unmapping a code. */
-private object CardContentCodes {
-    const val REQUIRED = dev.phrasematch.android.contract.CardContentValidator.CODE_REQUIRED
-    const val BLANK = dev.phrasematch.android.contract.CardContentValidator.CODE_BLANK
-    const val CONTROL_CHARACTER = dev.phrasematch.android.contract.CardContentValidator.CODE_CONTROL_CHARACTER
-    const val TOO_LONG = dev.phrasematch.android.contract.CardContentValidator.CODE_TOO_LONG
-    const val INVALID_LANGUAGE = dev.phrasematch.android.contract.CardContentValidator.CODE_INVALID_LANGUAGE
-    const val INVALID_COUNT = dev.phrasematch.android.contract.CardContentValidator.CODE_INVALID_COUNT
-    const val INVALID_ORIGIN = dev.phrasematch.android.contract.CardContentValidator.CODE_INVALID_ORIGIN
-    const val DUPLICATE_VARIANT = dev.phrasematch.android.contract.CardContentValidator.CODE_DUPLICATE_VARIANT
-    const val WARNING_MATCHES_VARIANT =
-        dev.phrasematch.android.contract.CardContentValidator.CODE_WARNING_MATCHES_VARIANT
-    const val SOURCE_CHANGED = dev.phrasematch.android.contract.CardContentValidator.CODE_SOURCE_CHANGED
-    const val STRUCTURE_CHANGED = dev.phrasematch.android.contract.CardContentValidator.CODE_STRUCTURE_CHANGED
-    const val PAYLOAD_TOO_LARGE =
-        dev.phrasematch.android.editor.CODE_PAYLOAD_TOO_LARGE
 }
 
 /** The one rendering of a validation issue: the code's message with the

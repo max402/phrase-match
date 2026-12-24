@@ -128,32 +128,40 @@ class LocalizationTest {
 
     // ---- AC5: failure categories ------------------------------------------------
 
+    private val deviceFailures = mapOf(
+        MobileFailure.InvalidInput to R.string.failure_invalid_input,
+        MobileFailure.NotConfigured to R.string.failure_not_configured,
+        MobileFailure.Offline to R.string.lookup_offline,
+        MobileFailure.Unreachable to R.string.failure_unreachable,
+        MobileFailure.Timeout to R.string.failure_timeout,
+        MobileFailure.Interrupted to R.string.failure_interrupted,
+        MobileFailure.InvalidResponse to R.string.failure_invalid_response,
+        MobileFailure.Storage to R.string.failure_storage,
+    )
+
+    /** The codes that name a situation more specifically than "answered with
+     *  an error". */
+    private val specificCodes = mapOf(
+        "not_found" to R.string.failure_not_found,
+        "busy" to R.string.failure_busy,
+        "unsupported_phrase" to R.string.failure_unsupported_phrase,
+        "invalid_provider_output" to R.string.failure_invalid_provider_output,
+        "provider_timeout" to R.string.failure_provider_timeout,
+        "provider_unavailable" to R.string.failure_provider_unavailable,
+        "lookup_in_progress" to R.string.failure_lookup_in_progress,
+    )
+
     @Test
     fun everyDeviceClassifiedFailureMapsToItsOwnResource() {
-        assertEquals(R.string.failure_invalid_input, LocalizedFailure.messageId(MobileFailure.InvalidInput))
-        assertEquals(R.string.failure_not_configured, LocalizedFailure.messageId(MobileFailure.NotConfigured))
-        assertEquals(R.string.lookup_offline, LocalizedFailure.messageId(MobileFailure.Offline))
-        assertEquals(R.string.failure_unreachable, LocalizedFailure.messageId(MobileFailure.Unreachable))
-        assertEquals(R.string.failure_timeout, LocalizedFailure.messageId(MobileFailure.Timeout))
-        assertEquals(R.string.failure_interrupted, LocalizedFailure.messageId(MobileFailure.Interrupted))
-        assertEquals(R.string.failure_invalid_response, LocalizedFailure.messageId(MobileFailure.InvalidResponse))
-        assertEquals(R.string.failure_storage, LocalizedFailure.messageId(MobileFailure.Storage))
+        for ((failure, resource) in deviceFailures) {
+            assertEquals("$failure", resource, LocalizedFailure.messageId(failure))
+        }
     }
 
     @Test
     fun everyNamedBackendCodeMapsToItsOwnResource() {
-        // The codes that name a situation more specifically than "answered
-        // with an error", on both envelope kinds.
-        val specific = mapOf(
-            "not_found" to R.string.failure_not_found,
-            "busy" to R.string.failure_busy,
-            "unsupported_phrase" to R.string.failure_unsupported_phrase,
-            "invalid_provider_output" to R.string.failure_invalid_provider_output,
-            "provider_timeout" to R.string.failure_provider_timeout,
-            "provider_unavailable" to R.string.failure_provider_unavailable,
-            "lookup_in_progress" to R.string.failure_lookup_in_progress,
-        )
-        for ((code, resource) in specific) {
+        // Both envelope kinds.
+        for ((code, resource) in specificCodes) {
             assertEquals(
                 "Generation($code)",
                 resource,
@@ -198,26 +206,15 @@ class LocalizationTest {
 
         // Every resource any mapping can return exists in both locales, so a
         // fallback is localized rather than a missing-resource crash.
-        val allMapped = setOf(
-            R.string.failure_invalid_input,
-            R.string.failure_not_configured,
-            R.string.lookup_offline,
-            R.string.failure_unreachable,
-            R.string.failure_timeout,
-            R.string.failure_interrupted,
-            R.string.failure_invalid_response,
-            R.string.failure_storage,
-            R.string.failure_generation,
-            R.string.failure_http,
-            R.string.failure_not_found,
-            R.string.failure_busy,
-            R.string.failure_unsupported_phrase,
-            R.string.failure_invalid_provider_output,
-            R.string.failure_provider_timeout,
-            R.string.failure_provider_unavailable,
-            R.string.failure_lookup_in_progress,
+        val coded = (specificCodes.keys + remaining).flatMap { code ->
+            listOf(
+                MobileFailure.Generation(code, retryable = true),
+                MobileFailure.Http(code, retryable = true),
+            )
+        }
+        assertResourcesExistInBothLocales(
+            (deviceFailures.keys + coded).map { LocalizedFailure.messageId(it) }.toSet(),
         )
-        assertResourcesExistInBothLocales(allMapped)
     }
 
     // ---- AC6: validation codes ---------------------------------------------------
