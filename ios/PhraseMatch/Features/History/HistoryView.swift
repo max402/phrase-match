@@ -81,17 +81,17 @@ struct HistoryView: View {
     /// new scope; the coordinator's own default is the device's, which is what
     /// opens the screen on (AC1).
     private var scopePicker: some View {
-        Picker(LocalizedStringResource("history.scope.label").resolved,
-               selection: scopeBinding) {
-            Text(LocalizedStringResource("history.device").resolved).tag(HistoryScope.device)
-            Text(LocalizedStringResource("history.server").resolved).tag(HistoryScope.server)
-        }
-        .pickerStyle(.segmented)
-        // The system's large control size gives the segmented control its
-        // accessibility hit height (GH-72, AC4); the UI test measures the
-        // rendered control rather than a reflected frame value.
-        .controlSize(.large)
-        .accessibilityIdentifier("history.scope")
+        // At least 44 points tall on every iOS version (GH-72, AC4).
+        TallSegmentedControl(
+            label: LocalizedStringResource("history.scope.label").resolved,
+            identifier: "history.scope",
+            segments: [
+                .init(value: HistoryScope.device,
+                      title: LocalizedStringResource("history.device").resolved),
+                .init(value: .server,
+                      title: LocalizedStringResource("history.server").resolved),
+            ],
+            selection: scopeBinding)
     }
 
     /// Reading the picker reads the coordinator's scope; choosing a segment is

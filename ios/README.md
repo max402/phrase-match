@@ -261,14 +261,17 @@ name, the card's target headings and the comparison's section headings carry
 the header trait, a variant is announced with its language, one-based rank and
 phrase together, every interactive control's tappable area is at least
 44 × 44 points — each button carries its 44 pt frame and content shape inside
-the Button's label, the text fields get a 44 pt-tall tappable area, and the
-segmented pickers use the system's `.controlSize(.large)` — the loading,
+the Button's label, a tap anywhere in a text field's 44 pt-tall area focuses
+it, and the segmented pickers and the settings address field are system
+controls the app itself sizes to at least 44 pt
+(`PhraseMatch/Features/HitTargetControls.swift`) — the loading,
 provisional, offline, failure and conflict states are told apart by text as
 well as colour, the surfaces scroll at the largest accessibility text size,
 and every colour is a semantic system colour. The automated checks for these
 live in `PhraseMatchTests/AccessibilityBaselineTests.swift` and in
 `BootstrapUITests`: one UI test measures the rendered frames of the lookup
-submit, the settings Save and both segmented pickers at the default text size,
+submit, the settings address field and Save, and both segmented pickers at the
+default text size,
 and the accessibility-size launch, which runs at
 `UICTContentSizeCategoryAccessibilityXXXL`, reaches the lookup field and the
 primary action and scrolls the settings form to its Save.
@@ -307,19 +310,15 @@ and Russian):
 
 ### Checks performed
 
-`./ios/scripts/test.sh unit` and `./ios/scripts/test.sh ui` both pass on this
-machine (Xcode 27.2, iPhone 17 simulator, iOS 27.2): the accessibility
-baseline suite (accessible names, header traits, the pinned variant
-announcement, text-distinguishable states, the 44 × 44 floor, semantic colours,
-the conflict comparison), the UI test that measures the lookup submit, the
-settings Save and both segmented pickers at the default text size — every one
-of them at or above 44 points — and the accessibility-size UI test, which
-reaches the lookup field and the Look up button at
-`UICTContentSizeCategoryAccessibilityXXXL`, types into the field, and scrolls
-the settings form until its Save is hittable.
+None of the automated checks has been run in a simulator since the segmented
+pickers, the settings address field, the editor fields and the origin menu were
+resized; that change was only compiled. The measured 44 pt result is whatever
+the `CI / iOS` job reports for the current commit.
 
 ### Checks awaiting a suitable device or host
 
+- Tap just above and below the text in the settings address field and in an
+  editor field, and confirm the field takes focus.
 - Items 1–5 and 7 above need VoiceOver and a human ear or eye; no headless run
   replaces them. The announced *wording* is pinned by the unit tests; the
   announcement *order* and the announcements' intelligibility are this

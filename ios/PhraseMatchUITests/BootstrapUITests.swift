@@ -132,8 +132,8 @@ final class BootstrapUITests: XCTestCase {
 
     /// GH-72 AC4: the hit areas of the interactive controls are measured on
     /// the rendered UI, not read from the source: at the default text size the
-    /// primary action, the settings Save, the settings visibility picker and
-    /// the history scope picker each occupy at least 44 points, and the
+    /// primary action, the settings address field, Save and visibility picker,
+    /// and the history scope picker each occupy at least 44 points, and the
     /// primary action at least 44 points wide.
     func testInteractiveControlsMeasureAtLeastFortyFourPoints() {
         let app = launch(overridingSettingsWith: Self.loopbackSettingsJSON)
@@ -147,13 +147,18 @@ final class BootstrapUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(submit.frame.height, 44,
                                     "the Look up button must be at least 44 points tall")
 
-        // The settings screen's Save action and visibility picker. Saving the
-        // unchanged loopback configuration closes the screen the way a user's
-        // save does, leaving the lookup screen to open history from.
+        // The settings screen's address field, Save action and visibility
+        // picker. Saving the unchanged loopback configuration closes the
+        // screen the way a user's save does, leaving the lookup screen to open history from.
         let settingsAction = element(app, "settings.action")
         XCTAssertTrue(settingsAction.waitForExistence(timeout: 10),
                       "the Settings action must exist")
         settingsAction.tap()
+        let address = element(app, "settings.address")
+        XCTAssertTrue(address.waitForExistence(timeout: 10),
+                      "the settings screen must show its address field")
+        XCTAssertGreaterThanOrEqual(address.frame.height, 44,
+                                    "the settings address field must be at least 44 points tall")
         let save = element(app, "settings.save")
         XCTAssertTrue(save.waitForExistence(timeout: 10), "the settings screen must show its Save")
         XCTAssertGreaterThanOrEqual(save.frame.height, 44,

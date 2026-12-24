@@ -2,6 +2,7 @@ import Foundation
 import PhraseMatchCore
 import SwiftUI
 import Testing
+import UIKit
 
 @testable import PhraseMatch
 @testable import PhraseMatchCore
@@ -811,10 +812,11 @@ struct AccessibilityBaselineTests {
         // The history screen: its rows are buttons built inside `ForEach`
         // closures — invisible to reflection, the way the row's identity is
         // in the AC1 test — and the scope picker is the system's segmented
-        // control at its large size, which carries no reflected frame at all.
-        // The screen's hit floor is therefore pinned in the source: the row
-        // label carries the 44 pt frame and its content shape inside the
-        // Button, and the picker asks the system for the large control size.
+        // control sized by `TallSegmentedControl`, which carries no reflected
+        // frame at all. The screen's hit floor is therefore pinned in the
+        // source: the row label carries the 44 pt frame and its content shape
+        // inside the Button, and the picker is the tall control, whose size
+        // the next test measures.
         // Whatever the built tree does reflect must not fall below 44 either.
         let store = TestCardStore()
         store.seedDeviceHistory([
@@ -844,8 +846,41 @@ struct AccessibilityBaselineTests {
                 ".frame(minWidth: 44, maxWidth: .infinity, minHeight: 44, alignment: .leading)\n"
                     + "            .contentShape(Rectangle())"),
                 "the history row's hit area must be the frame inside its button label")
-        #expect(historySource.contains(".controlSize(.large)"),
-                "the scope picker must use the system's large control size")
+        #expect(historySource.contains("TallSegmentedControl("),
+                "the scope picker must be the control sized to the hit floor")
+    }
+
+    /// The controls a SwiftUI frame cannot grow take their height from the app,
+    /// so it does not depend on the iOS version: each is at least 44 points
+    /// tall when laid out. The settings and history screens use these, and the
+    /// editor's fields and origin menu carry their own floor.
+    @Test("AC4 Segmented controls, the address field and the editor controls meet the floor")
+    func systemControlsAreSizedToTheHitFloor() throws {
+        let proposed = CGSize(width: 320, height: 480)
+        let segmented = UIHostingController(rootView: TallSegmentedControl(
+            label: "scope", identifier: "scope",
+            segments: [.init(value: 0, title: "First"), .init(value: 1, title: "Second")],
+            selection: .constant(0)))
+        #expect(segmented.sizeThatFits(in: proposed).height >= 44)
+
+        let field = UIHostingController(rootView: AddressTextField(
+            placeholder: "address", identifier: "address", text: .constant("")))
+        #expect(field.sizeThatFits(in: proposed).height >= 44)
+
+        let editorSource = try String(
+            contentsOf: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("PhraseMatch/Features/Editor/CardEditorView.swift"),
+            encoding: .utf8)
+        #expect(editorSource.contains(".modifier(TapToFocus())"),
+                "every editor field must focus from its whole hit area")
+        #expect(editorSource.contains(
+                ".frame(minWidth: 44, minHeight: 44)\n"
+                    + "                .contentShape(Rectangle())\n"
+                    + "            }\n"
+                    + "            .accessibilityLabel(statusName)"),
+                "the origin menu's label must carry the hit floor")
     }
 
     // MARK: - AC5: the accessible text size
