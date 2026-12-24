@@ -81,9 +81,18 @@ struct CardEditorView: View {
         .onChange(of: coordinator.state.phase) { _, _ in recordPristine() }
         .alert(LocalizedStringResource("editor.discard.title").resolved,
                isPresented: $confirmingDiscard) {
-            Button(LocalizedStringResource("editor.discard.keep").resolved, role: .cancel) {}
-            Button(LocalizedStringResource("editor.discard.confirm").resolved,
-                   role: .destructive) { onClose() }
+            // The alert's buttons carry the same in-label 44 pt hit floor as
+            // every other control (GH-72, AC4).
+            Button(role: .cancel, action: {}) {
+                Text(LocalizedStringResource("editor.discard.keep").resolved)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            Button(role: .destructive, action: { onClose() }) {
+                Text(LocalizedStringResource("editor.discard.confirm").resolved)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
         } message: {
             Text(LocalizedStringResource("editor.discard.message").resolved)
         }
@@ -103,14 +112,18 @@ struct CardEditorView: View {
             // every other dismissal path — must not offer a discard decision
             // for a PUT that may still commit, whose upsert and onSaved a
             // cancellation would then drop.
-            Button(coordinator.state.phase == .saved
-                    ? LocalizedStringResource("common.done").resolved
-                    : LocalizedStringResource("common.close").resolved,
-                   action: requestClose)
-                .disabled(coordinator.state.phase == .saving)
-                // Minimum 44 × 44 point hit area (GH-72, AC4).
-                .frame(minWidth: 44, minHeight: 44)
-                .accessibilityIdentifier("editor.close")
+            // The hit area is the frame *inside* the label (GH-72, AC4):
+            // SwiftUI hit-tests a button's label, so a frame outside the
+            // Button would leave the extra space untappable.
+            Button(action: requestClose) {
+                Text(coordinator.state.phase == .saved
+                     ? LocalizedStringResource("common.done").resolved
+                     : LocalizedStringResource("common.close").resolved)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .disabled(coordinator.state.phase == .saving)
+            .accessibilityIdentifier("editor.close")
         }
         .padding()
     }
@@ -136,9 +149,11 @@ struct CardEditorView: View {
 
     private var loading: some View {
         VStack(spacing: 8) {
-            // The indicator is named, not just drawn (GH-72).
+            // The visible text beside the indicator carries the wording
+            // (GH-72), so the spinner itself is hidden from VoiceOver:
+            // naming it the same string would announce it twice.
             ProgressView()
-                .accessibilityLabel(LocalizedStringResource("editor.loading").resolved)
+                .accessibilityHidden(true)
             Text(LocalizedStringResource("editor.loading").resolved)
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -159,11 +174,16 @@ struct CardEditorView: View {
                 .foregroundStyle(.red)
                 .multilineTextAlignment(.center)
                 .accessibilityIdentifier("editor.openFailure")
-            Button(LocalizedStringResource("common.retry").resolved) {
+            // The hit area is the frame *inside* the label (GH-72, AC4):
+            // SwiftUI hit-tests a button's label, so a frame outside the
+            // Button would leave the extra space untappable.
+            Button {
                 coordinator.retryOpen()
+            } label: {
+                Text(LocalizedStringResource("common.retry").resolved)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
-            // Minimum 44 × 44 point hit area (GH-72, AC4).
-            .frame(minWidth: 44, minHeight: 44)
             .accessibilityIdentifier("editor.retryOpen")
         }
         .padding()
@@ -408,23 +428,30 @@ struct CardEditorView: View {
     private var footer: some View {
         HStack {
             if coordinator.canReload {
-                Button(LocalizedStringResource("editor.reload").resolved) {
+                // The hit area is the frame *inside* the label (GH-72, AC4):
+                // SwiftUI hit-tests a button's label, so a frame outside the
+                // Button would leave the extra space untappable.
+                Button {
                     coordinator.reloadCurrent()
+                } label: {
+                    Text(LocalizedStringResource("editor.reload").resolved)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                // Minimum 44 × 44 point hit area (GH-72, AC4).
-                .frame(minWidth: 44, minHeight: 44)
                 .accessibilityIdentifier("editor.reload")
             }
             Spacer()
-            Button(coordinator.state.phase == .saving
-                    ? LocalizedStringResource("common.saving").resolved
-                    : LocalizedStringResource("common.save").resolved) {
+            Button {
                 coordinator.save()
+            } label: {
+                Text(coordinator.state.phase == .saving
+                     ? LocalizedStringResource("common.saving").resolved
+                     : LocalizedStringResource("common.save").resolved)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderedProminent)
             .disabled(!coordinator.canSubmit)
-            // Minimum 44 × 44 point hit area (GH-72, AC4).
-            .frame(minWidth: 44, minHeight: 44)
             .accessibilityIdentifier("editor.save")
         }
         .padding()
@@ -464,7 +491,8 @@ struct CardEditorView: View {
     /// once a field is prefilled, so every field carries a persistent label
     /// above it, the way the Mac editor captions each field. The field takes
     /// the caption as its accessibility label, so VoiceOver names it on focus,
-    /// and keeps its own accessibility identifier.
+    /// and keeps its own accessibility identifier. Every field's tappable
+    /// area is at least 44 points tall (GH-72, AC4).
     private func labeledField<Content: View>(
         _ caption: String,
         @ViewBuilder _ field: () -> Content
@@ -475,6 +503,8 @@ struct CardEditorView: View {
                 .foregroundStyle(.secondary)
             field()
                 .accessibilityLabel(caption)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

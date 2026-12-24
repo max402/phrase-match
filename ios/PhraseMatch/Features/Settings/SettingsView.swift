@@ -36,12 +36,16 @@ struct SettingsView: View {
                 // state.
                 let placeholder =
                     LocalizedStringResource("settings.address.placeholder").resolved
+                // The field's tappable area is at least 44 points tall
+                // (GH-72, AC4).
                 TextField(placeholder, text: $address)
                     .keyboardType(.URL)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .accessibilityLabel(placeholder)
                     .accessibilityIdentifier("settings.address")
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 Text(LocalizedStringResource("settings.backend.help").resolved)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -58,8 +62,10 @@ struct SettingsView: View {
                         .tag(TargetVisibility.english)
                 }
                 .pickerStyle(.segmented)
-                // Minimum 44 point hit height (GH-72, AC4).
-                .frame(minHeight: 44)
+                // The system's large control size gives the segmented control
+                // its accessibility hit height (GH-72, AC4); the UI test
+                // measures the rendered control rather than a reflected frame.
+                .controlSize(.large)
                 .accessibilityIdentifier("settings.visibility")
                 Text(LocalizedStringResource("settings.targets.help").resolved)
                     .font(.footnote)
@@ -67,10 +73,15 @@ struct SettingsView: View {
             }
 
             Section {
-                Button(LocalizedStringResource("common.save").resolved) { save() }
-                    // Minimum 44 × 44 point hit area (GH-72, AC4).
-                    .frame(minWidth: 44, minHeight: 44)
-                    .accessibilityIdentifier("settings.save")
+                // The hit area is the frame *inside* the label (GH-72, AC4):
+                // SwiftUI hit-tests a button's label, so a frame outside the
+                // Button would leave the extra space untappable.
+                Button(action: save) {
+                    Text(LocalizedStringResource("common.save").resolved)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("settings.save")
                 if let validationMessage {
                     Text(validationMessage)
                         .foregroundStyle(.red)

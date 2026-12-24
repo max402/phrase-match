@@ -43,12 +43,16 @@ struct LookupView: View {
             }
 
             if isActive {
-                // Minimum 44 × 44 point hit area (GH-72, AC4); the visible
+                // The hit area is the frame *inside* the label (GH-72, AC4):
+                // SwiftUI hit-tests a button's label, so a frame outside the
+                // Button would leave the extra space untappable. The visible
                 // label is the control's accessible name.
-                Button(LocalizedStringResource("common.cancel").resolved,
-                       action: { coordinator.cancel() })
-                    .frame(minWidth: 44, minHeight: 44)
-                    .accessibilityIdentifier("lookup.cancel")
+                Button(action: { coordinator.cancel() }) {
+                    Text(LocalizedStringResource("common.cancel").resolved)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("lookup.cancel")
             }
 
             LookupResultView(state: coordinator.state,

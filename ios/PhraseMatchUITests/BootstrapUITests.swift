@@ -107,6 +107,76 @@ final class BootstrapUITests: XCTestCase {
         enter(Self.examplePhrase, in: input)
         XCTAssertEqual(input.value as? String, Self.examplePhrase,
                        "the accessibility-size field must accept input")
+
+        // The settings form is taller than the screen at this size, and its
+        // rows are lazy: a row only enters the hierarchy once it has scrolled
+        // near the screen. Its Save must still be reachable by scrolling
+        // (GH-72 AC5): swipe until the Save row exists and is hittable, at
+        // most five times.
+        let settingsAction = element(app, "settings.action")
+        XCTAssertTrue(settingsAction.waitForExistence(timeout: 10),
+                      "the Settings action must exist at the accessibility text size")
+        settingsAction.tap()
+        let address = element(app, "settings.address")
+        XCTAssertTrue(address.waitForExistence(timeout: 30),
+                      "the Settings screen must open at the accessibility text size")
+        let save = element(app, "settings.save")
+        var swipes = 0
+        while !(save.exists && save.isHittable) && swipes < 5 {
+            app.swipeUp()
+            swipes += 1
+        }
+        XCTAssertTrue(save.exists && save.isHittable,
+                      "the settings Save must become hittable by scrolling at the accessibility text size")
+    }
+
+    /// GH-72 AC4: the hit areas of the interactive controls are measured on
+    /// the rendered UI, not read from the source: at the default text size the
+    /// primary action, the settings Save, the settings visibility picker and
+    /// the history scope picker each occupy at least 44 points, and the
+    /// primary action at least 44 points wide.
+    func testInteractiveControlsMeasureAtLeastFortyFourPoints() {
+        let app = launch(overridingSettingsWith: Self.loopbackSettingsJSON)
+        XCTAssertTrue(wait(for: element(app, "lookup.input"), timeout: 30),
+                      "the lookup screen must be on screen")
+
+        let submit = element(app, "lookup.submit")
+        XCTAssertTrue(submit.waitForExistence(timeout: 10), "the Look up button must exist")
+        XCTAssertGreaterThanOrEqual(submit.frame.width, 44,
+                                    "the Look up button must be at least 44 points wide")
+        XCTAssertGreaterThanOrEqual(submit.frame.height, 44,
+                                    "the Look up button must be at least 44 points tall")
+
+        // The settings screen's Save action and visibility picker. Saving the
+        // unchanged loopback configuration closes the screen the way a user's
+        // save does, leaving the lookup screen to open history from.
+        let settingsAction = element(app, "settings.action")
+        XCTAssertTrue(settingsAction.waitForExistence(timeout: 10),
+                      "the Settings action must exist")
+        settingsAction.tap()
+        let save = element(app, "settings.save")
+        XCTAssertTrue(save.waitForExistence(timeout: 10), "the settings screen must show its Save")
+        XCTAssertGreaterThanOrEqual(save.frame.height, 44,
+                                    "the settings Save must be at least 44 points tall")
+        let picker = visibilityPicker(in: app)
+        XCTAssertTrue(picker.waitForExistence(timeout: 10),
+                      "the settings screen must show its target-language picker")
+        XCTAssertGreaterThanOrEqual(picker.frame.height, 44,
+                                    "the settings visibility picker must be at least 44 points tall")
+        save.tap()
+        XCTAssertTrue(wait(for: element(app, "lookup.input"), timeout: 20),
+                      "saving must return to the lookup screen")
+
+        // The history screen's scope picker.
+        let historyAction = element(app, "history.action")
+        XCTAssertTrue(historyAction.waitForExistence(timeout: 10),
+                      "the History action must exist")
+        historyAction.tap()
+        let scope = element(app, "history.scope")
+        XCTAssertTrue(scope.waitForExistence(timeout: 10),
+                      "the history screen must show its scope picker")
+        XCTAssertGreaterThanOrEqual(scope.frame.height, 44,
+                                    "the history scope picker must be at least 44 points tall")
     }
 
     /// AC2: a device with nothing configured has no lookup to show and one action that leads to

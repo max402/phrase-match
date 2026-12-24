@@ -495,9 +495,10 @@ struct AccessibilityBaselineTests {
                 "the history row's whole content must be tappable")
     }
 
-    /// The status indicators are named, not just drawn: every progress
-    /// indicator carries a localized accessible label, so a screen reader
-    /// hears the state instead of silence.
+    /// The status indicators are named, not just drawn: where no visible text
+    /// repeats the state, the indicator itself carries a localized accessible
+    /// label; where an adjacent Text already says it, the indicator is hidden
+    /// from VoiceOver so the state is announced once, through that text.
     @Test("AC1 Progress indicators are named, not just drawn")
     func progressIndicatorsAreNamed() {
         let previewLabels = accessibleLabels(in: PreviewCardView(preview: previewEvent(),
@@ -505,11 +506,14 @@ struct AccessibilityBaselineTests {
         #expect(previewLabels.contains("Looking up…"),
                 "the preview's progress indicator must be named")
 
-        let submittingLabels = accessibleLabels(in: LookupResultView(
+        // The submitting state's visible progress text is what VoiceOver
+        // announces; the spinner beside it is hidden, not labelled, so the
+        // wording is never read twice.
+        let submittingStrings = collectedStrings(in: LookupResultView(
             state: screenState(.submitting), targets: .both,
             onRetry: nil, onEdit: nil))
-        #expect(submittingLabels.contains("Looking up…"),
-                "the submitting state's progress indicator must be named")
+        #expect(submittingStrings.contains("Looking up…"),
+                "the submitting state must show its progress text")
     }
 
     // MARK: - AC2: headings and ranks read in logical order
@@ -804,7 +808,14 @@ struct AccessibilityBaselineTests {
                 "no minimum dimension may fall below 44 points: \(editorSizes)")
         #expect(editorSizes.contains(44), "the editor's controls must carry the floor")
 
-        // The history screen: the scope picker and the row.
+        // The history screen: its rows are buttons built inside `ForEach`
+        // closures — invisible to reflection, the way the row's identity is
+        // in the AC1 test — and the scope picker is the system's segmented
+        // control at its large size, which carries no reflected frame at all.
+        // The screen's hit floor is therefore pinned in the source: the row
+        // label carries the 44 pt frame and its content shape inside the
+        // Button, and the picker asks the system for the large control size.
+        // Whatever the built tree does reflect must not fall below 44 either.
         let store = TestCardStore()
         store.seedDeviceHistory([
             DeviceHistoryEntry(id: UUID(uuidString: "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB")!,
@@ -822,7 +833,19 @@ struct AccessibilityBaselineTests {
                                                              onEdit: { _ in }))
         #expect(historySizes.allSatisfy { $0 >= 44 },
                 "no minimum dimension may fall below 44 points: \(historySizes)")
-        #expect(historySizes.contains(44), "the history controls must carry the floor")
+
+        let historySource = try String(
+            contentsOf: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("PhraseMatch/Features/History/HistoryView.swift"),
+            encoding: .utf8)
+        #expect(historySource.contains(
+                ".frame(minWidth: 44, maxWidth: .infinity, minHeight: 44, alignment: .leading)\n"
+                    + "            .contentShape(Rectangle())"),
+                "the history row's hit area must be the frame inside its button label")
+        #expect(historySource.contains(".controlSize(.large)"),
+                "the scope picker must use the system's large control size")
     }
 
     // MARK: - AC5: the accessible text size
