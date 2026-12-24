@@ -19,6 +19,8 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
@@ -375,6 +377,105 @@ class AccountRecoveryIntegrationTest {
         assertNull(deletionRequestedAt(subject), "AC5: the confirmation is what clears the column")
     }
 
+    // ── regression: a deletion racing an ordinary sign-in is not bypassed ────
+
+    /**
+     * PR #307's review: the exchange used to read `deletion_requested_at`
+     * without locking the account row, so a normal sign-in could read a NULL
+     * snapshot, a concurrent deletion could then mark the account and revoke
+     * its sessions, and the sign-in would still refresh the profile and
+     * insert a fresh session — leaving the account pending deletion with a
+     * usable credential, bypassing the confirmation the route offers. The
+     * store now reads the principal id and the deletion request in one
+     * `SELECT ... FOR UPDATE` and holds that lock through the session
+     * issuance, so either the sign-in judges the deletion the delete
+     * committed, or the delete waits for the sign-in's transaction.
+     *
+     * Deterministic on PostgreSQL: an out-of-application transaction locks
+     * the account row with `SELECT ... FOR UPDATE` — which, unlike an
+     * `UPDATE`, sets no `xmax`, so the exchange's `ON CONFLICT DO NOTHING`
+     * insert skips without waiting — starts the sign-in, and observes it
+     * blocked on the row's lock before marking the deletion and committing.
+     * The fixed store is blocked at its locked read, before judging the
+     * deletion, and answers the 409 offer; the unfixed store — which had
+     * already read the deletion request as NULL — is blocked one statement
+     * later, on the profile refresh's `UPDATE`, and would answer the
+     * bypassing 201 with a session inserted behind the committed deletion.
+     */
+    @Test
+    fun `a deletion racing an ordinary sign in cannot be bypassed`() {
+        val subject = newSubject()
+        val app = startApp()
+        val account = signedInAccount(app, subject)
+
+        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val token = "gh290-race-token-" + UUID.randomUUID()
+        val nonce = prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
+        val pending = STORED_NOW.minus(Duration.ofDays(29))
+
+        val accountSessions = "SELECT count(*) FROM anonymous_sessions WHERE principal_id = ?"
+        val sessionsBefore = rowCount(accountSessions, UUID.fromString(account.principalId))
+
+        // An out-of-application transaction that holds the account row's lock
+        // — and nothing else yet: the deletion mark follows only once the
+        // sign-in is observed blocked, so the read it judges is forced.
+        val marker = DriverManager.getConnection(postgres.jdbcUrl, postgres.username, postgres.password)
+        marker.autoCommit = false
+        marker.prepareStatement(
+            "SELECT principal_id FROM google_accounts WHERE provider_subject = ? FOR UPDATE",
+        ).use { statement ->
+            statement.setObject(1, subject)
+            statement.executeQuery()
+        }
+
+        // The sign-in starts against the locked row.
+        val racing = CompletableFuture.supplyAsync { exchange(app.port, installation.credential, token) }
+
+        // Wait until the sign-in is actually waiting on the account row's
+        // lock, so neither the mark below nor the commit can race its read.
+        assertTrue(
+            waitUntil {
+                rowCount("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query ILIKE '%google_accounts%'") > 0
+            },
+            "the sign-in must block on the account row's lock",
+        )
+
+        // Mark the deletion now, in the transaction that holds the lock, and
+        // commit: the fixed store judges this committed request; the unfixed
+        // store read NULL before blocking and would sign the account in
+        // behind it.
+        marker.prepareStatement(
+            "UPDATE google_accounts SET deletion_requested_at = ?::timestamptz WHERE provider_subject = ?",
+        ).use { statement ->
+            statement.setObject(1, pending.toString())
+            statement.setObject(2, subject)
+            statement.executeUpdate()
+        }
+        marker.commit()
+        val offered = racing.get(30, TimeUnit.SECONDS)
+        marker.close()
+
+        assertEquals(409, offered.status.value(), "the sign-in judges the committed deletion, got: $offered")
+        assertEquals("account_deletion_pending", offered.body.path("code").asText(), "the race answers the 409 restore offer")
+        assertEquals(false, offered.body.path("retryable").asBoolean())
+        assertEquals(pending, deletionRequestedAt(subject), "the deletion request stands")
+        assertEquals(
+            1,
+            rowCount("SELECT count(*) FROM google_sign_in_nonces WHERE nonce_verifier = ?", SessionService.verifierOf(nonce)),
+            "the 409 rolled the nonce consumption back, as every other refusal does",
+        )
+        assertEquals(
+            sessionsBefore,
+            rowCount(accountSessions, UUID.fromString(account.principalId)),
+            "no session row was written behind the committed deletion",
+        )
+        assertEquals(
+            200,
+            current(app.port, installation.credential).status.value(),
+            "the caller's own session is still current",
+        )
+    }
+
     // ── harness ──────────────────────────────────────────────────────────────
 
     /** A provider subject of its own, so each test's account assertions cannot
@@ -589,6 +690,16 @@ class AccountRecoveryIntegrationTest {
                 result.getObject(1, OffsetDateTime::class.java)?.toInstant()
             }
         }
+    }
+
+    /** Polls [condition] every 50 ms until it holds or [timeout] passes. */
+    private fun waitUntil(timeout: Duration = Duration.ofSeconds(20), condition: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + timeout.toNanos()
+        while (System.nanoTime() < deadline) {
+            if (condition()) return true
+            Thread.sleep(50)
+        }
+        return false
     }
 
     /** Runs an UPDATE outside the application, returning how many rows it changed. */
