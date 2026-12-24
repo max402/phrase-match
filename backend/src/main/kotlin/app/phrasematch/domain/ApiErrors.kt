@@ -58,6 +58,15 @@ enum class ApiErrorCode(val wireValue: String, val status: Int, val retryable: B
     @JsonProperty("not_found")
     NOT_FOUND("not_found", 404, false),
 
+    // GH-290: signing in to an account whose deletion is confirmed and still
+    // inside its 30-day recovery window — the restore offer. The exchange
+    // route answers this 409 and writes nothing; the client confirms by
+    // posting the same request to the restore route. Like `admin_required`,
+    // this code belongs to the authenticated surface and is not in §4's v1
+    // table.
+    @JsonProperty("account_deletion_pending")
+    ACCOUNT_DELETION_PENDING("account_deletion_pending", 409, false),
+
     @JsonProperty("stale_revision")
     STALE_REVISION("stale_revision", 412, false),
 

@@ -77,6 +77,19 @@ import org.springframework.stereotype.Service
  * the only routes here; the anonymous-session routes, their credential format,
  * and their 401 convention stay as #155 left them, and the account session this
  * issues resolves through them.
+ *
+ * GH-290 adds the recovery half of #171's soft delete: signing in to an
+ * account whose `deletion_requested_at` is set and whose
+ * [RECOVERY_WINDOW] has not closed answers [AccountDeletionPendingException]
+ * — the route's 409 restore offer — with nothing written, because the throw
+ * rolls the exchange's transaction, nonce consumption included, back. The
+ * client confirms by posting the same request to the restore route, which
+ * calls this exchange with `restore = true`: inside the window the sign-in
+ * proceeds and clears `deletion_requested_at`; once the window has closed
+ * ([RECOVERY_WINDOW] or more past the request) the sign-in is the ordinary
+ * [GoogleTokenRejectedException] 401 on either route. The window's cutoff is
+ * computed here and handed to the store, so the storage tree never learns the
+ * window's length — only that the exchange refused.
  */
 @Service
 class GoogleAccountExchange(
@@ -117,11 +130,21 @@ class GoogleAccountExchange(
      * nonce [issueNonce] issued to [installation]: a token carrying none, or a
      * nonce this principal has not currently issued, is the same refusal.
      *
+     * GH-290: [restore] is the user's confirmation of the pending deletion.
+     * When the account's `deletion_requested_at` is set, the exchange refuses
+     * the sign-in as [AccountDeletionPendingException] unless [restore] is
+     * set, and refuses it as [GoogleTokenRejectedException] once
+     * [RECOVERY_WINDOW] has run past the deletion request — on either route,
+     * whatever [restore] says. A confirmed restore inside the window clears
+     * the column in the same transaction that issues the session. The cutoff
+     * is computed here from [RECOVERY_WINDOW] and passed to the store, which
+     * holds no knowledge of the window's length.
+     *
      * The returned [IssuedSession.principalId] is the account principal, which
      * is stable for that subject; the credential is new on every call and is
      * returned exactly once, here.
      */
-    fun exchangeGoogle(installation: SessionPrincipal, idToken: String): IssuedSession {
+    fun exchangeGoogle(installation: SessionPrincipal, idToken: String, restore: Boolean = false): IssuedSession {
         val identity = verifier.verify(idToken)
         val nonce = identity.nonce ?: throw GoogleTokenRejectedException("the ID token carries no nonce")
 
@@ -142,6 +165,12 @@ class GoogleAccountExchange(
             createdAt = now,
             expiresAt = expiresAt,
             nonceVerifier = SessionService.verifierOf(nonce),
+            restore = restore,
+            // The window's cutoff, computed here so the storage tree never
+            // learns the window's length: the account is recoverable while
+            // its deletion request is after this instant, and the sign-in is
+            // refused as the closed-window 401 at or before it.
+            recoveryCutoff = now.minus(RECOVERY_WINDOW),
         )
         return IssuedSession(accountPrincipalId, credential, expiresAt)
     }
@@ -149,8 +178,27 @@ class GoogleAccountExchange(
     companion object {
         /** How long an issued sign-in nonce stays spendable: five minutes. */
         val NONCE_TTL: Duration = Duration.ofMinutes(5)
+
+        /**
+         * GH-290: how long after `deletion_requested_at` a deleted account
+         * stays recoverable — 30 days, #171's window. A deletion request at
+         * or before `now - RECOVERY_WINDOW` has closed it: the sign-in is the
+         * ordinary 401 on both the sign-in and the restore route, and the
+         * purge after it is #291.
+         */
+        val RECOVERY_WINDOW: Duration = Duration.ofDays(30)
     }
 }
+
+/**
+ * GH-290: the exchange's restore offer — the account the sign-in names is
+ * awaiting deletion and its [GoogleAccountExchange.RECOVERY_WINDOW] has not
+ * closed. The route answers it with the 409 `account_deletion_pending`
+ * envelope and writes nothing: the throw leaves the exchange's transaction,
+ * nonce consumption included, to roll back, so the same ID token can be sent
+ * again — to the restore route, as the user's confirmation.
+ */
+class AccountDeletionPendingException : RuntimeException("the account is scheduled for deletion")
 
 /** A nonce this server has issued to one principal: the value, once, and its expiry. */
 data class IssuedNonce(val nonce: String, val expiresAt: Instant)
@@ -163,7 +211,8 @@ data class IssuedNonce(val nonce: String, val expiresAt: Instant)
  * One call is the whole exchange and it runs in one database transaction:
  * consume [nonceVerifier] for [installationPrincipalId] — the first statement,
  * and a nonce that matches no unexpired row of that principal fails the whole
- * exchange — then find or create the account for [identity]'s subject, refresh
+ * exchange — then find or create the account for [identity]'s subject, judge
+ * its pending deletion ([restore] and [recoveryCutoff], GH-290), refresh
  * its display profile, move [installationPrincipalId]'s history and preferences
  * rows to it unless that principal is itself already an account, end that
  * principal's live sessions, and insert the new session row naming the account
@@ -180,6 +229,16 @@ interface GoogleAccountStore {
      */
     fun insertNonce(nonceVerifier: String, principalId: UUID, createdAt: Instant, expiresAt: Instant)
 
+    /**
+     * GH-290: [restore] is the user's confirmation of the account's pending
+     * deletion, and [recoveryCutoff] is `createdAt - RECOVERY_WINDOW`, the
+     * instant from which the window has closed: a `deletion_requested_at` at
+     * or before it refuses the exchange as [GoogleTokenRejectedException] on
+     * either route, a later one refuses an unconfirmed sign-in as
+     * [AccountDeletionPendingException], and a confirmed one is cleared in
+     * this transaction. Either refusal rolls the whole transaction — the
+     * nonce consumption included — back.
+     */
     fun linkInstallation(
         installationPrincipalId: UUID,
         identity: VerifiedGoogleIdentity,
@@ -188,5 +247,7 @@ interface GoogleAccountStore {
         createdAt: Instant,
         expiresAt: Instant,
         nonceVerifier: String,
+        restore: Boolean,
+        recoveryCutoff: Instant,
     ): UUID
 }
