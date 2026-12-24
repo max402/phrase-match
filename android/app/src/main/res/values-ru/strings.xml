@@ -130,7 +130,7 @@
     <string name="editor_structure_diverged">Записи сохранённой карточки больше не совпадают со структурой вашего черновика, поэтому сохранение недоступно.</string>
     <string name="editor_discard_title">Отменить несохранённые изменения?</string>
     <string name="editor_discard_message">Ваши исправления ещё не сохранены. Выход отменит их.</string>
-    <string name="editor_discard_confirm">Отменить</string>
+    <string name="editor_discard_confirm">Сбросить изменения</string>
     <string name="editor_discard_dismiss">Продолжить редактирование</string>
 
     <string name="failure_invalid_input">Введите фразу для поиска.</string>
