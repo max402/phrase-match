@@ -189,6 +189,8 @@ class CardStoreIntegrationTest {
                 listOf("4", "scoped history preferences", true),
                 // GH-159: and the Google-account migration.
                 listOf("5", "google accounts", true),
+                // GH-171: and the account soft-delete migration.
+                listOf("6", "account soft delete", true),
             ),
             history,
         ) { "a clean database must be migrated by every shipped migration, all successful" }

@@ -1,5 +1,6 @@
 package app.phrasematch.storage
 
+import app.phrasematch.identity.AccountDeletionStore
 import app.phrasematch.identity.GoogleAccountStore
 import app.phrasematch.identity.GoogleTokenRejectedException
 import app.phrasematch.identity.SessionStore
@@ -39,11 +40,14 @@ import org.springframework.stereotype.Repository
  * GH-159 adds [GoogleAccountStore] to the same class because the sign-in
  * exchange needs the session rows, their principal, and the caller's nonce in
  * the same unit of work as the account and the transferred rows:
- * [linkInstallation] is the one place in this store that opens a transaction,
- * and it is the only way an account principal ever appears.
+ * [linkInstallation] is one place in this store that opens a transaction, and
+ * it is the only way an account principal ever appears. GH-171 adds
+ * [AccountDeletionStore] for the same reason in reverse: the soft delete needs
+ * the account row and the account's session rows in one transaction
+ * ([requestDeletion]).
  */
 @Repository
-class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStore {
+class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStore, AccountDeletionStore {
 
     private val dsl = DSL.using(dataSource, SQLDialect.POSTGRES)
 
@@ -185,6 +189,45 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
                 expiresAt,
                 nonceVerifier,
             )
+        }
+
+    /**
+     * GH-171: the soft delete in one jOOQ-managed transaction on one
+     * connection, in the style of [linkInstallation]. The account update is
+     * the transaction's first statement and its verdict: a principal
+     * `google_accounts` does not carry updates no row, so the transaction
+     * commits having written and revoked nothing and the answer is `false` —
+     * the anonymous case, which must leave the installation's live sessions
+     * live. Only a matched account row reaches the session delete, which
+     * removes every `anonymous_sessions` row of that principal, live or
+     * already expired: after a confirmed delete no credential of the account
+     * resolves, while another account's rows are untouched because both
+     * statements are scoped to [principalId]. The instant arrives already
+     * truncated to the microsecond `timestamptz` keeps ([AccountDeletion]
+     * truncates it, as [SessionService] and [GoogleAccountExchange] do) and
+     * is written as a UTC offset, like every other instant here.
+     */
+    override fun requestDeletion(principalId: UUID, requestedAt: Instant): Boolean =
+        translatingFailures("the account deletion was not recorded") {
+            dsl.transactionResult { configuration ->
+                val tx = DSL.using(configuration)
+
+                val updated = tx.update(accounts)
+                    .set(accounts.DELETION_REQUESTED_AT, requestedAt.atOffset(ZoneOffset.UTC))
+                    .where(accounts.PRINCIPAL_ID.eq(principalId))
+                    .execute()
+                if (updated == 0) {
+                    // Not an account: no google_accounts row to mark, and the
+                    // session rows below must not run, so the anonymous
+                    // caller keeps its live session.
+                    false
+                } else {
+                    tx.deleteFrom(sessions)
+                        .where(sessions.PRINCIPAL_ID.eq(principalId))
+                        .execute()
+                    true
+                }
+            }
         }
 
     /**

@@ -88,7 +88,10 @@ class ModuleDependenciesTest {
             // same unit of work as the session rows and the caller's nonce, the
             // verified identity value that seam is typed with, and the refusal
             // the seam's own nonce check raises — which stays that seam's
-            // verdict rather than becoming a storage failure.
+            // verdict rather than becoming a storage failure. GH-171 adds the
+            // soft-delete seam the deletion service works through, which
+            // JooqSessionStore implements in the one transaction that marks
+            // the account row and revokes the account's sessions.
             ("storage" to "identity") to listOf(
                 "app.phrasematch.identity.SessionStore",
                 "app.phrasematch.identity.StoredSession",
@@ -99,6 +102,7 @@ class ModuleDependenciesTest {
                 "app.phrasematch.identity.GoogleAccountStore",
                 "app.phrasematch.identity.VerifiedGoogleIdentity",
                 "app.phrasematch.identity.GoogleTokenRejectedException",
+                "app.phrasematch.identity.AccountDeletionStore",
             ),
         )
 
@@ -332,6 +336,28 @@ class ModuleDependenciesTest {
                 "app.phrasematch.identity.GoogleAccountExchange",
                 "app.phrasematch.storage.JooqSessionStore",
                 allowed = false,
+            ),
+            Example(
+                "GH-171: JooqSessionStore may depend on the AccountDeletionStore seam it " +
+                    "implements: the soft delete marks the account row and revokes the " +
+                    "account's sessions in one transaction",
+                "app.phrasematch.storage.JooqSessionStore",
+                "app.phrasematch.identity.AccountDeletionStore",
+                allowed = true,
+            ),
+            Example(
+                "GH-171: AccountDeletion may not depend on the JooqSessionStore that " +
+                    "implements its seam: identity's only outgoing cross-tree edge is towards domain",
+                "app.phrasematch.identity.AccountDeletion",
+                "app.phrasematch.storage.JooqSessionStore",
+                allowed = false,
+            ),
+            Example(
+                "GH-171: AccountDeletionController may depend on the AccountDeletion " +
+                    "service it routes to",
+                "app.phrasematch.http.AccountDeletionController",
+                "app.phrasematch.identity.AccountDeletion",
+                allowed = true,
             ),
         )
         for (example in examples) {
