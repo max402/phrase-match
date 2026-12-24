@@ -132,9 +132,11 @@ final class BootstrapUITests: XCTestCase {
 
     /// GH-72 AC4: the hit areas of the interactive controls are measured on
     /// the rendered UI, not read from the source: at the default text size the
-    /// primary action, the settings address field, Save and visibility picker,
-    /// and the history scope picker each occupy at least 44 points, and the
-    /// primary action at least 44 points wide.
+    /// primary action, the settings address field, Save and visibility picker
+    /// each occupy at least 44 points, and the primary action at least 44
+    /// points wide. The history screen's scope picker was measured here too,
+    /// until GH-294 removed it: the screen now opens on the device's own list,
+    /// which is what this test reaches and confirms.
     func testInteractiveControlsMeasureAtLeastFortyFourPoints() {
         let app = launch(overridingSettingsWith: Self.loopbackSettingsJSON)
         XCTAssertTrue(wait(for: element(app, "lookup.input"), timeout: 30),
@@ -172,16 +174,17 @@ final class BootstrapUITests: XCTestCase {
         XCTAssertTrue(wait(for: element(app, "lookup.input"), timeout: 20),
                       "saving must return to the lookup screen")
 
-        // The history screen's scope picker.
+        // The history screen: its scope picker is gone (GH-294), and the
+        // screen opens on the device's own list — reached through the History
+        // action, with the device list itself on screen.
         let historyAction = element(app, "history.action")
         XCTAssertTrue(historyAction.waitForExistence(timeout: 10),
                       "the History action must exist")
         historyAction.tap()
-        let scope = element(app, "history.scope")
-        XCTAssertTrue(scope.waitForExistence(timeout: 10),
-                      "the history screen must show its scope picker")
-        XCTAssertGreaterThanOrEqual(scope.frame.height, 44,
-                                    "the history scope picker must be at least 44 points tall")
+        XCTAssertTrue(element(app, "history.cached").waitForExistence(timeout: 10),
+                      "the history screen must open on the device's own list")
+        XCTAssertFalse(element(app, "history.scope").exists,
+                       "the history screen must not carry a scope picker")
     }
 
     /// AC2: a device with nothing configured has no lookup to show and one action that leads to

@@ -200,12 +200,15 @@ final class CardEditorUITests: XCTestCase {
 
         // AC1 (history side): the history surface's own Edit action opens the
         // editor for the selected card. The completed lookup recorded the
-        // device-history entry, so the device scope's row opens that card.
+        // device-history entry, and the screen opens on the device's own list
+        // (GH-294), so the device list's row opens that card directly.
         element(app, "history.action").tap()
-        let scopePicker = app.segmentedControls.matching(identifier: "history.scope").firstMatch
-        XCTAssertTrue(scopePicker.waitForExistence(timeout: 15),
-                      "the history action must open the history screen")
-        let deviceRow = app.staticTexts[Self.examplePhrase].firstMatch
+        XCTAssertTrue(element(app, "history.cached").waitForExistence(timeout: 15),
+                      "the history action must open the history screen on the device's own list")
+        // The row is queried inside the list, not off the app: the lookup
+        // screen still underneath shows the same phrase on the completed card.
+        let deviceRow = app.scrollViews["history.list"]
+            .staticTexts[Self.examplePhrase].firstMatch
         XCTAssertTrue(deviceRow.waitForExistence(timeout: 10),
                       "the completed lookup must have recorded a device-history entry")
         deviceRow.tap()

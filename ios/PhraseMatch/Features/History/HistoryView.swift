@@ -1,15 +1,17 @@
 import SwiftUI
 import PhraseMatchCore
 
-/// The history list screen (GH-121): the two collections kept apart, the rows
-/// the device has, and the list half of the surface's state.
+/// The history list screen (GH-121, GH-294): the rows the device has, and the
+/// list half of the surface's state. The screen shows the device's own
+/// submissions only — the iOS app has no sign-in, so the server's history
+/// belongs to no one here.
 ///
-/// The screen renders `HistoryCoordinator` and decides nothing: the scope it
-/// opens on is the coordinator's own (the device's submissions, which need no
-/// backend to be reachable — AC1), a scope tap is `refresh(scope:)`, a row tap
-/// is `select(cardID:)`, and Retry and Load more are `retry()` and
-/// `loadMore()` — each of which the coordinator itself refuses when the
-/// operation behind it does not permit it.
+/// The screen renders `HistoryCoordinator` and decides nothing: opening the
+/// history is `refresh(scope: .device)` — the only scope this screen ever
+/// asks for, while the coordinator keeps its server scope for a later
+/// sign-in — a row tap is `select(cardID:)`, and Retry and Load more are
+/// `retry()` and `loadMore()`, each of which the coordinator itself refuses
+/// when the operation behind it does not permit it.
 ///
 /// Rows carry the original phrase as the writer typed or the backend recorded
 /// it, and the lookup time in the device's locale (AC2); the row's identity is
@@ -21,10 +23,10 @@ import PhraseMatchCore
 /// nothing about the open card, and a failed card leaves the list's own state —
 /// message, rows and Retry — exactly where it was (AC4).
 ///
-/// The cached/offline caption says when the rows on screen are the copy this
-/// device saved rather than a fresh page: always in device scope, whose rows
-/// are the device's own record, and in server scope whenever the last list
-/// operation could not reach the backend and the rows shown are the cache's.
+/// The cached caption says the rows on screen are this device's own saved
+/// copy — which is all the device scope ever holds. The coordinator keeps a
+/// server scope for a later sign-in, and its caption rule for that scope
+/// (the cache's copy beside a failed fetch) stays with it.
 struct HistoryView: View {
     let coordinator: HistoryCoordinator
     let targets: TargetVisibility
@@ -50,13 +52,10 @@ struct HistoryView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            scopePicker
             cachedIndicator
-            // The rows are unbounded — the device keeps its history and the
-            // server publishes every cached row — so the list scrolls and its
-            // failure, Retry and Load more stay reachable past the screen
-            // height. The scope picker and the cached caption stay pinned
-            // above it.
+            // The rows are unbounded — the device keeps its history — so the
+            // list scrolls and its failure, Retry and Load more stay reachable
+            // past the screen height. The cached caption stays pinned above it.
             ScrollView {
                 listContent
             }
@@ -69,38 +68,12 @@ struct HistoryView: View {
         .onAppear {
             guard !hasOpened else { return }
             hasOpened = true
-            coordinator.refresh(scope: coordinator.scope)
+            // The device's own scope is the only scope this screen asks for
+            // (GH-294): the server's history is unreachable without a sign-in
+            // the app does not have, and the coordinator keeps its server
+            // scope for one later.
+            coordinator.refresh(scope: .device)
         }
-    }
-
-    // MARK: - The scope
-
-    /// The two collections, as a segmented control: **On this device** — what
-    /// this device submitted, read from its own store — and **Server** — the
-    /// backend's history for this device. Switching scope is a `refresh` on the
-    /// new scope; the coordinator's own default is the device's, which is what
-    /// opens the screen on (AC1).
-    private var scopePicker: some View {
-        // At least 44 points tall on every iOS version (GH-72, AC4).
-        TallSegmentedControl(
-            label: LocalizedStringResource("history.scope.label").resolved,
-            identifier: "history.scope",
-            segments: [
-                .init(value: HistoryScope.device,
-                      title: LocalizedStringResource("history.device").resolved),
-                .init(value: .server,
-                      title: LocalizedStringResource("history.server").resolved),
-            ],
-            selection: scopeBinding)
-    }
-
-    /// Reading the picker reads the coordinator's scope; choosing a segment is
-    /// the coordinator's `refresh(scope:)` and nothing else.
-    private var scopeBinding: Binding<HistoryScope> {
-        Binding(
-            get: { coordinator.scope },
-            set: { coordinator.refresh(scope: $0) }
-        )
     }
 
     // MARK: - The cached / offline caption
