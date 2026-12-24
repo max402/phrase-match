@@ -91,7 +91,12 @@ class ModuleDependenciesTest {
             // verdict rather than becoming a storage failure. GH-171 adds the
             // soft-delete seam the deletion service works through, which
             // JooqSessionStore implements in the one transaction that marks
-            // the account row and revokes the account's sessions.
+            // the account row and revokes the account's sessions. GH-290 adds
+            // the restore offer the exchange's recovery judgment raises from
+            // inside that transaction: the seam's verdict, like the 401 next
+            // to it, and the only new edge the recovery window adds — the
+            // window's length stays on the identity side, computed into the
+            // cutoff the exchange hands the store.
             ("storage" to "identity") to listOf(
                 "app.phrasematch.identity.SessionStore",
                 "app.phrasematch.identity.StoredSession",
@@ -103,6 +108,7 @@ class ModuleDependenciesTest {
                 "app.phrasematch.identity.VerifiedGoogleIdentity",
                 "app.phrasematch.identity.GoogleTokenRejectedException",
                 "app.phrasematch.identity.AccountDeletionStore",
+                "app.phrasematch.identity.AccountDeletionPendingException",
             ),
         )
 
@@ -357,6 +363,14 @@ class ModuleDependenciesTest {
                     "service it routes to",
                 "app.phrasematch.http.AccountDeletionController",
                 "app.phrasematch.identity.AccountDeletion",
+                allowed = true,
+            ),
+            Example(
+                "GH-290: JooqSessionStore may depend on the AccountDeletionPendingException " +
+                    "the exchange's recovery judgment raises: the seam's own verdict, " +
+                    "like the GoogleTokenRejectedException beside it",
+                "app.phrasematch.storage.JooqSessionStore",
+                "app.phrasematch.identity.AccountDeletionPendingException",
                 allowed = true,
             ),
         )

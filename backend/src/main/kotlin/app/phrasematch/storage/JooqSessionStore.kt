@@ -1,5 +1,6 @@
 package app.phrasematch.storage
 
+import app.phrasematch.identity.AccountDeletionPendingException
 import app.phrasematch.identity.AccountDeletionStore
 import app.phrasematch.identity.GoogleAccountStore
 import app.phrasematch.identity.GoogleTokenRejectedException
@@ -140,6 +141,17 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
      *    the account's stable part, and the profile is whatever the token in
      *    hand says.
      *
+     * GH-290 inserts the recovery-window judgment between steps 2 and 3: a
+     * non-null `deletion_requested_at` at or before `recoveryCutoff` is the
+     * closed window and refuses the exchange as [GoogleTokenRejectedException]
+     * on either route; a non-null value after the cutoff refuses an
+     * unconfirmed sign-in (`!restore`) as [AccountDeletionPendingException],
+     * the route's 409 restore offer; and a confirmed one (`restore`) is set
+     * to NULL in this transaction, which is the restore. Either refusal
+     * throws out of the transaction, so the consumed nonce row and every
+     * statement above roll back with it — which is what keeps the offer's
+     * nonce spendable by the confirming request.
+     *
      * Steps 4 and 5 are the migration, and they run only when the calling
      * principal is not itself an account: `google_accounts` carrying its
      * `principal_id` is exactly what "this caller has already signed in" means.
@@ -179,6 +191,8 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
         createdAt: Instant,
         expiresAt: Instant,
         nonceVerifier: String,
+        restore: Boolean,
+        recoveryCutoff: Instant,
     ): UUID =
         translatingFailures("the sign-in exchange failed") {
             exchangeInOneTransaction(
@@ -189,6 +203,8 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
                 createdAt,
                 expiresAt,
                 nonceVerifier,
+                restore,
+                recoveryCutoff,
             )
         }
 
@@ -267,6 +283,8 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
         createdAt: Instant,
         expiresAt: Instant,
         nonceVerifier: String,
+        restore: Boolean,
+        recoveryCutoff: Instant,
     ): UUID =
         dsl.transactionResult { configuration ->
             val tx = DSL.using(configuration)
@@ -295,6 +313,41 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
                 .where(accounts.PROVIDER_SUBJECT.eq(identity.subject))
                 .fetchOne(accounts.PRINCIPAL_ID)
                 ?: error("no account row for verified subject \"${identity.subject}\" after the exchange's insert")
+
+            // GH-290: the recovery-window judgment, between reading the
+            // account's principal id and refreshing its display profile. The
+            // cutoff arrives from the identity side, so this store never
+            // learns the window's length — only that the exchange refused.
+            // Both refusals throw out of the transaction, which rolls the
+            // consumed nonce row and the account insert-or-refresh above
+            // back: the offer leaves the nonce spendable, and the closed
+            // window leaves everything untouched.
+            val deletionRequestedAt = tx.select(accounts.DELETION_REQUESTED_AT)
+                .from(accounts)
+                .where(accounts.PRINCIPAL_ID.eq(accountPrincipalId))
+                .fetchOne()
+                ?.get(accounts.DELETION_REQUESTED_AT, Instant::class.java)
+            if (deletionRequestedAt != null) {
+                if (!deletionRequestedAt.isAfter(recoveryCutoff)) {
+                    // The window closed at or before this instant: neither
+                    // the sign-in route nor the confirming restore recovers
+                    // it, and the ordinary 401 refusal writes nothing.
+                    throw GoogleTokenRejectedException(
+                        "the account's 30-day recovery window has closed"
+                    )
+                }
+                if (!restore) {
+                    // The restore offer: 409 account_deletion_pending, with
+                    // the nonce rolled back so the same token can confirm.
+                    throw AccountDeletionPendingException()
+                }
+                // The user confirmed inside the window: this is the restore,
+                // in the same transaction that issues the session.
+                tx.update(accounts)
+                    .setNull(accounts.DELETION_REQUESTED_AT)
+                    .where(accounts.PRINCIPAL_ID.eq(accountPrincipalId))
+                    .execute()
+            }
 
             tx.update(accounts)
                 .set(accounts.EMAIL, identity.email)

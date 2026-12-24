@@ -2,6 +2,7 @@ package app.phrasematch.http
 
 import app.phrasematch.domain.ApiErrorCode
 import app.phrasematch.domain.DomainJson
+import app.phrasematch.identity.AccountDeletionPendingException
 import app.phrasematch.identity.GoogleAccountExchange
 import app.phrasematch.identity.GoogleTokenRejectedException
 import app.phrasematch.identity.SessionPrincipal
@@ -38,7 +39,16 @@ import org.springframework.web.bind.annotation.RestController
  * - `POST /api/v2/sessions/google` (#159) exchanges the caller's session and a
  *   Google ID token for an account session. The credential it returns resolves
  *   through the current route like any other, and its `principalId` is the
- *   account principal the verified subject belongs to.
+ *   account principal the verified subject belongs to. GH-290 adds one answer:
+ *   an account still awaiting deletion inside its 30-day recovery window is
+ *   the 409 `account_deletion_pending` restore offer, with nothing written.
+ * - `POST /api/v2/sessions/google/restore` (#290) is the user's confirmation:
+ *   the same headers, body, validation, and responses as the exchange route,
+ *   calling the same exchange with `restore = true`. Inside the window it
+ *   answers 201 like any sign-in and clears the pending deletion; once the
+ *   window has closed it is the exchange route's 401, as is an unconfirmed
+ *   sign-in's — the route changes nothing about *what* signs in, only about
+ *   what the pending account answers.
  *
  * The `/api/v2` tree sits behind the same [ApiRequestGuard] as `/api/v1`:
  * the loopback Host/Origin check and the request-body cap stay a network
@@ -145,7 +155,13 @@ class IdentityController(
      *   or a nonce that is absent from the token, never issued, issued to
      *   another principal, expired, or already spent. The same envelope the
      *   session routes already use, with the check that refused, never the
-     *   token.
+     *   token. GH-290: an account whose 30-day recovery window has closed is
+     *   this 401 on this route as on the restore route.
+     * - 409 `account_deletion_pending` — GH-290: the account the token names
+     *   is confirmed for deletion and still inside its recovery window. This
+     *   is the restore offer: nothing is written, the request's nonce rolls
+     *   back with the exchange, and the client confirms by posting the same
+     *   request to [restoreGoogleAccount].
      * - 400 `invalid_request`, 415 `unsupported_media_type` — the §4 envelope
      *   for a body this route cannot read.
      * - 503 `storage_failure` — the exchange's transaction failed; nothing was
@@ -160,6 +176,37 @@ class IdentityController(
         @RequestHeader(name = "Authorization", required = false) authorization: String?,
         @RequestHeader(name = "Content-Type", required = false) contentType: String?,
         @RequestBody(required = false) body: String?,
+    ): ResponseEntity<String> = googleExchange(authorization, contentType, body, restore = false)
+
+    /**
+     * GH-290: the user's confirmation of a pending deletion — the same
+     * headers, body, validation, and responses as [exchangeGoogleIdentity],
+     * calling the same exchange with `restore = true`. Inside the recovery
+     * window it answers 201 like any sign-in and clears
+     * `deletion_requested_at` in the exchange's transaction; with the window
+     * closed, or the account not awaiting deletion at all, it is the same
+     * answer the sign-in route gives — a plain sign-in for an active account,
+     * the 401 for a closed window. The 409 restore offer never answers here:
+     * this route *is* the confirmation.
+     */
+    @PostMapping("/google/restore")
+    fun restoreGoogleAccount(
+        @RequestHeader(name = "Authorization", required = false) authorization: String?,
+        @RequestHeader(name = "Content-Type", required = false) contentType: String?,
+        @RequestBody(required = false) body: String?,
+    ): ResponseEntity<String> = googleExchange(authorization, contentType, body, restore = true)
+
+    /**
+     * The one exchange handler behind both routes: everything the ticket's
+     * "same headers, body, validation and responses" means, with the only
+     * difference being the `restore` flag the exchange's recovery judgment
+     * reads.
+     */
+    private fun googleExchange(
+        authorization: String?,
+        contentType: String?,
+        body: String?,
+        restore: Boolean,
     ): ResponseEntity<String> {
         val installation = bearerPrincipal(authorization)
             ?: return apiErrorEnvelope(
@@ -192,7 +239,15 @@ class IdentityController(
         }
 
         val issued = try {
-            googleAccounts.exchangeGoogle(installation, idToken)
+            googleAccounts.exchangeGoogle(installation, idToken, restore)
+        } catch (failure: AccountDeletionPendingException) {
+            // GH-290: the restore offer — the account is awaiting deletion
+            // inside its recovery window, and this route only offers it on
+            // the sign-in route (the restore route *is* the confirmation).
+            return apiErrorEnvelope(
+                ApiErrorCode.ACCOUNT_DELETION_PENDING,
+                "this account is scheduled for deletion; confirm to restore it",
+            )
         } catch (failure: GoogleTokenRejectedException) {
             // The refusal reason is this service's own fixed wording; the
             // credential the caller submitted is never echoed back.
