@@ -3,6 +3,7 @@ package dev.phrasematch.android.ui
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -10,6 +11,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.phrasematch.android.R
 import dev.phrasematch.android.lookup.MobileFailure
@@ -37,16 +41,23 @@ fun FailureMessage(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        // The failure's verdict (GH-58/13): explicit text naming the
+        // situation — never the error color alone — announced once, on
+        // change, through a polite live region.
         Text(
             text = failureMessage(failure),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.error,
-            modifier = Modifier.testTag("failure.message"),
+            modifier = Modifier
+                .testTag("failure.message")
+                .semantics { liveRegion = LiveRegionMode.Polite },
         )
         if (onRetry != null && failure.retryable) {
             Button(
                 onClick = onRetry,
-                modifier = Modifier.testTag("lookup.retry"),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("lookup.retry"),
             ) { Text(stringResource(R.string.lookup_retry)) }
         }
     }

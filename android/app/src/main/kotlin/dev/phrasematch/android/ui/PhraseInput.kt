@@ -3,6 +3,7 @@ package dev.phrasematch.android.ui
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
@@ -48,11 +49,15 @@ fun PhraseInput(
             keyboardActions = KeyboardActions(onSearch = { onSubmit() }),
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = 48.dp)
                 .testTag("lookup.input"),
         )
         Button(
             onClick = onSubmit,
-            modifier = Modifier.testTag("lookup.submit"),
+            // GH-58/13: the 48 × 48 dp minimum interactive target.
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag("lookup.submit"),
         ) { Text(stringResource(R.string.lookup_submit)) }
     }
 }

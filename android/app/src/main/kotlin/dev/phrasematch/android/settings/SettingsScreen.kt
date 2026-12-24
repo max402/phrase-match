@@ -5,8 +5,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
@@ -23,6 +28,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.phrasematch.android.R
 import dev.phrasematch.android.configuration.AppSettings
@@ -51,14 +61,23 @@ fun SettingsScreen(
 
     MaterialTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
+            // GH-58/13: the screen scrolls and pads for the software
+            // keyboard, so every field and control stays reachable at any
+            // font scale and with the keyboard open.
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .safeDrawingPadding()
+                    .imePadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(text = stringResource(R.string.settings_title), style = MaterialTheme.typography.headlineSmall)
+                Text(
+                    text = stringResource(R.string.settings_title),
+                    style = MaterialTheme.typography.headlineSmall,
+                    modifier = Modifier.semantics { heading() },
+                )
 
                 TextField(
                     value = urlText,
@@ -67,10 +86,14 @@ fun SettingsScreen(
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 48.dp)
                         .testTag("settings.url"),
                 )
 
-                Text(text = stringResource(R.string.settings_targets_label))
+                Text(
+                    text = stringResource(R.string.settings_targets_label),
+                    modifier = Modifier.semantics { heading() },
+                )
                 TargetRow(
                     label = stringResource(R.string.settings_target_both),
                     selected = targets == TargetVisibility.BOTH,
@@ -91,10 +114,14 @@ fun SettingsScreen(
                 )
 
                 if (error != null) {
+                    // The rejection (GH-58/13): named text, never color
+                    // alone, announced once, on change.
                     Text(
                         text = error,
                         color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.testTag("settings.error"),
+                        modifier = Modifier
+                            .testTag("settings.error")
+                            .semantics { liveRegion = LiveRegionMode.Polite },
                     )
                 }
 
@@ -109,17 +136,23 @@ fun SettingsScreen(
                                 ),
                             )
                         },
-                        modifier = Modifier.testTag("settings.save"),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("settings.save"),
                     ) { Text(stringResource(R.string.settings_save)) }
 
                     Button(
                         onClick = { onSave(settings.copy(baseUrl = null, targets = targets)) },
-                        modifier = Modifier.testTag("settings.clear"),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("settings.clear"),
                     ) { Text(stringResource(R.string.settings_clear)) }
 
                     TextButton(
                         onClick = onBack,
-                        modifier = Modifier.testTag("settings.back"),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("settings.back"),
                     ) { Text(stringResource(R.string.settings_back)) }
                 }
             }
@@ -127,14 +160,22 @@ fun SettingsScreen(
     }
 }
 
+/** One target choice (GH-58/13): the whole labeled row is the single tap
+ *  target — at least 48 × 48 dp — announced as a radio button carrying its
+ *  label, so the control has an accessible name and a larger target than
+ *  the bare radio dot. */
 @Composable
 private fun TargetRow(label: String, selected: Boolean, onSelect: () -> Unit, tag: String) {
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-        RadioButton(
-            selected = selected,
-            onClick = onSelect,
-            modifier = Modifier.testTag(tag),
-        )
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .selectable(selected = selected, onClick = onSelect, role = Role.RadioButton)
+            .testTag(tag),
+    ) {
+        RadioButton(selected = selected, onClick = null)
         Text(text = label)
     }
 }

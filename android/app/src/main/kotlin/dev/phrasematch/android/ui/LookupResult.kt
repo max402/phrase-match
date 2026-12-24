@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -14,6 +15,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.phrasematch.android.R
 import dev.phrasematch.android.configuration.TargetVisibility
@@ -104,7 +108,10 @@ fun LookupResult(
                     val openEditor = onEdit
                     Button(
                         onClick = { openEditor(UUID.fromString(lookup.result.card.id)) },
-                        modifier = Modifier.testTag("card.edit"),
+                        // GH-58/13: the 48 × 48 dp minimum interactive target.
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("card.edit"),
                     ) { Text(stringResource(R.string.card_edit)) }
                 }
             }
@@ -130,7 +137,13 @@ private fun ProgressRow() {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier.testTag("lookup.progress"),
+        // A meaningful status change with an explicit text (GH-58/13): a
+        // polite live region announces it once, on change — the indeterminate
+        // progress never depends on color alone, and identical recompositions
+        // of the same state do not re-announce.
+        modifier = Modifier
+            .testTag("lookup.progress")
+            .semantics { liveRegion = LiveRegionMode.Polite },
     ) {
         CircularProgressIndicator(
             modifier = Modifier.size(20.dp),
@@ -155,6 +168,9 @@ private fun CachedSection(state: LookupScreenState, targets: TargetVisibility) {
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        // The cached/offline status (GH-58/13): explicit text naming the
+        // copy's status, announced on change through a polite live region —
+        // never color alone.
         Text(
             text = stringResource(
                 if (state.isRefreshing) R.string.lookup_cached_refreshing
@@ -162,7 +178,9 @@ private fun CachedSection(state: LookupScreenState, targets: TargetVisibility) {
             ),
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.secondary,
-            modifier = Modifier.testTag("lookup.cached"),
+            modifier = Modifier
+                .testTag("lookup.cached")
+                .semantics { liveRegion = LiveRegionMode.Polite },
         )
         CardDetail(card = requireNotNull(state.cachedCard), targets = targets)
     }

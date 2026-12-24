@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -21,7 +22,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.phrasematch.android.R
 import dev.phrasematch.android.contract.HistoryItem
@@ -63,28 +67,37 @@ fun HistoryScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            // GH-58/13: the 48 × 48 dp minimum interactive target on both
+            // scope chips; each stays a named control reporting its selection.
             FilterChip(
                 selected = state.scope == HistoryScope.DEVICE,
                 onClick = { onScopeChange(HistoryScope.DEVICE) },
                 label = { Text(stringResource(R.string.history_device)) },
-                modifier = Modifier.testTag("history.device"),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("history.device"),
             )
             FilterChip(
                 selected = state.scope == HistoryScope.SERVER,
                 onClick = { onScopeChange(HistoryScope.SERVER) },
                 label = { Text(stringResource(R.string.history_server)) },
-                modifier = Modifier.testTag("history.server"),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("history.server"),
             )
         }
 
         if (state.offline) {
             // A fact about the device, said beside whatever it still holds:
-            // the rows below are the copies saved here.
+            // the rows below are the copies saved here. Explicit text (never
+            // color alone) announced once, on change (GH-58/13).
             Text(
                 text = stringResource(R.string.history_offline),
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.secondary,
-                modifier = Modifier.testTag("history.offline"),
+                modifier = Modifier
+                    .testTag("history.offline")
+                    .semantics { liveRegion = LiveRegionMode.Polite },
             )
         }
 
@@ -102,7 +115,13 @@ fun HistoryScreen(
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.testTag("history.loading"),
+                // Explicit in-progress text with a polite live region
+                // (GH-58/13): announced once, on change — never the
+                // indicator alone, and identical recompositions do not
+                // re-announce.
+                modifier = Modifier
+                    .testTag("history.loading")
+                    .semantics { liveRegion = LiveRegionMode.Polite },
             ) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(20.dp),
@@ -130,7 +149,9 @@ fun HistoryScreen(
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.testTag("history.loadingMore"),
+                    modifier = Modifier
+                        .testTag("history.loadingMore")
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                 ) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(20.dp),
@@ -150,7 +171,9 @@ fun HistoryScreen(
                 Button(
                     onClick = onLoadMore,
                     enabled = !state.loadingMore && !state.offline,
-                    modifier = Modifier.testTag("history.loadMore"),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("history.loadMore"),
                 ) { Text(stringResource(R.string.history_load_more)) }
             }
         }
@@ -227,21 +250,24 @@ private fun ColumnScope.ServerHistoryList(
 }
 
 /** One history row: the entry's phrase exactly as it was kept and the
- *  entry's own time, tapping it selects the card it points to. */
+ *  entry's own time, tapping it selects the card it points to.
+ *
+ *  GH-58/13: the row is a named button — the phrase and the time are read
+ *  in that order — it wraps at every width (no line limit, no ellipsis)
+ *  and measures at least 48 × 48 dp. */
 @Composable
 private fun HistoryRow(phrase: String, time: String, onClick: () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, onClick = onClick)
+            .heightIn(min = 48.dp)
             .padding(vertical = 8.dp)
             .testTag("history.row"),
     ) {
         Text(
             text = phrase,
             style = MaterialTheme.typography.bodyLarge,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.testTag("history.row.phrase"),
         )
         Text(

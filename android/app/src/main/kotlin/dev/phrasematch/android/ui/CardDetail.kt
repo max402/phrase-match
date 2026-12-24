@@ -10,6 +10,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.phrasematch.android.R
 import dev.phrasematch.android.configuration.TargetVisibility
@@ -36,10 +38,15 @@ fun CardDetail(card: CardEnvelope, targets: TargetVisibility, modifier: Modifier
             .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        // The card's title and every section heading below carry heading
+        // semantics (GH-58/13), so a screen reader can navigate the card by
+        // heading in its reading order.
         Text(
             text = content.source.phrase,
             style = MaterialTheme.typography.headlineSmall,
-            modifier = Modifier.testTag("card.source.phrase"),
+            modifier = Modifier
+                .testTag("card.source.phrase")
+                .semantics { heading() },
         )
 
         Text(
@@ -57,7 +64,9 @@ fun CardDetail(card: CardEnvelope, targets: TargetVisibility, modifier: Modifier
             Text(
                 text = stringResource(R.string.card_usage_notes_label),
                 style = MaterialTheme.typography.titleSmall,
-                modifier = Modifier.testTag("card.usageNotes.heading"),
+                modifier = Modifier
+                    .testTag("card.usageNotes.heading")
+                    .semantics { heading() },
             )
             content.usageNotes.forEachIndexed { index, note ->
                 Text(
@@ -75,7 +84,9 @@ fun CardDetail(card: CardEnvelope, targets: TargetVisibility, modifier: Modifier
         Text(
             text = stringResource(R.string.card_origin_label),
             style = MaterialTheme.typography.titleSmall,
-            modifier = Modifier.testTag("card.origin.heading"),
+            modifier = Modifier
+                .testTag("card.origin.heading")
+                .semantics { heading() },
         )
         Text(
             text = originStatusLabel(content.origin.status),

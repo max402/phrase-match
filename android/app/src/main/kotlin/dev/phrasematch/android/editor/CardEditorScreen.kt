@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -26,6 +27,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.phrasematch.android.R
@@ -95,7 +100,10 @@ fun CardEditorScreen(
     ) {
         Button(
             onClick = requestBack,
-            modifier = Modifier.testTag("editor.back"),
+            // GH-58/13: the 48 × 48 dp minimum interactive target.
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag("editor.back"),
         ) { Text(stringResource(R.string.editor_back)) }
 
         val draft = state.draft
@@ -130,11 +138,15 @@ fun CardEditorScreen(
                 // *failed* has already answered — badly — so the failure
                 // above stands alone and the deliberate Reload is the way to
                 // a revision worth submitting against.
+                // Explicit conflict status (GH-58/13): named text, never
+                // color alone, announced once, on change.
                 Text(
                     text = stringResource(R.string.editor_conflict_pending),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.testTag("editor.conflict.pending"),
+                    modifier = Modifier
+                        .testTag("editor.conflict.pending")
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
 
@@ -165,11 +177,20 @@ fun CardEditorScreen(
                 // conflict says so first — the comparison below is the
                 // evidence, this is the fact.
                 if (state.phase == CardEditPhase.CONFLICT) {
+                    // The conflict fact (GH-58/13): a heading so the
+                    // comparison below is navigable to it, announced once,
+                    // on change — the comparison is the evidence, this is
+                    // the fact.
                     Text(
                         text = stringResource(R.string.editor_conflict),
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.testTag("editor.conflict.heading"),
+                        modifier = Modifier
+                            .testTag("editor.conflict.heading")
+                            .semantics {
+                                heading()
+                                liveRegion = LiveRegionMode.Polite
+                            },
                     )
                 }
                 ConflictReview(
@@ -192,13 +213,17 @@ fun CardEditorScreen(
     }
 }
 
-/** A progress line: the editor's one loading and saving affordance. */
+/** A progress line: the editor's one loading and saving affordance.
+ *  Explicit in-progress text with a polite live region (GH-58/13):
+ *  announced once, on change, never on identical recompositions. */
 @Composable
 private fun EditorProgress(text: String, tag: String) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier.testTag(tag),
+        modifier = Modifier
+            .testTag(tag)
+            .semantics { liveRegion = LiveRegionMode.Polite },
     ) {
         CircularProgressIndicator(modifier = Modifier.size(20.dp))
         Text(
@@ -270,10 +295,17 @@ private fun CardEditorForm(
                 .testTag("editor.validation"),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            // The draft's verdict (GH-58/13): a heading over the issues,
+            // named text rather than color, announced once, on change.
             Text(
                 text = stringResource(R.string.editor_validation_heading),
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.error,
+                modifier = Modifier
+                    .semantics {
+                        heading()
+                        liveRegion = LiveRegionMode.Polite
+                    },
             )
             validationErrors.forEachIndexed { index, issue ->
                 Text(
@@ -295,11 +327,15 @@ private fun CardEditorForm(
                 .testTag("editor.target.$targetIndex"),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            // A target heading like every other (GH-58/13): heading
+            // semantics so the form is navigable by heading.
             Text(
                 text = targetLanguageLabel(target.language),
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.secondary,
-                modifier = Modifier.testTag("editor.target.heading"),
+                modifier = Modifier
+                    .testTag("editor.target.heading")
+                    .semantics { heading() },
             )
 
             target.variants.forEachIndexed { variantIndex, variant ->
@@ -374,6 +410,7 @@ private fun CardEditorForm(
                     text = stringResource(R.string.card_warnings_label),
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.semantics { heading() },
                 )
                 target.warnings.forEachIndexed { warningIndex, warning ->
                     Column(
@@ -427,6 +464,7 @@ private fun CardEditorForm(
                 text = stringResource(R.string.card_usage_notes_label),
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.semantics { heading() },
             )
             draft.usageNotes.forEachIndexed { noteIndex, note ->
                 EditorTextField(
@@ -461,6 +499,7 @@ private fun CardEditorForm(
             text = stringResource(R.string.card_origin_label),
             style = MaterialTheme.typography.titleSmall,
             color = MaterialTheme.colorScheme.secondary,
+            modifier = Modifier.semantics { heading() },
         )
         EditorTextField(
             value = draft.origin.status,
@@ -488,16 +527,21 @@ private fun CardEditorForm(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        // GH-58/13: the 48 × 48 dp minimum interactive target on both.
         Button(
             onClick = onSave,
             enabled = canSubmit,
-            modifier = Modifier.testTag("editor.save"),
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag("editor.save"),
         ) { Text(stringResource(R.string.editor_save)) }
 
         Button(
             onClick = onReload,
             enabled = canReload,
-            modifier = Modifier.testTag("editor.reload"),
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag("editor.reload"),
         ) { Text(stringResource(R.string.editor_reload)) }
     }
 }

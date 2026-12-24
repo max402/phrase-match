@@ -10,6 +10,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.phrasematch.android.R
 import dev.phrasematch.android.contract.CardTarget
@@ -30,15 +32,19 @@ fun TargetSection(target: CardTarget) {
             .padding(vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
+        // The section heading (GH-58/13): a semantic heading so a screen
+        // reader can navigate to it, announced before the variants below.
         Text(
             text = targetLanguageLabel(target.language),
             style = MaterialTheme.typography.titleSmall,
             color = MaterialTheme.colorScheme.secondary,
-            modifier = Modifier.testTag("card.target.heading"),
+            modifier = Modifier
+                .testTag("card.target.heading")
+                .semantics { heading() },
         )
 
         target.variants.forEachIndexed { index, variant ->
-            VariantCard(variant = variant, rank = index + 1)
+            VariantCard(variant = variant, rank = index + 1, language = target.language)
         }
 
         if (target.warnings.isNotEmpty()) {
@@ -46,7 +52,9 @@ fun TargetSection(target: CardTarget) {
                 text = stringResource(R.string.card_warnings_label),
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.error,
-                modifier = Modifier.testTag("card.warnings.heading"),
+                modifier = Modifier
+                    .testTag("card.warnings.heading")
+                    .semantics { heading() },
             )
             target.warnings.forEachIndexed { index, warning ->
                 Column(
