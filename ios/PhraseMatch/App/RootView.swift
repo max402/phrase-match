@@ -242,7 +242,10 @@ struct RootView: View {
             NavigationLink {
                 SettingsView(model: model)
             } label: {
+                // The 44 pt hit floor, inside the label (GH-72, AC4).
                 Text(LocalizedStringResource("app.settings").resolved)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .accessibilityIdentifier("settings.action")
         }

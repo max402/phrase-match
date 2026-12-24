@@ -407,12 +407,27 @@ struct CardEditorView: View {
     /// its note.
     private var originSection: some View {
         editorSection(LocalizedStringResource("editor.origin.title").resolved) {
-            Picker(LocalizedStringResource("editor.origin.status.label").resolved,
-                   selection: textBinding({ $0.origin.status },
-                                          { $0.origin.status = $1 })) {
-                Text(LocalizedStringResource("card.origin.imagery").resolved).tag("imagery")
-                Text(LocalizedStringResource("card.origin.unknown").resolved).tag("unknown")
+            // A menu holding the picker, so the hit area is this app's own
+            // label at no less than 44 × 44 points (GH-72, AC4).
+            let status = textBinding({ $0.origin.status }, { $0.origin.status = $1 })
+            let statusName = LocalizedStringResource("editor.origin.status.label").resolved
+            let statusValue = CardPresentation.localizedOriginLabel(status.wrappedValue)
+            Menu {
+                Picker(statusName, selection: status) {
+                    Text(LocalizedStringResource("card.origin.imagery").resolved).tag("imagery")
+                    Text(LocalizedStringResource("card.origin.unknown").resolved).tag("unknown")
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(statusValue)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .accessibilityHidden(true)
+                }
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
             }
+            .accessibilityLabel(statusName)
+            .accessibilityValue(statusValue)
             .accessibilityIdentifier("editor.originStatus")
             labeledField(LocalizedStringResource("editor.origin.note").resolved) {
                 TextField("", text: textBinding({ $0.origin.note },
@@ -492,7 +507,8 @@ struct CardEditorView: View {
     /// above it, the way the Mac editor captions each field. The field takes
     /// the caption as its accessibility label, so VoiceOver names it on focus,
     /// and keeps its own accessibility identifier. Every field's tappable
-    /// area is at least 44 points tall (GH-72, AC4).
+    /// area is at least 44 points tall, and a tap anywhere in it focuses the
+    /// field (GH-72, AC4).
     private func labeledField<Content: View>(
         _ caption: String,
         @ViewBuilder _ field: () -> Content
@@ -503,8 +519,7 @@ struct CardEditorView: View {
                 .foregroundStyle(.secondary)
             field()
                 .accessibilityLabel(caption)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+                .modifier(TapToFocus())
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
