@@ -30,7 +30,8 @@ import okhttp3.RequestBody
 import okhttp3.Response
 import okio.BufferedSink
 
-// The OkHttp implementation of [IdentityClient] (GH-254), following
+// The OkHttp implementation of [IdentityClient] (GH-254; the four identity
+// routes moved to /api/v1 in #288), following
 // network/JsonCardTransport.kt's delivery rules: the shared client built by
 // [newHttpClient], path segments appended with `addEncodedPathSegments` under
 // the endpoint's path prefix (never `resolve`), a one-shot body for the
@@ -52,7 +53,7 @@ import okio.BufferedSink
 //   [ClientFailure.Timeout], and an outer cancellation of the calling
 //   coroutine propagates unchanged.
 
-/** [IdentityClient] over the shared OkHttp client: four `/api/v2/sessions`
+/** [IdentityClient] over the shared OkHttp client: four `/api/v1/sessions`
  *  routes, decoded with kotlinx.serialization and [ignoreUnknownKeys] left
  *  off (unknown properties are refusals, not forward-compatible extras), and
  *  every failure typed as a [ClientFailure]. */
@@ -280,10 +281,10 @@ class OkHttpIdentityClient(
     private data class ExchangeBody(val idToken: String)
 
     private companion object {
-        const val ANONYMOUS_PATH = "api/v2/sessions/anonymous"
-        const val CURRENT_PATH = "api/v2/sessions/current"
-        const val GOOGLE_NONCE_PATH = "api/v2/sessions/google/nonce"
-        const val GOOGLE_EXCHANGE_PATH = "api/v2/sessions/google"
+        const val ANONYMOUS_PATH = "api/v1/sessions/anonymous"
+        const val CURRENT_PATH = "api/v1/sessions/current"
+        const val GOOGLE_NONCE_PATH = "api/v1/sessions/google/nonce"
+        const val GOOGLE_EXCHANGE_PATH = "api/v1/sessions/google"
 
         const val HTTP_OK = 200
         const val HTTP_CREATED = 201

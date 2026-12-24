@@ -17,7 +17,7 @@ import org.springframework.stereotype.Service
  * owner's 2026-12-23 decision on this PR that the sign-in must carry a
  * server-issued nonce:
  *
- * - **Nonce.** `POST /api/v2/sessions/google/nonce` mints one for the
+ * - **Nonce.** `POST /api/v1/sessions/google/nonce` mints one for the
  *   caller's current session: [NONCE_TTL] of life, [SessionService.newCredential]'s
  *   credential format, stored as a SHA-256 digest and bound to the caller's
  *   principal. The exchange accepts the ID token only together with exactly
@@ -73,7 +73,7 @@ import org.springframework.stereotype.Service
  *   unwritten — so a sign-in that failed on storage can be retried with the
  *   nonce it already holds.
  *
- * `POST /api/v2/sessions/google/nonce` and `POST /api/v2/sessions/google` are
+ * `POST /api/v1/sessions/google/nonce` and `POST /api/v1/sessions/google` are
  * the only routes here; the anonymous-session routes, their credential format,
  * and their 401 convention stay as #155 left them, and the account session this
  * issues resolves through them.

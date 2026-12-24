@@ -23,7 +23,7 @@ import org.springframework.web.filter.OncePerRequestFilter
  *
  * 1. **Is the caller authenticated?** A current session credential in the
  *    `Authorization: Bearer` header, resolved through
- *    [SessionService.resolve] exactly as the v2 routes resolve it — so an
+ *    [SessionService.resolve] exactly as the session routes resolve it — so an
  *    absent header, a bare credential without the scheme, an unknown
  *    credential, and an expired session are one answer, the
  *    `unauthorized` envelope, and no caller learns which of them it was. This
@@ -46,7 +46,7 @@ import org.springframework.web.filter.OncePerRequestFilter
  *
  * **Which routes it guards** is decided by the filter mapping in
  * [AdminAccessConfiguration] — the proposed administration route tree
- * `/api/v2/admin` and everything under it, plus the two legacy v1 routes this
+ * `/api/v1/admin` and everything under it, plus the two legacy v1 routes this
  * ticket isolates. Inside the filter only two questions remain, and both are
  * answered on the container's own mapping path: which guarded tree the request
  * landed in, and, for the legacy tree, the configured mode and the verb.
@@ -143,7 +143,7 @@ class AdminAccessFilter(
 
     companion object {
         /** The proposed administration route tree, administrator-only in every mode. */
-        const val ADMIN_ROUTES: String = "/api/v2/admin"
+        const val ADMIN_ROUTES: String = "/api/v1/admin"
 
         /** The filter mapping for that tree: the tree itself and everything under it. */
         const val ADMIN_ROUTE_PATTERN: String = "$ADMIN_ROUTES/*"
@@ -180,7 +180,7 @@ class AdminAccessFilter(
         private const val AUTHORIZATION_HEADER = "Authorization"
         private const val BEARER_PREFIX = "Bearer "
 
-        /** The authentication refusal, worded as the v2 routes word theirs. */
+        /** The authentication refusal, worded as the session routes word theirs. */
         private const val SESSION_MESSAGE =
             "this route needs a current session credential in the Authorization: Bearer header"
     }

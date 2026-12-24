@@ -33,7 +33,7 @@ import org.testcontainers.junit.jupiter.Testcontainers
 /**
  * GH-155's anonymous-session suite on real PostgreSQL: every test drives the
  * production application — Flyway migrates the container, [SeedCards] seeds
- * it, and the v2 routes are called over real HTTP against a real Tomcat —
+ * it, and the session routes are called over real HTTP against a real Tomcat —
  * because the criteria are about the whole path from an HTTP request to a
  * stored row and back.
  *
@@ -51,8 +51,9 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *   before the restart still resolves to the same principal.
  *
  * Two further cases come from the PR #201 review and pin the boundaries the
- * session routes must not blur: the `/api/v2` tree sits behind the same
- * [app.phrasematch.http.ApiRequestGuard] as `/api/v1`, so a disallowed origin
+ * session routes must not blur: the session routes sit behind the same
+ * [app.phrasematch.http.ApiRequestGuard] as every other API route, so a
+ * disallowed origin
  * is refused before a session is issued or resolved; and the `Bearer` scheme
  * is required, so a valid credential presented bare or under another scheme
  * gets the same 401 as an unknown one.
@@ -165,7 +166,7 @@ class AnonymousSessionIntegrationTest {
             assertEquals("unauthorized", refused.body.path("code").asText(), "the refusal is the unauthorized envelope")
         }
 
-        val headerless = HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v2/sessions/current"))
+        val headerless = HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v1/sessions/current"))
             .GET()
             .build()
         val refused = http.send(headerless, HttpResponse.BodyHandlers.ofString())
@@ -216,7 +217,7 @@ class AnonymousSessionIntegrationTest {
         assertEquals(expiresAt, current.body.path("expiresAt").asText(), "with its original expiry")
     }
 
-    // ── Review (PR #201): the v2 routes sit behind the request guard ─────────
+    // ── Review (PR #201): the session routes sit behind the request guard ────
 
     @Test
     fun disallowedOriginIsRefusedBeforeSessionIssuanceAndResolution() {
@@ -226,7 +227,7 @@ class AnonymousSessionIntegrationTest {
         val rowsBefore = countStoredSessions()
 
         val refusedCreate = http.send(
-            HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v2/sessions/anonymous"))
+            HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v1/sessions/anonymous"))
                 .header("Origin", "http://example.com")
                 .POST(HttpRequest.BodyPublishers.noBody())
                 .build(),
@@ -241,7 +242,7 @@ class AnonymousSessionIntegrationTest {
         )
 
         val refusedCurrent = http.send(
-            HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v2/sessions/current"))
+            HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v1/sessions/current"))
                 .header("Origin", "http://example.com")
                 .header("Authorization", "Bearer $credential")
                 .GET()
@@ -252,7 +253,7 @@ class AnonymousSessionIntegrationTest {
         assertEquals("forbidden_origin", readJson(refusedCurrent.body()).path("code").asText())
 
         // The positive control: this service's own origin passes the same guard.
-        val ownOrigin = HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v2/sessions/anonymous"))
+        val ownOrigin = HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v1/sessions/anonymous"))
             .header("Origin", "http://127.0.0.1:${app.port}")
             .POST(HttpRequest.BodyPublishers.noBody())
             .build()
@@ -318,14 +319,14 @@ class AnonymousSessionIntegrationTest {
     private data class HttpResult(val status: org.springframework.http.HttpStatusCode, val body: JsonNode)
 
     private fun create(port: Int): HttpResult {
-        val request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/sessions/anonymous"))
+        val request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/sessions/anonymous"))
             .POST(HttpRequest.BodyPublishers.noBody())
             .build()
         return send(request)
     }
 
     private fun current(port: Int, credential: String): HttpResult {
-        val request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/sessions/current"))
+        val request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/sessions/current"))
             .header("Authorization", "Bearer $credential")
             .GET()
             .build()
@@ -333,7 +334,7 @@ class AnonymousSessionIntegrationTest {
     }
 
     private fun currentWithHeader(port: Int, authorization: String): HttpResult {
-        val request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/sessions/current"))
+        val request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/sessions/current"))
             .header("Authorization", authorization)
             .GET()
             .build()
