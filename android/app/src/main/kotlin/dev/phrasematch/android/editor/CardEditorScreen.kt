@@ -36,6 +36,7 @@ import dev.phrasematch.android.contract.CardWarning
 import dev.phrasematch.android.contract.ValidationIssue
 import dev.phrasematch.android.ui.FailureMessage
 import dev.phrasematch.android.ui.targetLanguageLabel
+import dev.phrasematch.android.ui.validationIssueMessage
 
 /** The card-correction editor (GH-128, part of #58): a direct renderer of
  *  [CardEditorViewModel]'s state — every phase and every fact on screen comes
@@ -160,7 +161,17 @@ fun CardEditorScreen(
 
             state.persistedForReview?.let { persisted ->
                 // A conflict re-read or a deliberate reload answered: the
-                // current card goes on review beside the retained draft.
+                // current card goes on review beside the retained draft. A
+                // conflict says so first — the comparison below is the
+                // evidence, this is the fact.
+                if (state.phase == CardEditPhase.CONFLICT) {
+                    Text(
+                        text = stringResource(R.string.editor_conflict),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("editor.conflict.heading"),
+                    )
+                }
                 ConflictReview(
                     draft = draft,
                     persisted = persisted,
@@ -266,7 +277,7 @@ private fun CardEditorForm(
             )
             validationErrors.forEachIndexed { index, issue ->
                 Text(
-                    text = stringResource(R.string.editor_validation_issue, issue.path, issue.code),
+                    text = validationIssueMessage(issue),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.testTag("editor.validation.issue.$index"),

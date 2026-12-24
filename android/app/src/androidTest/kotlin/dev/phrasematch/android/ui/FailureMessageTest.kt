@@ -78,9 +78,44 @@ class FailureMessageTest {
 
     @Test
     fun otherGenerationCodeKeepsGenericText() {
-        // The control from the other side: a non-busy generation code keeps
-        // the generic generation text.
-        show(MobileFailure.Generation(code = "provider_timeout", retryable = true))
+        // The control from the other side: a code outside the named ones —
+        // and any unknown code — keeps the generic generation text, with the
+        // raw code itself nowhere on screen (ticket #86 AC7/AC8).
+        show(MobileFailure.Generation(code = "storage_failure", retryable = true))
 
-        rule.onNodeWithTag("failure.message").assertExists().assertTextEquals(generationText)    }
+        rule.onNodeWithTag("failure.message").assertExists().assertTextEquals(generationText)
+    }
+
+    @Test
+    fun unknownCodeKeepsGenericText() {
+        // A code this build has never seen falls back the same way.
+        show(MobileFailure.Http(code = "some_future_code", retryable = false))
+
+        rule.onNodeWithTag("failure.message").assertExists().assertTextEquals(httpText)
+    }
+
+    // Ticket #86 AC5: the codes that name a situation more specifically than
+    // "answered with an error" say so, and the backend's own words stay off
+    // the screen.
+
+    @Test
+    fun httpNotFoundGetsItsOwnText() {
+        show(MobileFailure.Http(code = "not_found", retryable = false))
+        rule.onNodeWithTag("failure.message")
+            .assertTextEquals("The backend could not find what was asked for.")
+    }
+
+    @Test
+    fun generationUnsupportedPhraseGetsItsOwnText() {
+        show(MobileFailure.Generation(code = "unsupported_phrase", retryable = false))
+        rule.onNodeWithTag("failure.message")
+            .assertTextEquals("This phrase is not supported by the backend.")
+    }
+
+    @Test
+    fun generationProviderTimeoutGetsItsOwnText() {
+        show(MobileFailure.Generation(code = "provider_timeout", retryable = true))
+        rule.onNodeWithTag("failure.message")
+            .assertTextEquals("The language provider ran out of time. Trying again may work.")
+    }
 }

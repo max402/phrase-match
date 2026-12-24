@@ -53,22 +53,9 @@ fun FailureMessage(
 }
 
 /** The user-facing reason for one failure. The wording is this build's own:
- *  the shared vectors decide retryability, and the strings decide what the
- *  user reads. */
+ *  the shared vectors decide retryability, [LocalizedFailure] decides which
+ *  localized resource says what, and the strings decide how it reads in each
+ *  language. The backend's own code never reaches the screen. */
 @Composable
-private fun failureMessage(failure: MobileFailure): String = when (failure) {
-    is MobileFailure.InvalidInput -> stringResource(R.string.failure_invalid_input)
-    is MobileFailure.NotConfigured -> stringResource(R.string.failure_not_configured)
-    is MobileFailure.Offline -> stringResource(R.string.failure_offline)
-    is MobileFailure.Unreachable -> stringResource(R.string.failure_unreachable)
-    is MobileFailure.Timeout -> stringResource(R.string.failure_timeout)
-    is MobileFailure.Interrupted -> stringResource(R.string.failure_interrupted)
-    is MobileFailure.Generation ->
-        if (failure.code == "busy") stringResource(R.string.failure_busy)
-        else stringResource(R.string.failure_generation)
-    is MobileFailure.Http ->
-        if (failure.code == "busy") stringResource(R.string.failure_busy)
-        else stringResource(R.string.failure_http)
-    is MobileFailure.InvalidResponse -> stringResource(R.string.failure_invalid_response)
-    is MobileFailure.Storage -> stringResource(R.string.failure_storage)
-}
+private fun failureMessage(failure: MobileFailure): String =
+    stringResource(LocalizedFailure.messageId(failure))

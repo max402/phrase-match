@@ -39,7 +39,7 @@ fun PreviewCard(preview: PreviewEvent, targets: TargetVisibility, modifier: Modi
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(
-            text = stringResource(R.string.card_preliminary_label),
+            text = stringResource(R.string.lookup_provisional),
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.tertiary,
             modifier = Modifier.testTag("preview.preliminary"),

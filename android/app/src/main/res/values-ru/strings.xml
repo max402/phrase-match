@@ -1,0 +1,217 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Russian translation (ticket #86, GH-58/12). Every key of the default
+     English resources appears here with the same formatting arguments; the
+     wording is this app's own and says the situation plus, for the retryable
+     failures, that trying again is a real option. -->
+<resources>
+    <string name="app_name">PhraseMatch</string>
+    <string name="lookup_input">Найти фразу</string>
+
+    <!-- The first-launch onboarding (GH-256): the source language the
+         writer composes in and the target languages they want to see. -->
+    <string name="onboarding_title">Выберите языки</string>
+    <string name="onboarding_source_label">Я пишу на языке</string>
+    <string name="onboarding_source_russian">Русский</string>
+    <string name="onboarding_target_label">Показывать результаты на</string>
+    <string name="onboarding_target_german">Немецком</string>
+    <string name="onboarding_target_english">Английском</string>
+    <string name="onboarding_continue">Продолжить</string>
+    <string name="onboarding_error">Не удалось сохранить выбор. Ничего не изменилось.</string>
+
+    <string name="settings_open">Настройки</string>
+    <string name="settings_unconfigured">Сервер ещё не настроен. Откройте настройки, чтобы выбрать его.</string>
+    <string name="settings_title">Настройки сервера</string>
+    <string name="settings_backend">Адрес сервера</string>
+    <string name="settings_targets_label">Видимые языки перевода</string>
+    <string name="settings_target_both">Оба</string>
+    <string name="settings_target_german">Немецкий</string>
+    <string name="settings_target_english">Английский</string>
+    <string name="settings_save">Сохранить</string>
+    <string name="settings_clear">Забыть сервер</string>
+    <string name="settings_back">Назад</string>
+
+    <!-- Rejection wording is generic on purpose: the raw input may carry
+         credentials, and the screen must not echo them. -->
+    <string name="settings_error_invalid_endpoint">Адрес сервера отклонён: используйте https или http только для локального узла, без учётных данных, запроса и фрагмента.</string>
+    <string name="settings_error_cleartext">Незашифрованный доступ к %1$s не разрешён сетевой конфигурацией этой сборки. Пересоберите приложение с этим узлом в -PpmLocalHttpHosts, чтобы разрешить его.</string>
+    <string name="settings_error_persistence">Не удалось сохранить настройки. Ничего не изменилось.</string>
+
+    <!-- Card and preview presentation labels (GH-58/6). The imagery and
+         unknown origin statuses carry deliberately distinct labels. -->
+    <string name="card_meaning_label">Значение</string>
+    <string name="card_usage_notes_label">Замечания об употреблении</string>
+    <string name="card_warnings_label">Предупреждения</string>
+    <string name="card_variant_rank">Ранг %1$d</string>
+    <string name="card_variant_register">Регистр: %1$s</string>
+    <string name="card_variant_closeness">Почему подходит: %1$s</string>
+    <string name="card_variant_example">Пример: %1$s</string>
+    <string name="card_language_german">Немецкий</string>
+    <string name="card_language_english">Английский</string>
+    <string name="card_origin_label">Происхождение</string>
+    <string name="card_origin_status_imagery">Общий образ</string>
+    <string name="card_origin_status_unknown">Происхождение неизвестно</string>
+    <string name="lookup_provisional">Предварительный результат</string>
+    <string name="card_waiting_label">Ожидание окончательного результата…</string>
+
+    <!-- The account section in Settings (GH-257): the one entry point a
+         writer signs in from. The not-configured wording says this build
+         carries no Google client id; the failure wording is generic, like
+         the settings and lookup failures, and a user cancellation shows
+         nothing at all. -->
+    <string name="account_title">Учётная запись</string>
+    <string name="account_sign_in">Войти через Google</string>
+    <string name="account_signed_in">Выполнен вход через Google</string>
+    <string name="account_not_configured">Вход через Google не настроен в этой сборке.</string>
+    <string name="account_error">Не удалось войти. Ничего не изменилось.</string>
+
+    <string name="settings_confirm_title">Покинуть этот сервер?</string>
+    <string name="settings_confirm_message">У вас есть несохранённый черновик. Смена сервера отменит его. Всё равно сменить?</string>
+    <string name="settings_confirm">Сменить сервер</string>
+    <string name="settings_cancel">Оставить черновик</string>
+
+    <!-- The lookup screen (GH-58/8). Every failure wording names the
+         situation and, for the retryable ones, that trying again is a real
+         option; the backend\'s own code stays out of the sentence. -->
+    <string name="lookup_submit">Найти</string>
+    <string name="lookup_cancel">Отмена</string>
+    <string name="lookup_looking_up">Поиск…</string>
+    <string name="lookup_retry">Повторить</string>
+    <string name="lookup_cached_device">Сохранено на этом устройстве</string>
+    <string name="lookup_cached_refreshing">Сохранённая копия — обновляется</string>
+    <string name="card_edit">Редактировать</string>
+
+    <!-- The target switch on a card (GH-251): the same three choices
+         Settings offers, right beside the result. -->
+    <string name="target_selector_both">Оба</string>
+    <string name="target_selector_german">Немецкий</string>
+    <string name="target_selector_english">Английский</string>
+
+    <string name="navigation_history">История</string>
+
+    <!-- The history surface (GH-127, part of #58). The two scopes are named
+         as the two collections they are: this device\'s own submissions and
+         the server\'s history cached on this device. -->
+    <string name="history_device">На этом устройстве</string>
+    <string name="history_server">На сервере</string>
+    <string name="history_offline">Нет сети — показывается история, сохранённая на этом устройстве.</string>
+    <string name="history_empty_device">На этом устройстве ещё ничего не искали.</string>
+    <string name="history_empty_server">История сервера ещё не сохранена на этом устройстве.</string>
+    <string name="history_loading">Загрузка истории…</string>
+    <string name="history_loading_more">Загрузка данных…</string>
+    <string name="history_load_more">Загрузить ещё</string>
+    <string name="history_back">Назад</string>
+    <string name="history_card_loading">Загрузка карточки…</string>
+    <string name="history_card_unavailable">Эта карточка не сохранена на этом устройстве.</string>
+
+    <!-- The card-correction editor (GH-128, part of #58). The source and the
+         list structure are readonly; the form binds every approved editable
+         field of the draft, and the failure wording is shared with the lookup
+         surface. The two comparison sections are named as the two collections
+         they are: the writer\'s own text and the card the server holds. -->
+    <string name="editor_back">Назад</string>
+    <string name="editor_save">Сохранить</string>
+    <string name="editor_reload">Загрузить текущую версию</string>
+    <string name="editor_loading">Загрузка карточки…</string>
+    <string name="editor_saving">Сохранение…</string>
+    <string name="editor_source_label">Оригинал (только чтение)</string>
+    <string name="editor_field_phrase">Фраза</string>
+    <string name="editor_field_register">Регистр</string>
+    <string name="editor_field_closeness">Почему подходит</string>
+    <string name="editor_field_example">Пример</string>
+    <string name="editor_field_note">Примечание</string>
+    <string name="editor_usage_note_label">Замечание об употреблении %1$d</string>
+    <string name="editor_origin_status_label">Статус происхождения</string>
+    <string name="editor_origin_note_label">Примечание о происхождении</string>
+    <string name="editor_validation_heading">В этом черновике есть ошибки:</string>
+    <string name="editor_conflict">Карточка была изменена</string>
+    <string name="editor_conflict_pending">Сохранённая карточка изменилась во время редактирования. Она перечитывается для сравнения…</string>
+    <string name="editor_draft_section">Ваш черновик</string>
+    <string name="editor_persisted_section">Сохранено на сервере</string>
+    <string name="editor_structure_diverged">Записи сохранённой карточки больше не совпадают со структурой вашего черновика, поэтому сохранение недоступно.</string>
+    <string name="editor_discard_title">Отменить несохранённые изменения?</string>
+    <string name="editor_discard_message">Ваши исправления ещё не сохранены. Выход отменит их.</string>
+    <string name="editor_discard_confirm">Отменить</string>
+    <string name="editor_discard_dismiss">Продолжить редактирование</string>
+
+    <string name="failure_invalid_input">Введите фразу для поиска.</string>
+    <string name="failure_not_configured">Сервер не настроен. Выберите его в настройках.</string>
+    <string name="lookup_offline">Нет подключения к сети</string>
+    <string name="failure_unreachable">Не удалось связаться с сервером. Повторная попытка может сработать.</string>
+    <string name="failure_timeout">У поиска закончилось время. Повторная попытка может сработать.</string>
+    <string name="failure_interrupted">Соединение прервалось до получения результата. Повторная попытка может сработать.</string>
+    <string name="failure_generation">Сервер не смог завершить этот поиск.</string>
+    <string name="failure_http">Сервер ответил на запрос ошибкой.</string>
+    <string name="failure_busy">Сервер занят другими запросами. Повторите попытку немного позже.</string>
+    <string name="failure_invalid_response">Не удалось прочитать ответ сервера.</string>
+    <string name="failure_storage">Результат получен, но это устройство не смогло сохранить свою копию.</string>
+
+    <!-- The backend\'s own envelope codes that name a situation more specific
+         than "answered with an error". Codes outside this list — including any
+         future or unknown one — keep the generic per-variant wording above;
+         the raw code itself never appears on screen. -->
+    <string name="failure_not_found">Сервер не смог найти запрошенное.</string>
+    <string name="failure_unsupported_phrase">Эта фраза не поддерживается сервером.</string>
+    <string name="failure_invalid_provider_output">Не удалось использовать ответ языковой модели.</string>
+    <string name="failure_provider_timeout">У языковой модели закончилось время. Повторная попытка может сработать.</string>
+    <string name="failure_provider_unavailable">Языковая модель сейчас недоступна.</string>
+    <string name="failure_lookup_in_progress">Для этой фразы уже выполняется другой поиск.</string>
+
+    <!-- The editor\'s validation verdicts (GH-58/12, ticket #86): one message
+         per emitted ValidationIssue code, each taking the issue\'s localized
+         field description as its single argument. The internal path and the
+         raw code never appear as text. -->
+    <string name="validation_required">«%1$s» — обязательное поле.</string>
+    <string name="validation_blank">«%1$s» — пустое значение.</string>
+    <string name="validation_control_character">«%1$s» содержит управляющий символ.</string>
+    <string name="validation_too_long">Текст «%1$s» превышает допустимую длину.</string>
+    <string name="validation_invalid_language">«%1$s» — неподдерживаемый язык.</string>
+    <string name="validation_invalid_count">«%1$s» — недопустимое количество записей.</string>
+    <string name="validation_invalid_origin">«%1$s» — нераспознанный статус происхождения.</string>
+    <string name="validation_duplicate_variant">«%1$s» дублирует более ранний вариант.</string>
+    <string name="validation_warning_matches_variant">«%1$s» дублирует ранжированный вариант.</string>
+    <string name="validation_source_changed">«%1$s» больше не совпадает с оригиналом сохранённой карточки.</string>
+    <string name="validation_structure_changed">«%1$s» больше не совпадает со структурой сохранённой карточки.</string>
+    <string name="validation_payload_too_large">Содержимое карточки слишком большое и не может быть сохранено.</string>
+    <string name="validation_unknown">С элементом «%1$s» возникла проблема.</string>
+
+    <!-- Localized field descriptions a validation path is converted into,
+         with one-based indexes. The language names are the forms the
+         description templates plug in. -->
+    <string name="validation_field_generic">Этот элемент</string>
+    <string name="validation_field_source_phrase">Исходная фраза</string>
+    <string name="validation_field_source_language">Исходный язык</string>
+    <string name="validation_field_meaning">Значение</string>
+    <string name="validation_field_targets">Список целей перевода</string>
+    <string name="validation_field_target_language">Язык перевода на %1$s</string>
+    <string name="validation_field_target_variants">Варианты перевода на %1$s</string>
+    <string name="validation_field_target_warnings">Предупреждения перевода на %1$s</string>
+    <string name="validation_field_variant_phrase">Фраза варианта №%2$d перевода на %1$s</string>
+    <string name="validation_field_variant_register">Регистр варианта №%2$d перевода на %1$s</string>
+    <string name="validation_field_variant_closeness">Пояснение варианта №%2$d перевода на %1$s</string>
+    <string name="validation_field_variant_example">Пример варианта №%2$d перевода на %1$s</string>
+    <string name="validation_field_warning_phrase">Фраза предупреждения №%2$d перевода на %1$s</string>
+    <string name="validation_field_warning_note">Текст предупреждения №%2$d перевода на %1$s</string>
+    <string name="validation_field_usage_notes">Список замечаний об употреблении</string>
+    <string name="validation_field_usage_note">Замечание об употреблении %1$d</string>
+    <string name="validation_field_origin_status">Статус происхождения</string>
+    <string name="validation_field_origin_note">Примечание о происхождении</string>
+    <string name="validation_field_preview_phrase">Фраза варианта</string>
+    <string name="validation_field_preview_register">Регистр варианта</string>
+    <string name="validation_field_preview_closeness">Пояснение варианта</string>
+    <string name="validation_field_preview_example">Пример варианта</string>
+    <string name="validation_language_german">немецкий</string>
+    <string name="validation_language_english">английский</string>
+
+    <!-- The shared-lookup entry points (GH-58.11, issue #85). The label is what
+         the Share sheet and the text-selection menu show; the refusals name the
+         situation only — another app\'s selection never appears in them, the
+         same rule the settings and lookup failures follow. -->
+    <string name="share_lookup_label">Найти в PhraseMatch</string>
+    <string name="share_done">Готово</string>
+    <string name="share_error_missing_text">Вместе с этим не передан текст. Отправьте или выберите фразу, которую нужно найти.</string>
+    <string name="share_error_not_plain_text">Можно искать только простой текст. Вложения, ссылки и другие файлы не поддерживаются.</string>
+    <string name="share_error_multiple_items">Передавайте по одному фрагменту текста за раз.</string>
+    <string name="share_error_unsupported_action">PhraseMatch ищет текст, которым вы делитесь или который выделяете.</string>
+    <string name="share_error_unsupported_mime">Можно искать только простой текст.</string>
+    <string name="share_error_unreadable">Не удалось прочитать переданный текст. Отправьте его как простой текст.</string>
+</resources>

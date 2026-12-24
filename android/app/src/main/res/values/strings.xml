@@ -17,7 +17,7 @@
     <string name="settings_open">Settings</string>
     <string name="settings_unconfigured">No backend configured yet. Open Settings to choose one.</string>
     <string name="settings_title">Backend settings</string>
-    <string name="settings_url_label">Backend URL</string>
+    <string name="settings_backend">Backend address</string>
     <string name="settings_targets_label">Visible target languages</string>
     <string name="settings_target_both">Both</string>
     <string name="settings_target_german">German</string>
@@ -46,7 +46,7 @@
     <string name="card_origin_label">Origin</string>
     <string name="card_origin_status_imagery">Shared imagery</string>
     <string name="card_origin_status_unknown">Unknown origin</string>
-    <string name="card_preliminary_label">Preliminary result</string>
+    <string name="lookup_provisional">Preliminary result</string>
     <string name="card_waiting_label">Waiting for the final result…</string>
 
     <!-- The account section in Settings (GH-257): the one entry point a
@@ -87,8 +87,8 @@
     <!-- The history surface (GH-127, part of #58). The two scopes are named
          as the two collections they are: this device\'s own submissions and
          the server\'s history cached on this device. -->
-    <string name="history_scope_device">On this device</string>
-    <string name="history_scope_server">On the server</string>
+    <string name="history_device">On this device</string>
+    <string name="history_server">On the server</string>
     <string name="history_offline">Offline — showing the history saved on this device.</string>
     <string name="history_empty_device">Nothing has been looked up on this device yet.</string>
     <string name="history_empty_server">No server history is saved on this device yet.</string>
@@ -106,7 +106,7 @@
          they are: the writer's own text and the card the server holds. -->
     <string name="editor_back">Back</string>
     <string name="editor_save">Save</string>
-    <string name="editor_reload">Reload</string>
+    <string name="editor_reload">Reload current card</string>
     <string name="editor_loading">Loading the card…</string>
     <string name="editor_saving">Saving…</string>
     <string name="editor_source_label">Source (readonly)</string>
@@ -119,7 +119,7 @@
     <string name="editor_origin_status_label">Origin status</string>
     <string name="editor_origin_note_label">Origin note</string>
     <string name="editor_validation_heading">This draft has problems:</string>
-    <string name="editor_validation_issue">%1$s — %2$s</string>
+    <string name="editor_conflict">This card has changed</string>
     <string name="editor_conflict_pending">The stored card changed while you were editing. It is being re-read for review…</string>
     <string name="editor_draft_section">Your draft</string>
     <string name="editor_persisted_section">Stored on the server</string>
@@ -131,7 +131,7 @@
 
     <string name="failure_invalid_input">Type a phrase to look up.</string>
     <string name="failure_not_configured">No backend is configured. Choose one in Settings.</string>
-    <string name="failure_offline">You appear to be offline. Reconnect, then try again.</string>
+    <string name="lookup_offline">No network connection</string>
     <string name="failure_unreachable">The backend could not be reached. Trying again may work.</string>
     <string name="failure_timeout">The lookup ran out of time. Trying again may work.</string>
     <string name="failure_interrupted">The connection ended before the result arrived. Trying again may work.</string>
@@ -140,6 +140,64 @@
     <string name="failure_busy">The server is busy with other lookups. Try again shortly.</string>
     <string name="failure_invalid_response">The backend\'s answer could not be read.</string>
     <string name="failure_storage">The result arrived, but this device could not save its copy.</string>
+
+    <!-- The backend\'s own envelope codes (WireValidation.LOOKUP_ERROR_CODES
+         and ENVELOPE_ERROR_CODES) that name a situation more specific than
+         "answered with an error". Codes outside this list — including any
+         future or unknown one — keep the generic per-variant wording above;
+         the raw code itself never appears on screen. -->
+    <string name="failure_not_found">The backend could not find what was asked for.</string>
+    <string name="failure_unsupported_phrase">This phrase is not supported by the backend.</string>
+    <string name="failure_invalid_provider_output">The language provider\'s answer could not be used.</string>
+    <string name="failure_provider_timeout">The language provider ran out of time. Trying again may work.</string>
+    <string name="failure_provider_unavailable">The language provider is unavailable right now.</string>
+    <string name="failure_lookup_in_progress">Another lookup is already running for this phrase.</string>
+
+    <!-- The editor\'s validation verdicts (GH-58/12, ticket #86): one message
+         per emitted ValidationIssue code, each taking the issue\'s localized
+         field description as its single argument. The internal path and the
+         raw code never appear as text. -->
+    <string name="validation_required">%1$s is required.</string>
+    <string name="validation_blank">%1$s is blank.</string>
+    <string name="validation_control_character">%1$s contains a control character.</string>
+    <string name="validation_too_long">%1$s is too long.</string>
+    <string name="validation_invalid_language">%1$s is not a supported language.</string>
+    <string name="validation_invalid_count">%1$s has an invalid number of entries.</string>
+    <string name="validation_invalid_origin">%1$s is not a recognised origin status.</string>
+    <string name="validation_duplicate_variant">%1$s duplicates an earlier variant.</string>
+    <string name="validation_warning_matches_variant">%1$s duplicates a ranked variant.</string>
+    <string name="validation_source_changed">%1$s no longer matches the stored card\'s source.</string>
+    <string name="validation_structure_changed">%1$s no longer matches the stored card\'s structure.</string>
+    <string name="validation_payload_too_large">The card content is too large to save.</string>
+    <string name="validation_unknown">%1$s has a problem.</string>
+
+    <!-- Localized field descriptions a validation path is converted into,
+         with one-based indexes. The language names are the lowercase forms
+         the description templates plug in. -->
+    <string name="validation_field_generic">This entry</string>
+    <string name="validation_field_source_phrase">The source phrase</string>
+    <string name="validation_field_source_language">The source language</string>
+    <string name="validation_field_meaning">The meaning</string>
+    <string name="validation_field_targets">The targets list</string>
+    <string name="validation_field_target_language">The %1$s target language</string>
+    <string name="validation_field_target_variants">The %1$s variants</string>
+    <string name="validation_field_target_warnings">The %1$s warnings</string>
+    <string name="validation_field_variant_phrase">Phrase of %1$s variant %2$d</string>
+    <string name="validation_field_variant_register">Register of %1$s variant %2$d</string>
+    <string name="validation_field_variant_closeness">Closeness note of %1$s variant %2$d</string>
+    <string name="validation_field_variant_example">Example of %1$s variant %2$d</string>
+    <string name="validation_field_warning_phrase">Phrase of %1$s warning %2$d</string>
+    <string name="validation_field_warning_note">Note of %1$s warning %2$d</string>
+    <string name="validation_field_usage_notes">The usage notes list</string>
+    <string name="validation_field_usage_note">Usage note %1$d</string>
+    <string name="validation_field_origin_status">The origin status</string>
+    <string name="validation_field_origin_note">The origin note</string>
+    <string name="validation_field_preview_phrase">The variant phrase</string>
+    <string name="validation_field_preview_register">The variant register</string>
+    <string name="validation_field_preview_closeness">The variant closeness note</string>
+    <string name="validation_field_preview_example">The variant example</string>
+    <string name="validation_language_german">German</string>
+    <string name="validation_language_english">English</string>
 
     <!-- The shared-lookup entry points (GH-58.11, issue #85). The label is what
          the Share sheet and the text-selection menu show; the refusals name the
