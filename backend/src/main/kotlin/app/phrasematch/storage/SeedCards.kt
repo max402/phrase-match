@@ -6,8 +6,7 @@ import app.phrasematch.domain.DomainJson
 import app.phrasematch.domain.LookupKey
 import java.time.Instant
 import java.util.UUID
-import org.springframework.boot.ApplicationArguments
-import org.springframework.boot.ApplicationRunner
+import org.springframework.beans.factory.SmartInitializingSingleton
 import org.springframework.core.io.Resource
 import org.springframework.core.io.support.PathMatchingResourcePatternResolver
 import org.springframework.jdbc.core.JdbcTemplate
@@ -16,10 +15,12 @@ import org.springframework.transaction.support.TransactionTemplate
 
 /**
  * Loads the curated seed fixtures from `contract/fixtures/seed/` at startup and
- * keeps the store seeded (poc-plan §3, §8). It runs as an [ApplicationRunner],
- * which Spring Boot invokes only after the whole context — and with it the
- * Flyway migration of the schema — has come up, so seeding always meets a
- * migrated `card_documents`.
+ * keeps the store seeded (poc-plan §3, §8). It implements
+ * [SmartInitializingSingleton], which Spring invokes from
+ * `afterSingletonsInstantiated()` after every singleton — including the
+ * Flyway migration of the schema — is instantiated and before the web server
+ * starts, so seeding always meets a migrated `card_documents` and finishes
+ * before the first request can be served.
  *
  * Three properties the task pins, and how each is enforced:
  *
@@ -45,9 +46,9 @@ import org.springframework.transaction.support.TransactionTemplate
 class SeedCards(
     private val jdbc: JdbcTemplate,
     private val transactions: TransactionTemplate,
-) : ApplicationRunner {
+) : SmartInitializingSingleton {
 
-    override fun run(args: ApplicationArguments) {
+    override fun afterSingletonsInstantiated() {
         seedAll()
     }
 

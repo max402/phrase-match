@@ -23,8 +23,9 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *
  * The whole production context starts before the test method runs: the real
  * Flyway configuration migrates the container's database at startup, and the
- * real [app.phrasematch.storage.SeedCards] runner — an ApplicationRunner —
- * seeds it against that migrated schema. So the first HTTP assertion below
+ * real [app.phrasematch.storage.SeedCards] — a SmartInitializingSingleton —
+ * seeds it against that migrated schema, before the web server starts. So the
+ * first HTTP assertion below
  * arrives at an application that is up, migrated, and seeded, and the
  * readiness endpoint's `UP` is an observation about that running service, not
  * a claim the test setup made.
@@ -84,8 +85,8 @@ class ReadinessIntegrationTest {
     fun readinessTracksDatabaseAvailability() {
         // The application is fully up here: @SpringBootTest started the real
         // context, its Flyway migration created this container's schema, and
-        // the SeedCards ApplicationRunner seeded it — all before this first
-        // HTTP request.
+        // the SeedCards SmartInitializingSingleton seeded it — all before this
+        // first HTTP request.
 
         // A running PostgreSQL: readiness is UP, and the body is the status
         // and nothing else — show-details and show-components are never.
