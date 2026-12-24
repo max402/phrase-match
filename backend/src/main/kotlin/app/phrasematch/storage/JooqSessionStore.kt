@@ -135,7 +135,12 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
      *    the same subject the conflict target makes this wait for that
      *    transaction and then skip, so the read in step 3 always finds the one
      *    account row and two installations can never create two accounts for
-     *    one subject.
+     *    one subject. That read locks the row (`FOR UPDATE`) and holds the
+     *    lock through the session issuance in step 7, so a concurrent
+     *    [requestDeletion] cannot mark the account and revoke its sessions
+     *    between the read and the new credential: the delete waits for this
+     *    transaction, or the sign-in judges the deletion the delete
+     *    committed.
      * 3. Refresh the display profile from the newest verified claims. Only
      *    `email` and `display_name` move: `principal_id` and `created_at` are
      *    the account's stable part, and the profile is whatever the token in
@@ -308,25 +313,34 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
                 .doNothing()
                 .execute()
 
-            val accountPrincipalId = tx.select(accounts.PRINCIPAL_ID)
-                .from(accounts)
-                .where(accounts.PROVIDER_SUBJECT.eq(identity.subject))
-                .fetchOne(accounts.PRINCIPAL_ID)
-                ?: error("no account row for verified subject \"${identity.subject}\" after the exchange's insert")
-
-            // GH-290: the recovery-window judgment, between reading the
-            // account's principal id and refreshing its display profile. The
-            // cutoff arrives from the identity side, so this store never
+            // GH-290: the account's principal id and pending deletion are
+            // read in one `SELECT ... FOR UPDATE`, and the row lock it takes
+            // is held through the session issuance below. A transaction
+            // alone does not serialize these operations: `requestDeletion`
+            // marks the account and revokes its sessions in its own
+            // transaction, so an unlocked read here could take a NULL
+            // snapshot just before a concurrent delete committed and then
+            // issue a fresh credential on an account already pending
+            // deletion. With the lock, one of the two orders always holds:
+            // the delete lands first and the locked read judges the request
+            // it committed, or the delete's update waits for this
+            // transaction to commit and marks the account afterwards.
+            //
+            // The cutoff arrives from the identity side, so this store never
             // learns the window's length — only that the exchange refused.
             // Both refusals throw out of the transaction, which rolls the
             // consumed nonce row and the account insert-or-refresh above
             // back: the offer leaves the nonce spendable, and the closed
             // window leaves everything untouched.
-            val deletionRequestedAt = tx.select(accounts.DELETION_REQUESTED_AT)
+            val accountRow = tx.select(accounts.PRINCIPAL_ID, accounts.DELETION_REQUESTED_AT)
                 .from(accounts)
-                .where(accounts.PRINCIPAL_ID.eq(accountPrincipalId))
+                .where(accounts.PROVIDER_SUBJECT.eq(identity.subject))
+                .forUpdate()
                 .fetchOne()
-                ?.get(accounts.DELETION_REQUESTED_AT, Instant::class.java)
+                ?: error("no account row for verified subject \"${identity.subject}\" after the exchange's insert")
+
+            val accountPrincipalId = accountRow[accounts.PRINCIPAL_ID]
+            val deletionRequestedAt = accountRow.get(accounts.DELETION_REQUESTED_AT, Instant::class.java)
             if (deletionRequestedAt != null) {
                 if (!deletionRequestedAt.isAfter(recoveryCutoff)) {
                     // The window closed at or before this instant: neither
