@@ -78,7 +78,11 @@ struct LookupResultView: View {
                 Text(LocalizedStringResource("lookup.progress").resolved)
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                // The indicator is named, not just drawn (GH-72), so the
+                // progress state is distinguishable through text as well as
+                // through the spinner's appearance.
                 ProgressView()
+                    .accessibilityLabel(LocalizedStringResource("lookup.progress").resolved)
             }
             // The container is the accessibility element carrying the
             // identifier, so a UI test can name the progress state itself; its
@@ -127,6 +131,8 @@ struct LookupResultView: View {
             if let onEdit {
                 Button(LocalizedStringResource("common.edit").resolved,
                        action: { onEdit(complete.card.id) })
+                    // Minimum 44 × 44 point hit area (GH-72, AC4).
+                    .frame(minWidth: 44, minHeight: 44)
                     .accessibilityIdentifier("card.edit")
                     // The editor presenter is connected (GH-122): the action
                     // carries the card's UUID, and only a completed card ever

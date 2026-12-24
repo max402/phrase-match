@@ -108,6 +108,8 @@ struct CardEditorView: View {
                     : LocalizedStringResource("common.close").resolved,
                    action: requestClose)
                 .disabled(coordinator.state.phase == .saving)
+                // Minimum 44 × 44 point hit area (GH-72, AC4).
+                .frame(minWidth: 44, minHeight: 44)
                 .accessibilityIdentifier("editor.close")
         }
         .padding()
@@ -134,7 +136,9 @@ struct CardEditorView: View {
 
     private var loading: some View {
         VStack(spacing: 8) {
+            // The indicator is named, not just drawn (GH-72).
             ProgressView()
+                .accessibilityLabel(LocalizedStringResource("editor.loading").resolved)
             Text(LocalizedStringResource("editor.loading").resolved)
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -158,6 +162,8 @@ struct CardEditorView: View {
             Button(LocalizedStringResource("common.retry").resolved) {
                 coordinator.retryOpen()
             }
+            // Minimum 44 × 44 point hit area (GH-72, AC4).
+            .frame(minWidth: 44, minHeight: 44)
             .accessibilityIdentifier("editor.retryOpen")
         }
         .padding()
@@ -405,6 +411,8 @@ struct CardEditorView: View {
                 Button(LocalizedStringResource("editor.reload").resolved) {
                     coordinator.reloadCurrent()
                 }
+                // Minimum 44 × 44 point hit area (GH-72, AC4).
+                .frame(minWidth: 44, minHeight: 44)
                 .accessibilityIdentifier("editor.reload")
             }
             Spacer()
@@ -415,6 +423,8 @@ struct CardEditorView: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(!coordinator.canSubmit)
+            // Minimum 44 × 44 point hit area (GH-72, AC4).
+            .frame(minWidth: 44, minHeight: 44)
             .accessibilityIdentifier("editor.save")
         }
         .padding()
@@ -439,8 +449,12 @@ struct CardEditorView: View {
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
+            // Every section heading carries the header trait (GH-72), so a
+            // screen reader can move between the form's sections — source,
+            // meaning, each target language, usage notes, origin — in order.
             Text(title)
                 .font(.headline)
+                .accessibilityAddTraits(.isHeader)
             content()
         }
         .frame(maxWidth: .infinity, alignment: .leading)

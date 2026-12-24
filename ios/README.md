@@ -253,3 +253,71 @@ ids, which this project does not have yet. Once it is enrolled, repeat the steps
 above on that device and confirm the two processes really do share one container:
 the history row and the card a lookup completed in the sheet are the ones the
 app's own store reads back, and that card opens with no connection.
+
+## Accessibility
+
+The baseline (GH-72): every interactive control carries a localized accessible
+name, the card's target headings and the comparison's section headings carry
+the header trait, a variant is announced with its language, one-based rank and
+phrase together, every custom control keeps a minimum 44 × 44 point hit area,
+the loading, provisional, offline, failure and conflict states are told apart
+by text as well as colour, the surfaces scroll at the largest accessibility
+text size, and every colour is a semantic system colour. The automated checks
+for these live in `PhraseMatchTests/AccessibilityBaselineTests.swift` and in
+`BootstrapUITests`' accessibility-size launch, which runs at
+`UICTContentSizeCategoryAccessibilityXXXL`.
+
+### Manual VoiceOver checklist
+
+Work through this on a device or simulator with VoiceOver, in **both**
+languages (the device language drives the wording; the catalog carries English
+and Russian):
+
+1. **Lookup** — VoiceOver names the phrase field ("Russian phrase") and the
+   Look up button; submitting announces progress; a provisional result is
+   announced as "Preliminary result"; the completed card reads source, meaning,
+   the German section, its variants — each announced as, for example, "German,
+   variant 1, die Daumenschrauben anziehen" — then warnings, usage notes and
+   origin, in that order.
+2. **History** — the scope picker, each row (phrase and time), Load more and
+   Retry are named; the cached/offline caption is announced.
+3. **Editor** — every field is named by its caption; the conflict banner says
+   "This card has changed" and the comparison names the draft ("Your draft —
+   kept as edited") and the persisted card ("Current saved values (revision
+   N) — read-only") as separate sections.
+4. **State announcements without colour** — mute the screen or switch to
+   grayscale and confirm progress, provisional, offline, failure and conflict
+   remain tellable from what VoiceOver says.
+5. **Share extension** — open the sheet from another app: Cancel, Done, the
+   field and Look up are named, and a failed or provisional lookup announces
+   its state inside the sheet.
+6. **Largest accessibility text size** — Settings → Accessibility → Display →
+   Text Size → the largest category (or the UI test's launch): every field and
+   action is reachable by scrolling.
+7. **Light, dark and increased contrast** — flip the appearance in
+   Settings → Accessibility → Display & Text Size and confirm text and
+   controls stay readable in both.
+
+### Checks performed
+
+`./ios/scripts/test.sh unit` and `./ios/scripts/test.sh ui` both pass on this
+machine (Xcode 27.2, iPhone 18 Pro simulator, iOS 27.2): the accessibility
+baseline suite (accessible names, header traits, the pinned variant
+announcement, text-distinguishable states, the 44 × 44 floor, semantic colours,
+the conflict comparison) and the accessibility-size UI test, which reaches the
+lookup field and the Look up button at
+`UICTContentSizeCategoryAccessibilityXXXL` and types into the field.
+
+### Checks awaiting a suitable device or host
+
+- Items 1–5 and 7 above need VoiceOver and a human ear or eye; no headless run
+  replaces them. The announced *wording* is pinned by the unit tests; the
+  announcement *order* and the announcements' intelligibility are this
+  checklist's.
+- The Russian wording on a device set to Russian (item 1–5 in Russian) needs a
+  Russian-language device or simulator language change; the compiled catalog
+  carries both languages and the unit tests read both tables, but only a
+  Russian device displays them.
+- The Share extension's VoiceOver behaviour inside the real share sheet
+  (item 5) needs the extension installed — on a simulator per the steps above,
+  or on a physical device once GH-70's provisioning exists.

@@ -87,6 +87,9 @@ struct HistoryView: View {
             Text(LocalizedStringResource("history.server").resolved).tag(HistoryScope.server)
         }
         .pickerStyle(.segmented)
+        // Minimum 44 point hit height (GH-72, AC4): the system's segmented
+        // control is shorter than the accessibility minimum on its own.
+        .frame(minHeight: 44)
         .accessibilityIdentifier("history.scope")
     }
 
@@ -141,7 +144,10 @@ struct HistoryView: View {
         VStack(alignment: .leading, spacing: 8) {
             if state.isLoading {
                 HStack(spacing: 8) {
+                    // The indicator is named, not just drawn (GH-72).
                     ProgressView()
+                        .accessibilityLabel(
+                            LocalizedStringResource("common.loading").resolved)
                     Text(LocalizedStringResource("common.loading").resolved)
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -165,6 +171,8 @@ struct HistoryView: View {
                !state.isLoading, !state.isLoadingMore {
                 Button(LocalizedStringResource("history.loadMore").resolved,
                        action: { coordinator.loadMore() })
+                    // Minimum 44 × 44 point hit area (GH-72, AC4).
+                    .frame(minWidth: 44, minHeight: 44)
                     .accessibilityIdentifier("history.loadMore")
             }
         }
@@ -211,11 +219,13 @@ struct HistoryView: View {
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("history.row.time.\(id)")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .contain)
+        // The row is a button whose accessible name is its visible content —
+        // the phrase and the lookup time (GH-72, AC1).
         .accessibilityIdentifier("history.row.\(id)")
     }
 
@@ -233,6 +243,8 @@ struct HistoryView: View {
             if failure.retryable {
                 Button(LocalizedStringResource("common.retry").resolved,
                        action: { coordinator.retry() })
+                    // Minimum 44 × 44 point hit area (GH-72, AC4).
+                    .frame(minWidth: 44, minHeight: 44)
                     .accessibilityIdentifier("history.list.retry")
             }
         }

@@ -2513,6 +2513,22 @@
         }
       }
     },
+    "variant.announced %@ %lld %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@, variant %2$lld, %3$@"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@, вариант %2$lld, %3$@"
+          }
+        }
+      }
+    },
     "variant.ranked %lld %@" : {
       "localizations" : {
         "en" : {

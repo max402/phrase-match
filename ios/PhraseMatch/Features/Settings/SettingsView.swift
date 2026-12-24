@@ -31,11 +31,16 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section(LocalizedStringResource("settings.backend").resolved) {
-                TextField(LocalizedStringResource("settings.address.placeholder").resolved,
-                          text: $address)
+                // The placeholder doubles as the field's explicit accessible
+                // name (GH-72), so the field is named the same way in every
+                // state.
+                let placeholder =
+                    LocalizedStringResource("settings.address.placeholder").resolved
+                TextField(placeholder, text: $address)
                     .keyboardType(.URL)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
+                    .accessibilityLabel(placeholder)
                     .accessibilityIdentifier("settings.address")
                 Text(LocalizedStringResource("settings.backend.help").resolved)
                     .font(.footnote)
@@ -53,6 +58,8 @@ struct SettingsView: View {
                         .tag(TargetVisibility.english)
                 }
                 .pickerStyle(.segmented)
+                // Minimum 44 point hit height (GH-72, AC4).
+                .frame(minHeight: 44)
                 .accessibilityIdentifier("settings.visibility")
                 Text(LocalizedStringResource("settings.targets.help").resolved)
                     .font(.footnote)
@@ -61,6 +68,8 @@ struct SettingsView: View {
 
             Section {
                 Button(LocalizedStringResource("common.save").resolved) { save() }
+                    // Minimum 44 × 44 point hit area (GH-72, AC4).
+                    .frame(minWidth: 44, minHeight: 44)
                     .accessibilityIdentifier("settings.save")
                 if let validationMessage {
                     Text(validationMessage)

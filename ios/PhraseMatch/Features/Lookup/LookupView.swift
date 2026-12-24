@@ -43,8 +43,11 @@ struct LookupView: View {
             }
 
             if isActive {
+                // Minimum 44 × 44 point hit area (GH-72, AC4); the visible
+                // label is the control's accessible name.
                 Button(LocalizedStringResource("common.cancel").resolved,
                        action: { coordinator.cancel() })
+                    .frame(minWidth: 44, minHeight: 44)
                     .accessibilityIdentifier("lookup.cancel")
             }
 

@@ -31,7 +31,10 @@ struct FailureView: View {
                 .accessibilityIdentifier("failure.message")
 
             if let onRetry {
+                // Minimum 44 × 44 point hit area (GH-72, AC4); the visible
+                // label is the control's accessible name.
                 Button(LocalizedStringResource("common.retry").resolved, action: onRetry)
+                    .frame(minWidth: 44, minHeight: 44)
                     .accessibilityIdentifier("lookup.retry")
             }
         }
