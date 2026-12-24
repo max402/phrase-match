@@ -17,7 +17,7 @@ import Testing
 /// state, for the reason `FixtureURLProtocolTests` states.
 @MainActor
 @Suite("OfflineIntegration", .serialized)
-struct OfflineIntegrationTests {
+struct OfflineIntegrationTests: FixtureTestSupport {
 
     // MARK: The offline vectors, known-offline
 
@@ -109,7 +109,7 @@ struct OfflineIntegrationTests {
         // the run's write counts stay the vector's.
         try await store.upsert(cachedSnapshot())
 
-        let log = OfflineLog()
+        let log = DeliveryStateLog()
         let coordinator = LookupCoordinator(client: try fixtureClient(), store: store,
                                             isOffline: { false }, emitLog: log.append)
         defer { coordinator.cancel() }
@@ -208,124 +208,15 @@ struct OfflineIntegrationTests {
     @MainActor
     private struct OfflineRun {
         let coordinator: LookupCoordinator
-        let log: OfflineLog
+        let log: DeliveryStateLog
     }
 
     private func runOfflineSubmission(store: SQLiteCardStore, phrase: String) throws -> OfflineRun {
-        let log = OfflineLog()
+        let log = DeliveryStateLog()
         let coordinator = LookupCoordinator(client: try fixtureClient(), store: store,
                                             isOffline: { true }, emitLog: log.append)
         coordinator.submit(phrase: phrase)
         return OfflineRun(coordinator: coordinator, log: log)
-    }
-
-    /// The generated fixture's card, decoded out of the fixture itself.
-    private func generatedFixtureCard() throws -> CardEnvelope {
-        for event in try decodeWireEvents("wire/generated.sse") {
-            if case let .complete(complete) = event { return complete.card }
-        }
-        throw OfflineFixtureProblem(reason: "wire/generated.sse carries no complete frame")
-    }
-
-    private struct OfflineFixtureProblem: Error, CustomStringConvertible {
-        let reason: String
-        var description: String { reason }
-    }
-}
-
-// MARK: - File-local helpers
-
-/// The semantic events one wire fixture carries, decoded through the production
-/// parser — the same `SSEParser` and `ServerEvent` the client runs.
-private func decodeWireEvents(_ relativePath: String) throws -> [ServerEvent] {
-    var parser = SSEParser()
-    let frames = parser.feed(Array(try FixtureLoader.data(relativePath)))
-    parser.finish()
-    return try frames.map { try ServerEvent(frame: $0) }
-}
-
-/// A snapshot unmistakably not the card the wire fixtures deliver: another id,
-/// another revision, its own wording in both targets.
-private func cachedSnapshot() -> CardEnvelope {
-    CardEnvelope(
-        id: UUID(uuidString: "11111111-2222-3333-4444-555555555555")!,
-        revision: 4,
-        updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
-        provenance: CardProvenance(origin: .seed),
-        content: CardContent(
-            source: CardSource(phrase: "делать из мухи слона", language: "ru"),
-            meaning: "Снимок, который этот телефон уже сохранил.",
-            targets: [
-                CardTarget(language: "de",
-                           variants: [CardVariant(phrase: "cached snapshot variant",
-                                                  register: "neutral",
-                                                  closenessNote: "cached closeness note",
-                                                  example: "A cached example sentence.")],
-                           warnings: []),
-                CardTarget(language: "en",
-                           variants: [CardVariant(phrase: "cached english variant",
-                                                  register: "neutral",
-                                                  closenessNote: "cached english note",
-                                                  example: "Cached english example.")],
-                           warnings: []),
-            ],
-            usageNotes: ["A cached usage note."],
-            origin: CardOrigin(status: "imagery", note: "A cached origin note.")))
-}
-
-/// A private container for one test's database, removed when the test finishes.
-private func newScenarioContainer(_ label: String) -> URL {
-    let container = FileManager.default.temporaryDirectory
-        .appendingPathComponent("offline-integration-\(label)-\(UUID().uuidString)",
-                                isDirectory: true)
-    try? FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
-    return container
-}
-
-/// Run the main actor until `condition` holds, by yielding rather than sleeping a
-/// fixed time, and fail the test when the bounded budget runs out.
-@MainActor
-private func waitUntil(_ what: String, iterations: Int = 2000,
-                       _ condition: @MainActor () async throws -> Bool) async throws {
-    for round in 0..<iterations {
-        if try await condition() { return }
-        await Task.yield()
-        if round % 16 == 15 { try? await Task.sleep(nanoseconds: 2_000_000) }
-    }
-    if try await condition() { return }
-    Issue.record("timed out waiting for \(what)")
-}
-
-/// Let everything already queued on the main actor run, so a callback the harness
-/// queued behind the current turn has landed before the test reads what it changed.
-@MainActor
-private func settle(rounds: Int = 24) async {
-    for round in 0..<rounds {
-        await Task.yield()
-        if round % 4 == 3 { try? await Task.sleep(nanoseconds: 2_000_000) }
-    }
-}
-
-/// The coordinator's logged delivery-state sequence, in order.
-private final class OfflineLog: @unchecked Sendable {
-    private let lock = NSLock()
-    private var recorded: [String] = []
-
-    func append(_ line: String) {
-        lock.lock()
-        recorded.append(line)
-        lock.unlock()
-    }
-
-    var stateNames: [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        return recorded.compactMap { line in
-            guard line.hasPrefix("lookup state -> ") else { return nil }
-            let rest = line.dropFirst("lookup state -> ".count)
-            let name = rest.split(separator: " ").first ?? ""
-            return name.isEmpty ? nil : String(name)
-        }
     }
 }
 #endif

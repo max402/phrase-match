@@ -13,10 +13,8 @@ import Testing
 /// it passes every assertion inside. The ledger makes the exercise itself the
 /// assertion: each scenario id is recorded at the moment its own run scores the
 /// vector's fields, and the last test in this file fails unless the recorded set
-/// is exactly the union of the ids the three mobile arrays carry. The edit
-/// vectors are recorded by the streaming suite's conflict run, which may still
-/// be going when this suite finishes, so that check waits for the ledger with a
-/// bounded budget instead of reading it once.
+/// is exactly the union of the ids the three mobile arrays carry. All three
+/// arrays are recorded by the tests of the serialized `ContractFixtures` suite.
 enum SharedScenarioLedger {
     private static let lock = NSLock()
     // Every mutation goes through `record` under `lock`; the annotation only
@@ -61,7 +59,7 @@ struct LookupScenarioVector: Decodable, Sendable {
 }
 
 /// One save outcome from `contract/fixtures/mobile/edit-scenarios.json`, with
-/// the ADR 0001 field meanings the streaming suite's conflict run scores.
+/// the ADR 0001 field meanings the conflict run scores.
 struct EditScenarioVector: Decodable, Sendable {
     let id: String
     let baseRevision: Int
@@ -242,52 +240,6 @@ private let editVectorCardID = UUID(uuidString: "0B1E0000-0000-4000-8000-0000000
 /// keeping the text as typed fails.
 private let sharedSubmittedPhrase = "делать  из МУХИ слона "
 
-/// A snapshot unmistakably not the card the wire fixtures deliver: another id,
-/// another revision, its own wording in both targets.
-private func cachedSnapshot() -> CardEnvelope {
-    CardEnvelope(
-        id: UUID(uuidString: "11111111-2222-3333-4444-555555555555")!,
-        revision: 4,
-        updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
-        provenance: CardProvenance(origin: .seed),
-        content: CardContent(
-            source: CardSource(phrase: "делать из мухи слона", language: "ru"),
-            meaning: "Снимок, который этот телефон уже сохранил.",
-            targets: [
-                CardTarget(language: "de",
-                           variants: [CardVariant(phrase: "cached snapshot variant",
-                                                  register: "neutral",
-                                                  closenessNote: "cached closeness note",
-                                                  example: "A cached example sentence.")],
-                           warnings: []),
-                CardTarget(language: "en",
-                           variants: [CardVariant(phrase: "cached english variant",
-                                                  register: "neutral",
-                                                  closenessNote: "cached english note",
-                                                  example: "Cached english example.")],
-                           warnings: []),
-            ],
-            usageNotes: ["A cached usage note."],
-            origin: CardOrigin(status: "imagery", note: "A cached origin note.")))
-}
-
-/// The semantic events one wire fixture carries, decoded through the production
-/// parser — the same `SSEParser` and `ServerEvent` the client runs.
-private func decodeWireEvents(_ relativePath: String) throws -> [ServerEvent] {
-    var parser = SSEParser()
-    let frames = parser.feed(Array(try FixtureLoader.data(relativePath)))
-    parser.finish()
-    return try frames.map { try ServerEvent(frame: $0) }
-}
-
-/// The `complete` card a delivery carries, when it carries one.
-private func completeCard(in events: [ServerEvent]) -> CardEnvelope? {
-    for event in events {
-        if case let .complete(complete) = event { return complete.card }
-    }
-    return nil
-}
-
 /// The screen's failure projected back onto the vectors' two fields: the server's
 /// code and flag when one exists, `null` plus the client's own flag when none does.
 private func projectedFailure(_ failure: MobileFailure?) -> (code: String?, retryable: Bool?) {
@@ -299,41 +251,104 @@ private func projectedFailure(_ failure: MobileFailure?) -> (code: String?, retr
     }
 }
 
-/// A private container for one test's database, removed when the test finishes.
-private func newScenarioContainer(_ label: String) -> URL {
-    let container = FileManager.default.temporaryDirectory
-        .appendingPathComponent("contract-fixtures-\(label)-\(UUID().uuidString)",
-                                isDirectory: true)
-    try? FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
-    return container
-}
+// MARK: - Support shared by the GH-73 suites
 
-/// Run the main actor until `condition` holds, by yielding rather than sleeping a
-/// fixed time, and fail the test when the bounded budget runs out.
-@MainActor
-private func waitUntil(_ what: String, iterations: Int = 2000,
-                       _ condition: @MainActor () async throws -> Bool) async throws {
-    for round in 0..<iterations {
-        if try await condition() { return }
-        await Task.yield()
-        if round % 16 == 15 { try? await Task.sleep(nanoseconds: 2_000_000) }
+/// The helpers the fixture, streaming and offline suites share. They are protocol
+/// members rather than top-level functions, so they cannot collide with the
+/// file-private helpers of the same names in the older test files.
+protocol FixtureTestSupport {}
+
+extension FixtureTestSupport {
+    /// A snapshot unmistakably not the card the wire fixtures deliver: another
+    /// id, another revision, its own wording in both targets.
+    func cachedSnapshot() -> CardEnvelope {
+        CardEnvelope(
+            id: UUID(uuidString: "11111111-2222-3333-4444-555555555555")!,
+            revision: 4,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            provenance: CardProvenance(origin: .seed),
+            content: CardContent(
+                source: CardSource(phrase: "делать из мухи слона", language: "ru"),
+                meaning: "Снимок, который этот телефон уже сохранил.",
+                targets: [
+                    CardTarget(language: "de",
+                               variants: [CardVariant(phrase: "cached snapshot variant",
+                                                      register: "neutral",
+                                                      closenessNote: "cached closeness note",
+                                                      example: "A cached example sentence.")],
+                               warnings: []),
+                    CardTarget(language: "en",
+                               variants: [CardVariant(phrase: "cached english variant",
+                                                      register: "neutral",
+                                                      closenessNote: "cached english note",
+                                                      example: "Cached english example.")],
+                               warnings: []),
+                ],
+                usageNotes: ["A cached usage note."],
+                origin: CardOrigin(status: "imagery", note: "A cached origin note.")))
     }
-    if try await condition() { return }
-    Issue.record("timed out waiting for \(what)")
-}
 
-/// Let everything already queued on the main actor run, so a callback the harness
-/// queued behind the current turn has landed before the test reads what it changed.
-@MainActor
-private func settle(rounds: Int = 24) async {
-    for round in 0..<rounds {
-        await Task.yield()
-        if round % 4 == 3 { try? await Task.sleep(nanoseconds: 2_000_000) }
+    /// The semantic events one wire fixture carries, decoded through the
+    /// production parser — the same `SSEParser` and `ServerEvent` the client runs.
+    func decodeWireEvents(_ relativePath: String) throws -> [ServerEvent] {
+        var parser = SSEParser()
+        let frames = parser.feed(Array(try FixtureLoader.data(relativePath)))
+        parser.finish()
+        return try frames.map { try ServerEvent(frame: $0) }
+    }
+
+    /// The `complete` card a delivery carries, when it carries one.
+    func completeCard(in events: [ServerEvent]) -> CardEnvelope? {
+        for event in events {
+            if case let .complete(complete) = event { return complete.card }
+        }
+        return nil
+    }
+
+    /// The generated fixture's card, decoded out of the fixture itself.
+    func generatedFixtureCard() throws -> CardEnvelope {
+        try #require(completeCard(in: decodeWireEvents("wire/generated.sse")),
+                     "wire/generated.sse carries no complete frame")
+    }
+
+    /// A private container for one test's database, removed when the test
+    /// finishes.
+    func newScenarioContainer(_ label: String) -> URL {
+        let container = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fixture-integration-\(label)-\(UUID().uuidString)",
+                                    isDirectory: true)
+        try? FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+        return container
+    }
+
+    /// Run the main actor until `condition` holds, by yielding rather than
+    /// sleeping a fixed time, and fail the test when the bounded budget runs out.
+    @MainActor
+    func waitUntil(_ what: String, iterations: Int = 2000,
+                   _ condition: @MainActor () async throws -> Bool) async throws {
+        for round in 0..<iterations {
+            if try await condition() { return }
+            await Task.yield()
+            if round % 16 == 15 { try? await Task.sleep(nanoseconds: 2_000_000) }
+        }
+        if try await condition() { return }
+        Issue.record("timed out waiting for \(what)")
+    }
+
+    /// Let everything already queued on the main actor run, so a callback the
+    /// harness queued behind the current turn has landed before the test reads
+    /// what it changed.
+    @MainActor
+    func settle(rounds: Int = 24) async {
+        for round in 0..<rounds {
+            await Task.yield()
+            if round % 4 == 3 { try? await Task.sleep(nanoseconds: 2_000_000) }
+        }
     }
 }
 
 /// The coordinator's logged delivery-state sequence, in order.
-private final class LineLog: @unchecked Sendable {
+final class DeliveryStateLog: @unchecked Sendable {
     private let lock = NSLock()
     private var recorded: [String] = []
 
@@ -382,7 +397,7 @@ private func scriptedClient(plans: [StreamPlan]) throws -> PhraseMatchClient {
 /// `FixtureURLProtocolTests` carries the trait.
 @MainActor
 @Suite("ContractFixtures", .serialized)
-struct ContractFixtureTests {
+struct ContractFixtureTests: FixtureTestSupport {
 
     // MARK: AC1 — the normalization array through the shared key
 
@@ -451,7 +466,7 @@ struct ContractFixtureTests {
         }
 
         let client = try scriptedClient(plans: plans)
-        let log = LineLog()
+        let log = DeliveryStateLog()
         let coordinator = LookupCoordinator(client: client, store: store,
                                             isOffline: { offlineRun }, emitLog: log.append)
         defer { coordinator.cancel() }
@@ -537,6 +552,8 @@ struct ContractFixtureTests {
         let cached = try await store.card(phrase: sharedSubmittedPhrase)
         #expect(cached == wantedSnapshot,
                 "scenario \(scenario.id) cached \(String(describing: cached?.id)), wanted \(String(describing: wantedSnapshot?.id))")
+        #expect((cached != snapshot) == (scenario.cacheWrites == 1),
+                "scenario \(scenario.id): the cache-write count is not the vector's \(scenario.cacheWrites)")
 
         // And the screen agrees with the store about what it shows: a superseded
         // request's replacement reads a phrase nothing is cached for, so the
@@ -847,13 +864,16 @@ struct ContractFixtureTests {
     /// adopts the returned revision, the stale saves conflict with the draft
     /// retained, the re-read's verdict decides what is on review and whether the
     /// conflict may be resubmitted, and the wire carries exactly the requests the
-    /// contract describes. The streaming suite runs the same vectors through the
-    /// Debug fixture seam; this run is what makes AC1's consumption claim hold
-    /// inside this suite's own serialized order.
+    /// contract describes.
     @Test("Every edit scenario drives the editor seam to its vector")
     func editScenariosDriveTheEditorSeam() async throws {
         let scenarios = try loadEditScenarioVectors()
-        #expect(scenarios.count == 4, "expected four edit scenarios, read \(scenarios.count)")
+        #expect(scenarios.map(\.id) == [
+            "successful-save",
+            "stale-save-reread-succeeded",
+            "stale-save-reread-failed",
+            "stale-save-structure-changed",
+        ], "the edit vectors are not the four rows the contract pins")
 
         for scenario in scenarios {
             let original = editVectorCard(revision: scenario.baseRevision)
@@ -867,6 +887,8 @@ struct ContractFixtureTests {
             ]
             switch (scenario.putStatus, scenario.currentRevision) {
             case (200, let advanced?):
+                // Content distinct from the submitted edit, so "the draft adopts
+                // the returned content" cannot pass by the editor never re-seeding.
                 let saved = editVectorCard(revision: advanced,
                                            meaning: "Saved elsewhere: \(edited.meaning)")
                 replies.append((200, ["Content-Type": "application/json",
@@ -918,16 +940,22 @@ struct ContractFixtureTests {
                     editor.state.phase == .saved
                 }
                 await settle()
+                #expect(editor.draft?.meaning == "Saved elsewhere: \(edited.meaning)",
+                        "scenario \(scenario.id): the saved card did not re-seed the draft")
                 #expect(editor.state.submitRevision == scenario.currentRevision,
                         "scenario \(scenario.id): the revision did not advance")
-                #expect((editor.draft == edited) == scenario.draftRetained,
-                        "scenario \(scenario.id): the draft-retention verdict is wrong")
+                #expect(editor.state.persistedForReview == nil,
+                        "scenario \(scenario.id): a save left a card on review")
+                #expect(try await store.card(id: editVectorCardID)?.revision == scenario.currentRevision,
+                        "scenario \(scenario.id): the corrected snapshot did not reach the store")
+                #expect((try await store.deviceHistory()).isEmpty,
+                        "scenario \(scenario.id): the correction wrote history")
             case 412:
                 try await waitUntil("scenario \(scenario.id) to conflict") {
                     editor.state.phase == .conflict
                 }
                 await settle()
-                #expect((editor.draft == edited) == scenario.draftRetained,
+                #expect(editor.draft == edited,
                         "scenario \(scenario.id): the conflict did not keep the draft")
                 #expect(editor.structureMatchesPersisted == scenario.structureMatches,
                         "scenario \(scenario.id): the structure verdict is wrong")
@@ -939,6 +967,8 @@ struct ContractFixtureTests {
                 } else {
                     #expect(editor.state.persistedForReview == nil,
                             "scenario \(scenario.id): a failed re-read put a card on review")
+                    #expect(editor.state.submitRevision == scenario.baseRevision,
+                            "scenario \(scenario.id): the submission revision moved without a re-read")
                     #expect(editor.canReload,
                             "scenario \(scenario.id): a failed re-read offered no reload")
                 }
@@ -948,12 +978,23 @@ struct ContractFixtureTests {
                 break
             }
 
-            // The exchange on the wire: one open GET and one PUT, plus the
-            // client's one re-read GET on a 412, and nothing else.
+            // The vector's draft-retention verdict, and the exchange on the wire:
+            // one open GET and one PUT, plus the client's one re-read GET on a
+            // 412, and nothing else.
+            #expect((editor.draft == edited) == scenario.draftRetained,
+                    "scenario \(scenario.id): the draft-retention verdict is wrong")
             let methods = ScriptedBackend.requests.map { $0.httpMethod ?? "none" }
             let wantedMethods = scenario.putStatus == 200 ? ["GET", "PUT"] : ["GET", "PUT", "GET"]
             #expect(methods == wantedMethods,
                     "scenario \(scenario.id): the exchange sent \(methods)")
+            if let putIndex = methods.firstIndex(of: "PUT") {
+                #expect(ScriptedBackend.requests[putIndex].value(forHTTPHeaderField: "If-Match")
+                            == "\"\(scenario.baseRevision)\"",
+                        "scenario \(scenario.id): the PUT did not carry the base revision")
+                let sent = try WireCoding.makeDecoder()
+                    .decode(CardContent.self, from: ScriptedBackend.bodies[putIndex])
+                #expect(sent == edited, "scenario \(scenario.id): the PUT did not carry the draft")
+            }
 
             SharedScenarioLedger.record(scenario.id)
         }
@@ -962,9 +1003,9 @@ struct ContractFixtureTests {
     // MARK: AC1 — the ledger closes the run
 
     /// AC1's coverage claim as an assertion: the union of the three mobile
-    /// arrays' ids is exactly the set the run exercised. The streaming and
-    /// offline suites record the ids they drive too, so the ledger is given a
-    /// bounded budget to fill rather than read once.
+    /// arrays' ids is exactly the set the run exercised. The earlier tests of
+    /// this serialized suite record every expected id; the bounded wait only
+    /// covers a run in which one of them has not finished yet.
     @Test("Every shared scenario id is exercised by the run")
     func everySharedScenarioIDIsExercised() async throws {
         let normalization = try loadNormalizationVectors()
