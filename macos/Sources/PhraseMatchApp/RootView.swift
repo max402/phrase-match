@@ -112,9 +112,12 @@ final class RootView: NSView {
     private let viewModel: LookupViewModel
 
     /// Drives the history page (T-013): paged submissions and reopened
-    /// cards. Created with the real client unless a test injects one.
-    /// Internal so the offscreen navigation tests (review round 1
-    /// MUST_FIX 4) can assert the selection and list state.
+    /// cards. The default has no client (GH-293): the history now lives
+    /// in the local store wired by `PanelController`, and this default
+    /// path must never ask the server for history. Tests and the
+    /// controller inject one. Internal so the offscreen navigation tests
+    /// (review round 1 MUST_FIX 4) can assert the selection and list
+    /// state.
     let historyViewModel: HistoryViewModel
 
     /// The history page, swapped in for the lookup controls by the
@@ -155,7 +158,7 @@ final class RootView: NSView {
          cardEditViewModel: CardEditViewModel? = nil) {
         self.viewModel = viewModel
         let historyVM = historyViewModel
-            ?? HistoryViewModel(client: try? PhraseMatchClient())
+            ?? HistoryViewModel(client: nil)
         self.historyViewModel = historyVM
         self.historyView = HistoryView(historyViewModel: historyVM)
         let cardEditVM = cardEditViewModel
