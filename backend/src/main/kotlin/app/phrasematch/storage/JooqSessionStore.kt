@@ -44,7 +44,8 @@ import org.springframework.stereotype.Repository
  * it is the only way an account principal ever appears. GH-171 adds
  * [AccountDeletionStore] for the same reason in reverse: the soft delete needs
  * the account row and the account's session rows in one transaction
- * ([requestDeletion]).
+ * ([requestDeletion]), and the route's earlier 401 for a non-account session
+ * is the read-only [isAccount] check on the same `google_accounts` table.
  */
 @Repository
 class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStore, AccountDeletionStore {
@@ -189,6 +190,17 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
                 expiresAt,
                 nonceVerifier,
             )
+        }
+
+    /**
+     * GH-171: whether `google_accounts` carries [principalId]. Read-only, so
+     * the route can refuse a non-account session with its 401 before it
+     * reads the confirm body; the same `fetchExists` the sign-in exchange
+     * already uses to tell an account caller from an installation.
+     */
+    override fun isAccount(principalId: UUID): Boolean =
+        translatingFailures("the account lookup failed") {
+            dsl.fetchExists(dsl.selectOne().from(accounts).where(accounts.PRINCIPAL_ID.eq(principalId)))
         }
 
     /**

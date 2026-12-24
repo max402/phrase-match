@@ -16,14 +16,17 @@ import org.springframework.stereotype.Service
  *
  * A principal is an account exactly when `google_accounts` carries its id (the
  * V5 rule [GoogleAccountExchange] and `JooqSessionStore` already apply), and a
- * session of every kind is a row of `anonymous_sessions`. The deletion is one
- * unit of work in the store: set `google_accounts.deletion_requested_at` to
- * the injected [Clock]'s instant — truncated to the microseconds `timestamptz`
- * keeps, as every other instant here is — and delete every `anonymous_sessions`
- * row of that principal. A principal that is not an account matches no account
- * row, so [requestDeletion] answers `false` and the store writes and revokes
- * nothing: the route answers that refusal its 401, indistinguishable from the
- * one an absent or unknown credential gets.
+ * session of every kind is a row of `anonymous_sessions`. The route asks
+ * [isAccount] first — a read-only check, so a non-account session is the 401
+ * even when the confirm body is missing or wrong — and only then reads the
+ * body. The deletion itself is one unit of work in the store: set
+ * `google_accounts.deletion_requested_at` to the injected [Clock]'s instant —
+ * truncated to the microseconds `timestamptz` keeps, as every other instant
+ * here is — and delete every `anonymous_sessions` row of that principal. A
+ * principal that is not an account matches no account row, so [requestDeletion]
+ * answers `false` and the store writes and revokes nothing: the route answers
+ * that refusal its 401, indistinguishable from the one an absent or unknown
+ * credential gets.
  */
 
 /**
@@ -33,6 +36,14 @@ import org.springframework.stereotype.Service
  * row and the session rows are written in the same transaction.
  */
 interface AccountDeletionStore {
+    /**
+     * Whether `google_accounts` carries [principalId]: the read-only V5 rule
+     * that a principal is an account. Writes nothing and revokes nothing, so
+     * the route can refuse a non-account session with its 401 before it
+     * reads the confirm body.
+     */
+    fun isAccount(principalId: UUID): Boolean
+
     /**
      * Records [requestedAt] as the deletion request of [principalId] and
      * revokes its sessions, in one transaction: when `google_accounts`
@@ -56,6 +67,14 @@ class AccountDeletion(
     private val store: AccountDeletionStore,
     private val clock: Clock,
 ) {
+
+    /**
+     * Whether [principal] is an account: `true` when `google_accounts`
+     * carries its id. A read-only check, so the route can answer a
+     * non-account session its 401 before it reads the confirm body.
+     */
+    fun isAccount(principal: SessionPrincipal): Boolean =
+        store.isAccount(principal.principalId)
 
     /**
      * Requests the deletion of [principal]'s account: `true` when the

@@ -62,9 +62,11 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *   session still answers 200 and its `deletion_requested_at` is still NULL;
  * - AC3 (`refusedDeletesChangeNothing`): an anonymous (non-account) session,
  *   an absent credential, and an unknown credential each answer 401 with no
- *   row changed and the caller's session still current, and a wrong or missing
- *   confirm value answers 400 with no row changed and the account's sessions
- *   still working;
+ *   row changed and the caller's session still current — including an
+ *   anonymous session whose confirm body is missing or wrong, because the
+ *   account check runs before the body is read — and a wrong or missing
+ *   confirm value on an account session answers 400 with no row changed and
+ *   the account's sessions still working;
  * - AC4 (`softDeleteKeepsTheAccountData`): after the delete the account's
  *   `google_accounts`, `lookup_history` and `principal_preferences` rows all
  *   still exist — the 30-day window has data to recover.
@@ -234,6 +236,26 @@ class AccountDeletionIntegrationTest {
             200,
             current(app.port, installation.credential).status.value(),
             "AC3: the anonymous session still works after its refused delete",
+        )
+
+        // The account check runs before the body is read: an anonymous
+        // session with a missing or wrong confirm is still the same 401,
+        // not the 400 an account session would get for that body.
+        for (body in listOf("""{"confirm":"yes"}""", null)) {
+            val refused = deleteAccount(app.port, installation.credential, body)
+            assertEquals(
+                401,
+                refused.status.value(),
+                "AC3: an anonymous session with body $body gets 401, got: $refused",
+            )
+            assertEquals("unauthorized", refused.body.path("code").asText())
+        }
+        assertEquals(accountsBefore, rowCount("SELECT count(*) FROM google_accounts"), "AC3: still no account row")
+        assertEquals(sessionsBefore, rowCount("SELECT count(*) FROM anonymous_sessions"), "AC3: still no session row")
+        assertEquals(
+            200,
+            current(app.port, installation.credential).status.value(),
+            "AC3: the anonymous session still works after a refused delete with a bad confirm",
         )
 
         // No credential and an unknown one: the same 401, nothing changed.

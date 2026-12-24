@@ -35,8 +35,8 @@ by the same strict wire rules the other authenticated routes use.
 | Result | Condition |
 |---|---|
 | `204` | The deletion is recorded and every session of the account is revoked. No body. |
-| `401` `unauthorized` | No credential, an unknown or expired one, or a session whose principal is not an account (an anonymous installation). One envelope for all of them, so a refused caller cannot tell which failure it hit. Nothing changes. |
-| `400` `invalid_request` | The body is missing or `confirm` is not exactly `"DELETE"` (for example `{"confirm":"yes"}`). Nothing changes; the caller's sessions still work. |
+| `401` `unauthorized` | No credential, an unknown or expired one, or a session whose principal is not an account (an anonymous installation). One envelope for all of them, so a refused caller cannot tell which failure it hit. The account check runs before the body is read, so a non-account session with a missing or wrong confirm is this 401 as well. Nothing changes. |
+| `400` `invalid_request` | The caller holds an account session, and the body is missing or `confirm` is not exactly `"DELETE"` (for example `{"confirm":"yes"}`). Nothing changes; the caller's sessions still work. |
 | `503` `storage_failure` | The transaction failed; nothing was committed and the request can be retried. |
 
 ## 2. What a confirmed delete does

@@ -21,15 +21,18 @@ import org.springframework.web.bind.annotation.RestController
  * The caller must hold a current **account** session: the `Authorization:
  * Bearer <credential>` convention of [IdentityController], resolved through
  * [SessionService.resolve], and the resolved principal must be an account — a
- * principal `google_accounts` carries. No credential, an unknown one, an
- * expired one, or a session that resolves to an anonymous (non-account)
- * principal all answer the same 401 `unauthorized` envelope, so a refused
- * caller cannot tell which failure it hit.
+ * principal `google_accounts` carries, checked read-only through
+ * [AccountDeletion.isAccount] before the body is read. No credential, an
+ * unknown one, an expired one, or a session that resolves to an anonymous
+ * (non-account) principal all answer the same 401 `unauthorized` envelope,
+ * so a refused caller cannot tell which failure it hit — including when that
+ * non-account caller sent a missing or wrong confirm body.
  *
  * The body is the confirmation: one JSON document `{"confirm": "DELETE"}` and
- * nothing else ([DomainJson]'s strict rules refuse the rest). A missing body
- * or any other `confirm` value is 400 `invalid_request`, answered before any
- * row is touched — an unconfirmed or mis-spelled deletion changes nothing.
+ * nothing else ([DomainJson]'s strict rules refuse the rest). For an account
+ * session, a missing body or any other `confirm` value is 400
+ * `invalid_request`, answered before any row is touched — an unconfirmed or
+ * mis-spelled deletion changes nothing.
  *
  * A confirmed delete is [AccountDeletion]'s one transaction: the account's
  * `deletion_requested_at` is set from the server clock and every session row
@@ -41,10 +44,10 @@ import org.springframework.web.bind.annotation.RestController
  * - 204 — the deletion is recorded and the account's sessions revoked.
  * - 401 `unauthorized` — no credential, an unknown or expired one, or a
  *   session whose principal is not an account.
- * - 400 `invalid_request` — the body is not one valid
- *   `{"confirm": "DELETE"}` document.
- * - 503 `storage_failure` — the transaction failed; nothing was committed and
- *   the request can be retried.
+ * - 400 `invalid_request` — the caller holds an account session, and the
+ *   body is not one valid `{"confirm": "DELETE"}` document.
+ * - 503 `storage_failure` — the account lookup or the transaction failed;
+ *   nothing was committed and the request can be retried.
  *
  * [ApiErrorHandler] is scoped to the card and history controllers, so this
  * route answers its own failures, the way [IdentityController] and
@@ -68,6 +71,22 @@ class AccountDeletionController(
         @RequestBody(required = false) body: String?,
     ): ResponseEntity<String> {
         val principal = bearerPrincipal(authorization) ?: return unauthorized()
+
+        val account = try {
+            deletion.isAccount(principal)
+        } catch (failure: DataAccessException) {
+            return storageFailure()
+        } catch (failure: TransactionException) {
+            return storageFailure()
+        }
+        if (!account) {
+            // The credential resolved, but its principal is an anonymous
+            // installation, not an account: the same 401 as an unknown
+            // credential, answered before the body is read so a missing or
+            // wrong confirm cannot turn this refusal into a 400. Nothing is
+            // written and nothing is revoked.
+            return unauthorized()
+        }
 
         val submitted = try {
             DomainJson.mapper.readValue(body, AccountDeletionRequest::class.java)
