@@ -14,6 +14,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.phrasematch.android.R
 import dev.phrasematch.android.configuration.TargetVisibility
@@ -52,18 +56,27 @@ fun PreviewCard(preview: PreviewEvent, targets: TargetVisibility, modifier: Modi
         )
 
         if (CardPresentation.isLanguageVisible(preview.language, targets)) {
+            // A target heading like every other (GH-58/13): heading
+            // semantics, announced before the previewed variant.
             Text(
                 text = targetLanguageLabel(preview.language),
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.secondary,
-                modifier = Modifier.testTag("preview.target.heading"),
+                modifier = Modifier
+                    .testTag("preview.target.heading")
+                    .semantics { heading() },
             )
-            VariantCard(variant = preview.variant, rank = 1)
+            VariantCard(variant = preview.variant, rank = 1, language = preview.language)
         } else {
+            // A meaningful status change: the hidden target is still being
+            // generated. Polite live region so the wait is announced once,
+            // on change — not on every recomposition (GH-58/13).
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.testTag("preview.waiting"),
+                modifier = Modifier
+                    .testTag("preview.waiting")
+                    .semantics { liveRegion = LiveRegionMode.Polite },
             ) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(16.dp),

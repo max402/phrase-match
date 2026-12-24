@@ -9,6 +9,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.phrasematch.android.R
 import dev.phrasematch.android.configuration.TargetVisibility
@@ -42,19 +46,29 @@ fun ConflictReview(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (!structureMatches) {
+            // The structure verdict (GH-58/13): named text, never color
+            // alone, announced once, on change.
             Text(
                 text = stringResource(R.string.editor_structure_diverged),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.error,
-                modifier = Modifier.testTag("editor.structure.diverged"),
+                modifier = Modifier
+                    .testTag("editor.structure.diverged")
+                    .semantics { liveRegion = LiveRegionMode.Polite },
             )
         }
 
+        // The two sections are told apart by their localized heading first
+        // (GH-58/13): heading semantics make each section navigable and
+        // nameable, so the writer's draft and the stored card stay
+        // distinguishable audibly as well as visually.
         Text(
             text = stringResource(R.string.editor_draft_section),
             style = MaterialTheme.typography.titleSmall,
             color = MaterialTheme.colorScheme.secondary,
-            modifier = Modifier.testTag("editor.comparison.draft.heading"),
+            modifier = Modifier
+                .testTag("editor.comparison.draft.heading")
+                .semantics { heading() },
         )
         CardDetail(
             card = persisted.copy(content = draft),
@@ -66,7 +80,9 @@ fun ConflictReview(
             text = stringResource(R.string.editor_persisted_section),
             style = MaterialTheme.typography.titleSmall,
             color = MaterialTheme.colorScheme.secondary,
-            modifier = Modifier.testTag("editor.comparison.persisted.heading"),
+            modifier = Modifier
+                .testTag("editor.comparison.persisted.heading")
+                .semantics { heading() },
         )
         CardDetail(
             card = persisted,

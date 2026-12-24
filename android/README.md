@@ -198,6 +198,93 @@ stays on the selected emulator even when other adb devices are connected. A
 non-`emulator-*` serial is rejected before Gradle runs, and an emulator this
 run did not launch is never claimed or stopped.
 
+## Accessibility baseline (GH-58/13)
+
+Both activities — the launch activity and the shared-lookup activity — meet
+the app's accessibility baseline:
+
+* every interactive control exposes a localized accessible name, a role
+  where the default is not enough (the Settings target rows are radio
+  buttons named by their labels), and a touch target of at least
+  48 × 48 dp;
+* target-language sections, the card's section headings and the conflict
+  review's two side headings carry `heading()` semantics, and one variant is
+  announced as its target language, its one-based rank and its phrase
+  ("German, variant 1, …") before its register, closeness note and example;
+* progress, preliminary content, cached/offline status, errors and conflicts
+  are explicit sentences — never color alone — and the meaningful ones are
+  polite live regions whose content changes only with the state, so
+  recomposition never re-announces them;
+* the editable draft and the stored card are distinguished by their
+  localized section headings, in semantics and on screen;
+* every screen with fields scrolls and pads for the keyboard, text wraps
+  without line limits, and everything stays reachable at a 2.0 font scale on
+  a phone-sized viewport.
+
+The automated checks live in
+`app/src/androidTest/kotlin/dev/phrasematch/android/ui/AccessibilityTest.kt`
+and run with the ordinary instrumentation suite:
+
+```sh
+ANDROID_SERIAL=emulator-5554 ./android/scripts/test.sh ui
+```
+
+### Measured contrast
+
+The screens take every text color from the Material 3 baseline color scheme
+(`lightColorScheme()` / `darkColorScheme()`). `AccessibilityTest` measures
+the WCAG 2.1 contrast ratio of every foreground/background pair the screens
+put text on, in both themes, and fails below 4.5:1 for normal text (large
+text needs only 3:1, which these pairs clear with room to spare). Measured
+on the API 36 emulator:
+
+| Pair | Light | Dark |
+|---|---|---|
+| Default text (onBackground/onSurface) on background | 16.23:1 | 14.35:1 |
+| Field labels (onSurfaceVariant) on surface | 8.88:1 | 10.91:1 |
+| primary on background (variant ranks) | 6.12:1 | 10.91:1 |
+| secondary on background (section headings, times) | 6.13:1 | 10.91:1 |
+| tertiary on background (preliminary label) | 6.15:1 | 10.94:1 |
+| error on background (failures, warnings) | 6.21:1 | 10.89:1 |
+| onPrimary on primary (button labels) | 6.44:1 | 7.71:1 |
+| onSecondaryContainer on secondaryContainer (selected chip) | 13.24:1 | 7.19:1 |
+| onError on error | 6.54:1 | 7.66:1 |
+
+### Manual TalkBack checks
+
+Reproducible on any API 36 emulator or device with TalkBack enabled
+(Settings → Accessibility → TalkBack, or hold both volume keys):
+
+1. **Lookup.** Open the app. Swiping right announces each control by name —
+   "Search a phrase" for the field, "Look up" for the button. Type a
+   curated phrase and submit: "Looking up…" is announced once, not on every
+   re-render. When the card arrives, swiping announces the source phrase,
+   "Meaning", the usage notes, then each target section by its language
+   heading; every variant is announced as its language, rank and phrase
+   ("German, variant 1, in fremder schmutziger Wäsche wühlen") before its
+   register, closeness note and example; warnings, usage notes and origin
+   are all reachable.
+2. **History.** Open History. The two scope chips are announced as selectable
+   chips reporting which is selected. Each row is announced as a button
+   carrying its phrase and time; tapping opens the card. With the network
+   off, the offline sentence is announced beside the rows.
+3. **Editor.** Open a card's editor. Every field is announced with its label
+   ("Phrase", "Register", "Why it fits", "Example", …) grouped under its
+   target-language heading. Edit a field and press Back: the dialog is
+   announced by its heading "Discard unsaved changes?"; "Keep editing"
+   returns to the form with the draft intact, "Discard" leaves.
+4. **Settings.** Open Settings. The three target choices are announced as
+   radio buttons named "Both", "German" and "English", reporting the
+   selection; Save, Clear backend and Back are named buttons.
+5. **Sharing.** From another app, share a plain text selection to
+   PhraseMatch: the compact screen announces the same field and button names
+   as lookup, plus "Done".
+6. **Scale and keyboard.** Set the display size / font scale to its maximum
+   (2.0): every field and action stays reachable by scrolling on every
+   screen, with no clipped or overlapping text. Focus the lookup field with
+   the keyboard open: the field and its "Look up" button stay visible above
+   the keyboard.
+
 ## Real-backend acceptance scenario
 
 `scripts/android-backend-acceptance.py` is a scenario of the disposable PoC harness

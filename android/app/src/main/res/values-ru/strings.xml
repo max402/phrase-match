@@ -42,6 +42,11 @@
     <string name="card_usage_notes_label">Замечания об употреблении</string>
     <string name="card_warnings_label">Предупреждения</string>
     <string name="card_variant_rank">Ранг %1$d</string>
+    <!-- Озвучивание первой строки варианта для спецсредств
+         (GH-58/13): язык перевода, ранг и фраза в этом порядке, чтобы
+         вариант назывался целиком прежде, чем следуют регистр, пояснение
+         и пример. -->
+    <string name="a11y_variant_announcement">%1$s, вариант %2$d, %3$s</string>
     <string name="card_variant_register">Регистр: %1$s</string>
     <string name="card_variant_closeness">Почему подходит: %1$s</string>
     <string name="card_variant_example">Пример: %1$s</string>

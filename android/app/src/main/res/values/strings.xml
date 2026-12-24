@@ -38,6 +38,11 @@
     <string name="card_usage_notes_label">Usage notes</string>
     <string name="card_warnings_label">Warnings</string>
     <string name="card_variant_rank">Rank %1$d</string>
+    <!-- The screen-reader announcement of one variant's first line
+         (GH-58/13): the target language, the one-based rank and the phrase,
+         in that order, so a variant states what and where before its
+         register, closeness note and example follow. -->
+    <string name="a11y_variant_announcement">%1$s, variant %2$d, %3$s</string>
     <string name="card_variant_register">Register: %1$s</string>
     <string name="card_variant_closeness">Why it fits: %1$s</string>
     <string name="card_variant_example">Example: %1$s</string>

@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -66,7 +67,10 @@ fun LookupScreen(
         if (state.lookup is LookupState.Submitting || state.lookup is LookupState.Provisional) {
             Button(
                 onClick = onCancel,
-                modifier = Modifier.testTag("lookup.cancel"),
+                // GH-58/13: the 48 × 48 dp minimum interactive target.
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("lookup.cancel"),
             ) { Text(stringResource(R.string.lookup_cancel)) }
         }
 
@@ -83,7 +87,9 @@ fun LookupScreen(
             // one from right here beside the refusal.
             Button(
                 onClick = onSettings,
-                modifier = Modifier.testTag("navigation.settings"),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("navigation.settings"),
             ) { Text(stringResource(R.string.settings_open)) }
         }
     }

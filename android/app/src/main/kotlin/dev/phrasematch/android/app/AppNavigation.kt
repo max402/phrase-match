@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.Button
@@ -283,16 +284,22 @@ private fun AppTopBar(
             .padding(horizontal = 16.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        // GH-58/13: the 48 × 48 dp minimum interactive target on both
+        // standing navigation actions.
         Button(
             onClick = { navController.navigate(AppRoutes.HISTORY) { launchSingleTop = true } },
-            modifier = Modifier.testTag("navigation.history"),
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag("navigation.history"),
         ) { Text(stringResource(R.string.navigation_history)) }
 
         Button(
             onClick = onOpenSettings ?: {
                 navController.navigate(AppRoutes.SETTINGS) { launchSingleTop = true }
             },
-            modifier = Modifier.testTag("settings.open"),
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag("settings.open"),
         ) { Text(stringResource(R.string.settings_open)) }
     }
 }
