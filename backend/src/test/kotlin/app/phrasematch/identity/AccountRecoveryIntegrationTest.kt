@@ -419,61 +419,64 @@ class AccountRecoveryIntegrationTest {
         // An out-of-application transaction that holds the account row's lock
         // — and nothing else yet: the deletion mark follows only once the
         // sign-in is observed blocked, so the read it judges is forced.
-        val marker = DriverManager.getConnection(postgres.jdbcUrl, postgres.username, postgres.password)
-        marker.autoCommit = false
-        marker.prepareStatement(
-            "SELECT principal_id FROM google_accounts WHERE provider_subject = ? FOR UPDATE",
-        ).use { statement ->
-            statement.setObject(1, subject)
-            statement.executeQuery()
+        // `.use` closes the connection (and so releases the lock) even when
+        // waitUntil or a later assertion fails, so a failed race case cannot
+        // stall the rest of the suite.
+        DriverManager.getConnection(postgres.jdbcUrl, postgres.username, postgres.password).use { marker ->
+            marker.autoCommit = false
+            marker.prepareStatement(
+                "SELECT principal_id FROM google_accounts WHERE provider_subject = ? FOR UPDATE",
+            ).use { statement ->
+                statement.setObject(1, subject)
+                statement.executeQuery()
+            }
+
+            // The sign-in starts against the locked row.
+            val racing = CompletableFuture.supplyAsync { exchange(app.port, installation.credential, token) }
+
+            // Wait until the sign-in is actually waiting on the account row's
+            // lock, so neither the mark below nor the commit can race its read.
+            assertTrue(
+                waitUntil {
+                    rowCount("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query ILIKE '%google_accounts%'") > 0
+                },
+                "the sign-in must block on the account row's lock",
+            )
+
+            // Mark the deletion now, in the transaction that holds the lock, and
+            // commit: the fixed store judges this committed request; the unfixed
+            // store read NULL before blocking and would sign the account in
+            // behind it.
+            marker.prepareStatement(
+                "UPDATE google_accounts SET deletion_requested_at = ?::timestamptz WHERE provider_subject = ?",
+            ).use { statement ->
+                statement.setObject(1, pending.toString())
+                statement.setObject(2, subject)
+                statement.executeUpdate()
+            }
+            marker.commit()
+            val offered = racing.get(30, TimeUnit.SECONDS)
+
+            assertEquals(409, offered.status.value(), "the sign-in judges the committed deletion, got: $offered")
+            assertEquals("account_deletion_pending", offered.body.path("code").asText(), "the race answers the 409 restore offer")
+            assertEquals(false, offered.body.path("retryable").asBoolean())
+            assertEquals(pending, deletionRequestedAt(subject), "the deletion request stands")
+            assertEquals(
+                1,
+                rowCount("SELECT count(*) FROM google_sign_in_nonces WHERE nonce_verifier = ?", SessionService.verifierOf(nonce)),
+                "the 409 rolled the nonce consumption back, as every other refusal does",
+            )
+            assertEquals(
+                sessionsBefore,
+                rowCount(accountSessions, UUID.fromString(account.principalId)),
+                "no session row was written behind the committed deletion",
+            )
+            assertEquals(
+                200,
+                current(app.port, installation.credential).status.value(),
+                "the caller's own session is still current",
+            )
         }
-
-        // The sign-in starts against the locked row.
-        val racing = CompletableFuture.supplyAsync { exchange(app.port, installation.credential, token) }
-
-        // Wait until the sign-in is actually waiting on the account row's
-        // lock, so neither the mark below nor the commit can race its read.
-        assertTrue(
-            waitUntil {
-                rowCount("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query ILIKE '%google_accounts%'") > 0
-            },
-            "the sign-in must block on the account row's lock",
-        )
-
-        // Mark the deletion now, in the transaction that holds the lock, and
-        // commit: the fixed store judges this committed request; the unfixed
-        // store read NULL before blocking and would sign the account in
-        // behind it.
-        marker.prepareStatement(
-            "UPDATE google_accounts SET deletion_requested_at = ?::timestamptz WHERE provider_subject = ?",
-        ).use { statement ->
-            statement.setObject(1, pending.toString())
-            statement.setObject(2, subject)
-            statement.executeUpdate()
-        }
-        marker.commit()
-        val offered = racing.get(30, TimeUnit.SECONDS)
-        marker.close()
-
-        assertEquals(409, offered.status.value(), "the sign-in judges the committed deletion, got: $offered")
-        assertEquals("account_deletion_pending", offered.body.path("code").asText(), "the race answers the 409 restore offer")
-        assertEquals(false, offered.body.path("retryable").asBoolean())
-        assertEquals(pending, deletionRequestedAt(subject), "the deletion request stands")
-        assertEquals(
-            1,
-            rowCount("SELECT count(*) FROM google_sign_in_nonces WHERE nonce_verifier = ?", SessionService.verifierOf(nonce)),
-            "the 409 rolled the nonce consumption back, as every other refusal does",
-        )
-        assertEquals(
-            sessionsBefore,
-            rowCount(accountSessions, UUID.fromString(account.principalId)),
-            "no session row was written behind the committed deletion",
-        )
-        assertEquals(
-            200,
-            current(app.port, installation.credential).status.value(),
-            "the caller's own session is still current",
-        )
     }
 
     // ── harness ──────────────────────────────────────────────────────────────
