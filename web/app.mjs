@@ -53,9 +53,12 @@
 // companion proxy's session routes: an anonymous session when the tab holds
 // none, one sign-in nonce for it, the Google ID token for that nonce, and
 // the exchange that answers the account credential, which web/session.mjs
-// keeps in sessionStorage under phrasematch.session. A 409 from the exchange
-// is the pending-deletion restore offer; this page reports it in the account
-// status region and confirms nothing on its own.
+// keeps in sessionStorage under phrasematch.session. Only the exchange's 201
+// body is stored with the `account: true` marker, and that marker is what
+// makes a reload announce "Signed in." — an anonymous credential left by a
+// cancelled or failed exchange does not. A 409 from the exchange is the
+// pending-deletion restore offer; this page reports it in the account status
+// region and confirms nothing on its own.
 //
 // The module is import-safe in Node: createSession(), createSignInController(),
 // startFromDocument() and bindLookupPage() are exported for tests, and nothing
@@ -283,14 +286,27 @@ function defaultTokenFn(clientId, nonce) {
         else reject(new Error("Google did not return an ID token."));
       },
     });
-    gis.prompt();
+    // The prompt moment listener settles the promise when the notification
+    // is not displayed, skipped or dismissed: for those moments the
+    // credential callback may never run, and without this settlement the
+    // sign-in would hang on "Signing in…".
+    gis.prompt((notification) => {
+      if (
+        notification != null &&
+        (notification.isNotDisplayed?.() === true ||
+          notification.isSkippedMoment?.() === true ||
+          notification.isDismissedMoment?.() === true)
+      ) {
+        reject(new Error("the Google sign-in prompt was not displayed, skipped or dismissed."));
+      }
+    });
   });
 }
 
 /**
  * The Sign in control (#314). An empty client id means sign-in is not
  * configured: the button is disabled and no click runs anything. With a
- * configured client id the button is enabled, an already-stored session is
+ * configured client id the button is enabled, a stored *account* session is
  * announced as signed in, and each click runs the sign-in flow through the
  * companion proxy's session routes:
  *
@@ -301,10 +317,15 @@ function defaultTokenFn(clientId, nonce) {
  *    session is issued and the nonce is minted once more;
  * 3. the Google ID token for that nonce from the token function;
  * 4. the exchange, POST /api/v1/sessions/google, whose 201 credential
- *    replaces the stored session and answers "Signed in." A 409 is the
- *    pending-deletion restore offer: the status region reports it and this
- *    control confirms nothing on its own (the restore route is proxied for
- *    the confirmation the user gives).
+ *    replaces the stored session — with an `account: true` marker — and
+ *    answers "Signed in." A 409 is the pending-deletion restore offer: the
+ *    status region reports it and this control confirms nothing on its own
+ *    (the restore route is proxied for the confirmation the user gives).
+ *
+ * A stored session is announced as "Signed in." only when it is usable and
+ * carries that account marker: an anonymous credential saved before a
+ * cancelled or failed Google exchange never completed the sign-in, so a tab
+ * holding one is not signed in.
  *
  * @param {object} options
  * @param {{disabled: boolean, addEventListener: Function}} options.button
@@ -360,7 +381,14 @@ export function createSignInController({
     return createAnonymousSession();
   }
 
+  let signingIn = false;
+
   async function signIn() {
+    // In-flight guard: clicks while a sign-in flow is running are ignored,
+    // so repeated clicks never start overlapping anonymous/nonce/exchange
+    // sequences.
+    if (signingIn) return;
+    signingIn = true;
     setStatus("Signing in…");
     try {
       let session = await currentSession();
@@ -393,12 +421,18 @@ export function createSignInController({
         throw new Error(`the Google sign-in exchange failed (HTTP ${exchangeRes.status}).`);
       }
       const issued = await exchangeRes.json();
-      store.save(issued);
+      // The account marker is persisted with the exchange's 201 credential
+      // only; the anonymous body saved before it carries no marker, so a
+      // cancelled or failed exchange never leaves the tab announced as
+      // signed in.
+      store.save({ ...issued, account: true });
       setStatus("Signed in.");
     } catch (error) {
       const detail =
         error instanceof Error && error.message !== "" ? error.message : "the sign-in failed.";
       setStatus(`Sign-in failed: ${detail}`);
+    } finally {
+      signingIn = false;
     }
   }
 
@@ -406,9 +440,11 @@ export function createSignInController({
     void signIn();
   });
 
-  // A tab that already holds a usable session is signed in.
+  // A tab that already holds a usable *account* session is signed in. An
+  // anonymous credential — saved before a cancelled or failed Google
+  // exchange — does not announce: the writer never completed the exchange.
   const stored = store.get();
-  if (isUsable(stored)) setStatus("Signed in.");
+  if (isUsable(stored) && stored.account === true) setStatus("Signed in.");
 
   return { signIn };
 }

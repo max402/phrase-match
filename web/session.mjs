@@ -38,7 +38,8 @@ export const SESSION_STORAGE_KEY = "phrasematch.session";
  *   nullish falls back to process-lifetime memory.
  * @returns {{
  *   get: () => object|null,          // the stored session, or null
- *   save: (session: object) => void, // store an issued-session body
+ *   save: (session: object) => void, // store an issued-session body; a
+ *                                    // refused write leaves no session
  *   clear: () => void,               // remove the stored session
  * }}
  */
@@ -62,7 +63,13 @@ export function createSessionStore(storage) {
       }
     },
     save(session) {
-      backing.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+      try {
+        backing.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+      } catch {
+        // A storage that refuses writes holds nothing readable: a failed
+        // save reads back as no stored session instead of surfacing as a
+        // sign-in failure after the credential's only wire appearance.
+      }
     },
     clear() {
       try {

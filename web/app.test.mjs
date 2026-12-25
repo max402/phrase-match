@@ -1152,13 +1152,16 @@ describe("sign-in controls (#314)", () => {
     assert.equal(calls[2].headers["content-type"], "application/json");
 
     // The exchange's 201 credential replaced the stored session under
-    // phrasematch.session, and a different credential proves the replacement.
+    // phrasematch.session, and a different credential proves the
+    // replacement. Only the exchange's body carries the account marker.
     const stored = JSON.parse(storage.getItem("phrasematch.session"));
-    assert.deepEqual(stored, ACCOUNT_SESSION);
+    assert.deepEqual(stored, { ...ACCOUNT_SESSION, account: true });
     assert.ok(!storage.getItem("phrasematch.session").includes(ANONYMOUS_SESSION.credential));
   });
 
-  it("announces the stored session as signed in when the tab already holds one", () => {
+  it("a stored anonymous session is not announced as signed in", () => {
+    // A cancelled or failed Google exchange leaves the anonymous 201 behind;
+    // a reload of that tab must not read "Signed in." for it.
     const page = addAccountControls(makePage(), { clientId: SIGN_IN_CLIENT_ID });
     const storage = memoryStorage();
     storage.setItem("phrasematch.session", JSON.stringify(ANONYMOUS_SESSION));
@@ -1167,9 +1170,25 @@ describe("sign-in controls (#314)", () => {
     withSessionStorage(storage, () => {
       bindLookupPage(page.doc, { fetchImpl, tokenFn: fakeTokenFn().tokenFn });
     });
+    assert.notEqual(page.accountStatus.textContent, "Signed in.");
+    assert.equal(page.signIn.disabled, false);
+    assert.equal(calls.length, 0, "binding fetches nothing");
+  });
+
+  it("a stored account session is announced as signed in without a re-fetch", () => {
+    // The exchange's 201, stored with its account marker, is the session a
+    // reload announces.
+    const page = addAccountControls(makePage(), { clientId: SIGN_IN_CLIENT_ID });
+    const storage = memoryStorage();
+    storage.setItem("phrasematch.session", JSON.stringify({ ...ACCOUNT_SESSION, account: true }));
+    const { calls, fetchImpl } = signInFetch();
+
+    withSessionStorage(storage, () => {
+      bindLookupPage(page.doc, { fetchImpl, tokenFn: fakeTokenFn().tokenFn });
+    });
     assert.equal(page.accountStatus.textContent, "Signed in.");
     assert.equal(page.signIn.disabled, false);
-    assert.equal(calls.length, 0, "a stored session is announced, not re-fetched");
+    assert.equal(calls.length, 0, "a stored account session is announced, not re-fetched");
   });
 
   it("re-issues an anonymous session when the stored credential no longer resolves", async () => {
@@ -1184,9 +1203,12 @@ describe("sign-in controls (#314)", () => {
     withSessionStorage(storage, () => {
       bindLookupPage(page.doc, { fetchImpl, tokenFn });
     });
-    assert.equal(page.accountStatus.textContent, "Signed in.");
+    // The stored credential is the anonymous one from a failed exchange, so
+    // the tab is not announced as signed in before the click.
+    assert.notEqual(page.accountStatus.textContent, "Signed in.");
 
     page.signIn.dispatch("click");
+    // The completed exchange answers the account credential and "Signed in."
     await waitFor(() => page.accountStatus.textContent === "Signed in." && calls.length === 4);
     assert.deepEqual(
       calls.map((call) => [call.method, call.url, call.status]),
@@ -1240,6 +1262,82 @@ describe("sign-in controls (#314)", () => {
     await waitFor(() => page.accountStatus.textContent.startsWith("Sign-in failed: "));
     assert.match(page.accountStatus.textContent, /HTTP 503/);
     assert.equal(page.result.textContent, "", "the lookup display is untouched");
+  });
+
+  it("a second click while a sign-in is running starts no overlapping flow", async () => {
+    const page = addAccountControls(makePage(), { clientId: SIGN_IN_CLIENT_ID });
+    const storage = memoryStorage();
+    const { calls, fetchImpl } = signInFetch();
+    // The token function holds the flow open until the test releases it, so
+    // the second click lands while the first sequence is in flight.
+    let release = null;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const tokenFn = () => gate.then(() => "id-token-for:nonce-1");
+
+    withSessionStorage(storage, () => {
+      bindLookupPage(page.doc, { fetchImpl, tokenFn });
+    });
+    page.signIn.dispatch("click");
+    await waitFor(() => calls.some((call) => call.url === "/api/v1/sessions/google/nonce"));
+    page.signIn.dispatch("click");
+    release();
+    await waitFor(() => page.accountStatus.textContent === "Signed in.");
+
+    // One sequence only: the second click is ignored while the first runs.
+    assert.deepEqual(
+      calls.map((call) => [call.method, call.url]),
+      [
+        ["POST", "/api/v1/sessions/anonymous"],
+        ["POST", "/api/v1/sessions/google/nonce"],
+        ["POST", "/api/v1/sessions/google"],
+      ]
+    );
+  });
+
+  it("a dismissed Google prompt settles the sign-in as a failure", async () => {
+    // With the real Google Identity Services token source, a dismissed,
+    // skipped or not-displayed prompt never runs the credential callback;
+    // the prompt moment listener must settle the sign-in so the control
+    // does not hang on "Signing in…".
+    const page = addAccountControls(makePage(), { clientId: SIGN_IN_CLIENT_ID });
+    const storage = memoryStorage();
+    const { calls, fetchImpl } = signInFetch();
+    let promptListener = null;
+    const hadGoogle = Object.prototype.hasOwnProperty.call(globalThis, "google");
+    const previousGoogle = globalThis.google;
+    globalThis.google = {
+      accounts: {
+        id: {
+          initialize: () => {},
+          prompt: (listener) => {
+            promptListener = listener;
+          },
+        },
+      },
+    };
+
+    try {
+      withSessionStorage(storage, () => {
+        // No tokenFn: the control falls back to its Google Identity
+        // Services default token source.
+        bindLookupPage(page.doc, { fetchImpl });
+      });
+      page.signIn.dispatch("click");
+      await waitFor(() => promptListener !== null && calls.length === 2);
+
+      promptListener({
+        isNotDisplayed: () => false,
+        isSkippedMoment: () => false,
+        isDismissedMoment: () => true,
+      });
+      await waitFor(() => page.accountStatus.textContent.startsWith("Sign-in failed: "));
+      assert.match(page.accountStatus.textContent, /dismissed/);
+    } finally {
+      if (hadGoogle) globalThis.google = previousGoogle;
+      else delete globalThis.google;
+    }
   });
 });
 

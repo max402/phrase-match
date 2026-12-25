@@ -116,6 +116,24 @@ describe("session store (#314)", () => {
     assert.deepEqual(store.get(), ANONYMOUS_SESSION);
   });
 
+  it("a storage that refuses writes never throws; the session reads back as absent", () => {
+    // A throwing setItem after a 201 must not surface as a sign-in failure:
+    // save() swallows the refusal, and get() then reads no session.
+    const hostile = {
+      getItem: () => null,
+      setItem: () => {
+        throw new Error("QuotaExceededError");
+      },
+      removeItem: () => {
+        throw new Error("no removal");
+      },
+    };
+    const store = createSessionStore(hostile);
+    store.save(ANONYMOUS_SESSION);
+    assert.equal(store.get(), null, "a refused write leaves no stored session");
+    store.clear();
+  });
+
   it("works without a storage, keeping the session in memory", () => {
     // Node and browsers with storage disabled hand in no storage: the same
     // interface still works for the lifetime of the process.
