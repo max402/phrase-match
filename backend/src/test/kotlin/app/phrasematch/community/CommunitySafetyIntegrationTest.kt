@@ -324,6 +324,11 @@ class CommunitySafetyIntegrationTest {
         assertEquals(404, commentRefused.status, "an unknown comment target is 404")
         assertEnvelopeCode(commentRefused.response, "not_found")
 
+        // A well-formed comment id no row carries: refused by the store's existence check.
+        val unstoredComment = postReport(account.credential, "comment", "999999999", "spam")
+        assertEquals(404, unstoredComment.status, "an unstored comment id is 404")
+        assertEnvelopeCode(unstoredComment.response, "not_found")
+
         val senseRefused = postReport(account.credential, "sense", UNKNOWN_ID.toString(), "spam")
         assertEquals(404, senseRefused.status, "an unknown sense target is 404")
         assertEnvelopeCode(senseRefused.response, "not_found")
@@ -393,6 +398,15 @@ class CommunitySafetyIntegrationTest {
                 ),
         ).andExpect(status().isBadRequest).andReturn().response
         assertEnvelopeCode(extraProperty, "invalid_request")
+
+        // The JSON literal `null` in place of the document.
+        val nullBody = mockMvc.perform(
+            post("/api/v1/reports")
+                .header("Authorization", "Bearer ${account.credential}")
+                .contentType("application/json")
+                .content("null"),
+        ).andExpect(status().isBadRequest).andReturn().response
+        assertEnvelopeCode(nullBody, "invalid_request")
 
         assertEquals(0, countRows("reports"), "the invalid bodies stored no row")
     }

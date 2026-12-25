@@ -76,7 +76,8 @@ class CommunitySafetyController(
             )
         }
         val request = try {
-            DomainJson.mapper.readValue(body, ReportRequest::class.java)
+            // The JSON literal `null` reads as no object at all, so it is refused here too.
+            requireNotNull(DomainJson.mapper.readValue(body, ReportRequest::class.java)) { "the body is null" }
         } catch (failure: Exception) {
             return apiErrorEnvelope(
                 ApiErrorCode.INVALID_REQUEST,
