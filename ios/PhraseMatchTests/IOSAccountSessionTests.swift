@@ -11,7 +11,10 @@ import Testing
 /// shows signed in; the not-configured and signed-in states), the failure
 /// rule (the stored session survives every failure except the nonce route's
 /// 401, which clears it), the Keychain store's one-session-per-backend rule,
-/// the client-id seams, and the production provider's callback parsing.
+/// the client-id seams, the production provider's authorization-code (PKCE)
+/// request, token exchange and callback parsing, the store read-failure rule
+/// (a Keychain error fails the sign-in; a corrupt item is replaced), and the
+/// account owner the backend session holds and cancels with itself.
 ///
 /// The exchange runs over a real `URLSession` whose far end is a local stub
 /// (the `ContractFixtureTests` pattern): `IdentityClient` builds every
@@ -315,6 +318,123 @@ struct IOSAccountSessionTests {
         try store.clear(backendKey: keyB)
     }
 
+    // MARK: - The store's own failures are failures
+
+    /// A Keychain *read failure* is not "nothing stored": the sign-in raises
+    /// `hasFailed` and writes nothing, so a transient read error cannot
+    /// overwrite a credential that may still be live (the ticket's rule to
+    /// keep the stored session on every failure except the nonce 401).
+    @Test("A Keychain read error fails the sign-in and writes nothing")
+    func keychainReadErrorFailsTheSignInAndWritesNothing() async throws {
+        IdentityStubProtocol.reset(answers: [:])
+        let store = FailingReadAccountSessionStore(
+            readError: IOSAccountSessionStoreError.keychain(-1))
+        let seeded = seededAnonymousSession()
+        try store.inner.write(backendKey: Self.backendKey, session: seeded)
+        let account = try makeAccountSession(store: store)
+
+        await account.signIn(idTokenProvider: FakeIdTokenProvider())
+
+        #expect(account.hasFailed)
+        #expect(IdentityStubProtocol.requests.isEmpty,
+                "a read failure must not mint an anonymous session over a credential that may still be live")
+        #expect(store.writes.isEmpty, "nothing is written over the stored session")
+        #expect(try store.inner.read(backendKey: Self.backendKey) == seeded,
+                "the stored session survives the failed read untouched")
+    }
+
+    /// A corrupt (undecodable) stored item counts as absent: the sign-in
+    /// proceeds and the fresh session replaces it, so a corrupt item is never
+    /// fatal.
+    @Test("An undecodable stored item is replaced, not fatal")
+    func undecodableStoredItemIsReplaced() async throws {
+        IdentityStubProtocol.reset(answers: [
+            "/api/v1/sessions/anonymous": (201, Self.sessionJSON(
+                principalId: "principal-anon", credential: "anon-credential")),
+            "/api/v1/sessions/google/nonce": (201, Self.json([
+                "nonce": "nonce-12", "expiresAt": Self.futureExpiry])),
+            "/api/v1/sessions/google": (201, Self.sessionJSON(
+                principalId: "principal-account", credential: "account-credential")),
+        ])
+        let store = FailingReadAccountSessionStore(
+            readError: IOSAccountSessionStoreError.undecodable("corrupt item"))
+        let account = try makeAccountSession(store: store)
+
+        await account.signIn(idTokenProvider: FakeIdTokenProvider())
+
+        #expect(!account.hasFailed)
+        #expect(account.isSignedIn)
+        let stored = try #require(try store.inner.read(backendKey: Self.backendKey))
+        #expect(stored == IOSStoredSession(
+            principalId: "principal-account",
+            credential: "account-credential",
+            expiresAt: WireDate.parse(Self.futureExpiry)!,
+            isAccount: true))
+        #expect(store.writes.last == stored)
+    }
+
+    // MARK: - The session owns its account owner
+
+    /// The account owner lives on the backend session — Android's pattern —
+    /// and is built once per backend: reading it again returns the same
+    /// owner, so a reopened Settings screen finds the same `isSigningIn`
+    /// guard instead of a second owner that covers nothing.
+    @Test("The backend session owns one account owner, built on first access")
+    func theBackendSessionOwnsOneAccountOwner() throws {
+        let storage = makeStorageLocations(tag: "owner")
+        let session = try BackendSession.make(
+            rawEndpoint: Self.backendKey,
+            databaseURL: try DatabaseLocation.databaseURL(containerURL: storage.containerURL))
+        let first = session.account
+        let second = session.account
+        #expect(first != nil, "a normalized backend key opens an owner")
+        #expect(first === second, "one owner per backend, held by the session")
+        #expect(first?.backendKey == Self.backendKey)
+    }
+
+    /// The sign-in belongs to the backend it was started against: the
+    /// Settings screen registers the sign-in task with the session's
+    /// cancellations, and retiring the backend cancels it — no failure
+    /// surfaces, and the cancelled exchange stores no account session. The
+    /// gated provider holds the exchange in flight so the retirement lands
+    /// during the sign-in, deterministically.
+    @Test("Retiring the backend cancels an in-flight sign-in")
+    func retiredBackendCancelsAnInFlightSignIn() async throws {
+        IdentityStubProtocol.reset(answers: [
+            "/api/v1/sessions/anonymous": (201, Self.sessionJSON(
+                principalId: "principal-anon", credential: "anon-credential")),
+            "/api/v1/sessions/google/nonce": (201, Self.json([
+                "nonce": "nonce-11", "expiresAt": Self.futureExpiry])),
+        ])
+        let store = InMemoryAccountSessionStore()
+        let account = try makeAccountSession(store: store)
+        let storage = makeStorageLocations(tag: "retire")
+        let session = try BackendSession.make(
+            rawEndpoint: Self.backendKey,
+            databaseURL: try DatabaseLocation.databaseURL(containerURL: storage.containerURL))
+        let provider = GatedIdTokenProvider()
+        let task = Task { await account.signIn(idTokenProvider: provider) }
+        // Wait until the exchange is in flight — the anonymous session is
+        // created and the nonce issued, and the provider holds it — so the
+        // cancellation below lands during the sign-in, not before or after.
+        for await _ in provider.arrivals { break }
+        session.registerCancellation { task.cancel() }
+        session.cancel()
+        provider.openGate()
+        await task.value
+        #expect(!account.hasFailed,
+                "a sign-in cancelled with its backend shows nothing, the way an abandoned one does")
+        #expect(!account.isSigningIn)
+        // The anonymous base session was legitimately stored before the
+        // cancellation landed; what the cancelled exchange must not leave is
+        // an account session.
+        let stored = try #require(try store.read(backendKey: Self.backendKey))
+        #expect(stored.credential == "anon-credential")
+        #expect(!stored.isAccount, "the exchange never completed: only the base session is stored")
+        #expect(account.storedSession == stored)
+        #expect(!account.isSignedIn)
+    }
+
     // MARK: - The client-id seams
 
     /// The client id comes from the `PMGoogleClientID` Info.plist key, empty
@@ -339,13 +459,16 @@ struct IOSAccountSessionTests {
     // MARK: - The production provider's request and callback
 
     /// The authorization request carries the server's nonce as its `nonce`
-    /// parameter — the claim the backend's verifier reads — with the implicit
-    /// `id_token` flow and the build's client id as the audience.
-    @Test("The production provider carries the server nonce")
+    /// parameter — the claim the backend's verifier reads — over the
+    /// installed-app authorization-code flow (`response_type=code`) with PKCE
+    /// (`code_challenge`, `code_challenge_method=S256`) and the build's client
+    /// id as the audience.
+    @Test("The production provider carries the server nonce over the code flow")
     func productionProviderCarriesTheServerNonce() throws {
         let url = GoogleIdTokenProvider.authorizationURL(clientId: "cid.apps.googleusercontent.com",
                                                          nonce: "nonce-9",
-                                                         state: "state-9")
+                                                         state: "state-9",
+                                                         codeVerifier: "verifier-9")
         let components = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
         let items = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map {
             ($0.name, $0.value ?? "")
@@ -355,9 +478,32 @@ struct IOSAccountSessionTests {
         #expect(items["redirect_uri"] == "com.googleusercontent.apps.cid:/oauth2redirect",
                 "the redirect_uri listens on the reversed client-id scheme")
         #expect(items["nonce"] == "nonce-9")
-        #expect(items["response_type"] == "id_token")
+        #expect(items["response_type"] == "code",
+                "the installed-app contract answers with a code, not an implicit id_token")
+        #expect(items["code_challenge_method"] == "S256")
+        #expect(items["code_challenge"] == GoogleIdTokenProvider.codeChallenge(for: "verifier-9"),
+                "the challenge is the S256 digest of the verifier this sign-in presents")
         #expect(items["state"] == "state-9")
         #expect(url.host == "accounts.google.com")
+    }
+
+    /// The PKCE challenge is RFC 7636's S256 method: the verifier's SHA-256
+    /// digest, base64url encoded without padding — pinned against a
+    /// known-answer vector so the encoding cannot drift.
+    @Test("The code challenge is the base64url SHA-256 of the verifier")
+    func codeChallengeIsTheBase64UrlSha256OfTheVerifier() {
+        #expect(GoogleIdTokenProvider.codeChallenge(for: "verifier-9")
+                == "bfGJL-HC9MBr4b_mm27nlZkNsGdetZE5rZruG3rusKo")
+        #expect(GoogleIdTokenProvider.codeChallenge(for: "verifier-1")
+                == "xTYRBLTDt1gS3-rw_3FBVafZ0iNg9bZYBbG8fRPvkEs")
+        // The generated verifier stays inside RFC 7636's 43–128-character
+        // unreserved range (the base64url alphabet is a subset of it), and its
+        // challenge carries no padding.
+        let verifier = GoogleIdTokenProvider.makeCodeVerifier()
+        #expect((43...128).contains(verifier.count))
+        #expect(verifier.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" })
+        let challenge = GoogleIdTokenProvider.codeChallenge(for: verifier)
+        #expect(!challenge.contains("="))
     }
 
     /// Google iOS OAuth redirects to the *reversed* client id: for
@@ -376,7 +522,8 @@ struct IOSAccountSessionTests {
 
         let url = GoogleIdTokenProvider.authorizationURL(clientId: "123-abc.apps.googleusercontent.com",
                                                          nonce: "nonce-10",
-                                                         state: "state-10")
+                                                         state: "state-10",
+                                                         codeVerifier: "verifier-10")
         let components = try? URLComponents(url: url, resolvingAgainstBaseURL: false)
         let items = Dictionary(uniqueKeysWithValues: (components?.queryItems ?? []).map {
             ($0.name, $0.value ?? "")
@@ -385,31 +532,77 @@ struct IOSAccountSessionTests {
         #expect(items["redirect_uri"] == "com.googleusercontent.apps.123-abc:/oauth2redirect")
     }
 
-    /// The callback parsing: the ID token out of the fragment, the state must
-    /// be the one the request sent, and Google's own `error` is that error.
-    @Test("The callback parsing reads the token and refuses a foreign state")
-    func callbackParsingReadsTheTokenAndRefusesAForeignState() throws {
+    /// The callback parsing: the authorization `code` out of the query, the
+    /// state must be the one the request sent, and Google's own `error` is
+    /// that error — read from the query or, failing that, the fragment.
+    @Test("The callback parsing reads the code and refuses a foreign state")
+    func callbackParsingReadsTheCodeAndRefusesAForeignState() throws {
         let callback = URL(
             string: "com.googleusercontent.apps.cid:/oauth2redirect"
-                + "#id_token=abc.def.ghi&state=xyz")!
-        #expect(try GoogleIdTokenProvider.idToken(fromCallback: callback,
-                                                  expectedState: "xyz") == "abc.def.ghi")
+                + "?code=abc.def.ghi&state=xyz")!
+        #expect(try GoogleIdTokenProvider.authorizationCode(fromCallback: callback,
+                                                            expectedState: "xyz") == "abc.def.ghi")
         #expect(throws: GoogleIdTokenProvider.ProviderError.stateMismatch) {
-            _ = try GoogleIdTokenProvider.idToken(fromCallback: callback,
-                                                  expectedState: "other")
+            _ = try GoogleIdTokenProvider.authorizationCode(fromCallback: callback,
+                                                            expectedState: "other")
         }
-        let missingToken = URL(
-            string: "com.googleusercontent.apps.cid:/oauth2redirect#state=xyz")!
-        #expect(throws: GoogleIdTokenProvider.ProviderError.missingIdToken) {
-            _ = try GoogleIdTokenProvider.idToken(fromCallback: missingToken,
-                                                  expectedState: "xyz")
+        let missingCode = URL(
+            string: "com.googleusercontent.apps.cid:/oauth2redirect?state=xyz")!
+        #expect(throws: GoogleIdTokenProvider.ProviderError.missingAuthorizationCode) {
+            _ = try GoogleIdTokenProvider.authorizationCode(fromCallback: missingCode,
+                                                            expectedState: "xyz")
         }
         let denied = URL(
             string: "com.googleusercontent.apps.cid:/oauth2redirect"
+                + "?error=access_denied&state=xyz")!
+        #expect(throws: GoogleIdTokenProvider.ProviderError.googleError("access_denied")) {
+            _ = try GoogleIdTokenProvider.authorizationCode(fromCallback: denied,
+                                                            expectedState: "xyz")
+        }
+        // A redirect carrying Google's error in the fragment reads the same way.
+        let fragmentDenied = URL(
+            string: "com.googleusercontent.apps.cid:/oauth2redirect"
                 + "#error=access_denied&state=xyz")!
         #expect(throws: GoogleIdTokenProvider.ProviderError.googleError("access_denied")) {
-            _ = try GoogleIdTokenProvider.idToken(fromCallback: denied,
-                                                  expectedState: "xyz")
+            _ = try GoogleIdTokenProvider.authorizationCode(fromCallback: fragmentDenied,
+                                                            expectedState: "xyz")
+        }
+    }
+
+    /// The token exchange: the `authorization_code` grant, the callback's
+    /// code, this sign-in's verifier and the client id — and no client secret,
+    /// the installed app's proof being the verifier — POSTed to Google's token
+    /// endpoint, whose JSON answer's `id_token` is the returned token. A
+    /// response without it fails.
+    @Test("The token exchange posts the code and verifier without a secret")
+    func tokenExchangePostsTheCodeAndVerifierWithoutASecret() throws {
+        let request = GoogleIdTokenProvider.tokenRequest(clientId: "cid.apps.googleusercontent.com",
+                                                         code: "code-1",
+                                                         codeVerifier: "verifier-1")
+        #expect(request.url == GoogleIdTokenProvider.tokenEndpoint)
+        #expect(request.url?.host == "oauth2.googleapis.com")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Content-Type")
+                == "application/x-www-form-urlencoded")
+        let body = try #require(request.httpBody)
+        let items = Dictionary(uniqueKeysWithValues: String(decoding: body, as: UTF8.self)
+            .split(separator: "&")
+            .map { pair in
+                let parts = pair.split(separator: "=", maxSplits: 1)
+                return (String(parts[0]), parts.count == 2 ? String(parts[1]) : "")
+            })
+        #expect(items["grant_type"] == "authorization_code")
+        #expect(items["code"] == "code-1")
+        #expect(items["code_verifier"] == "verifier-1")
+        #expect(items["client_id"] == "cid.apps.googleusercontent.com")
+        #expect(items["client_secret"] == nil, "an installed app presents no client secret")
+
+        #expect(try GoogleIdTokenProvider.idToken(
+            fromTokenResponse: Self.json(["id_token": "tok", "access_token": "at"]))
+            == "tok")
+        #expect(throws: GoogleIdTokenProvider.ProviderError.missingIdToken) {
+            _ = try GoogleIdTokenProvider.idToken(fromTokenResponse: Self.json([
+                "access_token": "at", "expires_in": 3599]))
         }
     }
 
@@ -631,5 +824,107 @@ private final class InMemoryAccountSessionStore: IOSAccountSessionStore, @unchec
         lock.lock()
         defer { lock.unlock() }
         sessions[backendKey] = nil
+    }
+}
+
+/// A store whose reads always fail with `readError`, recording every write and
+/// forwarding it to an in-memory store underneath, so a test can assert both
+/// what the sign-in stored and what it left untouched.
+private final class FailingReadAccountSessionStore: IOSAccountSessionStore, @unchecked Sendable {
+    /// The store underneath: the test seeds and reads it directly.
+    let inner = InMemoryAccountSessionStore()
+    /// The error every read throws.
+    let readError: any Error
+
+    private let lock = NSLock()
+    private var recordedWrites: [IOSStoredSession] = []
+
+    init(readError: any Error) {
+        self.readError = readError
+    }
+
+    /// Every session written through this store, in order.
+    var writes: [IOSStoredSession] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedWrites
+    }
+
+    func read(backendKey: String) throws -> IOSStoredSession? {
+        throw readError
+    }
+
+    func write(backendKey: String, session: IOSStoredSession) throws {
+        lock.lock()
+        recordedWrites.append(session)
+        lock.unlock()
+        try inner.write(backendKey: backendKey, session: session)
+    }
+
+    func clear(backendKey: String) throws {
+        try inner.clear(backendKey: backendKey)
+    }
+}
+
+/// The injected provider that holds the exchange open: it signals the moment
+/// it is reached — the sign-in is in flight — then suspends on a gate the test
+/// opens by hand, so a retirement can land deterministically during the
+/// sign-in instead of before or after it.
+private final class GatedIdTokenProvider: IOSIdTokenProviding, @unchecked Sendable {
+    private let gate = OneShotGate()
+    private let arrivalStream: AsyncStream<Bool>
+    private let arrival: AsyncStream<Bool>.Continuation
+
+    init() {
+        let (stream, continuation) = AsyncStream.makeStream(of: Bool.self)
+        arrivalStream = stream
+        arrival = continuation
+    }
+
+    /// Yields `true` each time a sign-in reaches the provider.
+    var arrivals: AsyncStream<Bool> { arrivalStream }
+
+    func idToken(nonce: String) async throws -> String {
+        arrival.yield(true)
+        await gate.wait()
+        return "fake-id-token"
+    }
+
+    /// Opens the gate so the provider answers.
+    func openGate() {
+        gate.openNow()
+    }
+}
+
+/// A one-shot gate a test opens by hand — the pattern `LookupCoordinatorTests`
+/// uses: suspending keeps the exchange in flight, and opening is an explicit
+/// act, so the test says when the suspended call may finish.
+private final class OneShotGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var isOpen = false
+
+    func wait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            self.lock.lock()
+            if self.isOpen {
+                self.lock.unlock()
+                continuation.resume()
+                return
+            }
+            self.waiters.append(continuation)
+            self.lock.unlock()
+        }
+    }
+
+    func openNow() {
+        lock.lock()
+        isOpen = true
+        let released = waiters
+        waiters.removeAll()
+        lock.unlock()
+        for waiter in released {
+            waiter.resume()
+        }
     }
 }

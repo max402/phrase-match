@@ -1,4 +1,5 @@
 import AuthenticationServices
+import CryptoKit
 import Foundation
 import Observation
 import PhraseMatchCore
@@ -167,10 +168,14 @@ protocol IOSIdTokenProviding: Sendable {
 }
 
 /// The production provider: Google Sign-In over `ASWebAuthenticationSession`,
-/// carrying the server's nonce and this build's Google client id. The nonce
-/// travels as the OAuth `nonce` parameter, so the ID token's `nonce` claim is
-/// exactly the nonce the backend minted — the claim the backend's verifier
-/// reads and the exchange spends.
+/// carrying the server's nonce and this build's Google client id. This is the
+/// installed-app OAuth contract: the authorization-code flow with PKCE
+/// (`response_type=code` and an S256 `code_challenge` of a random verifier),
+/// then a token request presenting the code and the verifier without a client
+/// secret — an installed app has no secret to keep. The nonce travels as the
+/// OAuth `nonce` parameter, so the `nonce` claim of the ID token the token
+/// endpoint returns is exactly the nonce the backend minted — the claim the
+/// backend's verifier reads and the exchange spends.
 ///
 /// The user closing the sheet without choosing an account is a cancellation,
 /// not a failure, and surfaces as ``ProviderError/cancelled``; the caller
@@ -183,15 +188,25 @@ struct GoogleIdTokenProvider: IOSIdTokenProviding {
     enum ProviderError: Error, Equatable, Sendable {
         /// The user closed the sign-in sheet: nothing failed, nothing to show.
         case cancelled
-        /// The callback carried no `id_token`.
-        case missingIdToken
+        /// The callback carried no authorization `code` — or the sheet never
+        /// started, so no callback is coming at all.
+        case missingAuthorizationCode
         /// The callback's `state` was not the one this request sent.
         case stateMismatch
         /// Google answered with its own `error` parameter.
         case googleError(String)
+        /// Google's token endpoint refused the code exchange with a status
+        /// outside 2xx and a body carrying no JSON `error`.
+        case tokenExchangeFailed(Int)
+        /// The token endpoint's answer carried no `id_token`.
+        case missingIdToken
     }
 
     static let authorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth"
+
+    /// The token endpoint the code exchange POSTs to. An installed app
+    /// authenticates with its PKCE verifier alone — no client secret.
+    static let tokenEndpoint = URL(string: "https://oauth2.googleapis.com/token")!
 
     /// The callback scheme for an installed iOS app: Google registers the
     /// *reversed* client id — for `123-abc.apps.googleusercontent.com` the
@@ -206,16 +221,23 @@ struct GoogleIdTokenProvider: IOSIdTokenProviding {
         return "com.googleusercontent.apps.\(reversedBase)"
     }
 
-    /// The authorization request URL: the implicit `id_token` flow, the raw
+    /// The authorization request URL: the installed-app authorization-code
+    /// flow (`response_type=code`) with PKCE — the S256 `code_challenge` of
+    /// the verifier this sign-in will present to the token endpoint — the raw
     /// server nonce as the `nonce` parameter, and one random `state` the
     /// callback must echo back.
-    static func authorizationURL(clientId: String, nonce: String, state: String) -> URL {
+    static func authorizationURL(clientId: String,
+                                 nonce: String,
+                                 state: String,
+                                 codeVerifier: String) -> URL {
         var components = URLComponents(string: authorizationEndpoint)!
         components.queryItems = [
             URLQueryItem(name: "client_id", value: clientId),
             URLQueryItem(name: "redirect_uri",
                          value: "\(callbackScheme(clientId: clientId)):/oauth2redirect"),
-            URLQueryItem(name: "response_type", value: "id_token"),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "code_challenge", value: codeChallenge(for: codeVerifier)),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
             URLQueryItem(name: "scope", value: "openid email"),
             URLQueryItem(name: "nonce", value: nonce),
             URLQueryItem(name: "state", value: state),
@@ -224,11 +246,51 @@ struct GoogleIdTokenProvider: IOSIdTokenProviding {
         return components.url!
     }
 
+    /// The PKCE `code_challenge`: the verifier's SHA-256 digest, base64url
+    /// encoded without padding — RFC 7636's S256 method.
+    static func codeChallenge(for verifier: String) -> String {
+        Data(SHA256.hash(data: Data(verifier.utf8)))
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    /// A fresh random code verifier: 32 random bytes in the base64url alphabet
+    /// (43 characters), inside RFC 7636's 43–128-character unreserved range.
+    static func makeCodeVerifier() -> String {
+        Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    /// The token request: the `authorization_code` grant, the callback's
+    /// `code`, this sign-in's verifier, and the client id — and no client
+    /// secret, the installed app's proof being the verifier itself.
+    static func tokenRequest(clientId: String, code: String, codeVerifier: String) -> URLRequest {
+        var components = URLComponents()
+        components.queryItems = [
+            URLQueryItem(name: "grant_type", value: "authorization_code"),
+            URLQueryItem(name: "code", value: code),
+            URLQueryItem(name: "code_verifier", value: codeVerifier),
+            URLQueryItem(name: "client_id", value: clientId),
+        ]
+        var request = URLRequest(url: tokenEndpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = components.percentEncodedQuery?.data(using: .utf8)
+        return request
+    }
+
     func idToken(nonce: String) async throws -> String {
         let state = UUID().uuidString
+        let codeVerifier = Self.makeCodeVerifier()
         let authorizationURL = Self.authorizationURL(clientId: clientId,
                                                      nonce: nonce,
-                                                     state: state)
+                                                     state: state,
+                                                     codeVerifier: codeVerifier)
         let callbackURL: URL = try await withCheckedThrowingContinuation { continuation in
             // The UIKit session work runs on the main actor; the retainers
             // keep the session and its context provider alive until the
@@ -260,7 +322,7 @@ struct GoogleIdTokenProvider: IOSIdTokenProviding {
                         return
                     }
                     guard let callback else {
-                        continuation.resume(throwing: ProviderError.missingIdToken)
+                        continuation.resume(throwing: ProviderError.missingAuthorizationCode)
                         return
                     }
                     continuation.resume(returning: callback)
@@ -272,38 +334,67 @@ struct GoogleIdTokenProvider: IOSIdTokenProviding {
                 if !session.start() {
                     // The session never started, so its completion handler is
                     // not coming: release the retainers and resume here rather
-                    // than suspending forever with the button disabled.
+                    // than suspending forever with the button disabled. No
+                    // callback means no code.
                     sessionRetainer.value = nil
                     anchorRetainer.value = nil
                     if !resumed.value {
                         resumed.value = true
-                        continuation.resume(throwing: ProviderError.missingIdToken)
+                        continuation.resume(throwing: ProviderError.missingAuthorizationCode)
                     }
                 }
             }
         }
-        return try Self.idToken(fromCallback: callbackURL, expectedState: state)
+        let code = try Self.authorizationCode(fromCallback: callbackURL, expectedState: state)
+        let (data, response) = try await URLSession.shared.data(
+            for: Self.tokenRequest(clientId: clientId, code: code, codeVerifier: codeVerifier))
+        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        guard (200..<300).contains(status) else {
+            // A refusal that names its cause is that cause; any other non-2xx
+            // keeps its status.
+            if let error = Self.tokenError(in: data) {
+                throw ProviderError.googleError(error)
+            }
+            throw ProviderError.tokenExchangeFailed(status)
+        }
+        return try Self.idToken(fromTokenResponse: data)
     }
 
-    /// The ID token out of the callback URL: the implicit flow answers with
-    /// the token in the fragment (a query is accepted for a flow that answers
-    /// there instead), the `state` must be the one this request sent, and
-    /// Google's own `error` parameter is that error.
-    static func idToken(fromCallback callbackURL: URL, expectedState: String) throws -> String {
+    /// The authorization `code` out of the callback URL: the code flow answers
+    /// with the code in the query (a fragment is also read, so a redirect that
+    /// carries Google's `error` there reads the same way), the `state` must be
+    /// the one this request sent, and Google's own `error` parameter is that
+    /// error.
+    static func authorizationCode(fromCallback callbackURL: URL,
+                                  expectedState: String) throws -> String {
         let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)
-        let fragmentItems = Self.queryItems(from: components?.percentEncodedFragment)
-        // The implicit flow answers in the fragment; a query is accepted for a
-        // flow that answers there instead.
-        let items = fragmentItems.isEmpty
-            ? Self.queryItems(from: components?.percentEncodedQuery)
-            : fragmentItems
+        let queryItems = Self.queryItems(from: components?.percentEncodedQuery)
+        let items = queryItems.isEmpty
+            ? Self.queryItems(from: components?.percentEncodedFragment)
+            : queryItems
         if let error = items["error"], !error.isEmpty {
             throw ProviderError.googleError(error)
         }
         guard let state = items["state"], state == expectedState else {
             throw ProviderError.stateMismatch
         }
-        guard let token = items["id_token"], !token.isEmpty else {
+        guard let code = items["code"], !code.isEmpty else {
+            throw ProviderError.missingAuthorizationCode
+        }
+        return code
+    }
+
+    /// Google's own `error` parameter from a token endpoint answer, if any.
+    private static func tokenError(in data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let error = object["error"] as? String, !error.isEmpty else { return nil }
+        return error
+    }
+
+    /// The `id_token` out of the token endpoint's JSON answer.
+    static func idToken(fromTokenResponse data: Data) throws -> String {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let token = object["id_token"] as? String, !token.isEmpty else {
             throw ProviderError.missingIdToken
         }
         return token
@@ -416,8 +507,11 @@ enum GoogleClientId {
 /// keeps the session the user can still keep using — with one exception: a
 /// `401` from the nonce route means the backend no longer knows the credential
 /// this device holds, so that credential is cleared and the next sign-in
-/// starts a new anonymous session. Nothing is retried here: each route is
-/// called at most once per `signIn`.
+/// starts a new anonymous session. A store *read failure* is a failure like
+/// any other: only a successful nil read, an expired session or an
+/// undecodable stored item counts as absent, so a transient Keychain error
+/// cannot overwrite a credential that may still be live. Nothing is retried
+/// here: each route is called at most once per `signIn`.
 ///
 /// A `409 account_deletion_pending` from the exchange is the restore offer
 /// (GH-299). The restore dialog is out of this ticket's scope, so the offer
@@ -558,10 +652,21 @@ final class IOSAccountSession {
     /// The live stored session, or a fresh anonymous one: the store is read
     /// first, so a session another process stored is reused rather than
     /// replaced, and only an expired or absent session costs a request.
+    ///
+    /// A Keychain *failure* is not an absence: it propagates, so `signIn`
+    /// raises `hasFailed` and writes nothing rather than replacing a
+    /// credential that may still be live with one minted over a transient
+    /// read error. Only a successful nil read, an expired session, or an
+    /// undecodable (corrupt) item counts as absent and lets the fresh
+    /// session replace it.
     private func obtainBaseSession() async throws -> IOSStoredSession {
-        if let stored = try? store.read(backendKey: backendKey) {
-            storedSession = stored
-            if isLive(stored) { return stored }
+        do {
+            if let stored = try store.read(backendKey: backendKey) {
+                storedSession = stored
+                if isLive(stored) { return stored }
+            }
+        } catch IOSAccountSessionStoreError.undecodable {
+            // A corrupt item counts as absent: the fresh session below replaces it.
         }
         let issued = try await identityClient.createAnonymous()
         let created = IOSStoredSession(principalId: issued.principalId,

@@ -34,6 +34,29 @@ final class BackendSession {
     /// This backend's cache and device history, and nothing else's (AC7).
     let store: any CardStore
 
+    /// This backend's account session owner (GH-313): the iOS counterpart of
+    /// Android's `BackendSession.account`, the one place the app reads,
+    /// creates, signs in and drops this backend's session.
+    ///
+    /// Built on first access and kept for this session's lifetime, so a
+    /// reopened Settings screen finds the same owner — the same `isSigningIn`
+    /// guard — and later features have a single owner to ask for the
+    /// credential. Holding a session starts no request and reads nothing:
+    /// lookup and reading work with the owner nil — because it cannot be
+    /// opened — exactly as well as with one.
+    private var accountOwner: IOSAccountSession?
+    private var accountOwnerIsBuilt = false
+
+    /// The account session owner of this backend, built on first access, or
+    /// nil when it cannot be opened.
+    var account: IOSAccountSession? {
+        if !accountOwnerIsBuilt {
+            accountOwnerIsBuilt = true
+            accountOwner = try? IOSAccountSession.make(backendKey: backendKey)
+        }
+        return accountOwner
+    }
+
     /// Whether this session has been retired by `cancel`.
     private(set) var isRetired = false
 

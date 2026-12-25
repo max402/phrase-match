@@ -24,11 +24,20 @@ struct SettingsView: View {
     /// client id disables sign-in outright.
     private let googleClientId: String
 
-    /// The account session owner of the active backend, or nil when no backend is configured
-    /// or its owner cannot be opened. Built once per screen from the session the model holds;
-    /// a settings change that replaces the backend dismisses this screen with the save, and
-    /// the stack below is keyed to the session's identity anyway.
-    @State private var accountSession: IOSAccountSession?
+    /// The account session owner a test hands in to replace the one the model's session
+    /// holds, or nil for an ordinary launch.
+    private let injectedAccountSession: IOSAccountSession?
+
+    /// The account session owner of the active backend (GH-313): the owner the session
+    /// itself holds — Android's pattern, one owner per backend, built once when first
+    /// read — or nil when no backend is configured. Reading it here instead of building
+    /// an owner in `init` keeps nothing running at construction: a `NavigationLink`
+    /// destination is evaluated without this screen being shown, and an owner built in
+    /// `init` would read the Keychain on every such evaluation and give a reopened
+    /// screen a second owner whose `isSigningIn` guard covers nothing.
+    private var accountSession: IOSAccountSession? {
+        injectedAccountSession ?? model.session?.account
+    }
 
     @Environment(\.dismiss) private var dismiss
 
@@ -45,14 +54,11 @@ struct SettingsView: View {
          injectedAccountSession: IOSAccountSession? = nil) {
         self.model = model
         self.googleClientId = googleClientId
+        self.injectedAccountSession = injectedAccountSession
         // Prefilled with the address as it was typed, not as the cache normalized it, so
         // reopening Settings never shows a spelling the user never wrote.
         _address = State(initialValue: model.settings.baseURL ?? "")
         _visibility = State(initialValue: model.settings.targets)
-        _accountSession = State(initialValue: injectedAccountSession ?? model.session.flatMap {
-            session in
-            try? IOSAccountSession.make(backendKey: session.backendKey)
-        })
     }
 
     var body: some View {
@@ -167,12 +173,19 @@ struct SettingsView: View {
     /// Google Sign-In carrying the server's nonce, with this build's client id
     /// as the audience. The session owner decides the rest — the route order,
     /// the stored session, and what a failure changes.
+    ///
+    /// The sign-in belongs to the backend it was started against: its task is
+    /// registered with that session's cancellations, so replacing or clearing
+    /// the backend retires the sign-in with it instead of letting it continue
+    /// (or write) after the backend it started on is gone. A cancelled sign-in
+    /// is not a failure — `IOSAccountSession` shows nothing for it.
     private func signIn() {
         guard let accountSession else { return }
         let clientId = googleClientId
-        Task {
+        let task = Task {
             await accountSession.signIn(idTokenProvider: GoogleIdTokenProvider(clientId: clientId))
         }
+        model.session?.registerCancellation { task.cancel() }
     }
 
     /// Commit what is on the screen.
