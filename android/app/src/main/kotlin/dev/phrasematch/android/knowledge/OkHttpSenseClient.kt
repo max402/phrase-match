@@ -182,7 +182,11 @@ class OkHttpSenseClient(
     private fun projectionFrom(response: Response, senseId: String, targetLanguage: String): SenseProjection {
         requireSuccess(response)
         val projection = SenseProjectionJson.decode(response.body.string())
-        if (projection.senseId != senseId || projection.targetLanguage != targetLanguage) {
+        // The schema UUID pattern allows either hex case; the backend echoes
+        // UUID.toString() in lowercase, so the sense ids compare without case.
+        if (!projection.senseId.equals(senseId, ignoreCase = true) ||
+            projection.targetLanguage != targetLanguage
+        ) {
             throw ClientFailure.InvalidResponse
         }
         return projection
