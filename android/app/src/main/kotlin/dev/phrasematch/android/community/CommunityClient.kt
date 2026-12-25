@@ -1,0 +1,65 @@
+package dev.phrasematch.android.community
+
+// #261: the community contribution surface — the merged #160 routes of
+// backend http/CommunityController.kt as one interface, part of #4:
+//
+// - POST /api/v1/terms/acceptance      -> 204 (Bearer)
+// - PUT  /api/v1/variants/{id}/like    -> 200 {"liked","count"} (Bearer)
+// - DELETE /api/v1/variants/{id}/like  -> 200 {"liked","count"} (Bearer)
+// - POST /api/v1/senses/{id}/comments  -> 201 the stored comment (Bearer)
+// - GET  /api/v1/senses/{id}/comments  -> 200 {"items","nextBefore"} (no credential)
+//
+// Every method ends either as its decoded value or as a
+// [dev.phrasematch.android.network.ClientFailure]: OkHttp, Okio, and
+// serialization exceptions never reach the caller. The writes carry the
+// session credential the caller's [dev.phrasematch.android.account.AccountSessionManager]
+// holds; the thread read is anonymous by design — the route takes no
+// credential at all. Timestamps travel and are returned as the exact strings
+// the backend sent — this client neither parses nor reformats them.
+
+/** The like route's answer: whether the caller's like is stored on the
+ *  directed variant, and how many likes the variant now carries in total. */
+data class LikeState(val liked: Boolean, val count: Long)
+
+/** One stored comment. [id] is the thread's increasing numeric cursor;
+ *  [createdAt] stays the exact canonical UTC string the backend sent. */
+data class Comment(
+    val id: Long,
+    val senseId: String,
+    val authorPrincipalId: String,
+    val body: String,
+    val createdAt: String,
+)
+
+/** One page of a sense's comment thread, in the server's order — newest
+ *  first. [nextBefore] is the exclusive cursor for the page after this one,
+ *  or null when this page reached the end of the thread. */
+data class CommentThread(val items: List<Comment>, val nextBefore: Long?)
+
+/** Contributes to the community over the #160 routes: accepts the
+ *  development terms, sets or removes the caller's like on a directed
+ *  variant, reads a sense's comment thread, and files a comment. Failures
+ *  surface as [dev.phrasematch.android.network.ClientFailure] — a
+ *  non-success status as [dev.phrasematch.android.network.ClientFailure.Http],
+ *  a success that does not carry the route's exact shape as
+ *  [dev.phrasematch.android.network.ClientFailure.InvalidResponse]. */
+interface CommunityClient {
+
+    /** POST /api/v1/terms/acceptance: files the caller's acceptance of the
+     *  development terms. Answers 204; a repeat acceptance answers 204 again. */
+    suspend fun acceptTerms()
+
+    /** PUT (when [liked]) or DELETE (otherwise)
+     *  /api/v1/variants/{variantId}/like: sets or removes the caller's like
+     *  on the directed variant and answers the stored like state. */
+    suspend fun setLike(variantId: String, liked: Boolean): LikeState
+
+    /** GET /api/v1/senses/{senseId}/comments: the sense's thread page, in
+     *  the server's order. The route takes no credential — anonymous readers
+     *  may read — so this method authenticates as nobody. */
+    suspend fun thread(senseId: String): CommentThread
+
+    /** POST /api/v1/senses/{senseId}/comments: files [text] as the caller's
+     *  comment on the sense's thread and answers the stored comment. */
+    suspend fun addComment(senseId: String, text: String): Comment
+}
