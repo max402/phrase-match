@@ -95,27 +95,94 @@ changed content: target order is part of the request.
 
 **Admission** is the single transaction that inserts the `queued` job row and binds the
 `Idempotency-Key` to it, together with the device-token digest and the canonical request digest.
-A refusal **before** it — `400`, `401`, `403`, `409`, `413`, `415`, `503` `busy` for a full queue,
-`503` `storage_failure` — is an HTTP error and nothing else: no job row, no events, and the key
-stays unused, so the caller may reuse that key on a later submit with the same device token.
+A refusal **before** it — `400`, `401`, `403`, `409`, `413`, `415`, `429` `rate_limited`,
+`503` `busy` for a full queue, `503` `storage_failure` — creates no job and no events, and the
+key stays unused, so the caller may reuse that key on a later submit with the same device token.
 **After** it, submit has answered `201`, and every failure is a terminal `lookup_error` event on
 that job (§5); status then returns `200` with `status:"failed"`, and the key stays bound until the
 purge (§6, §8). There is no queue outside that row — the queue **is** the set of `queued` job rows
-— so a full queue is always a refusal before admission, never a job that failed to start.
+— so a full queue is always a refusal before admission, never a job that failed to start. The job
+ledger stays admission-only, but a refused submit is not invisible: every submit that passed the
+host/Origin guard (`ApiRequestGuard`) writes exactly one `lookup_history` row carrying the
+attempt's outcome, except in the no-row cases §3 History below lists.
+
+### History — one row per lookup attempt
+
+**Every `POST /api/v1/lookup-jobs` that passed the host/Origin guard (`ApiRequestGuard`) writes
+exactly one `lookup_history` row, carrying the attempt's outcome, except in the no-row cases
+listed below** (owner decision on #308, 2026-12-25: "lookup history should keep all lookups
+(even wrong)"). A failed lookup is never treated as if it never happened. This replaces the current lookup contract's rule that a failed or
+invalid generation "leaves no card or history" (poc-plan §4); ownership, replay, retention, and
+events are otherwise unchanged.
+
+The history item — the poc-plan §4 history item plus `outcome`, with a nullable `cardId`:
+
+```json
+{ "id": "12", "cardId": "2d9e…", "phrase": "делать из мухи слона", "sourceLanguage": "ru", "lookedUpAt": "2026-12-20T12:00:00Z", "outcome": "completed" }
+```
+
+- `id`, `phrase`, `sourceLanguage`, `lookedUpAt` — the increasing decimal-string id and the submit
+  as sent (the submitted spelling, the submitted time), exactly as in poc-plan §4.
+- `outcome` is `completed` or the attempt's error code. The vocabulary is fixed: `completed`,
+  `invalid_request`, `missing_idempotency_key`, `unauthorized`, `job_unauthorized`,
+  `lookup_in_progress`, `idempotency_conflict`, `rate_limited`, `busy`, `storage_failure`,
+  `unsupported_phrase`, `invalid_provider_output`, `provider_timeout`, `provider_unavailable`,
+  `provider_uncertain`.
+- `cardId` is the winning card's UUID when `outcome` is `completed`, and `null` otherwise. Clients
+  must accept a `null` `cardId`.
+
+**The row is written exactly once per attempt**, in the transaction that produces the attempt's
+final answer:
+
+- A refused submit writes its row in its own short refusal transaction; for a `503`
+  `storage_failure` the history write is its own transaction and survives the admission rollback.
+  The refused submit still creates no job and leaves the `Idempotency-Key` unused.
+- An admitted job writes its row in the transaction that commits its terminal event: the
+  stored-match transaction on a stored hit, the persistence transaction on a generated hit, or the
+  terminal `lookup_error` append on a typed failure — including an append the sweep writes while
+  recovering a recorded outcome or an expired lease (§7). Recovery replays transactions, not
+  submits, so a crashed attempt leaves its row unwritten and the recovery writes it exactly once.
+- An idempotent `200` replay writes no second row: the row belongs to the job the key resolves
+  to, and the replay creates no job.
+
+Exactly these cases write no row (owner decision on this PR, 2026-12-25, confirming the #308
+answer A):
+
+- The guard refuses the request (`403` `forbidden_origin`, §8): it never passed the guard.
+- The body is `413` over the cap or `415` non-JSON: there is nothing to parse.
+- `phrase` is missing, not a string, empty, or over 160 Unicode code points: there is no usable
+  submitted phrase to record. An empty or over-long phrase is still answered `400`
+  `invalid_request`.
+
+Those cases create no job and leave the `Idempotency-Key` unused. Every other submit that passed
+`ApiRequestGuard` writes exactly one row, including a refused submit whose `phrase` is a valid
+1–160 code-point string: an invalid language selection, a missing `Idempotency-Key`, `401`,
+`409`, `429`, or `503` all record the submit as sent.
+
+History rows are not job rows and are not part of a job's replay data: the §6 purge removes the
+job row, the event log, and the key, and leaves every history row in place.
+
+Examples:
+
+- A stored hit of `делать из мухи слона` → one row, `outcome` `completed`, `cardId` the card's UUID.
+- An empty phrase → `400` `invalid_request`, no history row, no job, key unused.
+- An invalid language selection with a valid 1–160 code-point phrase → `400` `invalid_request`, one row, `cardId` `null`, no job, key unused.
+- A job that ends `provider_timeout` → one row, `outcome` `provider_timeout`, `cardId` `null`.
+- The same `Idempotency-Key` replayed → `200`, still one row.
 
 ### Statuses
 
 | Situation | Status and body |
 |---|---|
 | New key. | `201`, `Location: /api/v1/lookup-jobs/{jobId}` (§4 shape, `status:"queued"`). |
-| Known key, equivalent request. | `200`, the same job's current §4 document. No new job, no new provider call, no second history entry. |
+| Known key, equivalent request. | `200`, the same job's current §4 document. No new job, no new provider call, and no second `lookup_history` row (§3 History). |
 | Known key, changed request. | `409` — AC2 example in §8. |
 | Unknown key, and another job for the same canonical lookup key is `queued` or `running` under the caller's own device token. | `409 {"code":"lookup_in_progress","message":"A lookup job for this phrase is already running.","retryable":true,"jobId":"<active job id>"}` — `jobId` is present because this caller owns that job and can follow it with the same token. |
 | Unknown key, and the active job for that canonical lookup key belongs to another device token. | `409 {"code":"lookup_in_progress","message":"A lookup job for this phrase is already running.","retryable":true}` with **no** `jobId`, because naming it would leak a job this caller cannot reach. The caller waits and resubmits with a new key; the stored card then answers it as a stored hit. |
-| Invalid body or missing `Idempotency-Key`. | `400`, §8 envelope. |
-| Missing `Authorization`. | `401 {"code":"job_unauthorized",…}`, §4 — no job, key unused. |
-| Overload (queue full; refused before admission). | `503 {"code":"busy",…,"retryable":true}`. No job, no events, key unused. |
-| Storage failure: the admission transaction rolls back. | `503 {"code":"storage_failure",…,"retryable":true}`. No job, no events, key unused. |
+| Invalid body or missing `Idempotency-Key`. | `400`, §8 envelope; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
+| Missing `Authorization`. | `401 {"code":"job_unauthorized",…}`, §4 — no job, key unused; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
+| Overload (queue full; refused before admission). | `503 {"code":"busy",…,"retryable":true}`. No job, no events, key unused; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
+| Storage failure: the admission transaction rolls back. | `503 {"code":"storage_failure",…,"retryable":true}`. No job, no events, key unused; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
 
 ## 4. Ownership and status — `GET /api/v1/lookup-jobs/{jobId}`
 
@@ -216,15 +283,15 @@ contract; concrete frames appear in §9.
 | Stored match | `progress` — `{"phase":"stored_match","attempt":1}`. Stored hit only. The outcome also shows in `complete.servedFrom:"stored"`. |
 | Generation | `progress` — `{"phase":"generating","attempt":1}`. Generated hit only. |
 | Validation | `progress` — `{"phase":"validating","attempt":1}`. Generated hit only. |
-| Persistence | `progress` — `{"phase":"persisting","attempt":1}`. Generated hit only: the one transaction that commits the winning card, the job's history entry, and the terminal event (§7). On a stored hit the stage has no event: its only write, the history entry, commits in the stored-match transaction, and the card already exists. |
+| Persistence | `progress` — `{"phase":"persisting","attempt":1}`. Generated hit only: the one transaction that commits the winning card, the job's history row, and the terminal event (§7). On a stored hit the stage has no event: its only write, the history row, commits in the stored-match transaction, and the card already exists. |
 | Ranking | `progress` — `{"phase":"ranking","attempt":1}`. Generated hit only: orders the validated variants (at most three per target, matching the card schema in `contract/card-content.schema.json`) before the card projection. |
 | Optional partial card | `preview` — `{"meaning":"…","language":"de","variant":{"phrase":"…","register":"…","closenessNote":"…","example":"…"}}`, the same preview shape as the current lookup contract (poc-plan §4). At most once, generated hit only, never before the job's `generating` event and never after the terminal event. The fields already satisfy poc-plan §3's field rules, but the client still labels it provisional. |
 | Completion | `complete` — `{"card":{"id":"…","revision":1,"updatedAt":"…","provenance":{"origin":"generated","provider":"…","model":"…","promptVersion":"…"},"content":{…}},"servedFrom":"generated"}`, the same payload as the current lookup contract's `complete` frame (poc-plan §4). Terminal. |
-| Typed failure | `lookup_error` — `{"code":"provider_timeout","message":"…","retryable":true}`. Terminal; the code set is §8. |
+| Typed failure | `lookup_error` — `{"code":"provider_timeout","message":"…","retryable":true}`. Terminal; the code set is §8. The same transaction writes the job's one `lookup_history` row with the typed failure's outcome and a `null` `cardId` (§3 History). |
 
 ### Stage order by serving path
 
-- **Stored hit:** admission → stored match (history entry commits here) → completion. Events:
+- **Stored hit:** admission → stored match (history row commits here) → completion. Events:
   `accepted`, `progress stored_match`, `complete`. No generation, validation, ranking,
   persistence event, or preview.
 - **Generated hit:** admission → generation → validation → ranking → persistence (card +
@@ -236,7 +303,8 @@ contract; concrete frames appear in §9.
   after it never emit. A failure after admission but before the first provider dispatch — for
   example a storage failure while the worker claims the job — fails after `accepted` with no other
   `progress` frames. A submit refused before admission (§3) emits nothing at all: no job, no event,
-  no key binding.
+  no key binding — but it still writes its `lookup_history` row unless the attempt is one of §3
+  History's no-row cases.
 
 ## 6. Retention and expired cursors
 
@@ -266,9 +334,12 @@ therefore at most 2 provider calls per job. Before dispatching to the provider t
 a dispatch record in its own short transaction; after the provider call returns it persists the
 outcome (validated output, or a typed failure) in its own transaction. The final persistence
 transaction commits the card insert (winner-takes-all, preserving any card that already won the
-canonical key), the job's history entry, the terminal event, and the terminal job status together.
-A failed or invalid generation leaves no card and no history, as in the current lookup contract
-(poc-plan §4). External provider work happens outside database transactions.
+canonical key), the job's one `lookup_history` row (`outcome` `completed`, `cardId` the winning
+card), the terminal event, and the terminal job status together. A failed or invalid generation
+leaves no card, but its terminal `lookup_error` append commits the job's one `lookup_history` row
+with the typed failure's outcome and a `null` `cardId` (§3 History) — this replaces the current
+lookup contract's "leaves no card or history" rule (poc-plan §4). External provider work happens
+outside database transactions.
 
 **Lease ownership.** Each claim writes a new random `leaseId` and an expiry to the job row. The
 owning worker renews the expiry while it works. Every worker write (dispatch record, outcome, event
@@ -303,12 +374,16 @@ count from.
 | 1 | Before claim | `queued`, `attempt` unchanged, no lease. | Lease sweep leaves it `queued`; the next worker claims it and proceeds normally. | 1 (that claim's single dispatch). | No. |
 | 2 | Claimed, before provider dispatch | `running`, lease expired and its `leaseId` cleared, `attempt` incremented, **no dispatch record**. | Sweep re-queues within the 2-claim budget (`running → queued`); the new claim finds no dispatch record and dispatches exactly once. If the budget is spent, the job fails with `{"code":"provider_uncertain","retryable":true}` even though no call was made — safer than risking two paid calls. | 1 if a claim remains, otherwise 0. | No. |
 | 3 | Dispatch with unknown outcome | `running` (lease expired), **dispatch record present, no outcome**. | Cannot know whether the provider answered or billed. Sweep drives the job terminal: `failed` with `lookup_error {"code":"provider_uncertain","message":"The lookup provider's outcome is unknown. Resubmit the lookup with a new Idempotency-Key.","retryable":true}`. The client resubmits a new job with a new key. No automatic redispatch. | 0. | This is the one point where a provider that contractually deduplicates calls would be required — an automatic second dispatch is the only other option. MVP1 chooses terminal failure instead, so MVP1 requires **no** provider deduplication guarantee; the guarantee is a precondition for upgrading this row to automatic retry. |
-| 4 | After validated output — or after a recorded typed failure — before the database commit | Outcome record present: validated output, or a typed failure with its code. Job still `running` with an expired lease, `attempt` 1 or 2. | The sweep finalizes the recorded outcome itself, with no new claim ("Recovering a recorded outcome takes no claim" above): validated output goes through ranking and the persistence transaction and commits; a recorded typed failure appends its terminal `lookup_error` with that code and marks the job `failed`. Nothing before the outcome is re-run — no admission, no provider call, no re-validation — and this holds when `attempt` is already 2. A card that another job meanwhile committed for the same canonical key wins the insert, and this job completes with that winning card — its terminal event records the winner and says `servedFrom:"stored"`. Recovery appends a `progress` event only when that phase is not already in the job's event log; it never appends a second `preview` or a second terminal frame. If the commit fails, the next sweep repeats it. | 0, in every case, including when the 2-claim budget is already spent. | No. |
+| 4 | After validated output — or after a recorded typed failure — before the database commit | Outcome record present: validated output, or a typed failure with its code. Job still `running` with an expired lease, `attempt` 1 or 2. | The sweep finalizes the recorded outcome itself, with no new claim ("Recovering a recorded outcome takes no claim" above): validated output goes through ranking and the persistence transaction and commits; a recorded typed failure appends its terminal `lookup_error` with that code, marks the job `failed`, and commits the job's one `lookup_history` row with that outcome and a `null` `cardId` (§3 History). Nothing before the outcome is re-run — no admission, no provider call, no re-validation — and this holds when `attempt` is already 2. A card that another job meanwhile committed for the same canonical key wins the insert, and this job completes with that winning card — its terminal event records the winner and says `servedFrom:"stored"`. Recovery appends a `progress` event only when that phase is not already in the job's event log; it never appends a second `preview` or a second terminal frame. If the commit fails, the next sweep repeats it. | 0, in every case, including when the 2-claim budget is already spent. | No. |
 | 5 | After the database commit | Job already `completed`/`failed` with its terminal event: the commit wrote card, history, terminal event, and status as one unit. | Nothing to repair. The worker may have died before acking; the sweep sees a terminal job and does nothing. Connected subscribers reconnect with their cursor and read the terminal frame from the log. | 0. | No. |
 
-Exactly one history entry is written per job that completes (and per stored hit, via the
-stored-match transaction), because history rides inside those transactions and recovery replays
-transactions, not submits. A crashed attempt that never committed writes none.
+Exactly one `lookup_history` row is written per submit that passed the guard and is not one of
+§3 History's no-row cases: a refused submit writes its row in its own refusal transaction, and an
+admitted job's row rides inside the transaction that commits its terminal event — the stored-match
+transaction, the persistence transaction, or the terminal `lookup_error` append — so history rides
+inside those transactions and recovery replays transactions, not submits. A crashed attempt that
+never committed leaves its row unwritten, and the recovery that drives the job terminal writes it
+exactly once; a key replay writes no second row.
 
 ## 8. Error envelope and the two named conflicts
 
@@ -316,15 +391,17 @@ HTTP errors use the envelope `{code,message,retryable}` of the current lookup co
 (poc-plan §4) — never SQL, stack traces, or provider responses in the message. On status and
 replay the host/Origin guard runs before the §4 ownership check, which runs before the cursor and
 retention rules. Every code below sits on one side of admission (§3). At submit, a `400`, `401`,
-`403`, `409`, `413`, `415` or `503` answer is a refusal **before** admission: no job row, no events,
-key unused. On status and replay, which admit nothing, the same codes refuse a request about an
-existing job and change nothing. After admission the only failures are terminal `lookup_error`
+`403`, `409`, `413`, `415`, `429` or `503` answer is a refusal **before** admission: no job row,
+no events, key unused — and a refusal writes its one `lookup_history` row only when `phrase` is a
+valid 1–160 code-point string, except the guard's own `403`, which never writes a row; §3 History
+lists the no-row cases. On status and replay, which admit nothing, the same codes refuse a request
+about an existing job and change nothing. After admission the only failures are terminal `lookup_error`
 events on the admitted job (§5). Codes, with their statuses:
 
 | Code | Status | Retryable | Where |
 |---|---|---|---|
-| `invalid_request` | 400 | false | Body validation (§3), as in the current lookup contract (poc-plan §4). |
-| `missing_idempotency_key` | 400 | false | Submit without the header. |
+| `invalid_request` | 400 | false | Body validation (§3), as in the current lookup contract (poc-plan §4). No job is created; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
+| `missing_idempotency_key` | 400 | false | Submit without the header. No job is created; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
 | `invalid_event_cursor` | 400 | false | `Last-Event-ID` that is not decimal. |
 | `payload_too_large` | 413 | false | Body over 32 KiB, as in the current lookup contract (poc-plan §4). |
 | `unsupported_media_type` | 415 | false | Non-JSON submit, as in the current lookup contract (poc-plan §4). |
@@ -334,8 +411,9 @@ events on the admitted job (§5). Codes, with their statuses:
 | `job_unauthorized` | 401 | false | Missing `Authorization` device token on submit, status or replay; first access check after the guard (§4). At submit it creates no job and leaves the key unused. |
 | `job_forbidden` | 403 | false | Owner device token that does not match this job — a token from another installation, a mistyped token, any token against an unknown ID, or a token that does not match a purged tombstone. The only answer for those cases, so the routes leak no existence and never use `404`. A matching token on a purged job is `job_expired` (`410`). |
 | `job_expired` | 410 | false | Purged job whose device token digest matched the tombstone (§6). |
-| `busy` | 503 | true | Queue full at submit, refused before admission: no job, no events, key unused (§3), as in the current lookup contract (poc-plan §4). |
-| `storage_failure` | 503 | true | Storage failure that rolls back the admission transaction: no job, no events, key unused (§3). After admission the same condition is a terminal `lookup_error` with this code (§5). |
+| `rate_limited` | 429 | true | Submit over the rate limit, refused before admission: no job, no events, key unused (§3), one history row only when `phrase` is a valid 1–160 code-point string (§3 History). The rate-limit implementation itself is out of scope for this document; the row fixes the code and its history outcome so history and clients agree. |
+| `busy` | 503 | true | Queue full at submit, refused before admission: no job, no events, key unused (§3), one history row only when `phrase` is a valid 1–160 code-point string (§3 History), as in the current lookup contract (poc-plan §4). |
+| `storage_failure` | 503 | true | Storage failure that rolls back the admission transaction: no job, no events, key unused (§3), one history row only when `phrase` is a valid 1–160 code-point string, written in its own transaction (§3 History). After admission the same condition is a terminal `lookup_error` with this code (§5). |
 
 Terminal-event codes — the only failures a job can die of, because every one of them happens after
 admission — are the current lookup contract's stream codes (poc-plan §4):
@@ -406,7 +484,7 @@ data: {"card":{"id":"2d9e…","revision":3,"updatedAt":"2026-12-19T09:14:02Z","p
 ```
 
 Three events: admission, stored match, completion — §5's stored-hit order. The worker's
-stored-match transaction wrote this job's history entry.
+stored-match transaction wrote this job's history row.
 
 ### Generated hit
 
@@ -467,7 +545,8 @@ data: {"code":"provider_timeout","message":"The lookup provider did not answer i
 
 The job is `failed` with `retryable:true`, so the client may resubmit — **with a new
 Idempotency-Key**, because the old key still resolves to this failed job until the purge (§3).
-No card and no history entry exist.
+No card exists; the job's one `lookup_history` row records `outcome:"provider_timeout"` with a
+`null` `cardId` (§3 History), so the failed lookup stays in history.
 
 ### Reconnect with a cursor
 
