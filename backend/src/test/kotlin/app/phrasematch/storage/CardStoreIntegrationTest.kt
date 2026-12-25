@@ -211,6 +211,9 @@ class CardStoreIntegrationTest {
                 // GH-162: and the reports migration. #158 took 12 on main while
                 // this was open, so it ships as the next free number.
                 listOf("13", "reports", true),
+                // GH-164: and the moderation-audit migration. #162 claimed 13 on main
+                // while this branch was open, so it ships as the next free number.
+                listOf("14", "moderation audit", true),
             ),
             history,
         ) { "a clean database must be migrated by every shipped migration, all successful" }

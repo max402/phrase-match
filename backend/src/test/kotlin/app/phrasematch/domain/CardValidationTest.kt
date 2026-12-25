@@ -1235,6 +1235,7 @@ class CardValidationTest {
             CodeCase(ApiErrorCode.NOT_FOUND, "not_found", 404, false),
             CodeCase(ApiErrorCode.ACCOUNT_DELETION_PENDING, "account_deletion_pending", 409, false),
             CodeCase(ApiErrorCode.STALE_BASE, "stale_base", 409, false),
+            CodeCase(ApiErrorCode.PROPOSAL_ALREADY_DECIDED, "proposal_already_decided", 409, false),
             CodeCase(ApiErrorCode.STALE_REVISION, "stale_revision", 412, false),
             CodeCase(ApiErrorCode.PAYLOAD_TOO_LARGE, "payload_too_large", 413, false),
             CodeCase(ApiErrorCode.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", 415, false),
