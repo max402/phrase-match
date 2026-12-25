@@ -14,6 +14,7 @@ import app.phrasematch.domain.ServedFrom
 import app.phrasematch.domain.SourceLanguage
 import app.phrasematch.domain.TargetLanguage
 import app.phrasematch.identity.LookupOwnerId
+import app.phrasematch.identity.PrincipalDataStore
 import app.phrasematch.lookup.CommittedLookup
 import app.phrasematch.lookup.JobClaim
 import app.phrasematch.lookup.LookupJobEventKind
@@ -94,6 +95,8 @@ class JobResultCommitIntegrationTest {
     @Autowired private lateinit var commit: JooqJobResultCommit
 
     @Autowired private lateinit var jobStore: JooqLookupJobStore
+
+    @Autowired private lateinit var principalDataStore: PrincipalDataStore
 
     @Autowired private lateinit var jdbc: JdbcTemplate
 
@@ -579,17 +582,54 @@ class JobResultCommitIntegrationTest {
         assertEquals(1, countRows("lookup_history")) { "and the job's one history row is the outcome it really reached" }
     }
 
+    // ------------------------------------------------- GH-343: the reader keeps working
+
+    /**
+     * GH-343: one failed job no longer hides an owner's whole history page.
+     * Both jobs commit under one owner — the failed job is finished (admitted,
+     * claimed, committed) before the second is admitted, because `claimNext`
+     * takes the oldest queued job. The cardless history row the failed commit
+     * writes is a row [app.phrasematch.domain.HistoryItem] cannot represent yet,
+     * so [PrincipalDataStore.pageHistory] filters it out rather than throwing,
+     * and the completed lookup comes back on its own.
+     */
+    @Test
+    fun pageHistoryReturnsOnlyTheCompletedJob() {
+        val owner = LookupOwnerId(UUID.randomUUID())
+        val content = contentOf(GENERATED_FIXTURE)
+
+        val failedAttempt = admittedAndClaimed(submittedFormOf(content), owner)
+        assertInstanceOf(
+            CommittedLookup.Failed::class.java,
+            commit.commit(failedAttempt.claim, ValidatedLookupResult.Failed(TIMEOUT_ERROR)),
+        ) { "the failed job commits first, writing a history row with a null card_id" }
+        assertNull(historyRows().single().cardId) { "the row the page must skip is the failed job's cardless one" }
+
+        val completedAttempt = admittedAndClaimed(submittedFormOf(content), owner)
+        val completed = assertInstanceOf(
+            CommittedLookup.Completed::class.java,
+            commit.commit(completedAttempt.claim, ValidatedLookupResult.Completed(generatedSubmission(content))),
+        ) { "the completed job commits under the same owner" }
+
+        val page = principalDataStore.pageHistory(owner, 20, null)
+
+        assertEquals(1, page.items.size) {
+            "GH-343: the cardless row is skipped and only the completed lookup remains, got ${page.items.map { it.id }}"
+        }
+        assertEquals(completed.card.id.toString(), page.items.single().cardId)
+    }
+
     // ---------------------------------------------------------------------- helpers
 
     /**
-     * A job admitted under a fresh owner and key through the real ledger, then claimed:
+     * A job admitted under [owner] and key through the real ledger, then claimed:
      * the claim [JooqJobResultCommit.commit] is fenced by is [LookupJobStore.claimNext]'s
      * to issue, so the suite works on genuine claims. Returns the job with the forms of
      * its own lookup key the assertions need, read from its row.
      */
-    private fun admittedAndClaimed(submittedPhrase: String): Attempt {
+    private fun admittedAndClaimed(submittedPhrase: String, owner: LookupOwnerId = LookupOwnerId(UUID.randomUUID())): Attempt {
         val created = jobStore.submit(
-            LookupOwnerId(UUID.randomUUID()),
+            owner,
             "gh158-" + UUID.randomUUID(),
             LookupRequest(submittedPhrase, SourceLanguage.RU, listOf(TargetLanguage.DE, TargetLanguage.EN)),
         ) as SubmitJobResult.Created

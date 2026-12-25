@@ -286,6 +286,36 @@ class CardLibraryIntegrationTest {
         assertNull(beyond.nextBefore)
     }
 
+    /**
+     * GH-343: an unowned row with a null `card_id` — the shape a failed
+     * lookup's history row has, and the shape V12's `ON DELETE SET NULL`
+     * leaves behind — is a row [app.phrasematch.domain.HistoryItem] cannot
+     * represent yet, so [CardLibrary.pageHistory] filters it out rather than
+     * throwing, and the completed lookup comes back on its own.
+     */
+    @Test
+    fun `pageHistory omits an unowned row whose card id is null`() {
+        val content = contentOf(SEED_FIXTURE)
+        val recordedAt = Instant.parse("2026-12-11T19:00:00Z")
+        val card = checkNotNull(store.recordStoredLookup(keyOf(content), "успешный поиск", recordedAt))
+
+        // The cardless unowned row: principal_id NULL, card_id NULL.
+        jdbc.update(
+            "INSERT INTO lookup_history (card_id, phrase, source_language, looked_up_at) VALUES (NULL, ?, ?, ?::timestamptz)",
+            "failed unowned", "ru", recordedAt.toString(),
+        )
+
+        val page = library.pageHistory(20, null)
+
+        assertEquals(1, page.items.size) {
+            "the cardless row is skipped and only the completed lookup remains, got ${page.items.map { it.id }}"
+        }
+        val item = page.items.single()
+        assertEquals(card.id.toString(), item.cardId)
+        assertEquals("успешный поиск", item.phrase)
+        assertEquals(recordedAt, item.lookedUpAt)
+    }
+
     // --- helpers ----------------------------------------------------------------------
 
     private fun runConcurrently(calls: List<Callable<CardEditOutcome>>): List<CardEditOutcome> {
