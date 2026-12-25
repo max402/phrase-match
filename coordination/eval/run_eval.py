@@ -4,7 +4,7 @@ Usage: run_eval.py <flash|qwen> <think|nothink> <out.jsonl>
 Streams each request to measure time to first answer token and total time."""
 import json, os, re, sys, time, urllib.request
 
-SRC = os.environ.get("PHRASES_FILE", os.path.expanduser("~/IdeaProjects/phrase-match-llm-wiki/raw/example-phrases-max.md.md"))
+SRC = os.environ.get("PHRASES_FILE", os.path.expanduser("~/IdeaProjects/llm-memory/phrase-match/raw/example-phrases-max.md.md"))
 SERVERS = {"flash": ("http://192.168.2.163:8000", "flash-next"), "qwen": ("http://192.168.2.194:8000", "qwen4")}
 SYSTEM = """You are PhraseMatch, an expert in cross-lingual idioms. The user types a phrase, idiom, proverb or slang expression in their language.
 Find the closest IDIOMATIC equivalents (what a native speaker would actually say in the same situation), not literal translations.
