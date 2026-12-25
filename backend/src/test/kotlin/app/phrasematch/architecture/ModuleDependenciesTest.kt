@@ -139,7 +139,10 @@ class ModuleDependenciesTest {
             // worker scheduling or provider type may enter through this edge. The
             // list below is the whole edge and must not grow: lookup already
             // depends on storage's card ports, so the two trees reference each
-            // other and this is the only thing keeping that cycle small.
+            // other and this is the only thing keeping that cycle small. GH-154
+            // extends it by exactly one seam: JooqGenerationQuota implements
+            // GenerationQuota and touches only that seam and the typed
+            // QuotaDecision verdicts it answers with.
             ("storage" to "lookup") to listOf(
                 "app.phrasematch.lookup.LookupJobStore",
                 "app.phrasematch.lookup.LookupJob",
@@ -150,6 +153,8 @@ class ModuleDependenciesTest {
                 "app.phrasematch.lookup.LookupJobEventKind",
                 "app.phrasematch.lookup.SubmitJobResult",
                 "app.phrasematch.lookup.AppendEventResult",
+                "app.phrasematch.lookup.GenerationQuota",
+                "app.phrasematch.lookup.QuotaDecision",
             ),
         )
 
