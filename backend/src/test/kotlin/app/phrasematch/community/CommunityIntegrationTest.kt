@@ -317,6 +317,24 @@ class CommunityIntegrationTest {
         ).andExpect(status().isUnauthorized).andReturn().response
         assertEnvelopeCode(termsRefused, "unauthorized")
 
+        // The account check runs before the body is read, so a malformed
+        // comment or terms document from an anonymous session is still 401.
+        val malformedComment = mockMvc.perform(
+            post("/api/v1/senses/$threadedSense/comments")
+                .header("Authorization", "Bearer $anonymous")
+                .contentType("application/json")
+                .content("not-json"),
+        ).andExpect(status().isUnauthorized).andReturn().response
+        assertEnvelopeCode(malformedComment, "unauthorized")
+
+        val malformedTerms = mockMvc.perform(
+            post("/api/v1/terms/acceptance")
+                .header("Authorization", "Bearer $anonymous")
+                .contentType("application/json")
+                .content("not-json"),
+        ).andExpect(status().isUnauthorized).andReturn().response
+        assertEnvelopeCode(malformedTerms, "unauthorized")
+
         val headerlessLike = mockMvc.perform(
             put("/api/v1/variants/$variantAB/like"),
         ).andExpect(status().isUnauthorized).andReturn().response

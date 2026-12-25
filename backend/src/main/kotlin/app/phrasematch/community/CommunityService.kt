@@ -200,7 +200,12 @@ class CommunityService(
     fun readThread(senseId: UUID, before: Long?): CommentPage =
         store.readThread(senseId, before) ?: throw UnknownSenseException()
 
-    private fun requireAccount(actor: SessionPrincipal) {
+    /**
+     * The write gate: [actor] must be an account `google_accounts` carries.
+     * The community write routes call this before they read a body, so a
+     * non-account session answers 401 even when that body is unreadable.
+     */
+    fun requireAccount(actor: SessionPrincipal) {
         if (!store.isAccount(actor.principalId)) throw NotAnAccountException()
     }
 

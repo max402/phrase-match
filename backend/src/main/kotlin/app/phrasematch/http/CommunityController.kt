@@ -73,6 +73,7 @@ class CommunityController(
         @RequestBody(required = false) body: String?,
     ): ResponseEntity<String> {
         val principal = principalOf(authorization) ?: return unauthorized()
+        refuseNonAccount(principal)?.let { return it }
         if (!isConcreteJson(contentType)) {
             return apiErrorEnvelope(
                 ApiErrorCode.UNSUPPORTED_MEDIA_TYPE,
@@ -160,6 +161,7 @@ class CommunityController(
         @PathVariable senseId: UUID,
     ): ResponseEntity<String> {
         val principal = principalOf(authorization) ?: return unauthorized()
+        refuseNonAccount(principal)?.let { return it }
         if (!isConcreteJson(contentType)) {
             return apiErrorEnvelope(
                 ApiErrorCode.UNSUPPORTED_MEDIA_TYPE,
@@ -250,6 +252,24 @@ class CommunityController(
             ?.takeIf { it.isNotEmpty() }
         return credential?.let { sessions.resolve(it) }
     }
+
+    /**
+     * A resolved non-account principal is the same 401 as an unknown
+     * credential, answered before Content-Type or JSON so a missing or
+     * unreadable body cannot turn that refusal into a 400 or 415. The same
+     * order [AccountDeletionController] uses for its confirm body.
+     */
+    private fun refuseNonAccount(principal: SessionPrincipal): ResponseEntity<String>? =
+        try {
+            community.requireAccount(principal)
+            null
+        } catch (failure: NotAnAccountException) {
+            unauthorized()
+        } catch (failure: DataAccessException) {
+            storageFailure()
+        } catch (failure: TransactionException) {
+            storageFailure()
+        }
 
     /** The write refusal for an absent credential or a non-account session. */
     private fun unauthorized() = apiErrorEnvelope(
