@@ -19,19 +19,35 @@
      would block a phrase of 100 emoji (100 code points the backend
      accepts, 200 UTF-16 units the attribute counts). The typed length
      refusal is the contract's, and the proxy's 32 KiB body cap bounds the
-     request either way. -->
+     request either way.
+
+     The account controls (#314): #sign-in signs in with Google through
+     Google Identity Services and #account-status is its accessible status
+     region. The web client id the GIS flow needs is carried by the
+     #google-client-id meta tag; an empty content means sign-in is not
+     configured, and the button starts disabled in the markup and stays
+     disabled until app.mjs finds a configured client id. -->
 <html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Phrase Match — browser lookup companion</title>
+    <!-- The Google web client id (#314). Empty means sign-in is not
+         configured and the Sign in button stays disabled. -->
+    <meta id="google-client-id" name="google-client-id" content="" />
     <link rel="stylesheet" href="/styles.css" />
+    <script src="https://accounts.google.com/gsi/client" async defer></script>
     <script type="module" src="/app.mjs"></script>
   </head>
   <body>
     <main>
       <h1>Phrase Match</h1>
       <p class="subtitle">Browser lookup companion — Russian idioms to German and English.</p>
+
+      <section id="account" aria-label="Account">
+        <button type="button" id="sign-in" disabled>Sign in with Google</button>
+        <p id="account-status" role="status" aria-live="polite"></p>
+      </section>
 
       <form id="lookup-form" action="/api/v1/lookups" method="post">
         <label for="phrase">Russian phrase</label>

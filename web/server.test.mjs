@@ -120,6 +120,14 @@ function sseFrame(event, data) {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
+/** The issued-session body the mock's session routes answer (#314). */
+const MOCK_ISSUED_SESSION = {
+  principalId: "00000000-0000-4000-8000-00000000000d",
+  credential: "mock-session-credential",
+  expiresAt: "2027-01-01T00:00:00Z",
+  nonce: "mock-sign-in-nonce",
+};
+
 const HOLD_ACCEPTED = { requestId: "00000000-0000-4000-8000-00000000000a" };
 const HOLD_PREVIEW = {
   meaning: "Held provisional meaning for the supersession checks.",
@@ -136,6 +144,9 @@ const HOLD_PREVIEW = {
  * A controlled mock backend.
  *
  * - GET /health answers the liveness body (the proxy must not forward it).
+ * - Any /api/v1/sessions/… path answers the issued-session-shaped body
+ *   (201, or 200 for GET), so a forwarded session request (#314) is visible
+ *   in `requests` with its headers and body.
  * - POST /api/v1/lookups routes on the submitted phrase:
  *   - "hold…": accepted + preview, then held open until the client goes
  *     away; each held connection records `closed` and a promise that
@@ -171,7 +182,7 @@ function createMockUpstream({ onRequest, onUpstreamClosed } = {}) {
         // A non-JSON body is recorded as null; routing falls through.
       }
       const isLookupPost = req.method === "POST" && pathname === LOOKUP_ROUTE;
-      requests.push({ method: req.method, pathname, headers: req.headers, phrase });
+      requests.push({ method: req.method, pathname, headers: req.headers, phrase, body });
       if (isLookupPost) lookupPosts += 1;
       onRequest?.({ method: req.method, pathname, phrase, lookupPosts });
 
@@ -186,6 +197,15 @@ function createMockUpstream({ onRequest, onUpstreamClosed } = {}) {
 
       if (req.method === "GET" && pathname === "/health") {
         json(200, { status: "ok" });
+        return;
+      }
+      // The session routes (#314): any listed session path answers an
+      // issued-session-shaped 201 (200 for GET /current), so the test can
+      // prove the proxy forwarded the request, its headers and its body, and
+      // piped the response through. Which paths are listed is the proxy's
+      // call and what the proxy test below asserts.
+      if (pathname.startsWith("/api/v1/sessions/")) {
+        json(req.method === "GET" ? 200 : 201, MOCK_ISSUED_SESSION);
         return;
       }
       if (!isLookupPost) {
@@ -734,6 +754,119 @@ if (process.argv.includes("--serve-mock")) {
         assert.equal(res.status, 413);
         assert.equal(JSON.parse(res.body).code, "payload_too_large");
         assert.deepEqual(mock.requests, []);
+      });
+    });
+  });
+
+  describe("companion proxy: session routes (#314)", () => {
+    it("forwards POST /api/v1/sessions/google with Authorization and refuses an unlisted session path (AC1)", async () => {
+      await withProxy(async ({ mock, mockPort, proxyPort }) => {
+        const idTokenBody = JSON.stringify({ idToken: "google-id-token" });
+        const res = await rawRequest(proxyPort, {
+          method: "POST",
+          pathname: "/api/v1/sessions/google",
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer anon-credential",
+            "x-device-token": "device-token-9",
+            cookie: "session=abc",
+          },
+          body: idTokenBody,
+        });
+        // The mock's 201 is piped through untouched.
+        assert.equal(res.status, 201);
+        assert.equal(JSON.parse(res.body).credential, MOCK_ISSUED_SESSION.credential);
+
+        // The request reached the upstream rebuilt: backend Host, no browser
+        // Origin or cookie, and the session allowlist carries Authorization
+        // and X-Device-Token plus the body verbatim.
+        assert.equal(mock.requests.length, 1);
+        const upstream = mock.requests[0];
+        assert.equal(upstream.method, "POST");
+        assert.equal(upstream.pathname, "/api/v1/sessions/google");
+        assert.equal(upstream.headers.host, `127.0.0.1:${mockPort}`);
+        assert.equal(upstream.headers.authorization, "Bearer anon-credential");
+        assert.equal(upstream.headers["x-device-token"], "device-token-9");
+        assert.equal(upstream.headers["content-type"], "application/json");
+        assert.equal(upstream.headers.cookie, undefined);
+        assert.equal(upstream.headers.origin, undefined);
+        assert.equal(upstream.body, idTokenBody);
+
+        // The other listed session routes forward with their own method.
+        const anon = await rawRequest(proxyPort, {
+          method: "POST",
+          pathname: "/api/v1/sessions/anonymous",
+        });
+        assert.equal(anon.status, 201);
+        const current = await rawRequest(proxyPort, {
+          method: "GET",
+          pathname: "/api/v1/sessions/current",
+          headers: { authorization: "Bearer anon-credential" },
+        });
+        assert.equal(current.status, 200);
+        const nonce = await rawRequest(proxyPort, {
+          method: "POST",
+          pathname: "/api/v1/sessions/google/nonce",
+          headers: { authorization: "Bearer anon-credential" },
+        });
+        assert.equal(nonce.status, 201);
+        const restore = await rawRequest(proxyPort, {
+          method: "POST",
+          pathname: "/api/v1/sessions/google/restore",
+          headers: { "content-type": "application/json", authorization: "Bearer anon-credential" },
+          body: idTokenBody,
+        });
+        assert.equal(restore.status, 201);
+
+        assert.deepEqual(
+          mock.requests.map((request) => [request.method, request.pathname, request.headers.authorization ?? null]),
+          [
+            ["POST", "/api/v1/sessions/google", "Bearer anon-credential"],
+            ["POST", "/api/v1/sessions/anonymous", null],
+            ["GET", "/api/v1/sessions/current", "Bearer anon-credential"],
+            ["POST", "/api/v1/sessions/google/nonce", "Bearer anon-credential"],
+            ["POST", "/api/v1/sessions/google/restore", "Bearer anon-credential"],
+          ]
+        );
+
+        // An unlisted session path is refused here with the contract's 404
+        // and never reaches the upstream.
+        const unlisted = await rawRequest(proxyPort, {
+          method: "POST",
+          pathname: "/api/v1/sessions/profile",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        });
+        assert.equal(unlisted.status, 404);
+        assert.equal(JSON.parse(unlisted.body).code, "not_found");
+        assert.equal((await rawRequest(proxyPort, { pathname: "/api/v1/sessions" })).status, 404);
+        // A listed route answered with another method is a 405, also local.
+        assert.equal((await rawRequest(proxyPort, { method: "GET", pathname: "/api/v1/sessions/google" })).status, 405);
+        assert.equal((await rawRequest(proxyPort, { method: "POST", pathname: "/api/v1/sessions/current", body: "" })).status, 405);
+        // None of the refused requests reached the upstream.
+        await delay(50);
+        assert.equal(mock.requests.length, 5);
+      });
+    });
+
+    it("keeps the lookup route's narrower header allowlist", async () => {
+      // The session allowlist does not widen the lookup route: a Bearer
+      // credential on a lookup POST still stays at the proxy.
+      await withProxy(async ({ mock, proxyPort }) => {
+        const res = await rawRequest(proxyPort, {
+          method: "POST",
+          pathname: LOOKUP_ROUTE,
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer anon-credential",
+            "x-device-token": "device-token-9",
+          },
+          body: lookupBody("fail503"),
+        });
+        assert.equal(res.status, 503);
+        assert.equal(mock.requests.length, 1);
+        assert.equal(mock.requests[0].headers.authorization, undefined);
+        assert.equal(mock.requests[0].headers["x-device-token"], undefined);
       });
     });
   });
