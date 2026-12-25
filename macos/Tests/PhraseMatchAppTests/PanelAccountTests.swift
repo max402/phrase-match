@@ -50,14 +50,13 @@ struct PanelAccountTests {
         #expect(signedIn?.isHidden ?? true, "a stored anonymous state shows signed in")
     }
 
-    /// The client id comes from `PHRASEMATCH_MACOS_GOOGLE_CLIENT_ID`:
-    /// with the environment carrying one, the default construction path
-    /// renders the sign-in button enabled and hides the not-configured
-    /// text.
+    /// The client id comes from `PHRASEMATCH_MACOS_GOOGLE_CLIENT_ID` on
+    /// the default construction path. The process environment is not
+    /// mutated: other suites construct `PanelController` without
+    /// injecting a client id and would race a `setenv`.
     @Test func clientIdComesFromTheEnvironment() async throws {
-        setenv(MacAccountSession.googleClientIDEnvironmentKey, "env-client-id", 1)
-        defer { unsetenv(MacAccountSession.googleClientIDEnvironmentKey) }
-
+        let environmentId = ProcessInfo.processInfo.environment[
+            MacAccountSession.googleClientIDEnvironmentKey] ?? ""
         let controller = PanelController(viewModel: LookupViewModel(client: nil))
         controller.visibleFrameOverride = PanelOpenSubmitTests.fixedVisibleFrame
         let panel = controller.ensurePanel()
@@ -65,9 +64,16 @@ struct PanelAccountTests {
 
         let signIn = try #require(Self.find(rootView, "account.signIn") as? NSButton)
         let notConfigured = Self.find(rootView, "account.notConfigured") as? NSTextField
-        #expect(signIn.isEnabled, "an environment client id must enable the button")
-        #expect(notConfigured?.isHidden ?? true,
-                "the not-configured text shows despite an environment client id")
+        if environmentId.isEmpty {
+            #expect(!signIn.isEnabled,
+                    "an empty environment client id must disable the button")
+            #expect(!(notConfigured?.isHidden ?? true),
+                    "an empty environment client id must show account.notConfigured")
+        } else {
+            #expect(signIn.isEnabled, "an environment client id must enable the button")
+            #expect(notConfigured?.isHidden ?? true,
+                    "the not-configured text shows despite an environment client id")
+        }
     }
 
     /// The ticket's success example: a successful fake exchange shows
@@ -261,8 +267,13 @@ struct PanelAccountTests {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
         Issue.record("timed out waiting for \(description)")
+        throw WaitTimedOut()
     }
 }
+
+/// Stops a panel test after `waitFor` records a timeout, so later
+/// assertions do not run against a stale UI.
+private struct WaitTimedOut: Error {}
 
 // MARK: - Fakes
 

@@ -103,6 +103,8 @@ private final class InMemoryCredentialStore: MacSessionCredentialStore, @uncheck
 
     private let lock = NSLock()
     private var sessions: [String: StoredSession] = [:]
+    var readFailure: (any Error)?
+    var clearFailure: (any Error)?
 
     init(trace: CallTrace) {
         self.trace = trace
@@ -116,6 +118,7 @@ private final class InMemoryCredentialStore: MacSessionCredentialStore, @uncheck
 
     func read(backendKey: String) throws -> StoredSession? {
         trace.record("read(\(backendKey))")
+        if let readFailure { throw readFailure }
         lock.lock()
         defer { lock.unlock() }
         return sessions[backendKey]
@@ -130,6 +133,7 @@ private final class InMemoryCredentialStore: MacSessionCredentialStore, @uncheck
 
     func clear(backendKey: String) throws {
         trace.record("clear(\(backendKey))")
+        if let clearFailure { throw clearFailure }
         lock.lock()
         defer { lock.unlock() }
         sessions.removeValue(forKey: backendKey)
@@ -370,6 +374,66 @@ struct MacAccountSessionTests {
 
         #expect(trace.all.allSatisfy { $0.hasPrefix("read(") },
                 "refresh made a request: \(trace.all)")
+    }
+
+    /// A thrown store read is not a missing session: `session()` rethrows
+    /// it and does not create an anonymous credential over a still-live
+    /// stored one. `refresh` likewise leaves the last published state.
+    @Test func thrownStoreReadDoesNotReplaceTheStoredSession() async throws {
+        let trace = CallTrace()
+        let client = FakeIdentityClient(trace: trace)
+        let store = InMemoryCredentialStore(trace: trace)
+        let previous = storedSession(credential: "account-credential",
+                                     isAccount: true,
+                                     expiresAt: Date(timeIntervalSinceNow: 86_400))
+        store.seed(previous)
+        let session = makeSession(client: client, store: store)
+
+        await session.refresh()
+        #expect(await session.state == .signedIn)
+
+        store.readFailure = KeychainStoreError.unexpectedStatus(-1)
+        await #expect(throws: KeychainStoreError.unexpectedStatus(-1)) {
+            _ = try await session.session()
+        }
+        #expect(!trace.all.contains("createAnonymous"),
+                "a thrown store read created a new anonymous session: \(trace.all)")
+        await session.refresh()
+        #expect(await session.state == .signedIn,
+                "a thrown store read published anonymous over a live account")
+
+        store.readFailure = nil
+        let stored = try #require(try store.read(backendKey: backendKey))
+        #expect(stored == previous, "a thrown store read overwrote the stored session")
+    }
+
+    /// A nonce-route 401 must not swallow a failed Keychain delete: the
+    /// stale credential stays stored, and the clear error is what the
+    /// caller sees.
+    @Test func nonceUnauthorizedPropagatesAClearFailure() async throws {
+        let trace = CallTrace()
+        let client = FakeIdentityClient(trace: trace)
+        client.nonceFailure = IdentityClientError.unauthorized
+        let store = InMemoryCredentialStore(trace: trace)
+        let previous = storedSession(credential: "stale-credential",
+                                     isAccount: true,
+                                     expiresAt: Date(timeIntervalSinceNow: 86_400))
+        store.seed(previous)
+        store.clearFailure = KeychainStoreError.unexpectedStatus(-2)
+        let session = makeSession(client: client, store: store)
+
+        await #expect(throws: KeychainStoreError.unexpectedStatus(-2)) {
+            _ = try await session.signIn { _ in "fake-id-token" }
+        }
+        #expect(trace.all == [
+            "read(\(backendKey))",
+            "googleNonce(stale-credential)",
+            "clear(\(backendKey))",
+        ], "the nonce 401 did not attempt to clear the stale credential: \(trace.all)")
+        let stored = try #require(try store.read(backendKey: backendKey))
+        #expect(stored == previous, "a failed clear dropped the stored session")
+        #expect(await session.state == .signedIn,
+                "a failed clear published anonymous while the credential remained")
     }
 
     /// The Keychain store round-trips a `StoredSession` under the

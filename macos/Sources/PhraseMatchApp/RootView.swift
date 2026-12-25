@@ -211,7 +211,7 @@ final class RootView: NSView {
     /// cancellation shows it; a cancellation shows nothing. Tagged
     /// `account.error`.
     let accountErrorLabel: NSTextField = {
-        let label = NSTextField(labelWithString: "Sign-in failed. Nothing was changed.")
+        let label = NSTextField(labelWithString: "Sign-in failed.")
         label.identifier = NSUserInterfaceItemIdentifier("account.error")
         label.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
         label.textColor = .systemRed

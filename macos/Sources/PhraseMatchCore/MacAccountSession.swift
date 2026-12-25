@@ -9,7 +9,9 @@ import Security
 // start. The session is created lazily: nothing here runs at app start, and
 // lookups work without a session at all. A stored session is reused while
 // its `expiresAt` is still ahead of now; once it is not, the next caller
-// gets a fresh anonymous one.
+// gets a fresh anonymous one. A thrown store read is not a missing
+// session: it is rethrown, so a transient Keychain error cannot replace
+// a still-live credential.
 //
 // Every failure is handed back to the caller as the error the client or the
 // store produced and is never retried here: the app makes exactly the
@@ -197,8 +199,9 @@ public final class KeychainSessionCredentialStore: MacSessionCredentialStore,
 /// live — its `expiresAt` is after now — and no request is made to reuse
 /// it. A session whose `expiresAt` equals the current instant is already
 /// gone (the backend's sessions are valid *until* that instant), and a
-/// stored session that cannot be read is treated as absent, so an
-/// unreadable item is replaced rather than trusted.
+/// successful nil read is treated as absent. A thrown read is rethrown
+/// rather than treated as missing, so a transient Keychain error cannot
+/// overwrite a still-live credential.
 ///
 /// ## Sign-in
 ///
@@ -265,10 +268,16 @@ public actor MacAccountSession {
     /// Re-read the stored session and republish `state`. Makes no request.
     /// Like every other method it waits for the lock, so a refresh can
     /// never publish a state older than an operation already in flight.
+    /// A thrown store read leaves the last published state: a failed
+    /// Keychain read is not evidence that the session is gone.
     public func refresh() async {
         await acquireLock()
         defer { releaseLock() }
-        publish(try? store.read(backendKey: backendKey))
+        do {
+            publish(try store.read(backendKey: backendKey))
+        } catch {
+            // Keep the last published state.
+        }
     }
 
     /// The session to authenticate as on this backend.
@@ -314,7 +323,9 @@ public actor MacAccountSession {
         } catch IdentityClientError.unauthorized {
             // The backend does not know this credential any more, so it is
             // dropped; the next `session()` mints a fresh anonymous one.
-            try? store.clear(backendKey: backendKey)
+            // A failed clear is rethrown: ignoring it would leave the
+            // stale credential for the next `session()` to reuse.
+            try store.clear(backendKey: backendKey)
             publish(nil)
             throw IdentityClientError.unauthorized
         }
@@ -343,7 +354,7 @@ public actor MacAccountSession {
     /// replaced by another caller between the read and the exchange.
     private func obtainSession() async throws -> StoredSession {
         let now = Date()
-        let stored = try? store.read(backendKey: backendKey)
+        let stored = try store.read(backendKey: backendKey)
         if let stored, isLive(stored, now: now) {
             publish(stored)
             return stored
