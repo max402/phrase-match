@@ -21,7 +21,10 @@ import kotlin.test.assertTrue
  * community tree reaches the domain text rules and the identity session
  * principal its service methods are typed with, and the storage tree
  * implements the community store seam and touches only the seam and the
- * values it is typed with. GH-153 adds two edges, each restricted to
+ * values it is typed with. GH-161 extends the same storage-to-community
+ * restriction to the proposal store seam: JooqProposalStore implements
+ * ProposalStore and touches only the seam and the draft, result and
+ * proposal values it is typed with. GH-153 adds two edges, each restricted to
  * named types: lookup towards the identity owner identifier its job seam is typed
  * with, and storage towards the lookup-job seam it implements the way it
  * implements the session, principal-data and account seams — values in, values
@@ -183,11 +186,18 @@ class ModuleDependenciesTest {
             // the same shape as storage-to-identity and storage-to-lookup above.
             // The verdicts (401, 403, 404) are the community service's, and no
             // controller or service type may enter storage through this edge.
+            // GH-161 extends the same pattern to the proposal store seam:
+            // JooqProposalStore implements ProposalStore and touches only the
+            // seam and the draft, result and proposal values it is typed with.
             ("storage" to "community") to listOf(
                 "app.phrasematch.community.CommunityStore",
                 "app.phrasematch.community.LikeState",
                 "app.phrasematch.community.Comment",
                 "app.phrasematch.community.CommentPage",
+                "app.phrasematch.community.ProposalStore",
+                "app.phrasematch.community.Proposal",
+                "app.phrasematch.community.ProposalDraft",
+                "app.phrasematch.community.SubmitProposalResult",
             ),
         )
 
@@ -564,6 +574,47 @@ class ModuleDependenciesTest {
                     "identity tree's",
                 "app.phrasematch.community.CommunityService",
                 "app.phrasematch.identity.SessionService",
+                allowed = false,
+            ),
+            Example(
+                "GH-161: ProposalController may depend on the ProposalService it routes to",
+                "app.phrasematch.http.ProposalController",
+                "app.phrasematch.community.ProposalService",
+                allowed = true,
+            ),
+            Example(
+                "GH-161: ProposalService may depend on the CommunityStore gate it reuses " +
+                    "from #160: the account and terms checks are same-tree reads",
+                "app.phrasematch.community.ProposalService",
+                "app.phrasematch.community.CommunityStore",
+                allowed = true,
+            ),
+            Example(
+                "GH-161: JooqProposalStore may depend on the ProposalStore seam it implements " +
+                    "and the values it is typed with",
+                "app.phrasematch.storage.JooqProposalStore",
+                "app.phrasematch.community.ProposalStore",
+                allowed = true,
+            ),
+            Example(
+                "GH-161: JooqProposalStore may depend on the nested result type " +
+                    "SubmitProposalResult\$Created its submit answers",
+                "app.phrasematch.storage.JooqProposalStore",
+                "app.phrasematch.community.SubmitProposalResult\$Created",
+                allowed = true,
+            ),
+            Example(
+                "GH-161: JooqProposalStore may not depend on ProposalService: storage-to-community " +
+                    "stays restricted to the seam and its values, so no verdict type enters storage",
+                "app.phrasematch.storage.JooqProposalStore",
+                "app.phrasematch.community.ProposalService",
+                allowed = false,
+            ),
+            Example(
+                "GH-161: ProposalService may not depend on the JooqProposalStore that implements " +
+                    "its seam: community's outgoing edges are towards domain and identity only",
+                "app.phrasematch.community.ProposalService",
+                "app.phrasematch.storage.JooqProposalStore",
                 allowed = false,
             ),
         )

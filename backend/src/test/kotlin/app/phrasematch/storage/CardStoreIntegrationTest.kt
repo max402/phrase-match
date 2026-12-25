@@ -200,6 +200,8 @@ class CardStoreIntegrationTest {
                 listOf("9", "generation quota", true),
                 // #160: and the community-threads migration.
                 listOf("10", "community threads", true),
+                // #161: and the community-proposals migration.
+                listOf("11", "community proposals", true),
             ),
             history,
         ) { "a clean database must be migrated by every shipped migration, all successful" }
