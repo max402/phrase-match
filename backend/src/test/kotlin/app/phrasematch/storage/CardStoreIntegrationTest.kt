@@ -208,6 +208,9 @@ class CardStoreIntegrationTest {
                 // nothing, a claimed number claimed twice stops it, and a fresh
                 // database installs every shipped migration either way.
                 listOf("12", "lookup job result", true),
+                // GH-162: and the reports migration. #158 took 12 on main while
+                // this was open, so it ships as the next free number.
+                listOf("13", "reports", true),
             ),
             history,
         ) { "a clean database must be migrated by every shipped migration, all successful" }

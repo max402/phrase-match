@@ -24,7 +24,11 @@ import kotlin.test.assertTrue
  * values it is typed with. GH-161 extends the same storage-to-community
  * restriction to the proposal store seam: JooqProposalStore implements
  * ProposalStore and touches only the seam and the draft, result and
- * proposal values it is typed with. GH-153 adds two edges, each restricted to
+ * proposal values it is typed with. GH-162 extends the same
+ * storage-to-community restriction to the reporting store seam:
+ * JooqCommunityStore implements ReportingStore and touches only the seam
+ * and the target, reason, report and result values it is typed with. GH-153
+ * adds two edges, each restricted to
  * named types: lookup towards the identity owner identifier its job seam is typed
  * with, and storage towards the lookup-job seam it implements the way it
  * implements the session, principal-data and account seams — values in, values
@@ -210,6 +214,10 @@ class ModuleDependenciesTest {
             // GH-161 extends the same pattern to the proposal store seam:
             // JooqProposalStore implements ProposalStore and touches only the
             // seam and the draft, result and proposal values it is typed with.
+            // GH-162 extends it again to the reporting store seam:
+            // JooqCommunityStore implements ReportingStore and touches only
+            // the seam and the target, reason, report and result values it is
+            // typed with.
             ("storage" to "community") to listOf(
                 "app.phrasematch.community.CommunityStore",
                 "app.phrasematch.community.LikeState",
@@ -219,6 +227,12 @@ class ModuleDependenciesTest {
                 "app.phrasematch.community.Proposal",
                 "app.phrasematch.community.ProposalDraft",
                 "app.phrasematch.community.SubmitProposalResult",
+                "app.phrasematch.community.ReportingStore",
+                "app.phrasematch.community.Report",
+                "app.phrasematch.community.ReportResult",
+                "app.phrasematch.community.ReportTarget",
+                "app.phrasematch.community.ReportTargetType",
+                "app.phrasematch.community.ReportReason",
             ),
         )
 
@@ -687,6 +701,47 @@ class ModuleDependenciesTest {
                     "seam's input values",
                 "app.phrasematch.lookup.ValidatedLookupResult",
                 "app.phrasematch.storage.JdbcCardStore",
+                allowed = false,
+            ),
+            Example(
+                "GH-162: CommunitySafetyController may depend on the ReportingService it routes to",
+                "app.phrasematch.http.CommunitySafetyController",
+                "app.phrasematch.community.ReportingService",
+                allowed = true,
+            ),
+            Example(
+                "GH-162: JooqCommunityStore may depend on the ReportingStore seam it implements " +
+                    "and the target, reason, report and result values it is typed with",
+                "app.phrasematch.storage.JooqCommunityStore",
+                "app.phrasematch.community.ReportingStore",
+                allowed = true,
+            ),
+            Example(
+                "GH-162: JooqCommunityStore may depend on the nested result type " +
+                    "ReportResult\$Created its submit answers",
+                "app.phrasematch.storage.JooqCommunityStore",
+                "app.phrasematch.community.ReportResult\$Created",
+                allowed = true,
+            ),
+            Example(
+                "GH-162: JooqCommunityStore may not depend on ReportingService: storage-to-community " +
+                    "stays restricted to the seam and its values, so no verdict type enters storage",
+                "app.phrasematch.storage.JooqCommunityStore",
+                "app.phrasematch.community.ReportingService",
+                allowed = false,
+            ),
+            Example(
+                "GH-162: ReportingService may not depend on the JooqCommunityStore that implements " +
+                    "its seam: community's outgoing edges are towards domain and identity only",
+                "app.phrasematch.community.ReportingService",
+                "app.phrasematch.storage.JooqCommunityStore",
+                allowed = false,
+            ),
+            Example(
+                "GH-162: ReportingService may not depend on the CommunitySafetyController: community " +
+                    "has no edge towards http, so the policy tree cannot route back into itself",
+                "app.phrasematch.community.ReportingService",
+                "app.phrasematch.http.CommunitySafetyController",
                 allowed = false,
             ),
         )
