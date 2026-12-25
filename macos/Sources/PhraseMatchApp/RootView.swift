@@ -14,6 +14,22 @@ import PhraseMatchCore
 /// Command Line Tools alone (CLT ships no SwiftUI macro plugin). The field
 /// is kept for the controller to focus on every show; its text survives
 /// repeat invocations because the view is created once per panel.
+/// What the panel's account controls show right now (GH-312): the same
+/// four facts Android's `AccountUiState` carries, minus the restore
+/// offer — the restore dialog is out of this ticket's scope.
+///
+/// `signedIn` is true only while the stored session is a live *account*
+/// session; a stored anonymous credential never shows signed in.
+/// `configured` is whether the build carries a Google client id at all:
+/// with none, the sign-in button is disabled and the section says the
+/// feature is not configured.
+struct AccountPanelState: Equatable {
+    var signedIn: Bool
+    var inProgress: Bool
+    var failed: Bool
+    var configured: Bool
+}
+
 @MainActor
 final class RootView: NSView {
     /// The panel's fixed content width in points. The panel is created at
@@ -149,6 +165,76 @@ final class RootView: NSView {
         return button
     }()
 
+    // MARK: - Account controls (GH-312)
+
+    /// The sign-in control (owner decision "312 A"): starts the Google
+    /// exchange through `PanelController`. Tagged `account.signIn`, the
+    /// same tag Android's account section uses. Gone — not disabled —
+    /// while signed in; disabled while an attempt is in flight and
+    /// outright when the build carries no Google client id.
+    let accountSignInButton: NSButton = {
+        let button = NSButton(title: "Sign in with Google", target: nil, action: nil)
+        button.bezelStyle = .rounded
+        button.identifier = NSUserInterfaceItemIdentifier("account.signIn")
+        button.translatesAutoresizingMaskIntoConstraints = false
+        return button
+    }()
+
+    /// The signed-in status text, shown only for a stored, live *account*
+    /// session — a stored anonymous credential never shows it. Tagged
+    /// `account.signedIn`.
+    let accountSignedInLabel: NSTextField = {
+        let label = NSTextField(labelWithString: "Signed in with Google")
+        label.identifier = NSUserInterfaceItemIdentifier("account.signedIn")
+        label.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        label.textColor = .secondaryLabelColor
+        label.isHidden = true
+        label.translatesAutoresizingMaskIntoConstraints = false
+        return label
+    }()
+
+    /// The not-configured text, shown next to the disabled button when
+    /// the build carries no Google client id. Tagged
+    /// `account.notConfigured`.
+    let accountNotConfiguredLabel: NSTextField = {
+        let label = NSTextField(labelWithString:
+            "Google sign-in is not configured for this build.")
+        label.identifier = NSUserInterfaceItemIdentifier("account.notConfigured")
+        label.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        label.textColor = .secondaryLabelColor
+        label.isHidden = true
+        label.translatesAutoresizingMaskIntoConstraints = false
+        return label
+    }()
+
+    /// The generic failure text: any sign-in failure that is not a user
+    /// cancellation shows it; a cancellation shows nothing. Tagged
+    /// `account.error`.
+    let accountErrorLabel: NSTextField = {
+        let label = NSTextField(labelWithString: "Sign-in failed.")
+        label.identifier = NSUserInterfaceItemIdentifier("account.error")
+        label.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        label.textColor = .systemRed
+        label.isHidden = true
+        label.lineBreakMode = .byWordWrapping
+        label.translatesAutoresizingMaskIntoConstraints = false
+        return label
+    }()
+
+    /// Called when the sign-in control is pressed while enabled.
+    var onSignInTapped: (@MainActor () -> Void)?
+
+    /// The account state the controls last rendered, so returning from
+    /// the history page restores exactly what the lookup page showed.
+    private var lastAccountPanelState = AccountPanelState(signedIn: false,
+                                                          inProgress: false,
+                                                          failed: false,
+                                                          configured: false)
+
+    /// Collapses the error label to zero height while it is hidden, so
+    /// the result surface moves up when there is no failure to show.
+    private var accountErrorHeightZero: NSLayoutConstraint!
+
     /// Called after every render so the controller can re-fit the panel.
     /// Invoked on the main actor from `render(with:)`.
     var onResize: (@MainActor () -> Void)?
@@ -195,6 +281,10 @@ final class RootView: NSView {
         addSubview(cancelButton)
         addSubview(progressIndicator)
         addSubview(progressLabel)
+        addSubview(accountSignInButton)
+        addSubview(accountSignedInLabel)
+        addSubview(accountNotConfiguredLabel)
+        addSubview(accountErrorLabel)
         addSubview(resultScrollView)
 
         // The history page (T-013) starts hidden behind the History entry;
@@ -245,6 +335,13 @@ final class RootView: NSView {
         phraseField.action = #selector(submitTapped)
         historyButton.target = self
         historyButton.action = #selector(historyTapped)
+        accountSignInButton.target = self
+        accountSignInButton.action = #selector(accountSignInTapped)
+
+        // The error label collapses to zero height while hidden; the
+        // visibility is flipped in `renderAccount(_:)`.
+        accountErrorHeightZero = accountErrorLabel.heightAnchor.constraint(equalToConstant: 0)
+        accountErrorHeightZero.isActive = true
 
         NSLayoutConstraint.activate([
             titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
@@ -284,6 +381,44 @@ final class RootView: NSView {
                 lessThanOrEqualTo: trailingAnchor, constant: -16
             ),
 
+            // The account row (GH-312) sits below the submit row: the
+            // sign-in button — or, while signed in, the signed-in label
+            // occupying its exact slot — with the not-configured text
+            // beside it, and the failure text on its own wrapping line
+            // below. The hidden labels keep their frames, so the row's
+            // geometry never jumps between states.
+            accountSignInButton.leadingAnchor.constraint(
+                equalTo: leadingAnchor, constant: 16
+            ),
+            accountSignInButton.topAnchor.constraint(
+                equalTo: submitButton.bottomAnchor, constant: 8
+            ),
+            accountSignedInLabel.leadingAnchor.constraint(
+                equalTo: accountSignInButton.leadingAnchor
+            ),
+            accountSignedInLabel.centerYAnchor.constraint(
+                equalTo: accountSignInButton.centerYAnchor
+            ),
+            accountNotConfiguredLabel.leadingAnchor.constraint(
+                equalTo: accountSignInButton.trailingAnchor, constant: 8
+            ),
+            accountNotConfiguredLabel.centerYAnchor.constraint(
+                equalTo: accountSignInButton.centerYAnchor
+            ),
+            accountNotConfiguredLabel.trailingAnchor.constraint(
+                lessThanOrEqualTo: trailingAnchor, constant: -16
+            ),
+            accountErrorLabel.leadingAnchor.constraint(
+                equalTo: leadingAnchor, constant: 16
+            ),
+            accountErrorLabel.trailingAnchor.constraint(
+                equalTo: trailingAnchor, constant: -16
+            ),
+            accountErrorLabel.topAnchor.constraint(
+                equalTo: accountSignInButton.bottomAnchor, constant: 4
+            ),
+            accountErrorHeightZero,
+
             resultCardView.topAnchor.constraint(equalTo: resultScrollView.contentView.topAnchor),
             resultCardView.leadingAnchor.constraint(equalTo: resultScrollView.contentView.leadingAnchor),
             resultCardView.trailingAnchor.constraint(equalTo: resultScrollView.contentView.trailingAnchor),
@@ -291,7 +426,7 @@ final class RootView: NSView {
             resultScrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             resultScrollView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             resultScrollView.topAnchor.constraint(
-                equalTo: submitButton.bottomAnchor, constant: 10
+                equalTo: accountErrorLabel.bottomAnchor, constant: 10
             ),
             resultScrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16),
             resultViewportHeight,
@@ -327,6 +462,10 @@ final class RootView: NSView {
         // panel is already key produces no window-key notification
         // (review round 1 MUST_FIX 2).
         render(with: viewModel.state)
+        // The account controls start on the not-configured rendering of
+        // the default state; `PanelController` re-renders them with the
+        // build's real configuration as soon as the panel exists.
+        renderAccount(lastAccountPanelState)
     }
 
     required init?(coder: NSCoder) {
@@ -351,6 +490,42 @@ final class RootView: NSView {
         showHistoryPage()
     }
 
+    @objc private func accountSignInTapped() {
+        // A disabled or hidden (signed-in) button does not fire its
+        // action, but the guard keeps the invariant explicit for any
+        // other invocation path.
+        guard !accountSignInButton.isHidden, accountSignInButton.isEnabled else { return }
+        onSignInTapped?()
+    }
+
+    // MARK: - Account rendering (GH-312)
+
+    /// Mirror the account state onto the panel's account controls, the
+    /// same visibility rules Android's account section applies:
+    ///
+    /// - a signed-in session shows only the `account.signedIn` text —
+    ///   the sign-in button is gone, not disabled;
+    /// - while signed out, the `account.signIn` button starts the
+    ///   exchange; it is disabled while an attempt is in flight, and
+    ///   disabled outright when the build carries no Google client id,
+    ///   where the section also says the feature is not configured
+    ///   (`account.notConfigured`);
+    /// - a failed attempt shows the generic `account.error` text; a user
+    ///   cancellation sets nothing, so it shows nothing here either.
+    func renderAccount(_ state: AccountPanelState) {
+        lastAccountPanelState = state
+
+        accountSignedInLabel.isHidden = !state.signedIn
+        accountSignInButton.isHidden = state.signedIn
+        accountSignInButton.isEnabled = state.configured && !state.inProgress
+        accountNotConfiguredLabel.isHidden = state.signedIn || state.configured
+        accountErrorLabel.isHidden = !state.failed
+        accountErrorHeightZero.isActive = accountErrorLabel.isHidden
+
+        layoutSubtreeIfNeeded()
+        onResize?()
+    }
+
     // MARK: - History page (T-013)
 
     /// Swap the lookup controls for the history page and refresh its first
@@ -364,6 +539,11 @@ final class RootView: NSView {
         cancelButton.isHidden = true
         progressIndicator.isHidden = true
         progressLabel.isHidden = true
+        accountSignInButton.isHidden = true
+        accountSignedInLabel.isHidden = true
+        accountNotConfiguredLabel.isHidden = true
+        accountErrorLabel.isHidden = true
+        accountErrorHeightZero.isActive = true
         resultScrollView.isHidden = true
         // The hidden result viewport must not dictate the panel height
         // while the history page shows: collapse it *and* demote it below
@@ -401,6 +581,9 @@ final class RootView: NSView {
         historyViewModel.clearSelection()
         resultViewportHeight.priority = .defaultHigh
         render(with: viewModel.state)
+        // The account controls were hidden for the history page; restore
+        // exactly the state the lookup page showed before.
+        renderAccount(lastAccountPanelState)
     }
 
     // MARK: - Card editor (T-014)

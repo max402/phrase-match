@@ -44,14 +44,50 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// 1 MUST_FIX 4) inject one backed by a fake history client.
     private let historyViewModel: HistoryViewModel?
 
+    /// Owns this backend's session (GH-312): the lazy anonymous session
+    /// and the Google exchange behind the panel's account controls. Nil
+    /// when the backend client could not be constructed; a sign-in then
+    /// fails with `account.error` like any other failure.
+    private let accountSession: MacAccountSession?
+
+    /// The Google web client id (owner decision "312 A"), read from
+    /// `PHRASEMATCH_MACOS_GOOGLE_CLIENT_ID` when not injected. An empty
+    /// value means the build is not configured for sign-in: the button
+    /// is disabled and the panel says so.
+    private let googleClientIdConfiguration: String
+
+    /// The identity provider the minted nonce goes to (GH-312). The
+    /// account tests inject a fake; the production default fails every
+    /// attempt until the Google SDK wiring lands (GH-311 deferred it).
+    private let idTokenProvider: @Sendable (String) async throws -> String
+
+    /// The account rendering state (GH-312), mirrored by
+    /// `renderAccountPanel`. `signedIn` comes only from the session
+    /// owner's own state, so a stored anonymous credential never shows
+    /// signed in.
+    private var accountSignedIn = false
+    private var accountInProgress = false
+    private var accountFailed = false
+
     /// Create the controller with an explicit view model. The offscreen
     /// layout regression tests (T-012 review round 2) inject a view model
     /// backed by a fake client so a real card can be rendered without a
     /// server; the history navigation tests inject a history view model
-    /// the same way (T-013 review round 1).
-    init(viewModel: LookupViewModel, historyViewModel: HistoryViewModel? = nil) {
+    /// the same way (T-013 review round 1); the account tests (GH-312)
+    /// inject a session over a fake identity client and store, a client
+    /// id, and a fake ID token provider.
+    init(viewModel: LookupViewModel,
+         historyViewModel: HistoryViewModel? = nil,
+         accountSession: MacAccountSession? = nil,
+         googleClientId: String? = nil,
+         idTokenProvider: (@Sendable (String) async throws -> String)? = nil) {
         self.viewModel = viewModel
         self.historyViewModel = historyViewModel
+        self.accountSession = accountSession
+        self.googleClientIdConfiguration = googleClientId
+            ?? ProcessInfo.processInfo.environment[MacAccountSession.googleClientIDEnvironmentKey]
+            ?? ""
+        self.idTokenProvider = idTokenProvider ?? { _ in throw GoogleIdTokenUnavailable() }
         super.init()
     }
 
@@ -85,7 +121,21 @@ final class PanelController: NSObject, NSWindowDelegate {
         let historyViewModel = remote.map {
             HistoryViewModel(client: LocalHistoryClient(store: store, remote: $0))
         }
-        self.init(viewModel: viewModel, historyViewModel: historyViewModel)
+        // The account session (GH-312): the shared identity client of
+        // the same backend, its session kept in the Keychain under the
+        // backend's normalized endpoint string as the key. The client
+        // may fail to construct for the same reason the lookup client
+        // does; the account controls then fail a sign-in with
+        // `account.error` instead of crashing at launch.
+        let identity = try? IdentityClient()
+        let accountSession = identity.map {
+            MacAccountSession(client: $0,
+                              store: KeychainSessionCredentialStore(),
+                              backendKey: $0.baseURL.absoluteString)
+        }
+        self.init(viewModel: viewModel,
+                  historyViewModel: historyViewModel,
+                  accountSession: accountSession)
     }
 
     /// The application to restore keyboard focus to on dismiss. Refreshed on
@@ -128,6 +178,10 @@ final class PanelController: NSObject, NSWindowDelegate {
         refitPanel()
         focusPhraseField()
         startEscapeMonitor()
+        // Re-read the stored session on every invocation (GH-312), so a
+        // sign-in completed elsewhere is reflected the next time the
+        // writer opens the panel.
+        refreshAccountState()
     }
 
     /// Hide the panel and give keyboard focus back to the application that
@@ -180,6 +234,12 @@ final class PanelController: NSObject, NSWindowDelegate {
 
         let rootView = RootView(viewModel: viewModel,
                                 historyViewModel: historyViewModel)
+        // The account controls (GH-312): the sign-in press routes through
+        // `startSignIn`, and the panel renders the build's real account
+        // state as soon as it exists.
+        rootView.onSignInTapped = { [weak self] in
+            self?.startSignIn()
+        }
         let panel = LookupPanel(
             contentRect: NSRect(x: 0, y: 0,
                                 width: RootView.panelContentWidth, height: 120),
@@ -210,7 +270,80 @@ final class PanelController: NSObject, NSWindowDelegate {
         // which display `center()` picked.
         panel.center()
         refitPanel()
+        renderAccountPanel()
+        refreshAccountState()
         return panel
+    }
+
+    // MARK: - Account (GH-312)
+
+    /// Mirror the account rendering state onto the panel's account
+    /// controls. `signedIn` comes only from the session owner's state, so
+    /// only a stored, live account session ever shows signed in.
+    private func renderAccountPanel() {
+        rootView?.renderAccount(AccountPanelState(signedIn: accountSignedIn,
+                                                  inProgress: accountInProgress,
+                                                  failed: accountFailed,
+                                                  configured: !googleClientIdConfiguration.isEmpty))
+    }
+
+    /// Re-read the stored session and repaint the account controls with
+    /// whatever the session owner says: a stored account session shows
+    /// signed in, a stored anonymous credential does not. Makes no
+    /// request beyond the store read.
+    private func refreshAccountState() {
+        guard let accountSession else {
+            accountSignedIn = false
+            renderAccountPanel()
+            return
+        }
+        Task {
+            await accountSession.refresh()
+            accountSignedIn = await accountSession.state == .signedIn
+            renderAccountPanel()
+        }
+    }
+
+    /// Run one sign-in against the account session: the session owner
+    /// mints the nonce and walks the exchange, and `idTokenProvider`
+    /// supplies the ID token for the nonce it is handed (the account
+    /// tests inject a fake; the production default fails until the Google
+    /// SDK wiring lands).
+    ///
+    /// Publishes the attempt first, then the outcome: a cancellation of
+    /// the Google prompt leaves nothing on screen, any other failure sets
+    /// `account.error`, and a success needs no write here — the session
+    /// owner's own state is what turns the controls signed in. A failure
+    /// is never retried.
+    private func startSignIn() {
+        guard !accountInProgress else { return }
+        accountInProgress = true
+        accountFailed = false
+        renderAccountPanel()
+
+        guard let accountSession else {
+            accountInProgress = false
+            accountFailed = true
+            renderAccountPanel()
+            return
+        }
+
+        let provider = idTokenProvider
+        // The task inherits this controller's main-actor context, so the
+        // rendering state it writes is the same the AppKit path reads.
+        Task {
+            do {
+                _ = try await accountSession.signIn(idToken: provider)
+            } catch is GoogleSignInCancelled {
+                // The user dismissed the prompt: not a failure, nothing
+                // to show.
+            } catch {
+                accountFailed = true
+            }
+            accountInProgress = false
+            accountSignedIn = await accountSession.state == .signedIn
+            renderAccountPanel()
+        }
     }
 
     /// Re-fit the panel to its content size, capped at the current
