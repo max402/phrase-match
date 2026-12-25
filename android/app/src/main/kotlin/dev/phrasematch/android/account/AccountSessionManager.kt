@@ -106,12 +106,7 @@ class AccountDeletionPending(val restore: PendingRestore) : Exception()
  *  @param clock the source of "now" the expiry comparison runs against. */
 class AccountSessionManager(
     private val backendKey: String,
-
-    /** This backend's identity client, public so the account deletion (GH-258)
-     *  runs through the same client the sign-in walks — the session owner is
-     *  the one place the app's backend session is read and dropped, and its
-     *  client is the one place that backend's identity routes are reached. */
-    val client: IdentityClient,
+    private val client: IdentityClient,
     private val store: SessionCredentialStore,
     private val clock: Clock = Clock.systemUTC(),
 ) {
@@ -225,6 +220,16 @@ class AccountSessionManager(
         store.write(backendKey, account)
         publish(account)
         account
+    }
+
+    /** Send this credential to the deletion route (GH-258), once, under the
+     *  [Mutex] — the deletion is a decision about this backend's session, so it
+     *  runs through the session owner like every other identity route. Any
+     *  failure is rethrown as it came and is never retried here.
+     *
+     *  @param credential the session credential the deletion is presented with. */
+    suspend fun deleteAccount(credential: String) = mutex.withLock {
+        client.deleteAccount(credential)
     }
 
     /** Drop the stored session, but only when [credential] is the one stored.

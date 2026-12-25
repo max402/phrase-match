@@ -12,9 +12,12 @@ import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -455,6 +458,59 @@ class AccountViewModelTest {
         assertEquals(AccountState.Anonymous, harness.manager.state.value)
     }
 
+    // ---- GH-258 AC2, review: the caller being cancelled cannot interrupt ----
+
+    @Test
+    fun successfulDeletionStillClearsWhenTheCallerIsCancelled() = accountTest { harness ->
+        harness.viewModel.signIn(standIn())
+        advanceUntilIdle()
+        assertTrue("the account is signed in before the deletion", harness.state.signedIn)
+
+        // The backend answers only when the test releases it; cancelling the
+        // caller mid-flight must not abort the deletion or its cleanup — the
+        // backend may already have deleted the account, and a second delete
+        // could only get a 401 that keeps local data.
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        harness.client.deleteStarted = started
+        harness.client.deleteRelease = release
+
+        val job = launch { harness.viewModel.deleteAccount() }
+        started.await()
+        job.cancel()
+        release.complete(Unit)
+        job.cancelAndJoin()
+
+        assertEquals(
+            "the deletion completed under the cancelled caller: the session " +
+                "invalidated and the local data cleared once",
+            listOf(
+                "store read $BACKEND_KEY",
+                "client createAnonymous",
+                "store write $BACKEND_KEY anon-1 anonymous",
+                "client googleNonce anon-1",
+                "idToken nonce-1",
+                "client exchangeGoogle anon-1 token-for-nonce-1",
+                "store write $BACKEND_KEY acct-1 account",
+                "store read $BACKEND_KEY",
+                "client deleteAccount acct-1",
+                "store read $BACKEND_KEY",
+                "store clear $BACKEND_KEY",
+                "cards clearAll",
+            ),
+            harness.trace,
+        )
+        assertEquals("the local data was cleared exactly once", 1, harness.cards.clearAllCalls)
+        assertNull(
+            "the stored session is gone despite the cancelled caller",
+            harness.store.snapshot(),
+        )
+        assertFalse("the cancelled deletion still signed the account out", harness.state.signedIn)
+        assertFalse("a successful deletion shows no failure", harness.state.failed)
+        assertFalse(harness.state.inProgress)
+        assertEquals(AccountState.Anonymous, harness.manager.state.value)
+    }
+
     // ---- harness ------------------------------------------------------------
 
     /** A JVM unit test has no Android runtime, and the fake provider never
@@ -513,7 +569,7 @@ class AccountViewModelTest {
         /** The card store the successful deletion clears, recording into [trace]. */
         val cards = FakeCardStore(trace)
 
-        val viewModel: AccountViewModel = AccountViewModel(manager, client, cards, provider) { logs += it }
+        val viewModel: AccountViewModel = AccountViewModel(manager, cards, provider) { logs += it }
 
         /** The state on screen right now, read from the flow itself. */
         val state: AccountUiState get() = viewModel.state.value
@@ -532,6 +588,14 @@ class AccountViewModelTest {
 
         /** Set to make the deletion route refuse with this failure. */
         var deleteFailure: Throwable? = null
+
+        /** Completed when the deletion route is entered, so a test can cancel
+         *  the caller while the DELETE is in flight. */
+        var deleteStarted: CompletableDeferred<Unit>? = null
+
+        /** Awaited inside the deletion route, so a test can decide when the
+         *  backend answers; null lets it answer immediately. */
+        var deleteRelease: CompletableDeferred<Unit>? = null
 
         override suspend fun createAnonymous(): IssuedSession {
             trace += "client createAnonymous"
@@ -562,6 +626,8 @@ class AccountViewModelTest {
 
         override suspend fun deleteAccount(credential: String) {
             trace += "client deleteAccount $credential"
+            deleteStarted?.complete(Unit)
+            deleteRelease?.await()
             deleteFailure?.let { throw it }
         }
     }
