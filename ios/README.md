@@ -148,6 +148,32 @@ fixtures straight out of the test bundle —
 `fixtures/seed/…` — with no copies to keep in sync. One test asserts the folder
 really is in the bundle.
 
+## Google sign-in client id
+
+The Settings account section (GH-313) signs in with Google over the
+`PMGoogleClientID` Info.plist key. The value is an OAuth client **of type iOS**
+for this app's bundle id (`dev.phrasematch.ios`); its client id is the audience
+the sign-in carries and the id the backend checks the Google ID token against.
+
+The key is empty by default and no client id is committed. With it empty the
+account section keeps its sign-in button on screen, disabled, with a
+"not configured" note.
+
+The same client id must also be listed in the backend's
+`PHRASEMATCH_GOOGLE_CLIENT_IDS` allowlist: the backend refuses any Google
+token whose audience is not listed, so a build that sets only the plist key
+fails the exchange with a generic error.
+
+No client secret is used: the app is an installed app and signs in with the
+authorization-code flow with PKCE (see
+`Shared/Configuration/IOSAccountSession.swift`), so nothing secret is baked
+into the build.
+
+A Debug build can state a different id per launch with the launch-argument pair
+`-PMGoogleClientID <value>` — how the UI tests state a configured or an
+unconfigured build; like every launch argument it dies with the process and
+never changes the committed key.
+
 ## Share extension
 
 `PhraseMatchShare` is an app-extension target embedded in the app: bundle id
