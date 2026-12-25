@@ -431,7 +431,7 @@ class RoomCardStoreTest {
         assertEquals(emptyList<HistoryItem>(), pilotA.serverHistory().first())
 
         assertEquals(cardB, pilotB.card(cardUuid))
-        assertEquals(cardB, pilotB.card("Сделать из Мухи слона"))
+        assertEquals(cardB, pilotB.card("делать из мухи слона"))
         assertEquals(
             listOf("Сделать из Мухи слона"),
             pilotB.deviceHistory().first().map { it.phrase },
