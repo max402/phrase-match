@@ -53,8 +53,11 @@ class JooqPrincipalDataStore(dataSource: DataSource) : PrincipalDataStore {
         require(before == null || before >= 0) { "history cursor must not be negative, got $before" }
 
         // Owner filtering first: the cursor and the limit below only ever
-        // narrow this owner's rows, never the shared table.
-        val ownerPredicate = history.PRINCIPAL_ID.eq(owner.value)
+        // narrow this owner's rows, never the shared table. The
+        // CARD_ID.isNotNull filter skips a failed job's cardless row, which
+        // this reader cannot represent yet — #318 removes it when
+        // HistoryItem.cardId becomes nullable.
+        val ownerPredicate = history.PRINCIPAL_ID.eq(owner.value).and(history.CARD_ID.isNotNull)
         val scoped = before?.let { cursor -> ownerPredicate.and(history.ID.lt(cursor)) } ?: ownerPredicate
 
         // One row past the page decides "another page exists" without a second

@@ -144,18 +144,24 @@ class JdbcCardLibrary(
         // of the row selection, applied before the cursor and the limit, so
         // a session-less GET /api/v1/history never exposes a principal's
         // phrases and `nextBefore` is derived from legacy rows alone.
+        // The `card_id IS NOT NULL` filter skips cardless rows — a failed
+        // job's own history row and V12's `ON DELETE SET NULL` leftovers —
+        // which this reader cannot represent yet; #318 removes it when
+        // HistoryItem.cardId becomes nullable.
         const val SELECT_HISTORY_SQL = """
             SELECT id, card_id, phrase, source_language, looked_up_at
             FROM lookup_history
-            WHERE principal_id IS NULL
+            WHERE principal_id IS NULL AND card_id IS NOT NULL
             ORDER BY id DESC
             LIMIT ?
         """
 
+        // #318 removes the `card_id IS NOT NULL` filter when HistoryItem.cardId
+        // becomes nullable (see SELECT_HISTORY_SQL above).
         const val SELECT_HISTORY_BEFORE_SQL = """
             SELECT id, card_id, phrase, source_language, looked_up_at
             FROM lookup_history
-            WHERE principal_id IS NULL AND id < ?
+            WHERE principal_id IS NULL AND id < ? AND card_id IS NOT NULL
             ORDER BY id DESC
             LIMIT ?
         """
