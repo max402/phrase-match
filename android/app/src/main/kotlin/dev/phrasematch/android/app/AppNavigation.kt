@@ -33,6 +33,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import dev.phrasematch.android.R
+import dev.phrasematch.android.configuration.BackendEndpoint
 import dev.phrasematch.android.configuration.BackendSession
 import dev.phrasematch.android.configuration.NetworkMonitor
 import dev.phrasematch.android.configuration.TargetVisibility
@@ -42,8 +43,12 @@ import dev.phrasematch.android.editor.CardEditorViewModel
 import dev.phrasematch.android.history.HistoryCardScreen
 import dev.phrasematch.android.history.HistoryScreen
 import dev.phrasematch.android.history.HistoryViewModel
+import dev.phrasematch.android.knowledge.OkHttpSenseClient
+import dev.phrasematch.android.knowledge.SenseScreen
+import dev.phrasematch.android.knowledge.SenseViewModel
 import dev.phrasematch.android.lookup.LookupScreen
 import dev.phrasematch.android.lookup.LookupViewModel
+import dev.phrasematch.android.network.ClientConfiguration
 import dev.phrasematch.android.settings.SettingsRoute
 import java.time.Clock
 import java.util.UUID
@@ -55,16 +60,28 @@ import kotlinx.coroutines.launch
  *  history, history-card and editor routes are bound for real (GH-127,
  *  GH-128). `cardId` is a UUID string: a UUID travels only through these
  *  destination arguments, never through any other route (AC14). Settings is
- *  bound for real. */
+ *  bound for real.
+ *
+ *  The **sense** route (GH-260) names one stored sense and the language to read
+ *  it towards: the sense id is the `targetSenseId` a counterpart carried, and
+ *  the language is the one of the input that led here — the direction the
+ *  projection filters to, and the direction a further tap on one of its
+ *  counterparts keeps going in. */
 object AppRoutes {
     const val LOOKUP = "lookup"
     const val HISTORY = "history"
     const val HISTORY_CARD = "history/card/{cardId}"
     const val EDITOR = "editor/{cardId}"
     const val SETTINGS = "settings"
+    const val SENSE = "sense/{senseId}/{targetLanguage}"
 
     /** The argument name every card route carries. */
     const val CARD_ID = "cardId"
+
+    /** The argument names the sense route carries: the sense to read and the
+     *  language to read it towards. */
+    const val SENSE_ID = "senseId"
+    const val TARGET_LANGUAGE = "targetLanguage"
 
     /** The editor route for one card. */
     fun editor(cardId: UUID): String = "editor/$cardId"
@@ -75,6 +92,17 @@ object AppRoutes {
     /** The `cardId` argument contract shared by both card routes. */
     val cardIdArgument = listOf(
         navArgument(CARD_ID) { type = NavType.StringType },
+    )
+
+    /** The route for one stored sense, read towards [targetLanguage] — the
+     *  language of the input that led to it. */
+    fun sense(senseId: String, targetLanguage: String): String =
+        "sense/$senseId/$targetLanguage"
+
+    /** The `senseId` and `targetLanguage` argument contract of the sense route. */
+    val senseArguments = listOf(
+        navArgument(SENSE_ID) { type = NavType.StringType },
+        navArgument(TARGET_LANGUAGE) { type = NavType.StringType },
     )
 }
 
@@ -129,6 +157,28 @@ class CardEditorViewModelFactory(
         ) as T
 }
 
+/** Builds the [SenseViewModel] of one opened sense: the #151 projection route on
+ *  one backend answers it, and the sense id and the language the route named *is*
+ *  the request — [OkHttpSenseClient] over [endpoint], on the configuration's
+ *  single-request deadline, since a projection read is one JSON GET and not a
+ *  generated stream. One factory instance belongs to one backend and one opened
+ *  sense, so the sense survives rotation and a re-created destination while a
+ *  replaced backend gets a fresh one. */
+class SenseViewModelFactory(
+    private val endpoint: BackendEndpoint,
+    private val senseId: String,
+    private val targetLanguage: String,
+) : ViewModelProvider.Factory {
+
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T =
+        SenseViewModel(
+            senseClient = OkHttpSenseClient(ClientConfiguration(endpoint)),
+            senseId = senseId,
+            targetLanguage = targetLanguage,
+        ) as T
+}
+
 /** The app's Navigation Compose host, starting at lookup (GH-58/8).
  *
  *  The host is wired to the application-owned [container]: settings, the
@@ -153,7 +203,15 @@ class CardEditorViewModelFactory(
  *    backend gets a fresh one. A landed save dispatches its stored snapshot
  *    into the lookup and history ViewModels before popping back, so the
  *    surfaces that show the card move even when the device store refused the
- *    snapshot write.
+ *    snapshot write;
+ *  - the **sense** destination (GH-260) builds one [SenseViewModel] per session
+ *    identity, sense and language through [SenseViewModelFactory] and reads that
+ *    sense's stored projection: the instance survives rotation and a
+ *    re-created destination — which re-runs its open effect, and finds the read
+ *    already answered — and a replaced backend gets a fresh one. Tapping one of
+ *    its counterparts navigates to the sense that counterpart names, in the
+ *    language the writer reached this screen from; Back pops to the screen the
+ *    counterpart was tapped on.
  *
  *  Replacing the backend clears the previous session's navigation state:
  *  the stack pops back to lookup whenever the session identity changes.
@@ -258,6 +316,15 @@ fun AppNavigation(
                     lookupViewModel = lookupViewModel,
                     historyViewModel = historyViewModel,
                     cardId = entry.cardId(),
+                )
+            }
+
+            composable(AppRoutes.SENSE, arguments = AppRoutes.senseArguments) { entry ->
+                SenseDestination(
+                    container = container,
+                    navController = navController,
+                    senseId = entry.senseId(),
+                    targetLanguage = entry.targetLanguage(),
                 )
             }
 
@@ -540,6 +607,72 @@ private fun EditorDestination(
     }
 }
 
+/** The opened-sense destination (GH-260): one [SenseViewModel] per session
+ *  identity, sense and language, opened on the pair the route carried and
+ *  rendered by [SenseScreen].
+ *
+ *  The key is the session plus the pair, so rotation and a re-created
+ *  destination keep the sense the writer is reading — and its open effect,
+ *  which the ViewModel answers with nothing once it has an answer, so the
+ *  re-run sends no second request — while a replaced backend gets a fresh one
+ *  over the new session's endpoint.
+ *
+ *  A tapped counterpart navigates to the sense it names, asked for in the
+ *  language this screen was reading towards: the counterpart's own sense seen
+ *  from the side the writer came in on. Every action is the ViewModel's or the
+ *  host's — the screen sends nothing itself. Unconfigured, there is no backend
+ *  to read a projection from and the destination says so. */
+@Composable
+private fun SenseDestination(
+    container: AppContainer,
+    navController: NavController,
+    senseId: String,
+    targetLanguage: String,
+) {
+    val session by container.session.collectAsStateWithLifecycle()
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        val active = session
+        if (active == null) {
+            Text(
+                text = stringResource(R.string.settings_unconfigured),
+                modifier = Modifier
+                    .padding(horizontal = 16.dp)
+                    .testTag("sense.unconfigured"),
+            )
+        } else {
+            val viewModel: SenseViewModel = viewModel(
+                key = "sense-${active.id}-$senseId-$targetLanguage",
+                factory = SenseViewModelFactory(
+                    endpoint = active.endpoint,
+                    senseId = senseId,
+                    targetLanguage = targetLanguage,
+                ),
+            )
+
+            LaunchedEffect(viewModel) { viewModel.open() }
+
+            val state by viewModel.state.collectAsStateWithLifecycle()
+            SenseScreen(
+                state = state,
+                onOpen = { openedSenseId, openedLanguage ->
+                    navController.navigate(AppRoutes.sense(openedSenseId, openedLanguage))
+                },
+                onRetry = viewModel::retry,
+                onBack = { navController.popBackStack() },
+            )
+        }
+    }
+}
+
 /** The `cardId` destination argument, as a string. */
 private fun NavBackStackEntry.cardId(): String =
     arguments?.getString(AppRoutes.CARD_ID).orEmpty()
+
+/** The sense route's `senseId` argument, as a string. */
+private fun NavBackStackEntry.senseId(): String =
+    arguments?.getString(AppRoutes.SENSE_ID).orEmpty()
+
+/** The sense route's `targetLanguage` argument, as a string. */
+private fun NavBackStackEntry.targetLanguage(): String =
+    arguments?.getString(AppRoutes.TARGET_LANGUAGE).orEmpty()
