@@ -1,7 +1,7 @@
 package app.phrasematch.knowledge
 
 import app.phrasematch.domain.DomainJson
-import java.util.Locale
+import app.phrasematch.domain.PhraseNormalization
 import java.util.UUID
 
 /**
@@ -39,13 +39,13 @@ data class SeedExpression(
     val senses: List<SeedSense>,
 ) {
     /**
-     * The stored normalized form: the display text trimmed and lower-cased,
-     * the same normalization direction V1's canonical keys take. Deriving it
+     * The stored normalized form: [PhraseNormalization.normalize] of the
+     * display text, the same canonical form V1's keys take. Deriving it
      * here — not accepting it in the fixture — keeps the fixture and the
      * stored identity from disagreeing about what a phrase normalizes to.
      */
     val normalizedText: String
-        get() = displayText.trim().lowercase(Locale.ROOT)
+        get() = PhraseNormalization.normalize(displayText)
 }
 
 /** One source-and-locator pair; the same pair cited twice is one row. */
@@ -203,8 +203,8 @@ internal fun seedMeaningKnotId(label: String): UUID =
 internal fun seedSenseId(language: String, normalizedText: String, senseKey: String): UUID =
     knowledgeId("sense", language, normalizedText, senseKey)
 
-internal fun seedAssertionId(sourceSenseId: UUID, targetSenseId: UUID, kind: String): UUID =
-    knowledgeId("assertion", sourceSenseId.toString(), targetSenseId.toString(), kind)
+internal fun seedAssertionId(sourceSenseId: UUID, targetSenseId: UUID): UUID =
+    knowledgeId("assertion", sourceSenseId.toString(), targetSenseId.toString())
 
 internal fun seedEvidenceId(source: String, locator: String): UUID =
     knowledgeId("evidence", source, locator)

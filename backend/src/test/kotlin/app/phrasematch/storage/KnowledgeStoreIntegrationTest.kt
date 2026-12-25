@@ -103,7 +103,7 @@ class KnowledgeStoreIntegrationTest {
     private val expressionId get() = seedExpressionId(expressionLanguage, normalizedText)
     private val senseIdS1 get() = seedSenseId(expressionLanguage, normalizedText, "s1")
     private val senseIdS2 get() = seedSenseId(expressionLanguage, normalizedText, "s2")
-    private val assertionId get() = seedAssertionId(senseIdS1, senseIdS2, "variant")
+    private val assertionId get() = seedAssertionId(senseIdS1, senseIdS2)
 
     /**
      * AC1: the seeded expression resolves to two distinct stored sense IDs —

@@ -13,7 +13,6 @@ import app.phrasematch.storage.jooq.tables.Expressions
 import app.phrasematch.storage.jooq.tables.MeaningKnots
 import app.phrasematch.storage.jooq.tables.Senses
 import javax.sql.DataSource
-import org.jooq.DSLContext
 import org.jooq.SQLDialect
 import org.jooq.impl.DSL
 import org.springframework.stereotype.Repository
@@ -114,7 +113,7 @@ class JooqKnowledgeStore(dataSource: DataSource) {
                 val targetExpression = expressionByKey.getValue(assertion.target.expression)
                 val sourceSenseId = seedSenseId(sourceExpression.language, sourceExpression.normalizedText, assertion.source.sense)
                 val targetSenseId = seedSenseId(targetExpression.language, targetExpression.normalizedText, assertion.target.sense)
-                val assertionId = seedAssertionId(sourceSenseId, targetSenseId, assertion.kind)
+                val assertionId = seedAssertionId(sourceSenseId, targetSenseId)
 
                 tx.insertInto(assertions)
                     .set(assertions.ID, assertionId)
