@@ -137,12 +137,20 @@ class ModuleDependenciesTest {
                 "app.phrasematch.storage.CardStore",
                 "app.phrasematch.storage.GeneratedCard",
             ),
+            // GH-166: the durable generation pipeline reaches the
+            // knowledge-generation port and the request, result and failure
+            // values it is typed with — the same shape as the synchronous
+            // lookup port's entries above, for the job path's adapter.
             ("lookup" to "provider") to listOf(
                 "app.phrasematch.provider.LookupProvider",
                 "app.phrasematch.provider.ProviderRequest",
                 "app.phrasematch.provider.ProviderResult",
                 "app.phrasematch.provider.ProviderFailure",
                 "app.phrasematch.provider.PreviewSink",
+                "app.phrasematch.provider.KnowledgeGenerationProvider",
+                "app.phrasematch.provider.KnowledgeGenerationRequest",
+                "app.phrasematch.provider.KnowledgeGenerationResult",
+                "app.phrasematch.provider.KnowledgeGenerationFailure",
             ),
             // GH-155: the storage tree implements the session persistence seam
             // and reads back only what that seam defines; nothing else in
@@ -862,6 +870,21 @@ class ModuleDependenciesTest {
                     "audit's outgoing cross-tree edges are none at all",
                 "app.phrasematch.audit.AuditStore",
                 "app.phrasematch.community.Proposal",
+                allowed = false,
+            ),
+            Example(
+                "GH-166: GenerationPipeline may depend on the KnowledgeGenerationProvider port " +
+                    "the durable path generates through",
+                "app.phrasematch.lookup.GenerationPipeline",
+                "app.phrasematch.provider.KnowledgeGenerationProvider",
+                allowed = true,
+            ),
+            Example(
+                "GH-166: GenerationPipeline may not depend on the FixtureKnowledgeGenerationProvider " +
+                    "implementation: lookup-to-provider stays restricted to the named port and its " +
+                    "request, result and failure values",
+                "app.phrasematch.lookup.GenerationPipeline",
+                "app.phrasematch.provider.FixtureKnowledgeGenerationProvider",
                 allowed = false,
             ),
         )
