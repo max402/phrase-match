@@ -192,6 +192,8 @@ class CardStoreIntegrationTest {
                 listOf("5", "google accounts", true),
                 // GH-171: and the account soft-delete migration.
                 listOf("6", "account soft delete", true),
+                // #150: and the directed-knowledge migration.
+                listOf("7", "directed knowledge", true),
             ),
             history,
         ) { "a clean database must be migrated by every shipped migration, all successful" }
