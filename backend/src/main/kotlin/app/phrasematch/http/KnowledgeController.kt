@@ -5,13 +5,17 @@ import app.phrasematch.knowledge.StoredLookupRequest
 import app.phrasematch.knowledge.StoredLookupResult
 import app.phrasematch.knowledge.StoredLookupService
 import java.util.UUID
+import org.springframework.dao.DataAccessException
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
+import org.springframework.transaction.TransactionException
+import org.springframework.web.bind.annotation.ExceptionHandler
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException
 
 /**
  * #151: the sense-navigation read route — `GET
@@ -34,10 +38,14 @@ import org.springframework.web.bind.annotation.RestController
  *   invalid_request`: the MVP's target pair is the fixed `de, en` selection
  *   V1's card contract already pins, and a language outside it is not a
  *   filter this projection can answer;
+ * - a malformed `senseId` is `400 invalid_request`, in the same wording
+ *   [ApiErrorHandler] uses for the card and history routes;
  * - a well-formed request for a sense no row carries is `404 not_found`; a
  *   stored sense whose approved assertions hold no counterpart in the
  *   requested language is `200` with an empty counterpart array — the walk
- *   ran and found nothing, which is an answer, not a missing resource.
+ *   ran and found nothing, which is an answer, not a missing resource;
+ * - a storage or transaction failure is `503 storage_failure`, retryable,
+ *   with the same fixed message the other v2 routes return.
  *
  * The success response is the projection document itself; its counterpart
  * array's order is the served rank.
@@ -63,9 +71,15 @@ class KnowledgeController(private val storedLookup: StoredLookupService) {
             )
         }
 
-        return when (
-            val result = storedLookup.find(StoredLookupRequest(senseId, language))
-        ) {
+        val result = try {
+            storedLookup.find(StoredLookupRequest(senseId, language))
+        } catch (failure: DataAccessException) {
+            return storageFailure()
+        } catch (failure: TransactionException) {
+            return storageFailure()
+        }
+
+        return when (result) {
             is StoredLookupResult.Found -> ResponseEntity
                 .ok()
                 .contentType(MediaType.APPLICATION_JSON)
@@ -78,8 +92,26 @@ class KnowledgeController(private val storedLookup: StoredLookupService) {
         }
     }
 
+    /**
+     * A non-UUID path value is refused before [getSense] runs. [ApiErrorHandler]
+     * maps that conversion failure only for the card and history controllers,
+     * so this route answers it here with the same envelope wording.
+     */
+    @ExceptionHandler(MethodArgumentTypeMismatchException::class)
+    fun handleTypeMismatch(failure: MethodArgumentTypeMismatchException): ResponseEntity<String> =
+        apiErrorEnvelope(
+            ApiErrorCode.INVALID_REQUEST,
+            "\"${failure.name}\" is not a value the contract accepts for this request " +
+                "(expected ${failure.requiredType?.simpleName ?: "the contract's type"})",
+        )
+
+    /** The storage verdict, worded as [ApiErrorHandler] words it for the card and history routes. */
+    private fun storageFailure(): ResponseEntity<String> =
+        apiErrorEnvelope(ApiErrorCode.STORAGE_FAILURE, "the storage layer failed; the request can be retried")
+
     private companion object {
         /** The MVP's fixed target pair — V1's card contract already pins de and en. */
         val APPROVED_TARGET_LANGUAGES = listOf("de", "en")
     }
 }
+

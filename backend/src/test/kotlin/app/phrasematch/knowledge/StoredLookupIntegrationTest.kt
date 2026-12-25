@@ -270,7 +270,7 @@ class StoredLookupIntegrationTest {
         seedAssertionId(sourceSenseId, targetSenseId)
 
     /** The served order the tie-break decides: the two tied de sense ids, string-ascending. */
-    private val tieBrokenDeOrder: List<UUID> = listOf(deASenseId, deBSenseId).sorted()
+    private val tieBrokenDeOrder: List<UUID> = listOf(deASenseId, deBSenseId).sortedBy { it.toString() }
 
     /**
      * AC1: the fixture's German group returns the pinned ranked ids — the
@@ -464,6 +464,46 @@ class StoredLookupIntegrationTest {
             .andExpect(status().isBadRequest)
         mockMvc.perform(get("/api/v2/senses/$sourceSenseId").param("targetLanguage", "fr"))
             .andExpect(status().isBadRequest)
+    }
+
+    /** A malformed sense id is the invalid_request envelope, not Boot's default 400 body. */
+    @Test
+    fun malformedSenseIdAnswersTheInvalidRequestEnvelope() {
+        val response = mockMvc.perform(get("/api/v2/senses/not-a-uuid").param("targetLanguage", "de"))
+            .andExpect(status().isBadRequest)
+            .andReturn().response
+        val envelope = ObjectMapper().readTree(response.contentAsByteArray)
+        assertEquals("invalid_request", envelope.path("code").asText())
+        assertEquals(false, envelope.path("retryable").asBoolean())
+        assertTrue(
+            envelope.path("message").asText().contains("senseId"),
+            "the envelope names the path value that failed conversion: ${envelope.path("message").asText()}",
+        )
+    }
+
+    /**
+     * A storage failure on the stored lookup is the retryable 503 envelope.
+     * The senses table is renamed away so the port's first read fails, then
+     * restored so later tests still see the imported fixture.
+     */
+    @Test
+    fun aStorageFailureAnswersTheRetryableStorageFailureEnvelope() {
+        jdbc.execute("ALTER TABLE senses RENAME TO senses_away")
+        try {
+            val response = mockMvc.perform(
+                get("/api/v2/senses/$sourceSenseId").param("targetLanguage", "de"),
+            ).andExpect(status().isServiceUnavailable)
+                .andReturn().response
+            val envelope = ObjectMapper().readTree(response.contentAsByteArray)
+            assertEquals("storage_failure", envelope.path("code").asText())
+            assertEquals(true, envelope.path("retryable").asBoolean())
+            assertEquals(
+                "the storage layer failed; the request can be retried",
+                envelope.path("message").asText(),
+            )
+        } finally {
+            jdbc.execute("ALTER TABLE senses_away RENAME TO senses")
+        }
     }
 
     /** One successful navigation GET, returned as its parsed projection document. */
