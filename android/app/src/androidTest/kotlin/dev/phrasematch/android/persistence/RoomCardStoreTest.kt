@@ -13,6 +13,8 @@ import dev.phrasematch.android.contract.CardTarget
 import dev.phrasematch.android.contract.CardContent
 import dev.phrasematch.android.contract.CardVariant
 import dev.phrasematch.android.contract.CardWarning
+import dev.phrasematch.android.contract.HistoryItem
+import dev.phrasematch.android.contract.HistoryPage
 import dev.phrasematch.android.contract.LookupEvent
 import dev.phrasematch.android.contract.Provenance
 import dev.phrasematch.android.contract.WireJson
@@ -376,6 +378,66 @@ class RoomCardStoreTest {
             listOf("Сделать из Мухи слона"),
             pilotB.deviceHistory().first().map { it.phrase },
         )
+    }
+
+    /** GH-258 / owner Q1 A: [RoomCardStore.clearAll] wipes this backend's
+     *  cached cards, device history and cached server history, and leaves
+     *  every other scope's rows in the shared database untouched. */
+    @Test
+    fun clearAllEmptiesOnlyThisBackendScope() = runTest {
+        val (database, _) = openNewDatabase()
+        val pilotA = RoomCardStore(database, "https://pilot-a.example.org")
+        val pilotB = RoomCardStore(database, "https://pilot-b.example.org")
+        val cardA = cardFor(revision = 1)
+        val cardB = cardFor(revision = 7, updatedAt = "2026-12-12T00:00:00Z")
+        val cardUuid = UUID.fromString(cardA.id)
+
+        pilotA.recordCompletion(cardA, "делать из мухи слона", Instant.parse("2026-12-11T10:05:01Z"))
+        pilotB.recordCompletion(cardB, "Сделать из Мухи слона", Instant.parse("2026-12-12T00:00:01Z"))
+        pilotA.mergeServerHistory(
+            HistoryPage(
+                items = listOf(
+                    HistoryItem(
+                        id = "10",
+                        cardId = cardA.id,
+                        phrase = "делать из мухи слона",
+                        sourceLanguage = "ru",
+                        lookedUpAt = "2026-12-11T10:05:01Z",
+                    ),
+                ),
+                nextBefore = null,
+            ),
+        )
+        pilotB.mergeServerHistory(
+            HistoryPage(
+                items = listOf(
+                    HistoryItem(
+                        id = "10",
+                        cardId = cardB.id,
+                        phrase = "Сделать из Мухи слона",
+                        sourceLanguage = "ru",
+                        lookedUpAt = "2026-12-12T00:00:01Z",
+                    ),
+                ),
+                nextBefore = null,
+            ),
+        )
+
+        pilotA.clearAll()
+
+        assertNull(pilotA.card(cardUuid))
+        assertNull(pilotA.card("делать из мухи слона"))
+        assertEquals(emptyList<DeviceHistoryEntry>(), pilotA.deviceHistory().first())
+        assertEquals(emptyList<HistoryItem>(), pilotA.serverHistory().first())
+
+        assertEquals(cardB, pilotB.card(cardUuid))
+        assertEquals(cardB, pilotB.card("Сделать из Мухи слона"))
+        assertEquals(
+            listOf("Сделать из Мухи слона"),
+            pilotB.deviceHistory().first().map { it.phrase },
+        )
+        assertEquals(listOf("10"), pilotB.serverHistory().first().map { it.id })
+        assertEquals("Сделать из Мухи слона", pilotB.serverHistory().first().single().phrase)
     }
 
     // ---- AC4: the revision guard --------------------------------------------

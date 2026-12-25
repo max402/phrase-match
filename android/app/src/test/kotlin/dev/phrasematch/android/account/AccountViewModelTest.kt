@@ -2,11 +2,19 @@ package dev.phrasematch.android.account
 
 import android.content.ContextWrapper
 import dev.phrasematch.android.contract.ApiError
+import dev.phrasematch.android.contract.CardEnvelope
+import dev.phrasematch.android.contract.HistoryItem
+import dev.phrasematch.android.contract.HistoryPage
 import dev.phrasematch.android.network.ClientFailure
+import dev.phrasematch.android.persistence.CardStore
+import dev.phrasematch.android.persistence.DeviceHistoryEntry
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -15,19 +23,24 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
  * GH-257 (issue #257, part of #4) on the JVM: the Settings account section's
- * view model over the real [AccountSessionManager].
+ * view model over the real [AccountSessionManager], plus GH-258's account
+ * deletion — a successful deletion signs out and clears the local data once,
+ * a refused one keeps the session and the data behind the account error, and
+ * a 401 signs out without clearing anything.
  *
- * The sign-in exchange runs through the production session owner — a fake
- * identity client and a fake session store record every call into one shared
- * trace, and the fake [GoogleIdTokenProvider] records the nonce it was handed
- * and whether the attempt had already been published. That trace is what
- * proves the ACs: "the provider received the server's nonce" is the recorded
- * nonce equal to the one the fake backend minted, and the silent and failed
+ * The sign-in exchange and the deletion run through the production session
+ * owner — a fake identity client, a fake session store and a fake card store
+ * record every call into one shared trace, and the fake
+ * [GoogleIdTokenProvider] records the nonce it was handed and whether the
+ * attempt had already been published. That trace is what proves the ACs:
+ * "the provider received the server's nonce" is the recorded nonce equal to
+ * the one the fake backend minted, and the silent, failed and deleted
  * outcomes are the final [AccountUiState] beside the exact calls that ran.
  *
  * CI has no Google account, so the credential-manager provider is never used
@@ -325,6 +338,123 @@ class AccountViewModelTest {
         assertFalse(harness.state.failed)
     }
 
+    // ---- GH-258 AC2: a successful deletion signs out and clears local data --
+
+    @Test
+    fun successfulDeletionSignsOutAndClearsLocalData() = accountTest { harness ->
+        harness.viewModel.signIn(standIn())
+        advanceUntilIdle()
+        assertTrue("the account is signed in before the deletion", harness.state.signedIn)
+
+        harness.viewModel.deleteAccount()
+        advanceUntilIdle()
+
+        assertEquals(
+            "the sign-in sequence, then the stored session's own credential on the " +
+                "deletion route once, the session invalidated, the local data cleared once",
+            listOf(
+                "store read $BACKEND_KEY",
+                "client createAnonymous",
+                "store write $BACKEND_KEY anon-1 anonymous",
+                "client googleNonce anon-1",
+                "idToken nonce-1",
+                "client exchangeGoogle anon-1 token-for-nonce-1",
+                "store write $BACKEND_KEY acct-1 account",
+                "store read $BACKEND_KEY",
+                "client deleteAccount acct-1",
+                "store read $BACKEND_KEY",
+                "store clear $BACKEND_KEY",
+                "cards clearAll",
+            ),
+            harness.trace,
+        )
+        assertEquals("the local data was cleared exactly once", 1, harness.cards.clearAllCalls)
+        assertFalse("the deletion signed the account out", harness.state.signedIn)
+        assertFalse("a successful deletion shows no failure", harness.state.failed)
+        assertFalse(harness.state.inProgress)
+        assertNull(
+            "the stored session is gone",
+            harness.store.snapshot(),
+        )
+        assertEquals(AccountState.Anonymous, harness.manager.state.value)
+    }
+
+    // ---- GH-258 AC3: a failed deletion keeps the session and the data -------
+
+    @Test
+    fun failedDeletionKeepsSessionAndData() = accountTest { harness ->
+        harness.client.deleteFailure = ClientFailure.Http(503, null)
+        harness.viewModel.signIn(standIn())
+        advanceUntilIdle()
+
+        harness.viewModel.deleteAccount()
+        advanceUntilIdle()
+
+        assertEquals(
+            "the sign-in sequence, then the one failed deletion attempt — the session " +
+                "owner and the card store are never reached again",
+            listOf(
+                "store read $BACKEND_KEY",
+                "client createAnonymous",
+                "store write $BACKEND_KEY anon-1 anonymous",
+                "client googleNonce anon-1",
+                "idToken nonce-1",
+                "client exchangeGoogle anon-1 token-for-nonce-1",
+                "store write $BACKEND_KEY acct-1 account",
+                "store read $BACKEND_KEY",
+                "client deleteAccount acct-1",
+            ),
+            harness.trace,
+        )
+        assertEquals("no local data was cleared", 0, harness.cards.clearAllCalls)
+        assertTrue("the failed deletion is the account error", harness.state.failed)
+        assertTrue("the session survived the failure", harness.state.signedIn)
+        assertFalse(harness.state.inProgress)
+        assertEquals(
+            "the stored account session is untouched",
+            StoredSession(ACCOUNT_PRINCIPAL, "acct-1", LATER, isAccount = true),
+            harness.store.snapshot(),
+        )
+        assertEquals(AccountState.SignedIn, harness.manager.state.value)
+    }
+
+    // ---- GH-258 AC4: a 401 signs out without clearing local data ------------
+
+    @Test
+    fun unauthorizedDeletionKeepsLocalData() = accountTest { harness ->
+        harness.client.deleteFailure = ClientFailure.Http(401, null)
+        harness.viewModel.signIn(standIn())
+        advanceUntilIdle()
+
+        harness.viewModel.deleteAccount()
+        advanceUntilIdle()
+
+        assertEquals(
+            "the sign-in sequence, then the one refused deletion, the session " +
+                "invalidated — and the card store never reached",
+            listOf(
+                "store read $BACKEND_KEY",
+                "client createAnonymous",
+                "store write $BACKEND_KEY anon-1 anonymous",
+                "client googleNonce anon-1",
+                "idToken nonce-1",
+                "client exchangeGoogle anon-1 token-for-nonce-1",
+                "store write $BACKEND_KEY acct-1 account",
+                "store read $BACKEND_KEY",
+                "client deleteAccount acct-1",
+                "store read $BACKEND_KEY",
+                "store clear $BACKEND_KEY",
+            ),
+            harness.trace,
+        )
+        assertEquals("the 401 kept every row of local data", 0, harness.cards.clearAllCalls)
+        assertFalse("the refused credential signed the account out", harness.state.signedIn)
+        assertFalse("a 401 shows the signed-out state, not the account error", harness.state.failed)
+        assertFalse(harness.state.inProgress)
+        assertNull(harness.store.snapshot())
+        assertEquals(AccountState.Anonymous, harness.manager.state.value)
+    }
+
     // ---- harness ------------------------------------------------------------
 
     /** A JVM unit test has no Android runtime, and the fake provider never
@@ -380,7 +510,10 @@ class AccountViewModelTest {
         /** The lines the view model logged, kept out of the call [trace]. */
         val logs = mutableListOf<String>()
 
-        val viewModel: AccountViewModel = AccountViewModel(manager, provider) { logs += it }
+        /** The card store the successful deletion clears, recording into [trace]. */
+        val cards = FakeCardStore(trace)
+
+        val viewModel: AccountViewModel = AccountViewModel(manager, client, cards, provider) { logs += it }
 
         /** The state on screen right now, read from the flow itself. */
         val state: AccountUiState get() = viewModel.state.value
@@ -396,6 +529,9 @@ class AccountViewModelTest {
 
         /** Set to make the restore route refuse with this failure. */
         var restoreFailure: Throwable? = null
+
+        /** Set to make the deletion route refuse with this failure. */
+        var deleteFailure: Throwable? = null
 
         override suspend fun createAnonymous(): IssuedSession {
             trace += "client createAnonymous"
@@ -423,6 +559,48 @@ class AccountViewModelTest {
             restoreFailure?.let { throw it }
             return IssuedSession(ACCOUNT_PRINCIPAL, "acct-1", LATER)
         }
+
+        override suspend fun deleteAccount(credential: String) {
+            trace += "client deleteAccount $credential"
+            deleteFailure?.let { throw it }
+        }
+    }
+
+    /** The card store the view model clears on a successful deletion (GH-258),
+     *  recording its one method of interest into [trace]. */
+    private class FakeCardStore(private val trace: MutableList<String>) : CardStore {
+
+        var clearAllCalls = 0
+            private set
+
+        override suspend fun clearAll() {
+            trace += "cards clearAll"
+            clearAllCalls += 1
+        }
+
+        override suspend fun card(id: UUID): CardEnvelope? =
+            throw UnsupportedOperationException("the deletion flow reads no card")
+
+        override suspend fun card(phrase: String): CardEnvelope? =
+            throw UnsupportedOperationException("the deletion flow reads no card")
+
+        override fun observeCard(id: UUID): Flow<CardEnvelope?> = flowOf(null)
+
+        override suspend fun recordCompletion(card: CardEnvelope, submittedPhrase: String, completedAt: Instant) {
+            throw UnsupportedOperationException("the deletion flow records no completion")
+        }
+
+        override suspend fun upsert(card: CardEnvelope) {
+            throw UnsupportedOperationException("the deletion flow upserts no card")
+        }
+
+        override fun deviceHistory(): Flow<List<DeviceHistoryEntry>> = flowOf(emptyList())
+
+        override suspend fun mergeServerHistory(page: HistoryPage) {
+            throw UnsupportedOperationException("the deletion flow merges no history")
+        }
+
+        override fun serverHistory(): Flow<List<HistoryItem>> = flowOf(emptyList())
     }
 
     /** The session store under test is told about, recording into [trace]. */

@@ -56,4 +56,25 @@ interface HistoryDao {
         """
     )
     fun observeServerHistory(backend: String): Flow<List<ServerHistoryEntity>>
+
+    /** Drop this scope's device history and only this scope's (GH-258, the
+     *  account deletion's local wipe). Returns the number of rows removed. */
+    @Query(
+        """
+        DELETE FROM device_history
+            WHERE backend = :backend
+        """
+    )
+    suspend fun deleteAllInScope(backend: String): Int
+
+    /** Drop this scope's cached server history and only this scope's (GH-258,
+     *  the account deletion's local wipe). Returns the number of rows
+     *  removed. */
+    @Query(
+        """
+        DELETE FROM server_history
+            WHERE backend = :backend
+        """
+    )
+    suspend fun deleteAllServerHistory(backend: String): Int
 }

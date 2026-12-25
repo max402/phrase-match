@@ -106,7 +106,12 @@ class AccountDeletionPending(val restore: PendingRestore) : Exception()
  *  @param clock the source of "now" the expiry comparison runs against. */
 class AccountSessionManager(
     private val backendKey: String,
-    private val client: IdentityClient,
+
+    /** This backend's identity client, public so the account deletion (GH-258)
+     *  runs through the same client the sign-in walks — the session owner is
+     *  the one place the app's backend session is read and dropped, and its
+     *  client is the one place that backend's identity routes are reached. */
+    val client: IdentityClient,
     private val store: SessionCredentialStore,
     private val clock: Clock = Clock.systemUTC(),
 ) {

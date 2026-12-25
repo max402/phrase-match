@@ -132,6 +132,20 @@ class RoomCardStore(
         }
 
     /**
+     * The account deletion's local wipe (GH-258): every statement binds
+     * [backendKey], so the three collections of this scope go in one
+     * transaction and no other backend's rows — in the shared database — are
+     * touched. An empty scope commits having removed nothing.
+     */
+    override suspend fun clearAll() {
+        database.withTransaction {
+            cardDao.deleteAllInScope(backendKey)
+            historyDao.deleteAllInScope(backendKey)
+            historyDao.deleteAllServerHistory(backendKey)
+        }
+    }
+
+    /**
      * The guarded cache write, in the order Room can promise it without a
      * dialect the platform parser might not reach: try the guarded update
      * first — `revision <= :revision` is the guard, in SQL, against the row

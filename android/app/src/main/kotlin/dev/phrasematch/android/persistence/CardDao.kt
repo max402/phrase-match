@@ -78,4 +78,14 @@ interface CardDao {
         """
     )
     suspend fun findCardId(backend: String, cardId: String): String?
+
+    /** Drop every snapshot in this scope and only this scope (GH-258, the
+     *  account deletion's local wipe). Returns the number of rows removed. */
+    @Query(
+        """
+        DELETE FROM cards
+            WHERE backend = :backend
+        """
+    )
+    suspend fun deleteAllInScope(backend: String): Int
 }

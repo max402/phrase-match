@@ -76,6 +76,14 @@
     <string name="account_restore_message">Вы удалили эту учётную запись. Её можно восстановить в течение 30 дней после удаления.</string>
     <string name="account_restore_confirm">Восстановить</string>
     <string name="account_restore_cancel">Не сейчас</string>
+    <!-- Account deletion (GH-258, part of #4): the signed-in section's one
+         extra action and its confirmation. The message states the backend's
+         own deletion policy — a 30-day recovery window, then permanent
+         removal. -->
+    <string name="account_delete">Удалить учётную запись</string>
+    <string name="account_delete_message">Ваша учётная запись будет удалена. Её можно восстановить в течение 30 дней, затем она удаляется окончательно.</string>
+    <string name="account_delete_confirm">Удалить учётную запись</string>
+    <string name="account_delete_cancel">Отмена</string>
 
     <string name="settings_confirm_title">Покинуть этот сервер?</string>
     <string name="settings_confirm_message">У вас есть несохранённый черновик. Смена сервера отменит его. Всё равно сменить?</string>

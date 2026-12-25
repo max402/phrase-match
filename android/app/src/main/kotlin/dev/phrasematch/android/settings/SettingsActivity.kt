@@ -94,7 +94,7 @@ fun SettingsRoute(viewModel: AppViewModel, onBack: () -> Unit) {
         if (currentSession != null && account != null) {
             val accountViewModel: AccountViewModel = viewModel(
                 key = "account-${currentSession.id}",
-                factory = AccountViewModelFactory(account),
+                factory = AccountViewModelFactory(account, currentSession.store),
             )
             val accountState by accountViewModel.state.collectAsState()
             // A stored account session must read as signed in after a restart:
@@ -103,6 +103,7 @@ fun SettingsRoute(viewModel: AppViewModel, onBack: () -> Unit) {
             AccountSection(
                 state = accountState,
                 onSignIn = { accountViewModel.startSignIn(activityContext) },
+                onDeleteAccount = { accountViewModel.startDeleteAccount() },
                 onRestore = accountViewModel::confirmRestore,
                 onDecline = accountViewModel::declineRestore,
             )

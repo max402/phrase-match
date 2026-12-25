@@ -72,6 +72,14 @@
     <string name="account_restore_message">You deleted this account. You can restore it within 30 days of deleting it.</string>
     <string name="account_restore_confirm">Restore</string>
     <string name="account_restore_cancel">Not now</string>
+    <!-- Account deletion (GH-258, part of #4): the signed-in section's one
+         extra action and its confirmation. The message states the backend's
+         own deletion policy — a 30-day recovery window, then permanent
+         removal — and the failure wording above stays the generic one. -->
+    <string name="account_delete">Delete account</string>
+    <string name="account_delete_message">Your account will be deleted. It can be recovered for 30 days, then it is removed permanently.</string>
+    <string name="account_delete_confirm">Delete account</string>
+    <string name="account_delete_cancel">Cancel</string>
 
     <string name="settings_confirm_title">Leave this backend?</string>
     <string name="settings_confirm_message">You have an unsaved draft. Switching backends cancels it. Switch anyway?</string>

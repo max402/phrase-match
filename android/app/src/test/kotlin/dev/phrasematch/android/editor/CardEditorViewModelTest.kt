@@ -375,6 +375,10 @@ internal class FakeEditorStore : CardStore {
     }
 
     override fun serverHistory(): Flow<List<HistoryItem>> = flowOf(emptyList())
+
+    override suspend fun clearAll() {
+        throw UnsupportedOperationException("the editor clears no scope")
+    }
 }
 
 /** The connectivity the editor is told about, which the test flips. */

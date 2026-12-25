@@ -5,6 +5,8 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import dev.phrasematch.android.BuildConfig
+import dev.phrasematch.android.network.ClientFailure
+import dev.phrasematch.android.persistence.CardStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,8 +45,9 @@ data class AccountUiState(
     val restoreOffered: Boolean = false,
 )
 
-/** Drives the Settings account section's one action (GH-257, part of #4):
- *  [signIn], the Google exchange the [AccountSessionManager] walks.
+/** Drives the Settings account section's actions (GH-257, part of #4):
+ *  [signIn], the Google exchange the [AccountSessionManager] walks, and
+ *  [deleteAccount], the account's own deletion route (GH-258).
  *
  *  The signed-in half of [state] is derived from the session owner's own
  *  [AccountSessionManager.state] — collected from construction, so a session
@@ -66,11 +69,18 @@ data class AccountUiState(
  *  the request is held while the writer decides.
  *
  *  @param account the session owner this backend's sign-in runs through.
+ *  @param identityClient this backend's identity client, which the deletion
+ *      route runs on; the JVM tests replace it with a fake.
+ *  @param cardStore this backend's card cache and history, whose
+ *      [CardStore.clearAll] the successful deletion wipes; the JVM tests
+ *      replace it with a fake.
  *  @param idTokenProvider the identity provider the minted nonce goes to; the
  *      JVM tests replace it with a fake, production with the credential
  *      manager (see [AccountViewModelFactory]). */
 class AccountViewModel(
     private val account: AccountSessionManager,
+    private val identityClient: IdentityClient,
+    private val cardStore: CardStore,
     private val idTokenProvider: GoogleIdTokenProvider,
     private val emitLog: (String) -> Unit = { line -> Log.d(ACCOUNT_LOG_TAG, line) },
 ) : ViewModel() {
@@ -184,24 +194,96 @@ class AccountViewModel(
         _state.update { it.copy(restoreOffered = false) }
     }
 
+    /** [deleteAccount] in the view model's own scope, so the deletion and its
+     *  outcome survive the screen being recreated (a rotation). */
+    fun startDeleteAccount() {
+        workScope.launch { deleteAccount() }
+    }
+
+    /** Run one account deletion (GH-258) against [account]:
+     *
+     *  - the session the owner holds is presented to the deletion route with
+     *    its one-shot confirmation body, exactly once and never retried;
+     *  - a **204** invalidates the stored session and then wipes this
+     *    backend's cached cards, device history and cached server history
+     *    with [CardStore.clearAll] — nothing of the account remains on the
+     *    phone;
+     *  - a **401** invalidates the stored session too — the backend no longer
+     *    knows it — but keeps every row of local data, and shows no failure;
+     *  - **any other failure** keeps the session, the data and nothing else:
+     *    [AccountUiState.failed] is set and the section shows `account.error`.
+     *
+     *  Publishes the attempt first (`inProgress`, `failed` cleared), then the
+     *  outcome. A coroutine cancellation is rethrown after resetting
+     *  `inProgress`, like every other guarded path here. */
+    suspend fun deleteAccount() {
+        _state.update { it.copy(inProgress = true, failed = false) }
+        emitLog("account deletion started")
+        // The credential the deletion is presented with is the stored session's
+        // own; reading it makes no request while the session is live. The read
+        // sits inside the try so a store or mint failure still clears inProgress.
+        var presentedCredential: String? = null
+        try {
+            val credential = account.session().credential
+            presentedCredential = credential
+            identityClient.deleteAccount(credential)
+            // 204: drop the stored session, then wipe this backend's local
+            // data — the owner's invalidation is what turns `signedIn` off.
+            account.invalidate(credential)
+            cardStore.clearAll()
+            _state.update { it.copy(inProgress = false, failed = false) }
+            emitLog("account deleted")
+        } catch (cancellation: CancellationException) {
+            _state.update { it.copy(inProgress = false) }
+            throw cancellation
+        } catch (failure: ClientFailure.Http) {
+            val credential = presentedCredential
+            if (failure.status == HTTP_UNAUTHORIZED && credential != null) {
+                // The backend no longer knows this account session: sign out
+                // through the owner, keep every row of local data, show no
+                // failure — the signed-out state is the outcome.
+                account.invalidate(credential)
+                _state.update { it.copy(inProgress = false, failed = false) }
+                emitLog("account deletion unauthorized")
+            } else {
+                // Everything stays: the session, the data, and the error.
+                _state.update { it.copy(inProgress = false, failed = true) }
+                emitLog("account deletion failed: HTTP ${failure.status}")
+            }
+        } catch (failure: Throwable) {
+            // The class only: a message could carry a credential.
+            _state.update { it.copy(inProgress = false, failed = true) }
+            emitLog("account deletion failed: ${failure.javaClass.simpleName}")
+        }
+    }
+
     override fun onCleared() {
         workScope.cancel()
         super.onCleared()
     }
+
+    private companion object {
+
+        /** The status that says the backend no longer knows this account
+         *  session: sign out without touching local data (GH-258). */
+        const val HTTP_UNAUTHORIZED = 401
+    }
 }
 
 /** Builds the [AccountViewModel] of one backend session: the session's own
- *  [AccountSessionManager][BackendSession.account] and the real credential
- *  manager provider. One factory instance belongs to one session — the
- *  caller keys the ViewModel by the session identity, so a replaced backend
- *  gets a fresh view model that can never read another backend's stored
- *  credential. */
+ *  [AccountSessionManager][BackendSession.account] — whose client is also the
+ *  deletion route's client (GH-258) — the session's [CardStore], and the real
+ *  credential manager provider. One factory instance belongs to one session —
+ *  the caller keys the ViewModel by the session identity, so a replaced
+ *  backend gets a fresh view model that can never read another backend's
+ *  stored credential or clear another backend's data. */
 class AccountViewModelFactory(
     private val account: AccountSessionManager,
+    private val cardStore: CardStore,
     private val idTokenProvider: GoogleIdTokenProvider = CredentialManagerIdTokenProvider(),
 ) : ViewModelProvider.Factory {
 
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T =
-        AccountViewModel(account, idTokenProvider) as T
+        AccountViewModel(account, account.client, cardStore, idTokenProvider) as T
 }

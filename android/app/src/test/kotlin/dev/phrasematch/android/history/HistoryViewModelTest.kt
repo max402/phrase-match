@@ -257,6 +257,10 @@ private class FakeHistoryStore : CardStore {
 
     override fun serverHistory(): Flow<List<HistoryItem>> = serverFlow
 
+    override suspend fun clearAll() {
+        throw UnsupportedOperationException("the history surface clears no scope")
+    }
+
     fun serverIds(): List<String> = serverFlow.value.map { it.id }
     fun deviceEntries(): List<DeviceHistoryEntry> = deviceFlow.value
 }
