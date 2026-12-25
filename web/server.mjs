@@ -6,21 +6,25 @@
 //
 //   node web/server.mjs
 //
-// serves http://127.0.0.1:4173 and forwards POST /api/v1/lookups to the
-// configured backend. PHRASEMATCH_BASE_URL overrides the backend origin
-// (default http://127.0.0.1:8080); the override must be a loopback http
-// URL, like the backend override it mirrors.
+// serves http://127.0.0.1:4173 and forwards POST /api/v1/lookups plus the
+// session routes (#314) to the configured backend. PHRASEMATCH_BASE_URL
+// overrides the backend origin (default http://127.0.0.1:8080); the override
+// must be a loopback http URL, like the backend override it mirrors.
 //
 // Behaviour, per the ticket and poc-plan §2:
 //
 // - Static routes are an exact allowlist: /, /index.html, /styles.css,
-//   /app.mjs, /card.mjs, /lookup-client.mjs, /sse.mjs,
+//   /app.mjs, /card.mjs, /session.mjs, /lookup-client.mjs, /sse.mjs,
 //   /contract-validate.mjs and /schemas.gen.mjs, served as GET/HEAD from
 //   this directory. The allowlist is matched by exact pathname, so nothing
 //   outside it (and no traversal trick) ever reaches a file or upstream.
-// - Only POST /api/v1/lookups is forwarded, and only to the fixed configured
-//   backend route. Every other route is answered here with the contract's
-//   JSON envelope and never touches the upstream.
+// - Only the lookup route and the session routes (#314) are forwarded, and
+//   only to their fixed configured backend routes: POST /api/v1/lookups,
+//   POST /api/v1/sessions/anonymous, GET /api/v1/sessions/current, POST
+//   /api/v1/sessions/google/nonce, POST /api/v1/sessions/google and POST
+//   /api/v1/sessions/google/restore. Every other route — including session
+//   paths outside that list — is answered here with the contract's JSON
+//   envelope and never touches the upstream.
 // - The browser request's Host must be this service's own loopback host and
 //   port; an optional Origin, when present, must equal the origin formed
 //   from that Host. 127.0.0.1 and localhost are different origins, so a
@@ -30,8 +34,10 @@
 //   none) are accepted, poc-plan §2. A refused Host or Origin is answered
 //   403 without contacting the upstream.
 // - The upstream request is rebuilt: its Host comes from the configured
-//   backend URL, the browser's Origin is left off, and only an allowlist of
-//   required headers (Content-Type, Accept) is forwarded.
+//   backend URL, and the browser's Origin is left off. Only an allowlist of
+//   headers is forwarded: Content-Type and Accept everywhere, and on the
+//   session routes additionally Authorization and X-Device-Token (#314);
+//   the lookup route forwards neither of those two, as before.
 // - Response bytes are piped through as they arrive — no buffering — so an
 //   SSE frame reaches the browser as soon as the backend flushes it.
 // - Cancellation propagates both ways: when the browser disconnects or
@@ -59,6 +65,19 @@ export const DEFAULT_BACKEND_URL = "http://127.0.0.1:8080";
 /** The one route forwarded upstream (poc-plan §4). */
 export const LOOKUP_ROUTE = "/api/v1/lookups";
 
+/**
+ * The session routes forwarded upstream (#314): pathname -> the one method
+ * the route accepts. Every other /api/v1/sessions path stays here and is
+ * refused with the contract's 404, never reaching the upstream.
+ */
+export const SESSION_ROUTES = Object.freeze({
+  "/api/v1/sessions/anonymous": "POST",
+  "/api/v1/sessions/current": "GET",
+  "/api/v1/sessions/google/nonce": "POST",
+  "/api/v1/sessions/google": "POST",
+  "/api/v1/sessions/google/restore": "POST",
+});
+
 /** The contract caps lookup request bodies at 32 KiB before decoding. */
 export const MAX_REQUEST_BYTES = 32 * 1024;
 
@@ -75,6 +94,7 @@ export const STATIC_ROUTES = Object.freeze({
   "/styles.css": Object.freeze(["styles.css", "text/css; charset=utf-8"]),
   "/app.mjs": Object.freeze(["app.mjs", "text/javascript; charset=utf-8"]),
   "/card.mjs": Object.freeze(["card.mjs", "text/javascript; charset=utf-8"]),
+  "/session.mjs": Object.freeze(["session.mjs", "text/javascript; charset=utf-8"]),
   "/lookup-client.mjs": Object.freeze(["lookup-client.mjs", "text/javascript; charset=utf-8"]),
   "/sse.mjs": Object.freeze(["sse.mjs", "text/javascript; charset=utf-8"]),
   "/contract-validate.mjs": Object.freeze(["contract-validate.mjs", "text/javascript; charset=utf-8"]),
@@ -83,6 +103,20 @@ export const STATIC_ROUTES = Object.freeze({
 
 /** Browser request headers forwarded upstream; everything else stays here. */
 export const FORWARDED_REQUEST_HEADERS = Object.freeze(["content-type", "accept"]);
+
+/**
+ * The session routes forward the caller's credential and device token too
+ * (#314): the backend resolves the Bearer credential on /current, /google/
+ * nonce, /google and /google/restore. X-Device-Token is forwarded as the
+ * ticket requires; no backend route consumes it yet. The lookup route
+ * keeps the narrower allowlist above.
+ */
+export const FORWARDED_SESSION_REQUEST_HEADERS = Object.freeze([
+  "content-type",
+  "accept",
+  "authorization",
+  "x-device-token",
+]);
 
 /** Backend response headers forwarded to the browser. */
 const FORWARDED_RESPONSE_HEADERS = Object.freeze(["content-type", "location", "cache-control"]);
@@ -231,7 +265,25 @@ export async function startProxy({
         sendJson(res, 405, envelope("invalid_request", `The lookup route accepts POST only, not ${req.method}.`, false));
         return;
       }
-      await proxyLookup(req, res);
+      await proxyUpstreamRequest(req, res, LOOKUP_ROUTE, FORWARDED_REQUEST_HEADERS, "POST");
+      return;
+    }
+
+    // The session routes (#314): the listed pathnames only, each with its
+    // one method. A listed path answered with another method is a 405; every
+    // other /api/v1/sessions path falls through to the 404 below and never
+    // reaches the upstream.
+    const sessionMethod = SESSION_ROUTES[pathname];
+    if (sessionMethod !== undefined) {
+      if (req.method !== sessionMethod) {
+        sendJson(
+          res,
+          405,
+          envelope("invalid_request", `The session route ${pathname} accepts ${sessionMethod} only, not ${req.method}.`, false)
+        );
+        return;
+      }
+      await proxyUpstreamRequest(req, res, pathname, FORWARDED_SESSION_REQUEST_HEADERS, sessionMethod);
       return;
     }
 
@@ -239,8 +291,8 @@ export async function startProxy({
     sendJson(res, 404, envelope("not_found", `No route for ${req.method} ${pathname}.`, false));
   }
 
-  /** Forward one buffered lookup request and pipe the response through. */
-  async function proxyLookup(req, res) {
+  /** Forward one buffered request on `routePath` and pipe the response through. */
+  async function proxyUpstreamRequest(req, res, routePath, forwardedHeaders, method) {
     // Buffer the request body up to the contract's 32 KiB cap (poc-plan §4).
     // An oversized body keeps being drained (so the socket is not left
     // hanging) but is not buffered; the answer is the contract's 413.
@@ -256,7 +308,7 @@ export async function startProxy({
       if (!tooLarge) chunks.push(chunk);
     }
     if (tooLarge) {
-      sendJson(res, 413, envelope("payload_too_large", "The lookup request body exceeds 32 KiB.", false));
+      sendJson(res, 413, envelope("payload_too_large", "The request body exceeds 32 KiB.", false));
       return;
     }
     const body = Buffer.concat(chunks);
@@ -271,14 +323,14 @@ export async function startProxy({
 
     let upstreamRes;
     try {
-      upstreamRes = await requestUpstream(backend, controller.signal, req.headers, body);
+      upstreamRes = await requestUpstream(backend, controller.signal, req.headers, body, routePath, forwardedHeaders, method);
     } catch (cause) {
       if (res.destroyed || controller.signal.aborted) return;
       if (cause?.code === "aborted" || controller.signal.aborted) return;
       sendJson(
         res,
         502,
-        envelope("backend_unavailable", `The lookup backend at ${backendOrigin} could not be reached.`, true)
+        envelope("backend_unavailable", `The backend at ${backendOrigin} could not be reached.`, true)
       );
       return;
     }
@@ -304,23 +356,24 @@ export async function startProxy({
   }
 
   /**
-   * One POST to the fixed backend route, rebuilt from the configured origin:
-   * the upstream Host comes from the backend URL, the browser's Origin stays
-   * off, and only the allowlisted headers are forwarded. No redirect is
-   * followed — a 307/308 is the caller's to see, so no second POST exists.
+   * One request to the fixed backend route `routePath`, rebuilt from the
+   * configured origin: the upstream Host comes from the backend URL, the
+   * browser's Origin stays off, and only the headers in `forwardedHeaders`
+   * are forwarded. No redirect is followed — a 307/308 is the caller's to
+   * see, so no second POST exists.
    */
-  function requestUpstream(target, signal, browserHeaders, body) {
+  function requestUpstream(target, signal, browserHeaders, body, routePath, forwardedHeaders, method) {
     return new Promise((resolve, reject) => {
       const headers = { host: target.host };
-      for (const name of FORWARDED_REQUEST_HEADERS) {
+      for (const name of forwardedHeaders) {
         const value = browserHeaders[name];
         if (typeof value === "string" && value !== "") headers[name] = value;
       }
       const upstreamReq = httpRequest({
         hostname: target.hostname.replace(/^\[|\]$/g, ""),
         port: target.port,
-        method: "POST",
-        path: LOOKUP_ROUTE,
+        method,
+        path: routePath,
         headers,
       });
       const onAbort = () => upstreamReq.destroy(Object.assign(new Error("The lookup was cancelled."), { code: "aborted" }));
@@ -372,7 +425,9 @@ if (invokedDirectly) {
   startProxy({ backendUrl, port: DEFAULT_PORT })
     .then(({ port }) => {
       console.log(`Phrase Match browser companion serving http://127.0.0.1:${port}`);
-      console.log(`Forwarding POST ${LOOKUP_ROUTE} to ${parseBackendUrl(backendUrl)}`);
+      console.log(
+        `Forwarding POST ${LOOKUP_ROUTE} and the /api/v1/sessions routes to ${parseBackendUrl(backendUrl)}`
+      );
     })
     .catch((cause) => {
       console.error(`The browser companion could not start: ${cause?.message ?? cause}`);

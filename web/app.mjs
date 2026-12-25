@@ -2,10 +2,12 @@
 //
 // Wires the page (web/index.html) to the existing browser modules:
 //
-//   bindLookupPage(document, {lookupImpl, fetchImpl, writeText})  — this module
+//   bindLookupPage(document, {lookupImpl, fetchImpl, writeText, tokenFn})
+//                                                 — this module
 //   lookup(phrase, {signal, onEvent, fetchImpl})   — web/lookup-client.mjs
 //   renderPreview(container, preview)              — web/card.mjs
 //   renderCard(container, card, {onCopy})          — web/card.mjs
+//   createSessionStore(storage)                    — web/session.mjs
 //
 // Submission rules, per the ticket and poc-plan §4 ("The clients cancel
 // superseded or dismissed lookups, ignore stale events, and allow explicit
@@ -43,10 +45,26 @@
 //   next submission, and moves focus to the field when activated. Nothing
 //   replays a request automatically.
 //
-// The module is import-safe in Node: createSession(), startFromDocument()
-// and bindLookupPage() are exported for tests, and nothing touches the DOM
-// until a document with the page's elements is handed in (browser startup
-// binds the live document once, at the bottom of this module).
+// Sign-in (#314): the account controls are wired by createSignInController,
+// driven from bindLookupPage when the page carries them. The Google web
+// client id comes from the page's #google-client-id meta tag; an empty one
+// means sign-in is not configured and the button stays disabled. With a
+// configured client id the control runs the session flow through the
+// companion proxy's session routes: an anonymous session when the tab holds
+// none, one sign-in nonce for it, the Google ID token for that nonce, and
+// the exchange that answers the account credential, which web/session.mjs
+// keeps in sessionStorage under phrasematch.session. Only the exchange's 201
+// body is stored with the `account: true` marker, and that marker is what
+// makes a reload announce "Signed in." — an anonymous credential left by a
+// cancelled or failed exchange does not. A 409 from the exchange is the
+// pending-deletion restore offer; this page reports it in the account status
+// region and confirms nothing on its own.
+//
+// The module is import-safe in Node: createSession(), createSignInController(),
+// startFromDocument() and bindLookupPage() are exported for tests, and nothing
+// touches the DOM until a document with the page's elements is handed in
+// (browser startup binds the live document once, at the bottom of this
+// module).
 
 import {
   AbortLookupError,
@@ -58,6 +76,14 @@ import {
   lookup,
 } from "./lookup-client.mjs";
 import { renderCard, renderPreview } from "./card.mjs";
+import { createSessionStore, isExpired } from "./session.mjs";
+
+/** The session routes the sign-in flow calls, all proxied (#314). */
+export const SESSION_ANONYMOUS_ROUTE = "/api/v1/sessions/anonymous";
+export const SESSION_CURRENT_ROUTE = "/api/v1/sessions/current";
+export const SESSION_GOOGLE_NONCE_ROUTE = "/api/v1/sessions/google/nonce";
+export const SESSION_GOOGLE_ROUTE = "/api/v1/sessions/google";
+export const SESSION_GOOGLE_RESTORE_ROUTE = "/api/v1/sessions/google/restore";
 
 /**
  * The supersession-safe submission controller.
@@ -238,6 +264,191 @@ function formatStreamError(data) {
   return `${message} (${code}.${retry})`;
 }
 
+// --- Sign in with Google (#314) ------------------------------------------------
+
+/**
+ * The default Google ID token source: Google Identity Services' prompt flow
+ * for one nonce. The GIS script on the page provides `google.accounts.id`;
+ * tests inject a fake token function instead.
+ */
+function defaultTokenFn(clientId, nonce) {
+  const gis = globalThis.google?.accounts?.id;
+  if (gis == null || typeof gis.initialize !== "function") {
+    return Promise.reject(new Error("Google Identity Services is unavailable."));
+  }
+  return new Promise((resolve, reject) => {
+    gis.initialize({
+      client_id: clientId,
+      nonce,
+      callback: (response) => {
+        const credential = response?.credential;
+        if (typeof credential === "string" && credential !== "") resolve(credential);
+        else reject(new Error("Google did not return an ID token."));
+      },
+    });
+    // The prompt moment listener settles the promise when the notification
+    // is not displayed, skipped or dismissed: for those moments the
+    // credential callback may never run, and without this settlement the
+    // sign-in would hang on "Signing in…".
+    gis.prompt((notification) => {
+      if (
+        notification != null &&
+        (notification.isNotDisplayed?.() === true ||
+          notification.isSkippedMoment?.() === true ||
+          notification.isDismissedMoment?.() === true)
+      ) {
+        reject(new Error("the Google sign-in prompt was not displayed, skipped or dismissed."));
+      }
+    });
+  });
+}
+
+/**
+ * The Sign in control (#314). An empty client id means sign-in is not
+ * configured: the button is disabled and no click runs anything. With a
+ * configured client id the button is enabled, a stored *account* session is
+ * announced as signed in, and each click runs the sign-in flow through the
+ * companion proxy's session routes:
+ *
+ * 1. the tab's stored credential (web/session.mjs), or a fresh anonymous
+ *    session from POST /api/v1/sessions/anonymous when it holds none;
+ * 2. one sign-in nonce, POST /api/v1/sessions/google/nonce — a 401 there
+ *    means the stored credential no longer resolves, so a fresh anonymous
+ *    session is issued and the nonce is minted once more;
+ * 3. the Google ID token for that nonce from the token function;
+ * 4. the exchange, POST /api/v1/sessions/google, whose 201 credential
+ *    replaces the stored session — with an `account: true` marker — and
+ *    answers "Signed in." A 409 is the pending-deletion restore offer: the
+ *    status region reports it and this control confirms nothing on its own
+ *    (the restore route is proxied for the confirmation the user gives).
+ *
+ * A stored session is announced as "Signed in." only when it is usable and
+ * carries that account marker: an anonymous credential saved before a
+ * cancelled or failed Google exchange never completed the sign-in, so a tab
+ * holding one is not signed in.
+ *
+ * @param {object} options
+ * @param {{disabled: boolean, addEventListener: Function}} options.button
+ *   The Sign in button.
+ * @param {{textContent: string}|null} [options.statusRegion] The account
+ *   status region; every message the control writes goes here.
+ * @param {string} options.clientId The Google web client id; empty disables.
+ * @param {typeof fetch} [options.fetchImpl] Injected fetch (tests).
+ * @param {(clientId: string, nonce: string) => Promise<string>} [options.tokenFn]
+ *   The Google ID token source (tests inject a fake).
+ * @param {ReturnType<typeof createSessionStore>} [options.store] The
+ *   session store (tests inject one over a storage double).
+ * @returns {{signIn: () => Promise<void>}}
+ */
+export function createSignInController({
+  button,
+  statusRegion = null,
+  clientId,
+  fetchImpl = (url, init) => fetch(url, init),
+  tokenFn,
+  store = createSessionStore(globalThis.sessionStorage ?? null),
+} = {}) {
+  const setStatus = (text) => {
+    if (statusRegion !== null) statusRegion.textContent = text;
+  };
+  const resolveToken = tokenFn ?? ((id, nonce) => defaultTokenFn(id, nonce));
+
+  const isUsable = (session) =>
+    session !== null && session !== undefined && !isExpired(session) && typeof session.credential === "string";
+
+  // Empty client id: not configured, so the control stays disabled and no
+  // click can start a session flow.
+  if (typeof clientId !== "string" || clientId.trim() === "") {
+    button.disabled = true;
+    return { signIn: () => Promise.resolve() };
+  }
+  button.disabled = false;
+
+  async function createAnonymousSession() {
+    const res = await fetchImpl(SESSION_ANONYMOUS_ROUTE, { method: "POST" });
+    if (!res.ok) {
+      throw new Error(`the anonymous session request failed (HTTP ${res.status}).`);
+    }
+    const issued = await res.json();
+    store.save(issued);
+    return issued;
+  }
+
+  async function currentSession() {
+    const stored = store.get();
+    if (isUsable(stored)) return stored;
+    store.clear();
+    return createAnonymousSession();
+  }
+
+  let signingIn = false;
+
+  async function signIn() {
+    // In-flight guard: clicks while a sign-in flow is running are ignored,
+    // so repeated clicks never start overlapping anonymous/nonce/exchange
+    // sequences.
+    if (signingIn) return;
+    signingIn = true;
+    setStatus("Signing in…");
+    try {
+      let session = await currentSession();
+      let bearer = { authorization: `Bearer ${session.credential}` };
+      let nonceRes = await fetchImpl(SESSION_GOOGLE_NONCE_ROUTE, { method: "POST", headers: bearer });
+      if (nonceRes.status === 401) {
+        // The stored credential no longer resolves: issue a fresh anonymous
+        // session and mint the nonce once more.
+        session = await createAnonymousSession();
+        bearer = { authorization: `Bearer ${session.credential}` };
+        nonceRes = await fetchImpl(SESSION_GOOGLE_NONCE_ROUTE, { method: "POST", headers: bearer });
+      }
+      if (!nonceRes.ok) {
+        throw new Error(`the sign-in nonce request failed (HTTP ${nonceRes.status}).`);
+      }
+      const { nonce } = await nonceRes.json();
+      const idToken = await resolveToken(clientId, nonce);
+      const exchangeRes = await fetchImpl(SESSION_GOOGLE_ROUTE, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...bearer },
+        body: JSON.stringify({ idToken }),
+      });
+      if (exchangeRes.status === 409) {
+        // The pending-deletion restore offer. Reporting it is this control's
+        // whole job; the confirmation is the user's, on the restore route.
+        setStatus("This account is scheduled for deletion; sign-in was not completed.");
+        return;
+      }
+      if (!exchangeRes.ok) {
+        throw new Error(`the Google sign-in exchange failed (HTTP ${exchangeRes.status}).`);
+      }
+      const issued = await exchangeRes.json();
+      // The account marker is persisted with the exchange's 201 credential
+      // only; the anonymous body saved before it carries no marker, so a
+      // cancelled or failed exchange never leaves the tab announced as
+      // signed in.
+      store.save({ ...issued, account: true });
+      setStatus("Signed in.");
+    } catch (error) {
+      const detail =
+        error instanceof Error && error.message !== "" ? error.message : "the sign-in failed.";
+      setStatus(`Sign-in failed: ${detail}`);
+    } finally {
+      signingIn = false;
+    }
+  }
+
+  button.addEventListener("click", () => {
+    void signIn();
+  });
+
+  // A tab that already holds a usable *account* session is signed in. An
+  // anonymous credential — saved before a cancelled or failed Google
+  // exchange — does not announce: the writer never completed the exchange.
+  const stored = store.get();
+  if (isUsable(stored) && stored.account === true) setStatus("Signed in.");
+
+  return { signIn };
+}
+
 /** The clipboard write used when no `writeText` is injected. */
 function defaultWriteText(phrase) {
   const clipboard = globalThis.navigator?.clipboard;
@@ -259,12 +470,15 @@ function defaultWriteText(phrase) {
  * @param {typeof lookup} [options.lookupImpl] Injected lookup, for tests;
  *   the page itself uses the real one.
  * @param {typeof fetch} [options.fetchImpl] Injected fetch, forwarded to
- *   the lookup implementation (tests).
+ *   the lookup implementation and the sign-in flow (tests).
  * @param {(phrase: string) => Promise<void>} [options.writeText] Clipboard
  *   write; defaults to calling the browser clipboard on activation.
+ * @param {(clientId: string, nonce: string) => Promise<string>} [options.tokenFn]
+ *   The Google ID token source for the sign-in control (tests inject a
+ *   fake; the page defaults to Google Identity Services).
  * @returns {void}
  */
-export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText } = {}) {
+export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText, tokenFn } = {}) {
   const form = doc.getElementById("lookup-form");
   const input = doc.getElementById("phrase");
   const status = doc.getElementById("status");
@@ -400,6 +614,28 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText 
       }
       input.focus();
       runSubmit();
+    });
+  }
+
+  // --- Sign in with Google (#314) -------------------------------------------------
+  // The account controls are optional: a page without them (the test doubles
+  // that carry only the lookup elements) binds nothing here. The client id
+  // is the page's own #google-client-id meta tag; empty means not
+  // configured, and the control disables itself.
+  const signInButton = doc.getElementById("sign-in");
+  if (signInButton !== null) {
+    const clientIdElement = doc.getElementById("google-client-id");
+    const googleClientId =
+      clientIdElement !== null && typeof clientIdElement.content === "string"
+        ? clientIdElement.content.trim()
+        : "";
+    createSignInController({
+      button: signInButton,
+      statusRegion: doc.getElementById("account-status"),
+      clientId: googleClientId,
+      fetchImpl: fetchImpl ?? ((url, init) => fetch(url, init)),
+      tokenFn,
+      store: createSessionStore(globalThis.sessionStorage ?? null),
     });
   }
 
