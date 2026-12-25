@@ -45,7 +45,7 @@ import okio.BufferedSink
 //   envelopeError set, so a 401 is classified by its HTTP status, never by
 //   the envelope code — its error decodes to null and the status is the
 //   verdict either way;
-// - a success that is not the route's exact status (201 for the three
+// - a success that is not the route's exact status (201 for the four
 //   creation routes, 200 for the current route), a body missing a required
 //   field, an unknown extra field, or an undecodable body is
 //   [ClientFailure.InvalidResponse] (AC5);
@@ -53,7 +53,7 @@ import okio.BufferedSink
 //   [ClientFailure.Timeout], and an outer cancellation of the calling
 //   coroutine propagates unchanged.
 
-/** [IdentityClient] over the shared OkHttp client: four `/api/v1/sessions`
+/** [IdentityClient] over the shared OkHttp client: the five `/api/v1/sessions`
  *  routes, decoded with kotlinx.serialization and [ignoreUnknownKeys] left
  *  off (unknown properties are refusals, not forward-compatible extras), and
  *  every failure typed as a [ClientFailure]. */
@@ -109,15 +109,25 @@ class OkHttpIdentityClient(
         }
     }
 
-    override suspend fun exchangeGoogle(credential: String, idToken: String): IssuedSession {
-        // The exchange body is exactly {"idToken": "…"} — one property, and a
+    override suspend fun exchangeGoogle(credential: String, idToken: String): IssuedSession =
+        googleExchange(GOOGLE_EXCHANGE_PATH, credential, idToken)
+
+    override suspend fun restoreGoogle(credential: String, idToken: String): IssuedSession =
+        googleExchange(GOOGLE_RESTORE_PATH, credential, idToken)
+
+    /** The one request behind both Google routes (GH-299): the exchange and
+     *  the confirmation of a pending deletion differ only in the path they
+     *  post to, so they share the body, the headers and the response decoding
+     *  rather than copying them. */
+    private suspend fun googleExchange(path: String, credential: String, idToken: String): IssuedSession {
+        // The body is exactly {"idToken": "…"} — one property, and a
         // [OneShotJsonBody] so the token travels once and carries the concrete
         // application/json content type the route requires.
         val bytes = WIRE_JSON
             .encodeToString(ExchangeBody.serializer(), ExchangeBody(idToken))
             .toByteArray(Charsets.UTF_8)
         val request = Request.Builder()
-            .url(pathUrl(GOOGLE_EXCHANGE_PATH))
+            .url(pathUrl(path))
             .header("Accept", "application/json")
             .header("Authorization", bearer(credential))
             .post(OneShotJsonBody(bytes))
@@ -285,6 +295,7 @@ class OkHttpIdentityClient(
         const val CURRENT_PATH = "api/v1/sessions/current"
         const val GOOGLE_NONCE_PATH = "api/v1/sessions/google/nonce"
         const val GOOGLE_EXCHANGE_PATH = "api/v1/sessions/google"
+        const val GOOGLE_RESTORE_PATH = "api/v1/sessions/google/restore"
 
         const val HTTP_OK = 200
         const val HTTP_CREATED = 201

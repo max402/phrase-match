@@ -84,6 +84,9 @@ object WireValidation {
         "precondition_required",
         "busy",
         "storage_failure",
+        // GH-299: the exchange's restore offer for an account whose deletion
+        // is still inside its recovery window.
+        "account_deletion_pending",
     )
 
     val SERVED_FROM_VALUES: Set<String> = setOf("stored", "generated")

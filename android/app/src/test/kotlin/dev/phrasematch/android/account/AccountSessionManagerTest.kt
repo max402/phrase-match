@@ -1,5 +1,6 @@
 package dev.phrasematch.android.account
 
+import dev.phrasematch.android.contract.ApiError
 import dev.phrasematch.android.network.ClientFailure
 import java.time.Clock
 import java.time.Instant
@@ -420,6 +421,130 @@ class AccountSessionManagerTest {
         assertEquals(AccountState.Anonymous, manager.state.value)
     }
 
+    // ---- GH-299 AC2: the restore offer is thrown, not stored -------------------
+
+    @Test
+    fun pendingDeletionOffersRestoreAndStoresNothing() {
+        val trace = mutableListOf<String>()
+        val base = StoredSession(ANONYMOUS_PRINCIPAL, "anon-1", LATER, isAccount = false)
+        val client = FakeIdentityClient(trace).apply {
+            exchangeFailure = ClientFailure.Http(
+                409,
+                ApiError("account_deletion_pending", "confirm to restore it", false),
+            )
+        }
+        val store = FakeSessionStore(trace, base)
+        val manager = AccountSessionManager(BACKEND_KEY, client, store, pinnedClock())
+
+        val pending = assertThrows(AccountDeletionPending::class.java) {
+            runBlocking { manager.signIn { nonce -> mintToken(trace, nonce) } }
+        }
+
+        assertEquals(
+            "the offer replays the very credential the exchange ran on",
+            base.credential,
+            pending.restore.credential,
+        )
+        assertEquals(
+            "and the very ID token it refused with",
+            "token-for-nonce-1",
+            pending.restore.idToken,
+        )
+        assertEquals(
+            "the exchange ran once and wrote nothing, and no restore was sent",
+            listOf(
+                "store read $BACKEND_KEY",
+                "client googleNonce anon-1",
+                "idToken nonce-1",
+                "client exchangeGoogle anon-1 token-for-nonce-1",
+            ),
+            trace,
+        )
+        assertEquals("the stored session stays the anonymous one", base, storedSession(store))
+        assertEquals(AccountState.Anonymous, manager.state.value)
+    }
+
+    @Test
+    fun anOfferWithoutTheEnvelopeCodeStaysAPlainHttpFailure() {
+        val trace = mutableListOf<String>()
+        val base = StoredSession(ANONYMOUS_PRINCIPAL, "anon-1", LATER, isAccount = false)
+        val client = FakeIdentityClient(trace).apply {
+            // A 409 whose code this client does not read as an offer.
+            exchangeFailure = ClientFailure.Http(409, null)
+        }
+        val store = FakeSessionStore(trace, base)
+        val manager = AccountSessionManager(BACKEND_KEY, client, store, pinnedClock())
+
+        val failure = assertThrows(ClientFailure.Http::class.java) {
+            runBlocking { manager.signIn { nonce -> mintToken(trace, nonce) } }
+        }
+
+        assertEquals(409, failure.status)
+        assertEquals(base, storedSession(store))
+        assertEquals(
+            listOf(
+                "store read $BACKEND_KEY",
+                "client googleNonce anon-1",
+                "idToken nonce-1",
+                "client exchangeGoogle anon-1 token-for-nonce-1",
+            ),
+            trace,
+        )
+    }
+
+    // ---- GH-299 AC3: the confirmed restore stores the account session ----------
+
+    @Test
+    fun restoreStoresTheAccountSession() = runBlocking {
+        val trace = mutableListOf<String>()
+        val base = StoredSession(ANONYMOUS_PRINCIPAL, "anon-1", LATER, isAccount = false)
+        val client = FakeIdentityClient(trace)
+        val store = FakeSessionStore(trace, base)
+        val manager = AccountSessionManager(BACKEND_KEY, client, store, pinnedClock())
+
+        val restored = manager.restore(PendingRestore("anon-1", "token-for-nonce-1"))
+
+        assertEquals(StoredSession(ACCOUNT_PRINCIPAL, "acct-1", LATER, isAccount = true), restored)
+        assertEquals(
+            "the refused request is posted to the restore route once, then stored",
+            listOf(
+                "client restoreGoogle anon-1 token-for-nonce-1",
+                "store write $BACKEND_KEY acct-1 account",
+            ),
+            trace,
+        )
+        assertEquals(
+            "the restored account session is what the store now holds",
+            StoredSession(ACCOUNT_PRINCIPAL, "acct-1", LATER, isAccount = true),
+            storedSession(store),
+        )
+        assertEquals(AccountState.SignedIn, manager.state.value)
+    }
+
+    @Test
+    fun aFailedRestoreKeepsTheSessionAndIsNotRetried() = runBlocking {
+        val trace = mutableListOf<String>()
+        val base = StoredSession(ANONYMOUS_PRINCIPAL, "anon-1", LATER, isAccount = false)
+        val client = FakeIdentityClient(trace).apply {
+            restoreFailure = ClientFailure.Http(401, null)
+        }
+        val store = FakeSessionStore(trace, base)
+        val manager = AccountSessionManager(BACKEND_KEY, client, store, pinnedClock())
+
+        val failure = assertThrows(ClientFailure.Http::class.java) {
+            runBlocking { manager.restore(PendingRestore("anon-1", "token-for-nonce-1")) }
+        }
+
+        assertEquals(401, failure.status)
+        assertEquals(
+            "the restore route ran once and nothing else",
+            listOf("client restoreGoogle anon-1 token-for-nonce-1"),
+            trace,
+        )
+        assertEquals("the session the user can still use is untouched", base, storedSession(store))
+        assertEquals(AccountState.Anonymous, manager.state.value)
+    }
+
     // ---- AC6: invalidate only clears the credential it was given -------------
 
     @Test
@@ -561,6 +686,7 @@ class AccountSessionManagerTest {
         var anonymousFailure: Throwable? = null
         var nonceFailure: Throwable? = null
         var exchangeFailure: Throwable? = null
+        var restoreFailure: Throwable? = null
 
         /** The session each creation route answers with. */
         var anonymousSession = IssuedSession(ANONYMOUS_PRINCIPAL, "anon-1", LATER)
@@ -601,6 +727,13 @@ class AccountSessionManagerTest {
             trace += "client exchangeGoogle $credential $idToken"
             requestCount += 1
             exchangeFailure?.let { throw it }
+            return accountSession
+        }
+
+        override suspend fun restoreGoogle(credential: String, idToken: String): IssuedSession {
+            trace += "client restoreGoogle $credential $idToken"
+            requestCount += 1
+            restoreFailure?.let { throw it }
             return accountSession
         }
     }

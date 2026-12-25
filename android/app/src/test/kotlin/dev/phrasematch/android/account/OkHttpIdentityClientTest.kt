@@ -176,6 +176,70 @@ class OkHttpIdentityClientTest {
         assertEquals("application/json", request.getHeader("Content-Type"))
     }
 
+    // ---- GH-299 AC1: the restore route replays the exchange ---------------------
+
+    @Test
+    fun restorePostsTheExchangeBodyToTheRestoreRoute() = runBlocking {
+        server.enqueue(jsonResponse(201, issuedSessionJson(credential = "acct-restored")))
+
+        val session = client().restoreGoogle("cred-1", "t")
+
+        assertEquals(IssuedSession(principalId, "acct-restored", expiresAt), session)
+        val request = takeRequest()
+        assertEquals("POST", request.method)
+        assertEquals("/pm/api/v1/sessions/google/restore", request.url.encodedPath)
+        assertEquals("Bearer cred-1", request.getHeader("Authorization"))
+        assertEquals("""{"idToken":"t"}""", request.body.readUtf8())
+        assertEquals("application/json", request.getHeader("Content-Type"))
+        // Exactly one POST: the client confirms once and issues no follow-up call.
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun aRestoredAccountOutsideItsWindowIsAnHttpFailure() {
+        // The restore route answers the same refusals as the exchange, and a
+        // closed recovery window is the plain 401 — the envelope code
+        // `unauthorized` is not in the set, so the status is the verdict.
+        server.enqueue(
+            jsonResponse(
+                401,
+                """{"code":"unauthorized","message":"the recovery window has closed","retryable":false}""",
+            )
+        )
+
+        val failure = assertThrows(ClientFailure.Http::class.java) {
+            runBlocking { client().restoreGoogle("cred-1", "t") }
+        }
+
+        assertEquals(401, failure.status)
+        assertNull(failure.error)
+        val request = takeRequest()
+        assertEquals("/pm/api/v1/sessions/google/restore", request.url.encodedPath)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun theRestoreOfferDecodesWithItsEnvelopeCode() {
+        // The 409 the exchange answers is now a recognized envelope code, so it
+        // rides along with the status the restore route reports it on.
+        server.enqueue(
+            jsonResponse(
+                409,
+                """{"code":"account_deletion_pending","message":"confirm to restore it","retryable":false}""",
+            )
+        )
+
+        val failure = assertThrows(ClientFailure.Http::class.java) {
+            runBlocking { client().exchangeGoogle("cred-1", "t") }
+        }
+
+        assertEquals(409, failure.status)
+        assertEquals(
+            ApiError("account_deletion_pending", "confirm to restore it", false),
+            failure.error,
+        )
+    }
+
     // ---- AC4: a 401 is an HTTP-status verdict ------------------------------------
 
     @Test

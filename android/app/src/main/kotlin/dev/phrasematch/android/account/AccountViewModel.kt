@@ -29,12 +29,18 @@ private const val ACCOUNT_LOG_TAG = "PhraseMatchAccount"
  *  so it never sets this. [configured] is whether this build carries a Google
  *  client id at all ([BuildConfig.PM_GOOGLE_SERVER_CLIENT_ID]); with none, the
  *  sign-in button is disabled and the section says the feature is not
- *  configured. */
+ *  configured.
+ *
+ *  [restoreOffered] is GH-299's pending question: the last sign-in met the
+ *  backend's `account_deletion_pending` offer, so the section asks the writer
+ *  whether to restore the account. It is never true alongside a failed or an
+ *  in-flight attempt. */
 data class AccountUiState(
     val signedIn: Boolean = false,
     val inProgress: Boolean = false,
     val failed: Boolean = false,
     val configured: Boolean = BuildConfig.PM_GOOGLE_SERVER_CLIENT_ID.isNotEmpty(),
+    val restoreOffered: Boolean = false,
 )
 
 /** Drives the Settings account section's one action (GH-257, part of #4):
@@ -52,6 +58,12 @@ data class AccountUiState(
  *  session owner says, failed stays false), any other failure as `failed`.
  *  A coroutine cancellation is rethrown after resetting `inProgress`, like
  *  every other guarded path here.
+ *
+ *  GH-299 adds the account's restore offer: a sign-in that meets the
+ *  `account_deletion_pending` 409 raises [AccountUiState.restoreOffered] and
+ *  holds the refused request, and the two answers are [confirmRestore] and
+ *  [declineRestore]. The dialog never runs inside the session owner's mutex —
+ *  the request is held while the writer decides.
  *
  *  @param account the session owner this backend's sign-in runs through.
  *  @param idTokenProvider the identity provider the minted nonce goes to; the
@@ -71,6 +83,12 @@ class AccountViewModel(
     /** Everything asynchronous this type observes. Its dispatching on
      *  [Dispatchers.Main] is cancelled with the view model in [onCleared]. */
     private val workScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    /** GH-299: the request the backend offered to restore, held while the
+     *  dialog is open. In memory only, never logged and never persisted: if
+     *  this process dies the offer is lost and the writer signs in again.
+     *  Cleared when a restore is confirmed or declined, and by any new sign-in. */
+    private var pendingRestore: PendingRestore? = null
 
     init {
         workScope.launch {
@@ -94,9 +112,15 @@ class AccountViewModel(
      *  Google sheet leaves nothing on screen, any other failure sets
      *  [AccountUiState.failed], and a success needs no write here — the
      *  session owner's own state is what turns [AccountUiState.signedIn] true.
-     *  A failure is never retried. */
+     *  A failure is never retried.
+     *
+     *  GH-299: an attempt that meets the backend's restore offer is not a
+     *  failure — it leaves [AccountUiState.restoreOffered] true with the
+     *  request held for [confirmRestore]. Any new attempt drops an offer this
+     *  one has not answered yet. */
     suspend fun signIn(activityContext: Context) {
-        _state.update { it.copy(inProgress = true, failed = false) }
+        pendingRestore = null
+        _state.update { it.copy(inProgress = true, failed = false, restoreOffered = false) }
         emitLog("sign-in started")
         try {
             account.signIn { nonce -> idTokenProvider.idToken(activityContext, nonce) }
@@ -109,11 +133,55 @@ class AccountViewModel(
         } catch (cancellation: CancellationException) {
             _state.update { it.copy(inProgress = false) }
             throw cancellation
+        } catch (pending: AccountDeletionPending) {
+            // GH-299: the account is awaiting deletion inside its recovery
+            // window. Nothing failed and nothing was stored; the writer decides.
+            pendingRestore = pending.restore
+            _state.update { it.copy(inProgress = false, failed = false, restoreOffered = true) }
+            emitLog("sign-in offered a restore")
         } catch (failure: Throwable) {
             _state.update { it.copy(inProgress = false, failed = true) }
             // The class only: a message could carry a token or an address.
             emitLog("sign-in failed: ${failure.javaClass.simpleName}")
         }
+    }
+
+    /** Carry out the writer's confirmation of the restore offer (GH-299).
+     *
+     *  Does nothing when nothing is pending. Otherwise the held request is
+     *  taken and the field cleared *before* the request goes out, so a second
+     *  confirmation cannot send it twice, and the dialog closes. The restore
+     *  then runs in the view model's own scope: a success needs no write here —
+     *  the session owner's own state turns [AccountUiState.signedIn] true —
+     *  and any other failure sets [AccountUiState.failed] without being retried.
+     *  A coroutine cancellation is rethrown after resetting `inProgress`. */
+    fun confirmRestore() {
+        workScope.launch {
+            val pending = pendingRestore ?: return@launch
+            pendingRestore = null
+            _state.update { it.copy(restoreOffered = false, inProgress = true) }
+            emitLog("restore confirmed")
+            try {
+                account.restore(pending)
+                _state.update { it.copy(inProgress = false) }
+                emitLog("restore completed")
+            } catch (cancellation: CancellationException) {
+                _state.update { it.copy(inProgress = false) }
+                throw cancellation
+            } catch (failure: Throwable) {
+                _state.update { it.copy(inProgress = false, failed = true) }
+                // The class only: a message could carry a token or an address.
+                emitLog("restore failed: ${failure.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /** Drop the restore offer without answering it (GH-299): the held request
+     *  goes, the dialog closes, and no request is made — the writer stays on
+     *  the session this installation already has. */
+    fun declineRestore() {
+        pendingRestore = null
+        _state.update { it.copy(restoreOffered = false) }
     }
 
     override fun onCleared() {

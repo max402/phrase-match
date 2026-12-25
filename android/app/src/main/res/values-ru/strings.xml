@@ -69,6 +69,14 @@
     <string name="account_not_configured">Вход через Google не настроен в этой сборке.</string>
     <string name="account_error">Не удалось войти. Ничего не изменилось.</string>
 
+    <!-- The restore offer (GH-299): a writer whose account is still inside
+         its 30-day recovery window is asked before anything is restored, so
+         only a confirmation ever reaches the restore route. -->
+    <string name="account_restore_title">Восстановить учётную запись?</string>
+    <string name="account_restore_message">Вы удалили эту учётную запись. Её можно восстановить в течение 30 дней после удаления.</string>
+    <string name="account_restore_confirm">Восстановить</string>
+    <string name="account_restore_cancel">Не сейчас</string>
+
     <string name="settings_confirm_title">Покинуть этот сервер?</string>
     <string name="settings_confirm_message">У вас есть несохранённый черновик. Смена сервера отменит его. Всё равно сменить?</string>
     <string name="settings_confirm">Сменить сервер</string>

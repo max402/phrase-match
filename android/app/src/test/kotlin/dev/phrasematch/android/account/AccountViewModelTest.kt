@@ -1,6 +1,7 @@
 package dev.phrasematch.android.account
 
 import android.content.ContextWrapper
+import dev.phrasematch.android.contract.ApiError
 import dev.phrasematch.android.network.ClientFailure
 import java.time.Clock
 import java.time.Instant
@@ -127,6 +128,191 @@ class AccountViewModelTest {
         )
     }
 
+    // ---- GH-299 AC4: the offer asks, it does not restore ----------------------
+
+    @Test
+    fun pendingDeletionAsksBeforeRestoring() = accountTest { harness ->
+        harness.client.exchangeFailure = ClientFailure.Http(
+            409,
+            ApiError("account_deletion_pending", "confirm to restore it", false),
+        )
+
+        harness.viewModel.signIn(standIn())
+        advanceUntilIdle()
+
+        assertEquals(
+            "the exchange ran once and offered the restore: no restore request followed",
+            listOf(
+                "store read $BACKEND_KEY",
+                "client createAnonymous",
+                "store write $BACKEND_KEY anon-1 anonymous",
+                "client googleNonce anon-1",
+                "idToken nonce-1",
+                "client exchangeGoogle anon-1 token-for-nonce-1",
+            ),
+            harness.trace,
+        )
+        assertTrue("the section asks whether to restore", harness.state.restoreOffered)
+        assertFalse("the writer is not signed in yet", harness.state.signedIn)
+        assertFalse("an offer is not a failure", harness.state.failed)
+        assertFalse("the attempt is over, so nothing is in flight", harness.state.inProgress)
+        assertEquals(AccountState.Anonymous, harness.manager.state.value)
+        assertEquals(
+            "the session the writer can still use is untouched",
+            StoredSession(ANONYMOUS_PRINCIPAL, "anon-1", LATER, isAccount = false),
+            harness.store.snapshot(),
+        )
+    }
+
+    // ---- GH-299 AC5: confirming restores once ---------------------------------
+
+    @Test
+    fun confirmRestoreSignsIn() = accountTest { harness ->
+        harness.client.exchangeFailure = ClientFailure.Http(
+            409,
+            ApiError("account_deletion_pending", "confirm to restore it", false),
+        )
+        harness.viewModel.signIn(standIn())
+        advanceUntilIdle()
+        assertTrue(harness.state.restoreOffered)
+
+        // Tapped twice: the request is taken and the field cleared before it
+        // goes out, so the second tap has nothing left to send.
+        harness.viewModel.confirmRestore()
+        harness.viewModel.confirmRestore()
+        advanceUntilIdle()
+
+        assertEquals(
+            "one restore request replays the refused exchange and stores its answer",
+            listOf(
+                "store read $BACKEND_KEY",
+                "client createAnonymous",
+                "store write $BACKEND_KEY anon-1 anonymous",
+                "client googleNonce anon-1",
+                "idToken nonce-1",
+                "client exchangeGoogle anon-1 token-for-nonce-1",
+                "client restoreGoogle anon-1 token-for-nonce-1",
+                "store write $BACKEND_KEY acct-1 account",
+            ),
+            harness.trace,
+        )
+        assertTrue("the confirmed restore signs the writer in", harness.state.signedIn)
+        assertFalse("the question is answered, so the dialog is gone", harness.state.restoreOffered)
+        assertFalse(harness.state.inProgress)
+        assertFalse(harness.state.failed)
+        assertEquals(AccountState.SignedIn, harness.manager.state.value)
+    }
+
+    // ---- GH-299 AC6: declining sends nothing ----------------------------------
+
+    @Test
+    fun declineRestoreSendsNothing() = accountTest { harness ->
+        harness.client.exchangeFailure = ClientFailure.Http(
+            409,
+            ApiError("account_deletion_pending", "confirm to restore it", false),
+        )
+        harness.viewModel.signIn(standIn())
+        advanceUntilIdle()
+        assertTrue(harness.state.restoreOffered)
+
+        harness.viewModel.declineRestore()
+        // A confirmation arriving after the refusal has nothing left to send.
+        harness.viewModel.confirmRestore()
+        advanceUntilIdle()
+
+        assertEquals(
+            "the declined offer sends no restore request at all",
+            listOf(
+                "store read $BACKEND_KEY",
+                "client createAnonymous",
+                "store write $BACKEND_KEY anon-1 anonymous",
+                "client googleNonce anon-1",
+                "idToken nonce-1",
+                "client exchangeGoogle anon-1 token-for-nonce-1",
+            ),
+            harness.trace,
+        )
+        assertFalse(harness.state.restoreOffered)
+        assertFalse("declining signs nobody in", harness.state.signedIn)
+        assertEquals(AccountState.Anonymous, harness.manager.state.value)
+        assertEquals(
+            StoredSession(ANONYMOUS_PRINCIPAL, "anon-1", LATER, isAccount = false),
+            harness.store.snapshot(),
+        )
+    }
+
+    // ---- GH-299 AC7: a refused restore is a failure ---------------------------
+
+    @Test
+    fun failedRestoreShowsError() = accountTest { harness ->
+        harness.client.exchangeFailure = ClientFailure.Http(
+            409,
+            ApiError("account_deletion_pending", "confirm to restore it", false),
+        )
+        harness.client.restoreFailure = ClientFailure.Http(401, null)
+        harness.viewModel.signIn(standIn())
+        advanceUntilIdle()
+
+        harness.viewModel.confirmRestore()
+        advanceUntilIdle()
+
+        assertEquals(
+            "the restore route ran once after the offer and is not retried",
+            listOf(
+                "store read $BACKEND_KEY",
+                "client createAnonymous",
+                "store write $BACKEND_KEY anon-1 anonymous",
+                "client googleNonce anon-1",
+                "idToken nonce-1",
+                "client exchangeGoogle anon-1 token-for-nonce-1",
+                "client restoreGoogle anon-1 token-for-nonce-1",
+            ),
+            harness.trace,
+        )
+        assertTrue("a refused restore is a failure the section shows", harness.state.failed)
+        assertFalse("the question is over, so the dialog is gone", harness.state.restoreOffered)
+        assertFalse("the refused restore signed nobody in", harness.state.signedIn)
+        assertFalse(harness.state.inProgress)
+        assertEquals(AccountState.Anonymous, harness.manager.state.value)
+    }
+
+    // ---- GH-299: a new sign-in drops an unanswered offer ----------------------
+
+    @Test
+    fun aNewSignInDropsTheUnansweredOffer() = accountTest { harness ->
+        harness.client.exchangeFailure = ClientFailure.Http(
+            409,
+            ApiError("account_deletion_pending", "confirm to restore it", false),
+        )
+        harness.viewModel.signIn(standIn())
+        advanceUntilIdle()
+        assertTrue(harness.state.restoreOffered)
+
+        harness.client.exchangeFailure = null
+        harness.viewModel.signIn(standIn())
+        advanceUntilIdle()
+
+        assertFalse("the second attempt answered the question by replacing it", harness.state.restoreOffered)
+        assertTrue(harness.state.signedIn)
+        assertEquals(
+            "the second attempt signed in without restoring the first offer",
+            listOf(
+                "store read $BACKEND_KEY",
+                "client createAnonymous",
+                "store write $BACKEND_KEY anon-1 anonymous",
+                "client googleNonce anon-1",
+                "idToken nonce-1",
+                "client exchangeGoogle anon-1 token-for-nonce-1",
+                "store read $BACKEND_KEY",
+                "client googleNonce anon-1",
+                "idToken nonce-1",
+                "client exchangeGoogle anon-1 token-for-nonce-1",
+                "store write $BACKEND_KEY acct-1 account",
+            ),
+            harness.trace,
+        )
+    }
+
     // ---- the screen's entry point -------------------------------------------
 
     @Test
@@ -208,6 +394,9 @@ class AccountViewModelTest {
         /** Set to make the exchange route refuse with this failure. */
         var exchangeFailure: Throwable? = null
 
+        /** Set to make the restore route refuse with this failure. */
+        var restoreFailure: Throwable? = null
+
         override suspend fun createAnonymous(): IssuedSession {
             trace += "client createAnonymous"
             return IssuedSession(ANONYMOUS_PRINCIPAL, "anon-1", LATER)
@@ -226,6 +415,12 @@ class AccountViewModelTest {
         override suspend fun exchangeGoogle(credential: String, idToken: String): IssuedSession {
             trace += "client exchangeGoogle $credential $idToken"
             exchangeFailure?.let { throw it }
+            return IssuedSession(ACCOUNT_PRINCIPAL, "acct-1", LATER)
+        }
+
+        override suspend fun restoreGoogle(credential: String, idToken: String): IssuedSession {
+            trace += "client restoreGoogle $credential $idToken"
+            restoreFailure?.let { throw it }
             return IssuedSession(ACCOUNT_PRINCIPAL, "acct-1", LATER)
         }
     }

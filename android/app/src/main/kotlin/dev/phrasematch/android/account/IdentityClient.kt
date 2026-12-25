@@ -7,6 +7,7 @@ package dev.phrasematch.android.account
 // - GET  /api/v1/sessions/current   -> 200 {"principalId","expiresAt"} (Bearer)
 // - POST /api/v1/sessions/google/nonce -> 201 {"nonce","expiresAt"} (Bearer)
 // - POST /api/v1/sessions/google    -> 201 like anonymous (Bearer + {"idToken":…})
+// - POST /api/v1/sessions/google/restore -> 201 like the exchange (GH-299)
 //
 // Every method ends either as its decoded value or as a
 // [dev.phrasematch.android.network.ClientFailure]: OkHttp, Okio, and
@@ -37,7 +38,7 @@ data class IssuedNonce(
     val expiresAt: String,
 )
 
-/** Obtains and resolves backend sessions over the four `/api/v1` identity
+/** Obtains and resolves backend sessions over the five `/api/v1` identity
  *  routes. Failures surface as
  *  [dev.phrasematch.android.network.ClientFailure] — a non-success status as
  *  [dev.phrasematch.android.network.ClientFailure.Http], a success that does
@@ -58,4 +59,9 @@ interface IdentityClient {
     /** POST /api/v1/sessions/google: exchanges the session [credential] holds
      *  and Google ID token [idToken] for an account session. */
     suspend fun exchangeGoogle(credential: String, idToken: String): IssuedSession
+
+    /** POST /api/v1/sessions/google/restore (GH-299): the user's confirmation
+     *  of a pending deletion, sent as the very request [exchangeGoogle] just
+     *  refused with the 409 `account_deletion_pending` restore offer. */
+    suspend fun restoreGoogle(credential: String, idToken: String): IssuedSession
 }
