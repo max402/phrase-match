@@ -39,7 +39,7 @@ import org.testcontainers.junit.jupiter.Testcontainers
 /**
  * GH-159's sign-in suite on real PostgreSQL: every test drives the production
  * application — Flyway migrates the container, [SeedCards] seeds it, and the
- * v2 routes are called over real HTTP against a real Tomcat — because the
+ * identity routes are called over real HTTP against a real Tomcat — because the
  * criteria are about the whole path from an HTTP request to stored rows.
  *
  * The verifier is replaced by a deterministic fake bean: a token string maps
@@ -66,7 +66,7 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *   settings of whichever sign-in created it;
  * - AC4 — the submitted token appears in no stored field of any table, while
  *   the account row holds exactly what the token was verified to;
- * - the owner's nonce decision (2026-12-23) — `POST /api/v2/sessions/google/nonce`
+ * - the owner's nonce decision (2026-12-23) — `POST /api/v1/sessions/google/nonce`
  *   issues a short-lived nonce for the caller's session, and the exchange
  *   accepts the ID token only together with exactly that nonce. A token with no
  *   nonce claim, a nonce that was never issued, one issued to another session,
@@ -135,7 +135,7 @@ class GoogleAccountExchangeTest {
         val secondIdentity = VerifiedGoogleIdentity(subject, "rowan.w@example.com", "Rowan W. Writer")
         val app = startApp()
 
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         prepareSignIn(app, installation.credential, firstToken, firstIdentity)
         val first = issuedOf(exchange(app.port, installation.credential, firstToken))
 
@@ -222,7 +222,7 @@ class GoogleAccountExchangeTest {
             ),
         )
 
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         val accountsBefore = rowCount("SELECT count(*) FROM google_accounts")
         val sessionsBefore = rowCount("SELECT count(*) FROM anonymous_sessions")
 
@@ -267,8 +267,8 @@ class GoogleAccountExchangeTest {
 
         // Two installations of the same person, each with its own lookups and
         // its own saved preferences.
-        val a = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
-        val b = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val a = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
+        val b = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         store.recordLookup(LookupOwnerId(UUID.fromString(a.principalId)), cardId, "gh159-ac3-a-lookup", SourceLanguage.RU, FIXED_NOW)
         store.recordLookup(LookupOwnerId(UUID.fromString(b.principalId)), cardId, "gh159-ac3-b-lookup", SourceLanguage.RU, FIXED_NOW)
         assertEquals(200, putPreferences(app.port, a.credential, PREFERENCES_A).status.value())
@@ -366,7 +366,7 @@ class GoogleAccountExchangeTest {
         val subject = newSubject()
         val app = startApp()
 
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         prepareSignIn(app, installation.credential, sentinel, VerifiedGoogleIdentity(subject, "writer@example.com", "W. Riter"))
         val issued = issuedOf(exchange(app.port, installation.credential, sentinel))
         assertEquals(201, issued.status, "the sentinel token is a valid exchange")
@@ -412,7 +412,7 @@ class GoogleAccountExchangeTest {
         val app = startApp()
         val identity = VerifiedGoogleIdentity(subject, null, null)
 
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
 
         // A token that carries no nonce claim: the exchange has nothing to match.
         app.tokens[noNonceToken] = identity
@@ -420,7 +420,7 @@ class GoogleAccountExchangeTest {
 
         // The nonce route itself needs a current session too, and says so with
         // the one envelope the session routes use.
-        val unauthenticated = post(app.port, "/api/v2/sessions/google/nonce")
+        val unauthenticated = post(app.port, "/api/v1/sessions/google/nonce")
         assertEquals(401, unauthenticated.status.value(), "the nonce route needs a session credential, got: $unauthenticated")
         assertEquals("unauthorized", unauthenticated.body.path("code").asText())
 
@@ -445,8 +445,8 @@ class GoogleAccountExchangeTest {
         val app = startApp()
         val identity = VerifiedGoogleIdentity(subject, null, null)
 
-        val issuedTo = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
-        val caller = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val issuedTo = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
+        val caller = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         val nonce = issuedNonce(app.port, issuedTo.credential)
 
         app.tokens[foreignToken] = identity.copy(nonce = nonce)
@@ -467,7 +467,7 @@ class GoogleAccountExchangeTest {
         val subject = newSubject()
         val token = "gh159-expired-nonce-token-" + UUID.randomUUID()
         val app = startApp()
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         val nonce = prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, null, null))
 
         // Age the row outside the application: issued at the injected clock's
@@ -499,7 +499,7 @@ class GoogleAccountExchangeTest {
         val app = startApp()
         val identity = VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer")
 
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         val nonce = prepareSignIn(app, installation.credential, firstToken, identity)
         val first = issuedOf(exchange(app.port, installation.credential, firstToken))
         assertEquals(201, first.status, "the nonce's first use signs in")
@@ -523,7 +523,7 @@ class GoogleAccountExchangeTest {
         val againToken = "gh159-prefs-again-token-" + UUID.randomUUID()
         val app = startApp()
 
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         assertEquals(200, putPreferences(app.port, installation.credential, PREFERENCES_A).status.value())
 
         prepareSignIn(app, installation.credential, firstToken, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
@@ -574,7 +574,7 @@ class GoogleAccountExchangeTest {
         val store = app.context.getBean(PrincipalDataStore::class.java)
         val cardId = firstStoredCardId()
 
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         store.recordLookup(LookupOwnerId(UUID.fromString(installation.principalId)), cardId, "gh159-moves-nothing-lookup", SourceLanguage.RU, FIXED_NOW)
         assertEquals(200, putPreferences(app.port, installation.credential, PREFERENCES_A).status.value())
         prepareSignIn(app, installation.credential, tokenA, VerifiedGoogleIdentity(subjectA, "rowan@example.com", "Rowan Writer"))
@@ -623,7 +623,7 @@ class GoogleAccountExchangeTest {
         val store = app.context.getBean(PrincipalDataStore::class.java)
         val cardId = firstStoredCardId()
 
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         val nonce = prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
         store.recordLookup(LookupOwnerId(UUID.fromString(installation.principalId)), cardId, "gh159-rollback-lookup", SourceLanguage.RU, FIXED_NOW)
         assertEquals(200, putPreferences(app.port, installation.credential, PREFERENCES_A).status.value())
@@ -686,11 +686,11 @@ class GoogleAccountExchangeTest {
     @Test
     fun aStorageFailureWhileStoringANonceIsTheRetryableStorageVerdict() {
         val app = startApp()
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
 
         executeDdl("ALTER TABLE google_sign_in_nonces RENAME TO google_sign_in_nonces_away")
         try {
-            val failed = postBearer(app.port, "/api/v2/sessions/google/nonce", installation.credential)
+            val failed = postBearer(app.port, "/api/v1/sessions/google/nonce", installation.credential)
             assertEquals(503, failed.status.value(), "a failed nonce write is the storage verdict, got: $failed")
             assertEquals("storage_failure", failed.body.path("code").asText())
             assertEquals(true, failed.body.path("retryable").asBoolean())
@@ -706,7 +706,7 @@ class GoogleAccountExchangeTest {
         val subject = newSubject()
         val token = "gh159-header-token-" + UUID.randomUUID()
         val app = startApp()
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         val accountsBefore = rowCount("SELECT count(*) FROM google_accounts")
         val sessionsBefore = rowCount("SELECT count(*) FROM anonymous_sessions")
         val noncesBefore = rowCount("SELECT count(*) FROM google_sign_in_nonces")
@@ -741,7 +741,7 @@ class GoogleAccountExchangeTest {
         val subject = newSubject()
         val token = "gh159-body-token-" + UUID.randomUUID()
         val app = startApp()
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         val accountsBefore = rowCount("SELECT count(*) FROM google_accounts")
         val sessionsBefore = rowCount("SELECT count(*) FROM anonymous_sessions")
 
@@ -867,12 +867,12 @@ class GoogleAccountExchangeTest {
     )
 
     /**
-     * `POST /api/v2/sessions/google/nonce` for [credential], returning the
+     * `POST /api/v1/sessions/google/nonce` for [credential], returning the
      * nonce it issues: short-lived against the injected clock, and stored only
      * as its digest — the value itself is on the wire and in no column.
      */
     private fun issuedNonce(port: Int, credential: String): String {
-        val issued = postBearer(port, "/api/v2/sessions/google/nonce", credential)
+        val issued = postBearer(port, "/api/v1/sessions/google/nonce", credential)
         assertEquals(201, issued.status.value(), "the nonce route issues a nonce for a current session, got: $issued")
         assertEquals(
             STORED_NOW.plus(GoogleAccountExchange.NONCE_TTL),
@@ -934,7 +934,7 @@ class GoogleAccountExchangeTest {
         )
     }
 
-    /** `POST /api/v2/sessions/google` with a Bearer session credential. */
+    /** `POST /api/v1/sessions/google` with a Bearer session credential. */
     private fun exchange(port: Int, credential: String, idToken: String): HttpResult =
         exchangeBody(port, "Bearer $credential", "application/json", """{"idToken":"$idToken"}""")
 
@@ -943,7 +943,7 @@ class GoogleAccountExchangeTest {
 
     /** The exchange route with a chosen Authorization header, Content-Type, and body. */
     private fun exchangeBody(port: Int, authorization: String?, contentType: String?, body: String?): HttpResult {
-        val builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/sessions/google"))
+        val builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/sessions/google"))
             .POST(HttpRequest.BodyPublishers.ofString(body.orEmpty()))
         authorization?.let { builder.header("Authorization", it) }
         contentType?.let { builder.header("Content-Type", it) }
@@ -951,7 +951,7 @@ class GoogleAccountExchangeTest {
     }
 
     private fun current(port: Int, credential: String): HttpResult = send(
-        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/sessions/current"))
+        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/sessions/current"))
             .header("Authorization", "Bearer $credential")
             .GET()
             .build(),
@@ -969,14 +969,14 @@ class GoogleAccountExchangeTest {
         getHistory(port, credential).body.path("items").map { it.path("phrase").asText() }
 
     private fun getPreferences(port: Int, credential: String): HttpResult = send(
-        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/preferences"))
+        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/preferences"))
             .header("Authorization", "Bearer $credential")
             .GET()
             .build(),
     )
 
     private fun putPreferences(port: Int, credential: String, json: String): HttpResult = send(
-        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/preferences"))
+        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/preferences"))
             .header("Authorization", "Bearer $credential")
             .header("Content-Type", "application/json")
             .PUT(HttpRequest.BodyPublishers.ofString(json))

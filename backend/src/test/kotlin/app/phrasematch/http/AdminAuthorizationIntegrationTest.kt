@@ -44,7 +44,7 @@ import org.testcontainers.junit.jupiter.Testcontainers
  * of them:
  *
  * - an **enrolled administrator**: a session issued by
- *   `POST /api/v2/sessions/anonymous` whose principal also carries a
+ *   `POST /api/v1/sessions/anonymous` whose principal also carries a
  *   `google_accounts` row — the account principal an enrollment names — and
  *   whose id the mode context's `phrasematch.admin.principal-ids` lists;
  * - an **ordinary account**: the same kind of account principal, granted
@@ -84,7 +84,7 @@ class AdminAuthorizationIntegrationTest {
             .build()
 
         /** The administration tree's probe path: a route the moderators will own. */
-        private const val ADMIN_PROBE_PATH = "/api/v2/admin/cards"
+        private const val ADMIN_PROBE_PATH = "/api/v1/admin/cards"
 
         /**
          * The run's three principals, prepared once: anonymous sessions issued
@@ -339,7 +339,7 @@ class AdminAuthorizationIntegrationTest {
             assertEquals(200, get(app.port, cardPath(cardId)).status, "reading a published card needs no session")
             assertEquals(
                 201,
-                post(app.port, "/api/v2/sessions/anonymous").status,
+                post(app.port, "/api/v1/sessions/anonymous").status,
                 "issuing an anonymous session stays open in shared mode",
             )
         }
@@ -500,7 +500,7 @@ class AdminAuthorizationIntegrationTest {
             // is about this principal and not about an empty list — while the
             // credential and the account row are unchanged.
             val revoked = startSharedMode(enrolled = listOf(UUID.randomUUID().toString()))
-            val stillSignedIn = get(revoked.port, "/api/v2/sessions/current", credential = fixtures.adminCredential)
+            val stillSignedIn = get(revoked.port, "/api/v1/sessions/current", credential = fixtures.adminCredential)
             assertEquals(200, stillSignedIn.status, "the session is untouched by revocation: ${stillSignedIn.raw}")
             assertEquals(fixtures.adminId, stillSignedIn.json.path("principalId").asText())
 
@@ -575,10 +575,10 @@ class AdminAuthorizationIntegrationTest {
             assertEquals(200, read.status, "and an account reads it without a grant")
             assertEquals("\"${read.json.path("revision").asInt()}\"", read.etag, "with the same ETag contract")
 
-            val issued = post(app.port, "/api/v2/sessions/anonymous")
+            val issued = post(app.port, "/api/v1/sessions/anonymous")
             assertEquals(201, issued.status, "a new installation still gets its session")
 
-            val preferences = get(app.port, "/api/v2/preferences", credential = fixtures.ordinaryCredential)
+            val preferences = get(app.port, "/api/v1/preferences", credential = fixtures.ordinaryCredential)
             assertEquals(200, preferences.status, "the principal-scoped routes #156 defined stay theirs: ${preferences.raw}")
             assertEquals("en", preferences.json.path("uiLanguage").asText())
         }
@@ -760,7 +760,7 @@ class AdminAuthorizationIntegrationTest {
             /** Issues one anonymous session through the route that issues it. */
             private fun anonymousSession(port: Int): Pair<String, String> {
                 val response = http.send(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/sessions/anonymous"))
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/sessions/anonymous"))
                         .POST(HttpRequest.BodyPublishers.noBody())
                         .build(),
                     HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8),

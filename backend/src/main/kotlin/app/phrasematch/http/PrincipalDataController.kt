@@ -21,7 +21,9 @@ import org.springframework.web.bind.annotation.RestController
 
 /**
  * GH-156: the principal-scoped MVP data routes — `GET /api/v2/history` and
- * `GET /api/v2/preferences` / `PUT /api/v2/preferences`.
+ * `GET /api/v1/preferences` / `PUT /api/v1/preferences`. The preferences
+ * routes moved to `/api/v1` in #288; `GET /api/v2/history` stays where it is
+ * until its own ticket moves it.
  *
  * The principal is bound from the session on every request: the same
  * `Authorization: Bearer <credential>` convention as
@@ -35,26 +37,26 @@ import org.springframework.web.bind.annotation.RestController
  * `GET /api/v2/history` mirrors the v1 history contract's parsing and its
  * decimal cursor representation — default limit 20, range 1–100, an
  * exclusive decimal `before`, and `nextBefore` on the wire — scoped to the
- * caller's rows. `GET/PUT /api/v2/preferences` read and write the typed
+ * caller's rows. `GET/PUT /api/v1/preferences` read and write the typed
  * [UserPreferences] value: a GET for a principal that never saved answers
  * the approved defaults, and a PUT stores the whole document (both fields
  * are required on the wire) and answers with the stored result.
  *
  * Failures are answered as envelopes returned from the handlers, the
- * [IdentityController] convention for the `/api/v2` tree: wrong-typed
+ * [IdentityController] convention for the principal-scoped routes: wrong-typed
  * `limit` or `before`, a non-JSON media type on the PUT, and an unreadable
  * or invalid preferences body are all `400 invalid_request`; the request
  * guard's origin and body-cap refusals stay upstream of this controller.
  */
 @RestController
-@RequestMapping("/api/v2")
+@RequestMapping("/api")
 class PrincipalDataController(
     private val sessions: SessionService,
     private val data: PrincipalDataStore,
 ) {
 
     /** The caller's history page: owner-filtered before any cursor or limit. */
-    @GetMapping("/history")
+    @GetMapping("/v2/history")
     fun getHistory(
         @RequestHeader(name = "Authorization", required = false) authorization: String?,
         @RequestParam(name = "limit", required = false) limit: String?,
@@ -79,7 +81,7 @@ class PrincipalDataController(
     }
 
     /** The caller's stored preferences, or the approved defaults. */
-    @GetMapping("/preferences")
+    @GetMapping("/v1/preferences")
     fun getPreferences(
         @RequestHeader(name = "Authorization", required = false) authorization: String?,
     ): ResponseEntity<String> {
@@ -97,7 +99,7 @@ class PrincipalDataController(
      * missing, or wrong-typed properties — and the write touches only this
      * principal's row.
      */
-    @PutMapping("/preferences")
+    @PutMapping("/v1/preferences")
     fun putPreferences(
         @RequestHeader(name = "Authorization", required = false) authorization: String?,
         @RequestHeader(name = "Content-Type", required = false) contentType: String?,

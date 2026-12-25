@@ -20,7 +20,7 @@ import org.junit.Test
 
 // The identity client against MockWebServer (GH-254): every acceptance
 // criterion is proved with exact recorded requests — AC1 one POST to
-// <prefix>/api/v2/sessions/anonymous returning the three fields, AC2 the
+// <prefix>/api/v1/sessions/anonymous returning the three fields, AC2 the
 // Bearer credential on both Google routes, AC3 the exchange body being
 // exactly {"idToken":"t"} under application/json, AC4 a 401 ending as
 // ClientFailure.Http(401) classified by status while `unauthorized` stays
@@ -90,9 +90,49 @@ class OkHttpIdentityClientTest {
         )
         val request = takeRequest()
         assertEquals("POST", request.method)
-        assertEquals("/pm/api/v2/sessions/anonymous", request.url.encodedPath)
+        assertEquals("/pm/api/v1/sessions/anonymous", request.url.encodedPath)
         // Exactly one POST: the client issues no follow-up call.
         assertEquals(1, server.requestCount)
+    }
+
+    // ---- #288 AC4: all four routes are served under /api/v1 ---------------------
+
+    @Test
+    fun identityRoutesUseApiV1() = runBlocking {
+        server.enqueue(jsonResponse(201, issuedSessionJson()))
+        server.enqueue(
+            jsonResponse(200, """{"principalId":"$principalId","expiresAt":"$expiresAt"}""")
+        )
+        server.enqueue(
+            jsonResponse(201, """{"nonce":"nonce-1","expiresAt":"$expiresAt"}""")
+        )
+        server.enqueue(jsonResponse(201, issuedSessionJson(credential = "acct")))
+
+        val identity = client()
+        identity.createAnonymous()
+        identity.current("cred-1")
+        identity.googleNonce("cred-1")
+        identity.exchangeGoogle("cred-1", "t")
+
+        val anonymous = takeRequest()
+        assertEquals("POST", anonymous.method)
+        assertEquals("/pm/api/v1/sessions/anonymous", anonymous.url.encodedPath)
+
+        val current = takeRequest()
+        assertEquals("GET", current.method)
+        assertEquals("/pm/api/v1/sessions/current", current.url.encodedPath)
+        assertEquals("Bearer cred-1", current.getHeader("Authorization"))
+
+        val nonce = takeRequest()
+        assertEquals("POST", nonce.method)
+        assertEquals("/pm/api/v1/sessions/google/nonce", nonce.url.encodedPath)
+        assertEquals("Bearer cred-1", nonce.getHeader("Authorization"))
+
+        val exchange = takeRequest()
+        assertEquals("POST", exchange.method)
+        assertEquals("/pm/api/v1/sessions/google", exchange.url.encodedPath)
+        assertEquals("Bearer cred-1", exchange.getHeader("Authorization"))
+        assertEquals(4, server.requestCount)
     }
 
     // ---- AC2: the Bearer credential on both Google routes ----------------------
@@ -113,12 +153,12 @@ class OkHttpIdentityClientTest {
 
         val nonceRequest = takeRequest()
         assertEquals("POST", nonceRequest.method)
-        assertEquals("/pm/api/v2/sessions/google/nonce", nonceRequest.url.encodedPath)
+        assertEquals("/pm/api/v1/sessions/google/nonce", nonceRequest.url.encodedPath)
         assertEquals("Bearer cred-1", nonceRequest.getHeader("Authorization"))
 
         val exchangeRequest = takeRequest()
         assertEquals("POST", exchangeRequest.method)
-        assertEquals("/pm/api/v2/sessions/google", exchangeRequest.url.encodedPath)
+        assertEquals("/pm/api/v1/sessions/google", exchangeRequest.url.encodedPath)
         assertEquals("Bearer cred-1", exchangeRequest.getHeader("Authorization"))
         assertEquals(2, server.requestCount)
     }
@@ -157,7 +197,7 @@ class OkHttpIdentityClientTest {
         assertNull(failure.error)
         val request = takeRequest()
         assertEquals("GET", request.method)
-        assertEquals("/pm/api/v2/sessions/current", request.url.encodedPath)
+        assertEquals("/pm/api/v1/sessions/current", request.url.encodedPath)
         assertEquals("Bearer stale-credential", request.getHeader("Authorization"))
         assertEquals(1, server.requestCount)
     }
@@ -204,7 +244,7 @@ class OkHttpIdentityClientTest {
         assertEquals(CurrentSession(principalId, expiresAt), current)
         val request = takeRequest()
         assertEquals("GET", request.method)
-        assertEquals("/pm/api/v2/sessions/current", request.url.encodedPath)
+        assertEquals("/pm/api/v1/sessions/current", request.url.encodedPath)
         assertEquals("Bearer cred-1", request.getHeader("Authorization"))
     }
 

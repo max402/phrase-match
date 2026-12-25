@@ -20,7 +20,7 @@ import org.springframework.stereotype.Service
  * [AdminGrantProperties] lists the enrolled principals, and no route adds to
  * that list, so there is no registration path to administrator privileges. The
  * development procedure is: sign in with the Google account
- * (`POST /api/v2/sessions/google`, #159), read the `principalId` the exchange
+ * (`POST /api/v1/sessions/google`, #159), read the `principalId` the exchange
  * answered with, and have the deployment list that id. A **principal id** is
  * the enrollment key rather than an email or display name because the id is
  * #159's stable account identity — the profile fields are overwritten by every
@@ -91,7 +91,7 @@ import org.springframework.stereotype.Service
  *   history rows with no owner (#156's NULL `lookup_history.principal_id`) —
  *   belongs to the installation, not to any signed-in account. Reads of
  *   published cards, lookups, the session and account routes, and the
- *   principal-scoped v2 history and preferences are unaffected: an ordinary
+ *   principal-scoped history and preferences are unaffected: an ordinary
  *   account keeps its own data and loses only the paths that were never
  *   shared data to begin with.
  */

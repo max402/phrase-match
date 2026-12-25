@@ -28,8 +28,9 @@ import org.testcontainers.junit.jupiter.Testcontainers
 
 /**
  * GH-156's principal-scoped data suite on real PostgreSQL: every test drives
- * the production application — Flyway migrates the container, the v2 routes
- * are called over real HTTP against a real Tomcat, and the fixture history
+ * the production application — Flyway migrates the container, the
+ * principal-scoped routes are called over real HTTP against a real Tomcat,
+ * and the fixture history
  * is written through the durable-job history write interface
  * ([PrincipalDataStore.recordLookup]) — because the criteria are about the
  * whole path from a Bearer credential to a stored, owner-scoped row and back.
@@ -47,7 +48,7 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *   its `nextBefore` is derived from the legacy rows alone.
  *
  * The routes bind the principal from the session: a final case pins that
- * every v2 data route answers 401 without a resolvable credential.
+ * every principal-scoped data route answers 401 without a resolvable credential.
  */
 @Testcontainers
 class PrincipalDataIntegrationTest {
@@ -427,7 +428,7 @@ class PrincipalDataIntegrationTest {
         }
     }
 
-    // ── The principal is bound from the session on every v2 data route ──────
+    // ── The principal is bound on every principal-scoped data route ─────────
 
     @Test
     fun everyV2DataRouteRefusesACallerWithoutAResolvedSession() {
@@ -440,11 +441,11 @@ class PrincipalDataIntegrationTest {
                 HttpResponse.BodyHandlers.ofString(),
             ),
             http.send(
-                HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v2/preferences")).GET().build(),
+                HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v1/preferences")).GET().build(),
                 HttpResponse.BodyHandlers.ofString(),
             ),
             http.send(
-                HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v2/preferences"))
+                HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v1/preferences"))
                     .header("Content-Type", "application/json")
                     .PUT(HttpRequest.BodyPublishers.ofString("""{"targetLanguages":["de"],"uiLanguage":"de"}"""))
                     .build(),
@@ -498,7 +499,7 @@ class PrincipalDataIntegrationTest {
 
     private fun createSession(port: Int): Session {
         val response = http.send(
-            HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/sessions/anonymous"))
+            HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/sessions/anonymous"))
                 .POST(HttpRequest.BodyPublishers.noBody())
                 .build(),
             HttpResponse.BodyHandlers.ofString(),
@@ -520,7 +521,7 @@ class PrincipalDataIntegrationTest {
 
     private fun getPreferences(port: Int, credential: String): HttpResult {
         return send(
-            HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/preferences"))
+            HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/preferences"))
                 .header("Authorization", "Bearer $credential")
                 .GET()
                 .build(),
@@ -529,7 +530,7 @@ class PrincipalDataIntegrationTest {
 
     private fun putPreferences(port: Int, credential: String, json: String): HttpResult {
         return send(
-            HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/preferences"))
+            HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/preferences"))
                 .header("Authorization", "Bearer $credential")
                 .header("Content-Type", "application/json")
                 .PUT(HttpRequest.BodyPublishers.ofString(json))

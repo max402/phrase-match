@@ -22,27 +22,28 @@ import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RestController
 
 /**
- * GH-155: the anonymous session routes — the MVP's first `/api/v2` surface.
+ * GH-155: the anonymous session routes — the MVP's first session surface,
+ * served under `/api/v1` like the rest of the API since #288.
  *
- * - `POST /api/v2/sessions/anonymous` issues one anonymous session and
+ * - `POST /api/v1/sessions/anonymous` issues one anonymous session and
  *   answers 201 with the opaque credential and its expiry. This is the only
  *   moment the credential exists outside the client: the response is its one
  *   and only appearance on the wire.
- * - `GET /api/v2/sessions/current` resolves the presented credential to its
+ * - `GET /api/v1/sessions/current` resolves the presented credential to its
  *   principal. The header convention is `Authorization: Bearer <credential>`;
  *   an absent header, a wrong scheme, an unknown credential, and an expired
  *   session all answer 401 `unauthorized` with one identical envelope, so a
  *   refused caller cannot tell which failure it hit.
- * - `POST /api/v2/sessions/google/nonce` (#159) mints one short-lived sign-in
+ * - `POST /api/v1/sessions/google/nonce` (#159) mints one short-lived sign-in
  *   nonce for the caller's current session, so that the sign-in below can prove
  *   it is presenting something this server just issued to this installation.
- * - `POST /api/v2/sessions/google` (#159) exchanges the caller's session and a
+ * - `POST /api/v1/sessions/google` (#159) exchanges the caller's session and a
  *   Google ID token for an account session. The credential it returns resolves
  *   through the current route like any other, and its `principalId` is the
  *   account principal the verified subject belongs to. GH-290 adds one answer:
  *   an account still awaiting deletion inside its 30-day recovery window is
  *   the 409 `account_deletion_pending` restore offer, with nothing written.
- * - `POST /api/v2/sessions/google/restore` (#290) is the user's confirmation:
+ * - `POST /api/v1/sessions/google/restore` (#290) is the user's confirmation:
  *   the same headers, body, validation, and responses as the exchange route,
  *   calling the same exchange with `restore = true`. Inside the window it
  *   answers 201 like any sign-in and clears the pending deletion; once the
@@ -50,7 +51,8 @@ import org.springframework.web.bind.annotation.RestController
  *   sign-in's — the route changes nothing about *what* signs in, only about
  *   what the pending account answers.
  *
- * The `/api/v2` tree sits behind the same [ApiRequestGuard] as `/api/v1`:
+ * The session routes sit behind the same [ApiRequestGuard] registration as the
+ * rest of `/api/v1`:
  * the loopback Host/Origin check and the request-body cap stay a network
  * boundary of their own (the ticket keeps the loopback check "a separate
  * network boundary"), so a disallowed origin is refused before a session is
@@ -58,7 +60,7 @@ import org.springframework.web.bind.annotation.RestController
  * controller checks on top of that boundary, not a replacement for it.
  */
 @RestController
-@RequestMapping("/api/v2/sessions")
+@RequestMapping("/api/v1/sessions")
 class IdentityController(
     private val sessions: SessionService,
     private val googleAccounts: GoogleAccountExchange,
@@ -267,7 +269,7 @@ class IdentityController(
      * The caller's resolved session, or `null` for every refusal: the `Bearer`
      * scheme is required and an unknown or expired credential is
      * indistinguishable from an absent one, exactly as
-     * [PrincipalDataController] pins for the other `/api/v2` routes.
+     * [PrincipalDataController] pins for the other principal-scoped routes.
      */
     private fun bearerPrincipal(authorization: String?): SessionPrincipal? {
         val credential = authorization

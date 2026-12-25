@@ -49,7 +49,7 @@ import org.springframework.context.annotation.Configuration
  *   shows that address. A token carrying no email assertion is accepted with a
  *   null profile field: the subject, not the address, is the identity.
  * - **Nonce.** Server-issued, single use, and bound to the calling session:
- *   the caller first asks `POST /api/v2/sessions/google/nonce` for a nonce of
+ *   the caller first asks `POST /api/v1/sessions/google/nonce` for a nonce of
  *   its own, which lives [GoogleAccountExchange.NONCE_TTL] — five minutes — and
  *   is spendable once, by the principal it was issued to. The sign-in is
  *   accepted only when this claim is exactly that nonce. This verifier only
