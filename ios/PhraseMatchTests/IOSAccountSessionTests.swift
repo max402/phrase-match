@@ -570,8 +570,9 @@ struct IOSAccountSessionTests {
     }
 
     /// The token exchange: the `authorization_code` grant, the callback's
-    /// code, this sign-in's verifier and the client id — and no client secret,
-    /// the installed app's proof being the verifier — POSTed to Google's token
+    /// code, this sign-in's verifier, the client id, and the same
+    /// `redirect_uri` the authorization URL used — and no client secret, the
+    /// installed app's proof being the verifier — POSTed to Google's token
     /// endpoint, whose JSON answer's `id_token` is the returned token. A
     /// response without it fails.
     @Test("The token exchange posts the code and verifier without a secret")
@@ -585,16 +586,20 @@ struct IOSAccountSessionTests {
         #expect(request.value(forHTTPHeaderField: "Content-Type")
                 == "application/x-www-form-urlencoded")
         let body = try #require(request.httpBody)
-        let items = Dictionary(uniqueKeysWithValues: String(decoding: body, as: UTF8.self)
-            .split(separator: "&")
-            .map { pair in
-                let parts = pair.split(separator: "=", maxSplits: 1)
-                return (String(parts[0]), parts.count == 2 ? String(parts[1]) : "")
-            })
+        // Decode the form body: `redirect_uri` carries `:/`, which the POST
+        // percent-encodes, and the assertion is the decoded URI the
+        // authorization request used.
+        var form = URLComponents()
+        form.percentEncodedQuery = String(decoding: body, as: UTF8.self)
+        let items = Dictionary(uniqueKeysWithValues: (form.queryItems ?? []).map {
+            ($0.name, $0.value ?? "")
+        })
         #expect(items["grant_type"] == "authorization_code")
         #expect(items["code"] == "code-1")
         #expect(items["code_verifier"] == "verifier-1")
         #expect(items["client_id"] == "cid.apps.googleusercontent.com")
+        #expect(items["redirect_uri"] == "com.googleusercontent.apps.cid:/oauth2redirect",
+                "the token POST must repeat the authorization request's redirect_uri")
         #expect(items["client_secret"] == nil, "an installed app presents no client secret")
 
         #expect(try GoogleIdTokenProvider.idToken(

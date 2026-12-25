@@ -267,8 +267,10 @@ struct GoogleIdTokenProvider: IOSIdTokenProviding {
     }
 
     /// The token request: the `authorization_code` grant, the callback's
-    /// `code`, this sign-in's verifier, and the client id — and no client
-    /// secret, the installed app's proof being the verifier itself.
+    /// `code`, this sign-in's verifier, the client id, and the same
+    /// `redirect_uri` the authorization URL used — and no client secret, the
+    /// installed app's proof being the verifier itself. Google binds the
+    /// issued code to that redirect URI, so the token POST must repeat it.
     static func tokenRequest(clientId: String, code: String, codeVerifier: String) -> URLRequest {
         var components = URLComponents()
         components.queryItems = [
@@ -276,6 +278,8 @@ struct GoogleIdTokenProvider: IOSIdTokenProviding {
             URLQueryItem(name: "code", value: code),
             URLQueryItem(name: "code_verifier", value: codeVerifier),
             URLQueryItem(name: "client_id", value: clientId),
+            URLQueryItem(name: "redirect_uri",
+                         value: "\(callbackScheme(clientId: clientId)):/oauth2redirect"),
         ]
         var request = URLRequest(url: tokenEndpoint)
         request.httpMethod = "POST"
