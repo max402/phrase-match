@@ -55,6 +55,15 @@ enum class ApiErrorCode(val wireValue: String, val status: Int, val retryable: B
     @JsonProperty("admin_required")
     ADMIN_REQUIRED("admin_required", 403, false),
 
+    // GH-160: the community contribution refusal — a signed-in account whose
+    // `google_accounts` row exists but whose terms acceptance does not. Likes,
+    // unlikes, and comments all require the accepted development terms, and §4's
+    // table had no code for a credential that is valid but not yet contributed
+    // to; like `admin_required` above, this code belongs to the authenticated
+    // surface.
+    @JsonProperty("terms_required")
+    TERMS_REQUIRED("terms_required", 403, false),
+
     @JsonProperty("not_found")
     NOT_FOUND("not_found", 404, false),
 
