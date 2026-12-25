@@ -21,7 +21,9 @@ import java.util.UUID
  *
  * - [submit] is §3's admission: find-or-create under the owner's own
  *   idempotency key, and for a new key the job row *and* its first event in one
- *   transaction, so an admitted job always has its `accepted` frame.
+ *   transaction, so an admitted job always has its `accepted` frame. An unused key
+ *   whose canonical lookup key already has a live job is refused instead — §3's
+ *   `lookup_in_progress` — and admits nothing, this key included.
  * - [claimNext] is §7's claim: `queued → running`, `attempt + 1`, and a fresh
  *   lease token and expiry, atomically, for one caller only.
  * - [append] is §5's numbered write under §7's fencing: it writes only while the
@@ -37,12 +39,18 @@ import java.util.UUID
  * method below writes `completed` or `failed` even though the schema pins both
  * states. Renewing a lease is the same story: §7 says the owning worker renews
  * at least every 20 seconds, and this file pins the 60-second lease it renews
- * rather than the renewal itself.
+ * rather than the renewal itself. A terminal frame written through [append] would
+ * close a job's log on a row that is still `running` and could never be closed
+ * here, which is why [append] tells a production worker not to use it for the two
+ * terminal kinds.
  *
- * The owner parameter reuses [LookupOwnerId] rather than inventing a job-side
- * owner type: §4's device token resolves to the same principal every scoped
- * history read is already scoped to, and the V8 job row carries that owner from
- * its first insert.
+ * The owner parameter is this ticket's own typing — it names [LookupOwnerId]
+ * rather than a job-side owner type — and not a settled mapping. §3 and §4
+ * identify a job's caller to these routes by a digest of the client-generated
+ * device token, stored with the job, with the idempotency-key binding and with
+ * §6's tombstone, and no accounts are needed; nothing here says how a device
+ * token becomes a [LookupOwnerId]. The route ticket has to settle that mapping
+ * before any route calls [submit].
  */
 interface LookupJobStore {
 
@@ -113,10 +121,25 @@ interface LookupJobStore {
      * [SubmitJobResult.IdempotencyConflict] for a changed one (§8's
      * `idempotency_conflict`), judged by §3's canonical digest.
      *
+     * A key this owner has not used can still be refused: when the canonical
+     * lookup key — `sourceLanguage` with the normalized phrase, the pair the card
+     * itself is stored under — already names a job that is `queued` or `running`,
+     * §3 answers [SubmitJobResult.LookupInProgress] rather than admitting a second
+     * live job for one phrase and paying the provider twice for it. That refusal
+     * names the active job only when [owner] owns it, since a job under another
+     * owner is one this caller cannot follow (§3, §4). It writes nothing — no job,
+     * no event — and §3 keeps a refusal before admission unbound, so [key] is
+     * unspent afterwards and can be retired with a new one.
+     *
      * Two equal submissions by two callers arriving at the same instant resolve
      * to one job: the database's UNIQUE (owner, key) pair decides which
      * transaction inserted the row, the other waits for it and reads it, and the
-     * `accepted` event belongs to the winner's transaction alone.
+     * `accepted` event belongs to the winner's transaction alone. Two submissions
+     * that arrive at the same instant under *different* keys are decided the same
+     * way by V8's `lookup_jobs_one_active_per_canonical_key`, and the loser resolves
+     * to [SubmitJobResult.LookupInProgress] for the job that committed. A submit
+     * whose key is bound resolves against that binding first, whichever way its
+     * insert was skipped: §3's known-key rows come before its unknown-key rows.
      *
      * The key is compared byte-exactly and is scoped to [owner]: the same string
      * under another owner is a fresh key, so no caller can spend another's.
@@ -140,7 +163,12 @@ interface LookupJobStore {
      * the same row at the same time, so a live job has exactly one active claim.
      * [now] is the caller's instant, and the returned expiry is that instant
      * plus the lease at the microsecond precision the database stores, so the
-     * value a worker holds is the value the row holds.
+     * value a worker holds is the value the row holds. That expiry is *judged*
+     * against the database's own clock, though — [append] compares it with the
+     * time the database itself reports — so [now] has to come from a clock kept
+     * in step with the database host: a caller running behind that host shortens
+     * its own lease, and a live claim from one running ahead is kept alive too
+     * long after its worker dies.
      */
     fun claimNext(now: Instant): JobClaim?
 
@@ -158,9 +186,18 @@ interface LookupJobStore {
      * cannot be given the same number. [LookupJobEventData.payload] is stored as
      * given so a later replay frames it byte-identically.
      *
-     * Status is not one of this operation's writes: §5's terminal commit carries
-     * the status change in the wider transaction that also writes the card and
-     * the history entry, which is the worker ticket's to open.
+     * Status is not one of this operation's writes, and that is a limit on who may
+     * call it. §7 commits a job's card, history entry, terminal event and terminal
+     * status in one transaction, and [append] cannot be part of it: this operation
+     * opens its own. A production worker must therefore not use [append] for
+     * [LookupJobEventKind.COMPLETE] or [LookupJobEventKind.LOOKUP_ERROR] — the log
+     * would close while the job is still `running`, §7's sweep could re-queue a job
+     * whose log can no longer carry its outcome, and nothing written here afterwards
+     * could settle the row. The worker ticket owns the joint operation that writes
+     * those four together, and once it has one [append] is to refuse every kind whose
+     * [LookupJobEventKind.terminal] is true. That operation is outside this ticket,
+     * so the terminal kinds are still accepted here — for the ledger's own tests,
+     * which write a log through no worker at all.
      */
     fun append(claim: JobClaim, event: LookupJobEventData): AppendEventResult
 
@@ -231,6 +268,21 @@ sealed interface SubmitJobResult {
      * key stays bound to it until §6's purge.
      */
     data class IdempotencyConflict(val job: LookupJob) : SubmitJobResult
+
+    /**
+     * The key was unused and the canonical lookup key already named a job that is
+     * `queued` or `running`: §3's other `409`, §8's `lookup_in_progress`,
+     * retryable. Nothing was admitted and nothing was bound — §3 keeps every
+     * refusal before admission unbound — so the caller may spend this key on a later
+     * submit or retire it and come back with a new one, and §3's stored hit answers
+     * the wait once the active job is terminal.
+     *
+     * [jobId] names the active job when `owner` of the refused submit owns it,
+     * because that caller can follow it with its own token (§3). It is `null` when
+     * the job belongs to another owner: naming it would leak a job this caller
+     * cannot reach, since §4's ordered check answers a stranger's token `403`.
+     */
+    data class LookupInProgress(val jobId: UUID?) : SubmitJobResult
 }
 
 /**

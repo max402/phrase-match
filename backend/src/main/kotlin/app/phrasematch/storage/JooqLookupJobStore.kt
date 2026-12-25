@@ -41,14 +41,24 @@ import org.springframework.stereotype.Repository
  * Every operation is a transaction, and each one is a single decision the
  * database makes rather than a race the caller has to survive:
  *
- * - [submit] inserts under the UNIQUE (owner, key) pair with `ON CONFLICT DO
- *   NOTHING`, so exactly one concurrent transaction reports an inserted row and
- *   writes the `accepted` event. The other reports zero rows — which on
- *   PostgreSQL only happens after the winning insert committed — and reads that
- *   job back to answer replay-or-conflict. The row and its first event are one
- *   transaction, so a submit that failed anywhere after admission leaves no
- *   job *and* no event, which is what keeps the spent key reusable after a
- *   rolled-back admission (§3: a refusal before admission leaves the key unused).
+ * - [submit] is one admission transaction whose insert carries a target-less
+ *   `ON CONFLICT DO NOTHING`, because two rules can refuse that insert: the UNIQUE
+ *   (owner, key) pair, and V8's `lookup_jobs_one_active_per_canonical_key` — §3's
+ *   `lookup_in_progress`, which is what stops one phrase holding two live jobs and
+ *   so two provider calls. Exactly one concurrent transaction reports an inserted
+ *   row and writes the `accepted` event. A zero-row insert is PostgreSQL's settled
+ *   answer for either rule — it waits out an in-flight insert of a conflicting row
+ *   before it reports the skip — and the read that follows says which rule refused
+ *   it, in §3's order: this owner's key first (replay or `idempotency_conflict`),
+ *   then the job that is `queued` or `running` for that canonical key
+ *   (`lookup_in_progress`, named only for the owner who can follow it), then
+ *   nothing this transaction can name, which is run again a bounded number of times
+ *   because the blocking row went terminal between the insert and the read. The row
+ *   and its first event are one transaction, so a submit that failed anywhere after
+ *   admission leaves no job *and* no event, which is what keeps the spent key
+ *   reusable after a rolled-back admission — and the in-progress refusal admits no
+ *   row either, so §3's rule that a refusal before admission leaves the key unused
+ *   covers it too.
  * - [claimNext] picks the oldest budgeted `queued` row `FOR UPDATE SKIP LOCKED`
  *   and updates that locked row in the same transaction, so two workers racing
  *   for one pending job cannot both claim it: one locks it, the other skips it
@@ -66,20 +76,27 @@ import org.springframework.stereotype.Repository
  *
  * Clocks: `created_at`, `updated_at` and `recorded_at` are filled by the
  * database's own `CURRENT_TIMESTAMP`, which PostgreSQL holds constant for the
- * whole transaction, so a claim's expiry, an append's guard and the stamp that
- * event carries are all judged against one clock — never against a worker's
- * wall clock. The one instant that arrives from a caller is [claimNext]'s
- * `now`, truncated to the microsecond `timestamptz` keeps before it is both
- * stored and returned (the [forPostgres] decision), so the expiry a worker holds
- * equals the expiry on the row.
+ * whole transaction, and every lease check in [append] is judged against that same
+ * clock — an append asks the database whether the expiry has passed, never its
+ * caller. The one instant that arrives from outside is [claimNext]'s `now`: the
+ * expiry is that instant plus §7's lease, truncated to the microsecond
+ * `timestamptz` keeps before it is both stored and returned (the [forPostgres]
+ * decision), so the expiry a worker holds is the expiry on the row. It is *written*
+ * from the caller's clock and *compared* against the database's, so the caller's
+ * clock has to be kept in step with the database host: a worker behind that host
+ * claims a lease shorter than the 60 seconds it thinks it has, and at 60 seconds or
+ * more of drift every append it makes answers [AppendEventResult.ClaimLost]; a
+ * worker ahead of it keeps a dead lease alive too long for §7's sweep.
  *
  * Status is written in exactly one direction here: [claimNext] moves a row
  * `queued → running`. Nothing in this store writes `completed` or `failed`:
  * §5's terminal frames are committed inside the worker's wider persistence
  * transaction, with the card and the history entry, and that transaction is the
- * worker ticket's to open. Likewise the lease *renewal* §7 asks a live worker
- * for, and the sweep that re-queues an expired one, are worker work; the schema
- * and the fencing checks below are what makes them decidable.
+ * worker ticket's to open — which is why a production worker must not write a
+ * terminal event kind through [append] at all, as [LookupJobStore.append] spells
+ * out. Likewise the lease *renewal* §7 asks a live worker for, and the sweep that
+ * re-queues an expired one, are worker work; the schema and the fencing checks
+ * below are what makes them decidable.
  */
 @Repository
 class JooqLookupJobStore(dataSource: DataSource) : LookupJobStore {
@@ -101,6 +118,14 @@ class JooqLookupJobStore(dataSource: DataSource) : LookupJobStore {
     /** §5's terminal event names: the log's one terminal frame is one of these. */
     private val terminalEventTypes = LookupJobEventKind.entries.filter { it.terminal }.map { it.wireValue }
 
+    /**
+     * §3/§4's live job states, and the predicate of V8's
+     * `lookup_jobs_one_active_per_canonical_key`: the two states a submit's
+     * `lookup_in_progress` refusal is about, and the only two a job can be in while
+     * its canonical lookup key is still held.
+     */
+    private val activeJobStatuses = listOf(LookupJobStatus.QUEUED, LookupJobStatus.RUNNING).map { it.wireValue }
+
     override fun submit(owner: LookupOwnerId, key: String, request: LookupRequest): SubmitJobResult {
         val keyLength = PhraseNormalization.codePointLength(key)
         require(keyLength in 1..LookupJobStore.MAX_KEY_CODE_POINTS) {
@@ -111,63 +136,118 @@ class JooqLookupJobStore(dataSource: DataSource) : LookupJobStore {
             "the request's phrase normalizes to nothing, so it has no canonical lookup key"
         }
         val digest = LookupJobStore.requestDigest(request)
-        val jobId = UUID.randomUUID()
 
         return translatingFailures("the lookup job was not submitted") {
-            dsl.transactionResult { configuration ->
-                val tx = DSL.using(configuration)
+            var admitted: SubmitJobResult? = null
+            var attemptsRun = 0
+            while (admitted == null && attemptsRun < MAX_ADMISSION_ATTEMPTS) {
+                attemptsRun++
+                admitted = admit(Admission(owner, key, request, normalizedPhrase, digest, UUID.randomUUID()))
+            }
+            // The only way here is the race [admit] describes: every attempt was
+            // refused by a job that had already stopped being live by the time that
+            // same attempt read. Nothing was admitted and no key was bound, so what
+            // the caller is owed is §8's `storage_failure` — retryable, over a key it
+            // may still spend.
+            admitted ?: throw JooqDataAccessException(
+                "the admission of the key \"$key\" was run $MAX_ADMISSION_ATTEMPTS times and never found the job that refused it",
+            )
+        }
+    }
 
-                val admitted = tx.insertInto(jobs)
-                    .set(jobs.ID, jobId)
-                    .set(jobs.OWNER_ID, owner.value)
-                    .set(jobs.IDEMPOTENCY_KEY, key)
-                    .set(jobs.PHRASE, request.phrase)
-                    .set(jobs.NORMALIZED_PHRASE, normalizedPhrase)
-                    .set(jobs.SOURCE_LANGUAGE, request.sourceLanguage.wireValue)
-                    .set(jobs.TARGET_LANGUAGES, request.targetLanguages.map { it.wireValue }.toTypedArray())
-                    .set(jobs.REQUEST_DIGEST, digest)
-                    .set(jobs.STATUS, LookupJobStatus.QUEUED.wireValue)
-                    .set(jobs.ATTEMPT, 0)
-                    .set(jobs.CREATED_AT, databaseNow)
-                    .set(jobs.UPDATED_AT, databaseNow)
-                    .onConflict(jobs.OWNER_ID, jobs.IDEMPOTENCY_KEY)
-                    .doNothing()
-                    .execute()
+    /**
+     * One admission transaction (§3's Admission): the insert under every unique rule
+     * of the table, then — when the insert was skipped — the read that says which
+     * rule skipped it.
+     *
+     * `ON CONFLICT DO NOTHING` carries no conflict target because two rules can
+     * refuse this insert, and the insert cannot tell them apart: the UNIQUE
+     * (owner, key) pair, and V8's partial UNIQUE index that keeps one `queued` or
+     * `running` job per canonical lookup key. Zero rows is PostgreSQL's settled
+     * answer for either — it waits out an in-flight insert of a conflicting row
+     * before reporting the skip — so [resolvedAgainst] is the decision, not a guess
+     * from an error code.
+     *
+     * `null` is the one case no read can name: a row that was still live when this
+     * transaction's insert was refused and went terminal — §5's commit, or §7's
+     * sweep — before this transaction's own read looked at it. Nothing was written
+     * and no key was bound, so the caller may run the whole admission again.
+     */
+    private fun admit(admission: Admission): SubmitJobResult? =
+        dsl.transactionResult { configuration ->
+            val tx = DSL.using(configuration)
 
-                if (admitted == 1) {
-                    // §5's first event of an admitted job, in the admission
-                    // transaction itself: this job now has a log whatever else
-                    // this transaction's statements did.
-                    writeEvent(
-                        tx,
-                        LookupJobEventData(
-                            LookupJobEventKind.ACCEPTED,
-                            acceptedPayload(jobId),
-                        ),
-                        jobId,
-                        sequenceAfter(tx, jobId),
-                    )
-                    val admittedJob = checkNotNull(readJob(tx, jobs.ID.eq(jobId))) {
-                        "the job this transaction inserted is not readable after the insert"
-                    }.job
-                    SubmitJobResult.Created(admittedJob)
-                } else {
-                    // Zero rows from `ON CONFLICT DO NOTHING` is PostgreSQL's
-                    // answer for "the pair already exists in a committed row",
-                    // so the job the key is bound to is readable here.
-                    val bound = checkNotNull(readJob(tx, jobs.OWNER_ID.eq(owner.value).and(jobs.IDEMPOTENCY_KEY.eq(key)))) {
-                        "the idempotency key was bound to no job of this owner after the insert was skipped"
-                    }
-                    if (bound.requestDigest == digest) {
-                        SubmitJobResult.Replay(bound.job)
-                    } else {
-                        // §8's idempotency_conflict: the job keeps everything it
-                        // had, and nothing below runs because no write follows.
-                        SubmitJobResult.IdempotencyConflict(bound.job)
-                    }
-                }
+            val inserted = tx.insertInto(jobs)
+                .set(jobs.ID, admission.jobId)
+                .set(jobs.OWNER_ID, admission.owner.value)
+                .set(jobs.IDEMPOTENCY_KEY, admission.key)
+                .set(jobs.PHRASE, admission.request.phrase)
+                .set(jobs.NORMALIZED_PHRASE, admission.normalizedPhrase)
+                .set(jobs.SOURCE_LANGUAGE, admission.request.sourceLanguage.wireValue)
+                .set(jobs.TARGET_LANGUAGES, admission.request.targetLanguages.map { it.wireValue }.toTypedArray())
+                .set(jobs.REQUEST_DIGEST, admission.digest)
+                .set(jobs.STATUS, LookupJobStatus.QUEUED.wireValue)
+                .set(jobs.ATTEMPT, 0)
+                .set(jobs.CREATED_AT, databaseNow)
+                .set(jobs.UPDATED_AT, databaseNow)
+                .onConflictDoNothing()
+                .execute()
+
+            if (inserted != 1) {
+                resolvedAgainst(tx, admission)
+            } else {
+                // §5's first event of an admitted job, in the admission
+                // transaction itself: this job now has a log whatever else
+                // this transaction's statements did.
+                writeEvent(
+                    tx,
+                    LookupJobEventData(
+                        LookupJobEventKind.ACCEPTED,
+                        acceptedPayload(admission.jobId),
+                    ),
+                    admission.jobId,
+                    sequenceAfter(tx, admission.jobId),
+                )
+                val admittedJob = checkNotNull(readJob(tx, jobs.ID.eq(admission.jobId))) {
+                    "the job this transaction inserted is not readable after the insert"
+                }.job
+                SubmitJobResult.Created(admittedJob)
             }
         }
+
+    /**
+     * What a skipped admission means, decided by reading §3's two rows in §3's
+     * order: its known-key rows first, then its unknown-key row. `null` is the
+     * third answer — nothing here can say what refused the insert.
+     */
+    private fun resolvedAgainst(tx: DSLContext, admission: Admission): SubmitJobResult? {
+        // A key this owner has spent resolves against the job it is bound to no
+        // matter which rule skipped the insert, so it is read first.
+        val bound = readJob(tx, jobs.OWNER_ID.eq(admission.owner.value).and(jobs.IDEMPOTENCY_KEY.eq(admission.key)))
+        if (bound != null) {
+            return if (bound.requestDigest == admission.digest) {
+                SubmitJobResult.Replay(bound.job)
+            } else {
+                // §8's idempotency_conflict: the job keeps everything it had,
+                // and nothing below runs because no write follows.
+                SubmitJobResult.IdempotencyConflict(bound.job)
+            }
+        }
+
+        // §3's unknown-key row: the canonical lookup key already names a live job,
+        // whose owner may or may not be this one. V8's partial UNIQUE index is what
+        // makes this one read and not a choice between candidates.
+        val active = readJob(
+            tx,
+            jobs.SOURCE_LANGUAGE.eq(admission.request.sourceLanguage.wireValue)
+                .and(jobs.NORMALIZED_PHRASE.eq(admission.normalizedPhrase))
+                .and(jobs.STATUS.`in`(activeJobStatuses)),
+        ) ?: return null
+
+        // §3: the job is named only to the owner who can follow it. §4's ordered
+        // check answers any other caller 403, so naming it would leak a job that
+        // caller cannot read.
+        return SubmitJobResult.LookupInProgress(active.job.id.takeIf { active.job.owner == admission.owner })
     }
 
     override fun claimNext(now: Instant): JobClaim? {
@@ -365,7 +445,10 @@ class JooqLookupJobStore(dataSource: DataSource) : LookupJobStore {
      * own rollback, inside a transaction), outside Spring's DAO hierarchy. The
      * job routes' storage verdict — 503 `storage_failure` (§8) — is decided on
      * that hierarchy, so the failure is translated at this boundary rather than
-     * leaking a jOOQ type into the HTTP layer.
+     * leaking a jOOQ type into the HTTP layer. [submit] raises the same type itself
+     * when its admission cannot be decided at all (see [admit]), so that verdict —
+     * §8's `storage_failure`, retryable, over a key that was never bound — travels
+     * the same path as a failed statement instead of becoming a different one.
      */
     private fun <T> translatingFailures(task: String, statements: () -> T): T =
         try {
@@ -378,4 +461,32 @@ class JooqLookupJobStore(dataSource: DataSource) : LookupJobStore {
 
     /** A stored job plus the one field [submit] compares and never reports. */
     private data class StoredJob(val job: LookupJob, val requestDigest: String)
+
+    /**
+     * One admission attempt: everything §3's Admission writes, in both forms the
+     * table wants it — [request] as submitted, and the canonical values derived from
+     * it ([normalizedPhrase] and [digest]) — plus the id this attempt would insert, so
+     * a retried admission is a whole new unit of work over a row of its own rather
+     * than a second look at a row it already failed on.
+     */
+    private data class Admission(
+        val owner: LookupOwnerId,
+        val key: String,
+        val request: LookupRequest,
+        val normalizedPhrase: String,
+        val digest: String,
+        val jobId: UUID,
+    )
+
+    private companion object {
+        /**
+         * How often [submit] runs its admission before giving up on it. Only the race
+         * [admit] describes reaches a second attempt, and every attempt is one short
+         * transaction that writes nothing, so a few runs outlast the terminal commit or
+         * sweep that beat the first read — and the bound is what makes a contention
+         * this ledger cannot explain end as §8's `storage_failure` instead of a loop no
+         * caller can bound.
+         */
+        const val MAX_ADMISSION_ATTEMPTS = 3
+    }
 }

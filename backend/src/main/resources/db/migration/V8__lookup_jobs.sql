@@ -7,18 +7,27 @@
 -- between tables:
 --
 --   owner_id + idempotency_key   §3's idempotency scope. This table only ever
---                              backs `POST /api/v1/lookup-jobs`, so the route
---                              half of §3's (device token, route, key) triple is
---                              the table itself and the owner column carries the
---                              token half; the UNIQUE pair is therefore exactly
---                              the scope, and no caller can spend another
---                              caller's key.
+--                              backs `POST /api/v1/lookup-jobs`, so the UNIQUE
+--                              pair is exactly the scope §3 states for that
+--                              route, and no caller can spend another caller's
+--                              key. owner_id is the principal-shaped owner the
+--                              ticket types submit with; §3 and §4 identify a
+--                              caller to these routes by a digest of the
+--                              client-generated device token, and nothing here
+--                              fixes how that token becomes this owner — the
+--                              route ticket has to settle the mapping before any
+--                              route admits a job.
 --   phrase / normalized_phrase / source_language / target_languages
 --                              the accepted request, §3's field-by-field
 --                              comparison inputs: the spelling as submitted and
 --                              the canonical form kept apart the way V1 keeps
 --                              them apart, and the target list as a text array
 --                              because §3 makes target order part of the request.
+--                              `source_language` with `normalized_phrase` is that
+--                              canonical lookup key — the pair V1's
+--                              card_documents is keyed on — and one active job
+--                              per pair is what §3's `lookup_in_progress` refusal
+--                              is made of.
 --   request_digest             §3's canonical digest of those comparison fields,
 --                              so an equivalence check is one digest comparison
 --                              and a changed request cannot be mistaken for a
@@ -42,9 +51,12 @@
 
 CREATE TABLE lookup_jobs (
     id uuid PRIMARY KEY,
-    -- The §4 owner, carried from the first insert so every scoped read filters
-    -- on it the way V4's history rows do; a job with no owner is unclaimable by
-    -- §4's ordered check, so this column is never null.
+    -- The owner the ticket types submit and the scoped reads with, carried from
+    -- the first insert so every scoped read filters on it the way V4's history
+    -- rows do; a job with no owner is unreadable by §4's ordered check, so this
+    -- column is never null. §3 and §4 identify a job's caller by a digest of the
+    -- client-generated device token, which the route stores with the row; how the
+    -- token becomes this owner is the route ticket's to settle, not this table's.
     owner_id uuid NOT NULL,
     idempotency_key text NOT NULL,
     phrase text NOT NULL,
@@ -93,6 +105,16 @@ CREATE TABLE lookup_jobs (
 -- a terminal job and a budget-spent job out of it entirely.
 CREATE INDEX lookup_jobs_queue ON lookup_jobs (created_at, id)
     WHERE status = 'queued' AND attempt < 2;
+
+-- §3's `lookup_in_progress`: a submit with an unused key is refused while another
+-- job for the same canonical lookup key is `queued` or `running`, under any owner,
+-- so one phrase can never hold two live jobs and two paid provider calls. The
+-- predicate is what makes it a rule about *live* jobs only — the first job to go
+-- terminal leaves its canonical key free for the next submit, which is the point
+-- of §3's "wait and resubmit with a new key" row — and leading with
+-- source_language keeps it the same key V1's card_documents is keyed on.
+CREATE UNIQUE INDEX lookup_jobs_one_active_per_canonical_key ON lookup_jobs (source_language, normalized_phrase)
+    WHERE status IN ('queued', 'running');
 
 CREATE TABLE lookup_job_events (
     -- The purge path (§6) deletes the job row, and the log goes with it: the

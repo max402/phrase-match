@@ -53,7 +53,9 @@ import org.testcontainers.junit.jupiter.Testcontainers
  * What it proves:
  *
  * - AC1 — two equal submissions under owner A and key K, racing on two
- *   connections, leave one job row and one initial event;
+ *   connections, leave one job row and one initial event, and two submissions racing
+ *   under two different keys for one canonical lookup key leave one job and one
+ *   initial event as well, the other submit refused with nothing written;
  * - AC2 — two claims racing for the one pending row award exactly one active
  *   claim, and the row names the winner's token;
  * - AC3 — a stale claim appends nothing and leaves the event count unchanged,
@@ -61,18 +63,26 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *   lapsed lease is refused even while the row still carries its token);
  * - AC4 — event numbers 1, 2, 3 read with `after = 2` answer event 3 only;
  * - admission is one transaction: a submit whose `accepted` event cannot be
- *   written leaves no job either, and the rolled-back key is spendable again;
- * - §3's idempotency scope is the owner — one key under two owners is two jobs,
- *   an equal request replays, a changed one conflicts without changing the job,
- *   and the schema itself refuses a second row for one (owner, key) pair;
+ *   written leaves no job either, and the rolled-back key is spendable again, and an
+ *   admission that cannot say which rule refused it is retried a bounded number of
+ *   times and then answered as §8's `storage_failure` over a key that stayed unspent;
+ * - §3's other 409 — an unused key whose canonical lookup key holds a live job is
+ *   refused, naming that job to its own owner and withholding it from another, writing
+ *   nothing at all, and freeing the key for the next submit once the job is terminal;
+ * - §3's idempotency scope is the owner — one key string under two owners is two jobs
+ *   for two canonical keys, an equal request replays, a changed one conflicts without
+ *   changing the job, and the schema itself refuses a second row for one (owner, key)
+ *   pair;
  * - §7's lease: 60 seconds from the claim's own instant, claims take the oldest
  *   job first, and two claims are the whole budget;
  * - §5's log: numbers 1..n with no gaps, nothing after the one terminal frame,
  *   another job's numbers never join a read, a payload round-trips as the bytes it
  *   was written with, and deleting the job takes its log with it;
  * - the schema refuses an unknown job state, a third claim's attempt value, an
- *   unpaired lease, a zero event number, an unknown event name, and a second
- *   terminal frame.
+ *   unpaired lease, a zero event number, an unknown event name, a second terminal
+ *   frame, and a second live job for one canonical lookup key — while that key stays
+ *   free for another source language, and takes the next live job once the first is
+ *   terminal.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
 @Testcontainers
@@ -147,6 +157,32 @@ class LookupJobStoreIntegrationTest {
             listOf("Created", "Replay"),
             results.map { result -> requireNotNull(result::class.simpleName) }.sorted(),
         ) { "one submit admits the job and the other replays the job that transaction committed" }
+    }
+
+    /**
+     * §3's other submit race, on two real connections: two submissions arriving at the
+     * same instant under two different keys — two owners, so neither can follow the
+     * other's job — are decided by the database and not by whichever read happened to
+     * run first. V8's one-live-job-per-canonical-key index admits one insert, the
+     * other waits for it and resolves against the job that committed, so one phrase
+     * leaves the race with one live job, one `accepted` event and one provider call to
+     * pay for.
+     */
+    @Test
+    @Timeout(value = 120, unit = TimeUnit.SECONDS)
+    fun concurrentSubmissionsUnderDifferentKeysForOneCanonicalKeyAdmitOneJobAndRefuseTheOther() {
+        val request = lookupRequest("gh153 race two keys делать из мухи слона")
+        val left = storeOnOwnConnection()
+        val right = storeOnOwnConnection()
+
+        val results = racing(listOf({ left.submit(newOwner(), newKey(), request) }, { right.submit(newOwner(), newKey(), request) }))
+        val outcome = results.map { result -> requireNotNull(result::class.simpleName) }
+
+        assertEquals(1, countRows("lookup_jobs")) { "one canonical key leaves the race with one live job, got $outcome" }
+        assertEquals(1, countRows("lookup_job_events")) { "only the admitted job carries an accepted event" }
+        assertEquals(1, results.filterIsInstance<SubmitJobResult.Created>().size) { "one submit admits a job, got $outcome" }
+        assertEquals(1, results.filterIsInstance<SubmitJobResult.LookupInProgress>().size) { "the other resolves against the job that committed, got $outcome" }
+        assertNull(results.filterIsInstance<SubmitJobResult.LookupInProgress>().single().jobId) { "the refused submit is another owner's, so §3 withholds the job id" }
     }
 
     // ------------------------------------------------------------------ AC2
@@ -310,19 +346,95 @@ class LookupJobStoreIntegrationTest {
     }
 
     /**
+     * §3's other 409: an unused key whose canonical lookup key already names a live
+     * job is refused instead of admitted, because two live jobs for one phrase are two
+     * paid provider calls for one answer. The refusal names the active job to the owner
+     * who can follow it with its own token, and it admits nothing — no job row, no
+     * event — while the job it refused keeps its status, lease and clocks. Both live
+     * states hold a canonical key: `queued`, and `running` under a claim.
+     */
+    @Test
+    fun anUnusedKeyIsRefusedWhileTheOwnersOwnJobForThatCanonicalKeyIsLive() {
+        val owner = newOwner()
+        val waitingKey = newKey()
+        val request = lookupRequest("gh153 in progress own owner делать из мухи слона")
+        val active = admittedJob(request.phrase, owner)
+        val queuedRow = jobRow(active.id)
+
+        val refused = jobStore.submit(owner, waitingKey, request)
+
+        assertEquals(SubmitJobResult.LookupInProgress(active.id), refused) { "§3 names the active job to the owner who can follow it" }
+        assertEquals(1, countRows("lookup_jobs")) { "the refusal admits no job" }
+        assertEquals(1, countRows("lookup_job_events")) { "the refusal appends no event" }
+        assertEquals(queuedRow, jobRow(active.id)) { "the refused job keeps the status, lease and clocks it had" }
+
+        val claim = requireNotNull(jobStore.claimNext(Instant.now()))
+        assertEquals(active.id, claim.jobId)
+        assertEquals("running", jobRow(active.id).status)
+        val whileRunning = jobStore.submit(newOwner(), newKey(), request)
+        assertTrue(whileRunning is SubmitJobResult.LookupInProgress) { "a claimed job holds its canonical key too" }
+        assertEquals(1, countRows("lookup_jobs")) { "the running job is still the only live job for that key" }
+        assertEquals(1, countRows("lookup_job_events")) { "and a refusal against it writes nothing either" }
+    }
+
+    /**
+     * The same refusal under another owner withholds the job: §3 gives a caller that
+     * cannot reach the active job the same 409 with no `jobId`, because naming a job
+     * §4's ordered check would answer `403` tells a stranger that the job exists.
+     */
+    @Test
+    fun anUnusedKeyUnderAnotherOwnerIsRefusedWithoutNamingTheActiveJob() {
+        val phrase = "gh153 in progress other owner делать из мухи слона"
+        val active = admittedJob(phrase)
+
+        val refusal = jobStore.submit(newOwner(), newKey(), lookupRequest(phrase)) as SubmitJobResult.LookupInProgress
+
+        assertNull(refusal.jobId) { "§3 withholds a job this caller cannot follow" }
+        assertEquals("queued", jobRow(active.id).status) { "the job that refused it is still live and still its own" }
+        assertEquals(1, countRows("lookup_jobs")) { "the refusal admits no job for the other owner either" }
+        assertEquals(1, countRows("lookup_job_events"))
+        assertEquals(1, countRowsWhere("lookup_jobs", "status IN ('queued', 'running')")) { "one live job for the canonical key, not two" }
+    }
+
+    /**
+     * The refusal is about live jobs only. Once the active job is terminal its
+     * canonical key is free again, and a key a refusal left unbound is still spendable
+     * afterwards — §3 keeps every refusal before admission unbound, which is what makes
+     * its "wait and resubmit with a new key" row work at all.
+     */
+    @Test
+    fun aTerminalJobFreesItsCanonicalKeyAndTheRefusedKeyIsSpentByTheNextSubmit() {
+        val owner = newOwner()
+        val waitingKey = newKey()
+        val request = lookupRequest("gh153 terminal frees key делать из мухи слона")
+        val active = admittedJob(request.phrase, owner)
+
+        assertEquals(SubmitJobResult.LookupInProgress(active.id), jobStore.submit(owner, waitingKey, request))
+        finalizeAsCompleted(active.id)
+
+        val created = jobStore.submit(owner, waitingKey, request) as SubmitJobResult.Created
+        assertEquals(2, countRows("lookup_jobs")) { "the key the refusal left unbound is spent by the next submit, once the canonical key is free" }
+        assertEquals(1, countRowsWhere("lookup_jobs", "status = 'completed'")) { "the job that blocked it stays terminal" }
+        assertEquals("""{"jobId":"${created.job.id}"}""", rawEvents(created.job.id).single().payload) { "the new job carries its own accepted event" }
+    }
+
+    /**
      * §3's idempotency scope is the caller: one key string under another owner is
-     * a fresh key and its own job, and each owner's resubmission still replays
-     * its own job rather than the other's.
+     * a fresh key and its own job, and each owner's resubmission still replays its
+     * own job rather than the other's. The two submissions are for two different
+     * canonical lookup keys, because §3's other rule — one live job per canonical
+     * key, under any owner — is what refuses two jobs for one phrase, not the key.
      */
     @Test
     fun anIdempotencyKeyIsScopedToItsOwnerSoAnotherOwnerStartsItsOwnJob() {
         val ownerA = newOwner()
         val ownerB = newOwner()
         val key = newKey()
-        val request = lookupRequest("gh153 scoped делать из мухи слона")
+        val requestA = lookupRequest("gh153 scoped owner A делать из мухи слона")
+        val requestB = lookupRequest("gh153 scoped owner B делать из мухи слона")
 
-        val first = jobStore.submit(ownerA, key, request)
-        val second = jobStore.submit(ownerB, key, request)
+        val first = jobStore.submit(ownerA, key, requestA)
+        val second = jobStore.submit(ownerB, key, requestB)
         val firstJob = (first as SubmitJobResult.Created).job
         val secondJob = (second as SubmitJobResult.Created).job
 
@@ -330,8 +442,10 @@ class LookupJobStoreIntegrationTest {
         assertEquals(2, countRows("lookup_jobs"))
         assertEquals("""{"jobId":"${firstJob.id}"}""", rawEvents(firstJob.id).single().payload) { "each admitted job carries its own accepted event" }
         assertEquals("""{"jobId":"${secondJob.id}"}""", rawEvents(secondJob.id).single().payload)
-        assertEquals(firstJob.id, jobIdOf(jobStore.submit(ownerA, key, request))) { "owner A's resubmission replays owner A's job" }
-        assertEquals(secondJob.id, jobIdOf(jobStore.submit(ownerB, key, request)))
+        assertEquals(firstJob.id, jobIdOf(jobStore.submit(ownerA, key, requestA))) { "owner A's resubmission replays owner A's job" }
+        assertEquals(secondJob.id, jobIdOf(jobStore.submit(ownerB, key, requestB)))
+        assertEquals(2, countRows("lookup_jobs")) { "the two resubmissions created no job" }
+        assertEquals(2, countRows("lookup_job_events")) { "the two resubmissions wrote no event" }
     }
 
     /**
@@ -360,6 +474,58 @@ class LookupJobStoreIntegrationTest {
 
         val retried = jobStore.submit(owner, key, request)
         assertTrue(retried is SubmitJobResult.Created) { "a rolled-back admission leaves the key unused, so it may be spent again" }
+    }
+
+    /**
+     * The one thing an admission can decide and still not explain: its insert was
+     * skipped by a job that stopped being live before the same transaction read it
+     * (§5's commit or §7's sweep beat the read). A temporary partial UNIQUE index
+     * manufactures that state — a `completed` job holds the temporary index's
+     * canonical key, so the insert is skipped, while §3's own live-job rule sees
+     * nothing to name — and a statement trigger on the job insert counts the attempts,
+     * because a sequence's values are not rolled back with the transaction that took
+     * them.
+     *
+     * The answer has to be bounded, has to be a storage verdict, and has to leave
+     * nothing behind: three admissions, each its own transaction with its own insert,
+     * then §8's `storage_failure` over a ledger that gained no job and no event, with
+     * the key still unspent. A retry loop that never ended would never raise what this
+     * asserts, so the same exception is also the proof that the bound exists.
+     */
+    @Test
+    @Timeout(value = 120, unit = TimeUnit.SECONDS)
+    fun anAdmissionThatCannotSayWhatRefusedItIsRetriedThenAnsweredAsAStorageFailure() {
+        val owner = newOwner()
+        val key = newKey()
+        val request = lookupRequest("gh153 undecided admission делать из мухи слона")
+        val terminal = admittedJob(request.phrase, owner)
+        // Out of V8's live-job index, so V8 alone would admit this submit: only the
+        // temporary index below can refuse it.
+        finalizeAsCompleted(terminal.id)
+
+        jdbc.execute("CREATE SEQUENCE gh153_admission_attempts START 1")
+        jdbc.execute("CREATE FUNCTION gh153_note_admission_attempt() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN PERFORM nextval('gh153_admission_attempts'); RETURN NULL; END; \$\$")
+        jdbc.execute("CREATE TRIGGER gh153_admission_attempt BEFORE INSERT ON lookup_jobs FOR EACH STATEMENT EXECUTE FUNCTION gh153_note_admission_attempt()")
+        jdbc.execute("CREATE UNIQUE INDEX gh153_admission_always_conflicts ON lookup_jobs (source_language, normalized_phrase) WHERE status <> 'failed'")
+        try {
+            assertThrows<DataAccessException> { jobStore.submit(owner, key, request) }
+
+            // The first value this session draws from the sequence is one past every
+            // value the failed attempts already drew, so the difference is the number
+            // of inserts the store ran.
+            val attempts = checkNotNull(jdbc.queryForObject("SELECT nextval('gh153_admission_attempts')", Long::class.java)) - 1L
+            assertEquals(3L, attempts) { "the admission is run a bounded number of times, each one its own transaction and insert" }
+            assertEquals(1, countRows("lookup_jobs")) { "an admission that cannot be decided admits no job" }
+            assertEquals(1, countRows("lookup_job_events")) { "and writes no event" }
+        } finally {
+            jdbc.execute("DROP TRIGGER gh153_admission_attempt ON lookup_jobs")
+            jdbc.execute("DROP FUNCTION gh153_note_admission_attempt()")
+            jdbc.execute("DROP INDEX gh153_admission_always_conflicts")
+            jdbc.execute("DROP SEQUENCE gh153_admission_attempts")
+        }
+
+        val after = jobStore.submit(owner, key, request)
+        assertTrue(after is SubmitJobResult.Created) { "every failed attempt left the key unspent, as §3 says a refusal before admission must" }
     }
 
     /** §3's key rules at the seam's own door: an empty or over-long key is refused, and so is a phrase with no canonical key. */
@@ -505,13 +671,10 @@ class LookupJobStoreIntegrationTest {
             jdbc.update("INSERT INTO lookup_job_events (job_id, seq, event_type, payload, recorded_at) VALUES (?, 0, 'progress', '{}', CURRENT_TIMESTAMP)", job.id)
         }
         // §3's scope at the constraint itself: another job id under the same
-        // (owner, key) pair has no place in the table.
+        // (owner, key) pair has no place in the table. The row is for a different
+        // phrase, so nothing but the pair itself can refuse it.
         assertThrows<DataIntegrityViolationException> {
-            jdbc.update(
-                "INSERT INTO lookup_jobs (id, owner_id, idempotency_key, phrase, normalized_phrase, source_language, target_languages, request_digest, status, attempt, created_at, updated_at) " +
-                    "VALUES (?, ?, ?, ?, ?, ?, ARRAY['de','en']::text[], ?, 'queued', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-                UUID.randomUUID(), row.ownerId, row.idempotencyKey, "gh153 schema делать из мухи слона", "gh153 schema делать из мухи слона", "ru", "0".repeat(64),
-            )
+            insertJobRowDirectly(UUID.randomUUID(), row.ownerId, row.idempotencyKey, "gh153 schema another phrase", "ru")
         }
         assertEquals(jobRow(job.id), row) { "every refused statement wrote nothing" }
 
@@ -527,6 +690,38 @@ class LookupJobStoreIntegrationTest {
         }
         assertEquals(listOf(1L, 2L), rawEvents(job.id).map { it.sequence }) { "the refused second terminal frame left nothing behind" }
         assertEquals(1, countRows("lookup_jobs")) { "none of the refused statements created a job" }
+    }
+
+    /**
+     * §3's one live job per canonical lookup key at the index itself, driven past it
+     * with direct rows: a second `queued` row for one `(source_language,
+     * normalized_phrase)` is refused whatever its owner and key, the same phrase under
+     * another source language is another canonical key and takes its own row, and the
+     * predicate keeps the rule about live jobs only — the same pair takes a second live
+     * row once the first is terminal, which is where §3's "wait and resubmit with a new
+     * key" finally rests.
+     */
+    @Test
+    fun theSchemaKeepsOneLiveJobPerCanonicalKeyAndFreesTheKeyWhenTheJobTurnsTerminal() {
+        val phrase = "gh153 one active делать из мухи слона"
+        val job = admittedJob(phrase)
+
+        assertThrows<DataIntegrityViolationException> {
+            insertJobRowDirectly(UUID.randomUUID(), newOwner().value, newKey(), phrase, "ru")
+        }
+        assertEquals(1, countRows("lookup_jobs")) { "the refused second live job left nothing behind" }
+
+        // Another source language is another canonical key, the same pair of columns
+        // V1's card_documents is keyed on.
+        assertEquals(1, insertJobRowDirectly(UUID.randomUUID(), newOwner().value, newKey(), phrase, "de"))
+        assertEquals(2, countRows("lookup_jobs"))
+        assertEquals(2, countRowsWhere("lookup_jobs", "status IN ('queued', 'running')")) { "both live rows hold their own canonical key" }
+
+        finalizeAsCompleted(job.id)
+        assertEquals(1, insertJobRowDirectly(UUID.randomUUID(), newOwner().value, newKey(), phrase, "ru")) { "a terminal job no longer holds its canonical key" }
+        assertEquals(3, countRows("lookup_jobs"))
+        assertEquals(1, countRowsWhere("lookup_jobs", "source_language = 'ru' AND status IN ('queued', 'running')")) { "one live job per canonical key, still" }
+        assertEquals(1, countRows("lookup_job_events")) { "rows written straight in carry no log: only the admitted job has one" }
     }
 
     /** §6's purge deletes the job row, and the whole log goes with it. */
@@ -552,9 +747,9 @@ class LookupJobStoreIntegrationTest {
 
     private fun newKey() = "gh153-" + UUID.randomUUID()
 
-    /** Submits under a fresh owner and key and returns the admitted job. */
-    private fun admittedJob(phrase: String): LookupJob {
-        val result = jobStore.submit(newOwner(), newKey(), lookupRequest(phrase))
+    /** Submits under [owner] and a fresh key and returns the admitted job. */
+    private fun admittedJob(phrase: String, owner: LookupOwnerId = newOwner()): LookupJob {
+        val result = jobStore.submit(owner, newKey(), lookupRequest(phrase))
         return (result as SubmitJobResult.Created).job
     }
 
@@ -563,7 +758,35 @@ class LookupJobStoreIntegrationTest {
         is SubmitJobResult.Created -> result.job.id
         is SubmitJobResult.Replay -> result.job.id
         is SubmitJobResult.IdempotencyConflict -> result.job.id
+        is SubmitJobResult.LookupInProgress -> result.jobId ?: error("the refusal named no job, so it has no job id to report")
     }
+
+    /**
+     * §5 and §7's terminal commit is the worker ticket's, so the suite ends a job's
+     * life with the statement that operation settles the row with — status
+     * `completed` and its lease cleared — which is also what leaves the job's
+     * canonical lookup key free for the next submit. No store method writes a
+     * terminal status.
+     */
+    private fun finalizeAsCompleted(jobId: UUID) {
+        jdbc.update(
+            "UPDATE lookup_jobs SET status = 'completed', lease_token = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            jobId,
+        )
+    }
+
+    /**
+     * One `queued` job row written straight into V8 with the columns a submit
+     * fills. The suite needs rows the store cannot produce: a second live job on a
+     * canonical key the store would refuse, one under a source language no request
+     * type can carry, and one whose key pair duplicates another's.
+     */
+    private fun insertJobRowDirectly(id: UUID, ownerId: UUID, key: String, normalizedPhrase: String, sourceLanguage: String): Int =
+        jdbc.update(
+            "INSERT INTO lookup_jobs (id, owner_id, idempotency_key, phrase, normalized_phrase, source_language, target_languages, request_digest, status, attempt, created_at, updated_at) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ARRAY['de','en']::text[], ?, 'queued', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+            id, ownerId, key, normalizedPhrase, normalizedPhrase, sourceLanguage, "0".repeat(64),
+        )
 
     /**
      * The one claim in a claim list that must hold exactly one; the message names
