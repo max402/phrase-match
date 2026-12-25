@@ -150,7 +150,7 @@ public struct IdentityClient: Sendable {
         let raw = baseURLString
             ?? ProcessInfo.processInfo.environment[PhraseMatchClient.baseURLEnvironmentKey]
             ?? PhraseMatchClient.defaultBaseURLString
-        self.init(baseURL: try PhraseMatchClient.validatedBaseURL(raw),
+        self.init(baseURL: try Self.validatedBaseURL(raw),
                   session: session,
                   requestDeadline: PhraseMatchClient.resourceDeadline,
                   rejectsRedirects: true)
@@ -165,10 +165,21 @@ public struct IdentityClient: Sendable {
         let raw = baseURLString
             ?? ProcessInfo.processInfo.environment[PhraseMatchClient.baseURLEnvironmentKey]
             ?? PhraseMatchClient.defaultBaseURLString
-        self.init(baseURL: try PhraseMatchClient.validatedBaseURL(raw),
+        self.init(baseURL: try Self.validatedBaseURL(raw),
                   session: session,
                   requestDeadline: requestDeadline,
                   rejectsRedirects: rejectsRedirects)
+    }
+
+    /// Reuse `PhraseMatchClient`'s loopback check, but surface a refusal as
+    /// this client's own `invalidBaseURL` so a caller catching
+    /// `IdentityClientError` sees the rejected string.
+    private static func validatedBaseURL(_ raw: String) throws -> URL {
+        do {
+            return try PhraseMatchClient.validatedBaseURL(raw)
+        } catch PhraseMatchClientError.invalidBaseURL(let rejected) {
+            throw IdentityClientError.invalidBaseURL(rejected)
+        }
     }
 
     /// The one designated initializer: the deadline is stored as given, and

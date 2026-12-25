@@ -228,6 +228,28 @@ private let jsonHeaders = ["Content-Type": "application/json"]
         StubURLProtocol.reset()
     }
 
+    // MARK: Base URL validation
+
+    /// A refused base URL is this client's `invalidBaseURL`, carrying the
+    /// same raw string `PhraseMatchClient` rejected — a caller that catches
+    /// `IdentityClientError` must see the configuration error.
+    @Test func refusedBaseURLIsIdentityInvalidBaseURL() throws {
+        let raw = "https://pilot.example.org"
+        do {
+            _ = try IdentityClient(baseURLString: raw)
+            Issue.record("expected invalidBaseURL for \(raw)")
+        } catch IdentityClientError.invalidBaseURL(let rejected) {
+            #expect(rejected == raw)
+        }
+        do {
+            _ = try IdentityClient(baseURLString: raw,
+                                   requestDeadline: PhraseMatchClient.resourceDeadline)
+            Issue.record("expected invalidBaseURL for \(raw) on the test initializer")
+        } catch IdentityClientError.invalidBaseURL(let rejected) {
+            #expect(rejected == raw)
+        }
+    }
+
     // MARK: AC1 — anonymous creation
 
     /// AC1: `createAnonymous()` records exactly one POST to
