@@ -258,8 +258,15 @@ struct PanelAccountTests {
     /// Poll a condition on the main actor until it holds or the timeout
     /// elapses; the controller's account tasks run on the main actor, so
     /// suspending here lets them advance.
+    ///
+    /// The budget is generous on purpose: the whole Swift suite runs in
+    /// parallel, and when every suite starts at once the shared main actor
+    /// is congested enough that the controller's post-construction refresh
+    /// task has been observed taking well over 5 seconds on a hosted
+    /// runner before later tests clear the congestion. The condition is
+    /// still asserted; only the ceiling grew.
     private static func waitFor(_ description: String,
-                                timeout: TimeInterval = 5,
+                                timeout: TimeInterval = 30,
                                 until condition: @MainActor () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
