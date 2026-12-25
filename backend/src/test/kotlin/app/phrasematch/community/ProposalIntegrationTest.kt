@@ -15,11 +15,17 @@ import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.context.TestConfiguration
@@ -78,7 +84,9 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *   storing nothing; the exactly-200 code point label is the stored bound;
  * - AC4 (`repeatedSubmissionStoresOneRow`): the same pending proposal
  *   submitted twice answers 200 with the stored row and leaves one row; a
- *   different note is otherwise a new 201 proposal;
+ *   different note is otherwise a new 201 proposal. Overlapping identical
+ *   submits (`concurrentIdenticalSubmissionsStoreOneRow`) still leave one
+ *   pending row, one 201 and one 200;
  * - AC5 (`readReturnsOnlyTheCallersProposals`): the list answers the
  *   caller's own proposals newest first and never another account's.
  *
@@ -436,6 +444,44 @@ class ProposalIntegrationTest {
         assertEquals(2, countRows("community_proposals"), "the distinct proposal is stored beside the first")
     }
 
+    /**
+     * Two overlapping identical submits of one pending proposal: the sense
+     * row lock serializes them, so one answers 201, the other 200 with the
+     * same id, and exactly one row is stored.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    fun concurrentIdenticalSubmissionsStoreOneRow() {
+        val account = signInAccount("synthetic:writer-proposal-concurrent")
+        acceptTerms(account.credential)
+
+        val responses = runConcurrently(
+            List(2) {
+                Callable {
+                    postProposalResponse(
+                        account.credential,
+                        proposedSense,
+                        baseRevision = 1,
+                        label = "tighten the screws",
+                    )
+                }
+            },
+        )
+
+        val statuses = responses.map { it.status }.sorted()
+        assertEquals(
+            listOf(200, 201),
+            statuses,
+            "one overlapping submit creates the pending row and the other answers the stored row, got $statuses",
+        )
+        val ids = responses.map { mapper.readTree(it.contentAsByteArray).path("id").asLong() }.distinct()
+        assertEquals(1, ids.size, "both answers name the same stored proposal, got $ids")
+        responses.forEach { response ->
+            assertEquals("pending", mapper.readTree(response.contentAsByteArray).path("status").asText())
+        }
+        assertEquals(1, countRows("community_proposals"), "overlapping identical submissions leave exactly one row")
+    }
+
     // ── AC5: the list is the caller's own proposals, newest first ────────────
 
     @Test
@@ -583,6 +629,49 @@ class ProposalIntegrationTest {
             .andExpect(expectedStatus(expectStatus))
             .andReturn().response
         return mapper.readTree(response.contentAsByteArray)
+    }
+
+    /** One proposal POST that returns the raw response, for concurrent callers. */
+    private fun postProposalResponse(
+        credential: String,
+        senseId: UUID,
+        baseRevision: Long,
+        label: String,
+        note: String? = null,
+    ): MockHttpServletResponse {
+        val payload = mutableMapOf<String, Any>(
+            "senseId" to senseId.toString(),
+            "baseRevision" to baseRevision,
+            "label" to label,
+        )
+        if (note != null) payload["note"] = note
+        return mockMvc.perform(
+            post("/api/v1/proposals")
+                .header("Authorization", "Bearer $credential")
+                .contentType("application/json")
+                .content(mapper.writeValueAsString(payload)),
+        ).andReturn().response
+    }
+
+    /**
+     * Runs [calls] on one thread each, every thread waiting on one latch
+     * until the gate opens, so the two submits start together.
+     */
+    private fun runConcurrently(calls: List<Callable<MockHttpServletResponse>>): List<MockHttpServletResponse> {
+        val executor: ExecutorService = Executors.newFixedThreadPool(calls.size)
+        try {
+            val gate = CountDownLatch(1)
+            val futures = calls.map { call ->
+                executor.submit(Callable {
+                    gate.await(10, TimeUnit.SECONDS)
+                    call.call()
+                })
+            }
+            gate.countDown()
+            return futures.map { it.get(30, TimeUnit.SECONDS) }
+        } finally {
+            executor.shutdownNow()
+        }
     }
 
     /** One list GET with a `null` credential left headerless. */

@@ -27,12 +27,14 @@ import org.springframework.stereotype.Repository
  * Spring's hierarchy, so a jOOQ failure that never crosses it would leak.
  *
  * This is the [ProposalStore] implementation: stored facts and values only.
- * One submit is one jOOQ-managed transaction that reads the sense's row —
+ * One submit is one jOOQ-managed transaction that locks the sense's row —
  * its absence answers `null`, the 404 verdict — compares its revision with
  * the draft's base, checks for the still-pending duplicate, and inserts, in
- * the ticket's order; the verdicts (404, 409, 200, 201) stay the proposal
- * service's. The list is the caller's own rows, newest first under the
- * table's increasing identity, the way the comment thread pages.
+ * the ticket's order; the lock serializes overlapping identical submits so
+ * the second waits and sees the first pending row. The verdicts (404, 409,
+ * 200, 201) stay the proposal service's. The list is the caller's own rows,
+ * newest first under the table's increasing identity, the way the comment
+ * thread pages.
  *
  * Instants arrive already truncated to the microseconds `timestamptz` keeps
  * ([ProposalService] truncates them, as `CommunityService` does) and are
@@ -55,11 +57,15 @@ class JooqProposalStore(dataSource: DataSource) : ProposalStore {
 
                 // The sense's row is the ticket's 404 and 409 fact source:
                 // an id no row carries stores nothing, and the row's revision
-                // is the base the draft is compared against.
+                // is the base the draft is compared against. The lock holds
+                // that row through the duplicate check and the insert, so two
+                // overlapping identical submits cannot both miss the pending
+                // row: the second waits, then answers the first.
                 val senseRow = tx
                     .select(senses.REVISION)
                     .from(senses)
                     .where(senses.ID.eq(draft.senseId))
+                    .forUpdate()
                     .fetchOne()
                     ?: return@transactionResult null
                 val currentRevision = senseRow.get(senses.REVISION)
