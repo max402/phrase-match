@@ -524,5 +524,6 @@ class BackendSessionTest {
         override fun deviceHistory(): Flow<List<DeviceHistoryEntry>> = flowOf(emptyList())
         override suspend fun mergeServerHistory(page: HistoryPage) {}
         override fun serverHistory(): Flow<List<HistoryItem>> = flowOf(emptyList())
+        override suspend fun clearAll() {}
     }
 }

@@ -736,6 +736,11 @@ class AccountSessionManagerTest {
             restoreFailure?.let { throw it }
             return accountSession
         }
+
+        override suspend fun deleteAccount(credential: String) {
+            trace += "client deleteAccount $credential"
+            throw UnsupportedOperationException("the session owner deletes no account itself")
+        }
     }
 
     /** The session store under test is told about, recording into the same [trace]. */

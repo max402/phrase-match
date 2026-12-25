@@ -87,6 +87,14 @@ interface CardStore {
      *  not cached appears here all the same. Device history never appears
      *  here, and this flow never reflects another backend scope. */
     fun serverHistory(): Flow<List<HistoryItem>>
+
+    /** Remove every row this scope holds — the cached card snapshots, the
+     *  device history, and the cached server history — in one transaction,
+     *  leaving every other backend's rows untouched (GH-258). This is what an
+     *  account deletion runs: nothing of the deleted account remains on the
+     *  device, and the offline cards are lost with it. Calling it on an empty
+     *  scope succeeds having removed nothing. */
+    suspend fun clearAll()
 }
 
 /**

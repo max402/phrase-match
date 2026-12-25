@@ -481,6 +481,7 @@ class AccessibilityTest {
             AccountSection(
                 state = AccountUiState(configured = true),
                 onSignIn = {},
+                onDeleteAccount = {},
             )
         }
         assertOperable("account.signIn")
@@ -880,6 +881,7 @@ class AccessibilityTest {
             AccountSection(
                 state = AccountUiState(configured = true),
                 onSignIn = {},
+                onDeleteAccount = {},
             )
         }
         assertMinTarget("account.signIn")

@@ -27,7 +27,9 @@ import org.junit.Test
 // out of the envelopeError decoding, AC5 a 201 body without `credential`
 // ending as ClientFailure.InvalidResponse — plus the current route, the
 // wrong-status and unknown-field strictness, and a recognized envelope code
-// riding along on a non-success status.
+// riding along on a non-success status. GH-258's DELETE /api/v1/account is
+// proved as one confirmed DELETE with the Bearer credential and the exact
+// {"confirm":"DELETE"} body, and its non-success statuses as status verdicts.
 
 class OkHttpIdentityClientTest {
 
@@ -238,6 +240,59 @@ class OkHttpIdentityClientTest {
             ApiError("account_deletion_pending", "confirm to restore it", false),
             failure.error,
         )
+    }
+
+    // ---- GH-258 AC1: the deletion is one confirmed DELETE ------------------------
+
+    @Test
+    fun deleteAccountSendsOneConfirmedDelete() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(204))
+
+        client().deleteAccount("cred-1")
+
+        val request = takeRequest()
+        assertEquals("DELETE", request.method)
+        assertEquals("/pm/api/v1/account", request.url.encodedPath)
+        assertEquals("Bearer cred-1", request.getHeader("Authorization"))
+        assertEquals("""{"confirm":"DELETE"}""", request.body.readUtf8())
+        assertEquals("application/json", request.getHeader("Content-Type"))
+        // Exactly one DELETE: the client retries nothing and issues no
+        // follow-up call after the 204.
+        assertEquals(1, server.requestCount)
+    }
+
+    // ---- GH-258: the deletion's failure verdicts ----------------------------------
+
+    @Test
+    fun deleteAccountNonSuccessIsAnHttpVerdict() {
+        // The 503 a storage failure answers with, and the 401 of a credential
+        // the backend no longer knows: both are ClientFailure.Http classified
+        // by the status, and neither is retried.
+        server.enqueue(MockResponse().setResponseCode(503))
+        server.enqueue(MockResponse().setResponseCode(401))
+
+        val identity = client()
+        val unavailable = assertThrows(ClientFailure.Http::class.java) {
+            runBlocking { identity.deleteAccount("cred-1") }
+        }
+        assertEquals(503, unavailable.status)
+
+        val unauthorized = assertThrows(ClientFailure.Http::class.java) {
+            runBlocking { identity.deleteAccount("cred-1") }
+        }
+        assertEquals(401, unauthorized.status)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun deleteAccountSuccessThatIsNotNoContentIsInvalidResponse() = runBlocking {
+        // A 200 where the route answers 204 is not this route's success.
+        server.enqueue(MockResponse().setResponseCode(200))
+
+        assertThrows(ClientFailure.InvalidResponse::class.java) {
+            runBlocking { client().deleteAccount("cred-1") }
+        }
+        assertEquals(1, server.requestCount)
     }
 
     // ---- AC4: a 401 is an HTTP-status verdict ------------------------------------

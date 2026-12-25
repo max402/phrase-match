@@ -406,6 +406,10 @@ internal class FakeStore : CardStore {
 
     override fun serverHistory(): Flow<List<HistoryItem>> = flowOf(emptyList())
 
+    override suspend fun clearAll() {
+        throw UnsupportedOperationException("the lookup surface clears no scope")
+    }
+
     /** The device-history rows this scope holds, for asserting a row carries the
      *  text as submitted. */
     fun historyEntries(): List<DeviceHistoryEntry> = deviceHistory.value

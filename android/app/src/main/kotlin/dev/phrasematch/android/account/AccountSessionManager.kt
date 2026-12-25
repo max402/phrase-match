@@ -222,6 +222,16 @@ class AccountSessionManager(
         account
     }
 
+    /** Send this credential to the deletion route (GH-258), once, under the
+     *  [Mutex] — the deletion is a decision about this backend's session, so it
+     *  runs through the session owner like every other identity route. Any
+     *  failure is rethrown as it came and is never retried here.
+     *
+     *  @param credential the session credential the deletion is presented with. */
+    suspend fun deleteAccount(credential: String) = mutex.withLock {
+        client.deleteAccount(credential)
+    }
+
     /** Drop the stored session, but only when [credential] is the one stored.
      *
      *  A credential from a session this backend no longer holds — a stale

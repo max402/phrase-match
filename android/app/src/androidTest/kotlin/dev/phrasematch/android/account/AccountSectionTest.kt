@@ -3,6 +3,7 @@ package dev.phrasematch.android.account
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
@@ -26,6 +27,11 @@ import org.junit.runner.RunWith
  * - GH-299 AC8: with `restoreOffered` true the section shows
  *   `account.restore.dialog`, and tapping its confirm button calls only
  *   `onRestore` once and its cancel button only `onDecline` once.
+ *
+ * GH-258 adds the signed-in section's `account.delete` button: it opens the
+ * confirmation dialog stating the deletion policy, the confirm button runs
+ * the deletion callback once and closes the dialog, and the cancel button
+ * closes it having called nothing.
  */
 @RunWith(AndroidJUnit4::class)
 class AccountSectionTest {
@@ -47,7 +53,7 @@ class AccountSectionTest {
 
         var clicks = 0
         composeRule.setContent {
-            AccountSection(state = state, onSignIn = { clicks += 1 })
+            AccountSection(state = state, onSignIn = { clicks += 1 }, onDeleteAccount = { })
         }
 
         composeRule.onNodeWithTag("account.signIn").assertIsNotEnabled()
@@ -64,6 +70,7 @@ class AccountSectionTest {
             AccountSection(
                 state = AccountUiState(signedIn = true, configured = true),
                 onSignIn = { },
+                onDeleteAccount = { },
             )
         }
 
@@ -84,6 +91,7 @@ class AccountSectionTest {
             AccountSection(
                 state = AccountUiState(configured = true, restoreOffered = offered.value),
                 onSignIn = { },
+                onDeleteAccount = { },
                 onRestore = {
                     restores += 1
                     offered.value = false
@@ -122,6 +130,7 @@ class AccountSectionTest {
             AccountSection(
                 state = AccountUiState(configured = true),
                 onSignIn = { },
+                onDeleteAccount = { },
             )
         }
 
@@ -137,11 +146,65 @@ class AccountSectionTest {
             AccountSection(
                 state = AccountUiState(configured = true),
                 onSignIn = { clicks += 1 },
+                onDeleteAccount = { },
             )
         }
 
         composeRule.onNodeWithTag("account.signIn").assertIsEnabled()
         composeRule.onNodeWithTag("account.signIn").performClick()
         assertEquals(1, clicks)
+    }
+
+    /** GH-258: a signed-out section has no delete button at all — the action
+     *  belongs to the signed-in session. */
+    @Test
+    fun signedOutSectionHasNoDeleteButton() {
+        composeRule.setContent {
+            AccountSection(
+                state = AccountUiState(configured = true),
+                onSignIn = { },
+                onDeleteAccount = { },
+            )
+        }
+
+        composeRule.onNodeWithTag("account.delete").assertDoesNotExist()
+    }
+
+    /** GH-258: the signed-in `account.delete` button opens the confirmation
+     *  dialog, whose message states the 30-day policy; confirming runs the
+     *  callback once and closes the dialog, and cancelling closes it having
+     *  called nothing. */
+    @Test
+    fun deleteConfirmationRunsTheDeletionOnce() {
+        var deletions = 0
+        composeRule.setContent {
+            AccountSection(
+                state = AccountUiState(signedIn = true, configured = true),
+                onSignIn = { },
+                onDeleteAccount = { deletions += 1 },
+            )
+        }
+
+        // The dialog does not exist before the button is pressed: a click on
+        // the button is the only thing that opens it.
+        composeRule.onNodeWithTag("account.deleteMessage").assertDoesNotExist()
+        composeRule.onNodeWithTag("account.delete").performClick()
+        composeRule.onNodeWithTag("account.deleteMessage").assertExists()
+        composeRule.onNodeWithTag("account.deleteMessage").assertTextEquals(
+            "Your account will be deleted. It can be recovered for 30 days, then it is removed permanently.",
+        )
+
+        // Cancelling calls nothing and closes the dialog.
+        composeRule.onNodeWithTag("account.delete.cancel").performClick()
+        composeRule.waitForIdle()
+        assertEquals("cancelling the confirmation deletes nothing", 0, deletions)
+        composeRule.onNodeWithTag("account.deleteMessage").assertDoesNotExist()
+
+        // Opening it again and confirming runs the deletion exactly once.
+        composeRule.onNodeWithTag("account.delete").performClick()
+        composeRule.onNodeWithTag("account.delete.confirm").performClick()
+        composeRule.waitForIdle()
+        assertEquals("one confirmation runs one deletion", 1, deletions)
+        composeRule.onNodeWithTag("account.deleteMessage").assertDoesNotExist()
     }
 }

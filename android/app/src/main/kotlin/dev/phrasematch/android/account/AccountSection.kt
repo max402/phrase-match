@@ -12,6 +12,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -21,10 +25,14 @@ import androidx.compose.ui.unit.dp
 import dev.phrasematch.android.R
 
 /** The Settings account section (GH-257, part of #4): the one entry point a
- *  writer signs in from.
+ *  writer signs in from, plus the account's own deletion (GH-258).
  *
- *  A signed-in session shows only the `account.signedIn` text — the sign-in
- *  button is gone, not disabled. While signed out, the `account.signIn`
+ *  A signed-in session shows the `account.signedIn` text and the
+ *  `account.delete` button — the sign-in button is gone, not disabled. The
+ *  delete button opens the confirmation dialog whose message states the
+ *  backend's deletion policy (`account.delete.confirm` runs [onDeleteAccount],
+ *  `account.delete.cancel` closes it having called nothing); while a deletion
+ *  is in flight the button is disabled. While signed out, the `account.signIn`
  *  button starts the exchange through [onSignIn]; it is disabled while an
  *  attempt is in flight, and disabled outright when the build carries no
  *  Google client id ([AccountUiState.configured] false), where the section
@@ -40,9 +48,13 @@ import dev.phrasematch.android.R
 fun AccountSection(
     state: AccountUiState,
     onSignIn: () -> Unit,
+    onDeleteAccount: () -> Unit,
     onRestore: () -> Unit = {},
     onDecline: () -> Unit = {},
 ) {
+    // Whether the deletion confirmation is up. Held by the section itself:
+    // opening it is a screen decision, and cancelling it must call nothing.
+    var showDeleteConfirmation by remember { mutableStateOf(false) }
     MaterialTheme {
         Surface {
             Column(
@@ -61,6 +73,13 @@ fun AccountSection(
                         text = stringResource(R.string.account_signed_in),
                         modifier = Modifier.testTag("account.signedIn"),
                     )
+                    Button(
+                        onClick = { showDeleteConfirmation = true },
+                        enabled = !state.inProgress,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("account.delete"),
+                    ) { Text(stringResource(R.string.account_delete)) }
                 } else {
                     Button(
                         onClick = onSignIn,
@@ -85,6 +104,37 @@ fun AccountSection(
                         modifier = Modifier.testTag("account.error"),
                     )
                 }
+            }
+
+            if (showDeleteConfirmation) {
+                AlertDialog(
+                    onDismissRequest = { showDeleteConfirmation = false },
+                    text = {
+                        Text(
+                            text = stringResource(R.string.account_delete_message),
+                            modifier = Modifier.testTag("account.deleteMessage"),
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                showDeleteConfirmation = false
+                                onDeleteAccount()
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("account.delete.confirm"),
+                        ) { Text(stringResource(R.string.account_delete_confirm)) }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = { showDeleteConfirmation = false },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("account.delete.cancel"),
+                        ) { Text(stringResource(R.string.account_delete_cancel)) }
+                    },
+                )
             }
         }
 

@@ -31,12 +31,14 @@ import okhttp3.Response
 import okio.BufferedSink
 
 // The OkHttp implementation of [IdentityClient] (GH-254; the four identity
-// routes moved to /api/v1 in #288), following
+// routes moved to /api/v1 in #288; the account deletion route of GH-258
+// joined them), following
 // network/JsonCardTransport.kt's delivery rules: the shared client built by
 // [newHttpClient], path segments appended with `addEncodedPathSegments` under
 // the endpoint's path prefix (never `resolve`), a one-shot body for the
-// exchange POST, the operation under [ClientConfiguration.requestDeadline],
-// and coroutine cancellation tied to `Call.cancel`.
+// exchange POST and the deletion confirmation, the operation under
+// [ClientConfiguration.requestDeadline], and coroutine cancellation tied to
+// `Call.cancel`.
 //
 // Verdicts:
 // - a non-success status (4xx, 5xx, or a 3xx the shared client never follows)
@@ -53,8 +55,9 @@ import okio.BufferedSink
 //   [ClientFailure.Timeout], and an outer cancellation of the calling
 //   coroutine propagates unchanged.
 
-/** [IdentityClient] over the shared OkHttp client: the five `/api/v1/sessions`
- *  routes, decoded with kotlinx.serialization and [ignoreUnknownKeys] left
+/** [IdentityClient] over the shared OkHttp client: the five
+ *  `/api/v1/sessions` routes and the `/api/v1/account` deletion route
+ *  (GH-258), decoded with kotlinx.serialization and [ignoreUnknownKeys] left
  *  off (unknown properties are refusals, not forward-compatible extras), and
  *  every failure typed as a [ClientFailure]. */
 class OkHttpIdentityClient(
@@ -137,6 +140,30 @@ class OkHttpIdentityClient(
                 val body = successBody(it, HTTP_CREATED)
                 val wire = WIRE_JSON.decodeFromString(IssuedSessionWire.serializer(), body)
                 IssuedSession(wire.principalId, wire.credential, wire.expiresAt)
+            }
+        }
+    }
+
+    override suspend fun deleteAccount(credential: String) {
+        // The deletion confirmation is exactly {"confirm":"DELETE"} — one
+        // property, sent once by a [OneShotJsonBody] so a retrying transport
+        // layer can never duplicate a deletion the backend already applied.
+        val bytes = WIRE_JSON
+            .encodeToString(ConfirmBody.serializer(), ConfirmBody(CONFIRM_DELETE))
+            .toByteArray(Charsets.UTF_8)
+        val request = Request.Builder()
+            .url(pathUrl(ACCOUNT_PATH))
+            .header("Accept", "application/json")
+            .header("Authorization", bearer(credential))
+            .delete(OneShotJsonBody(bytes))
+            .build()
+        send(request) { response ->
+            response.use {
+                // The route answers 204 with no body; any other status — the
+                // 401 of a credential the backend no longer knows included —
+                // is a ClientFailure.Http verdict, and a 2xx that is not 204
+                // is an invalid response.
+                successBody(it, HTTP_NO_CONTENT)
             }
         }
     }
@@ -290,15 +317,22 @@ class OkHttpIdentityClient(
     @Serializable
     private data class ExchangeBody(val idToken: String)
 
+    @Serializable
+    private data class ConfirmBody(val confirm: String)
+
     private companion object {
         const val ANONYMOUS_PATH = "api/v1/sessions/anonymous"
         const val CURRENT_PATH = "api/v1/sessions/current"
         const val GOOGLE_NONCE_PATH = "api/v1/sessions/google/nonce"
         const val GOOGLE_EXCHANGE_PATH = "api/v1/sessions/google"
         const val GOOGLE_RESTORE_PATH = "api/v1/sessions/google/restore"
+        const val ACCOUNT_PATH = "api/v1/account"
 
         const val HTTP_OK = 200
         const val HTTP_CREATED = 201
+        const val HTTP_NO_CONTENT = 204
+
+        const val CONFIRM_DELETE = "DELETE"
 
         val WIRE_JSON = Json { ignoreUnknownKeys = false }
     }
