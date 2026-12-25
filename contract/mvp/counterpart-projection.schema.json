@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schema.phrasematch.local/contract/mvp/counterpart-projection.schema.json",
+  "title": "MvpCounterpartProjection",
+  "description": "The MVP sense-navigation projection served by GET /api/v2/senses/{senseId} (#151). One exact stored sense answers with the counterparts its approved outgoing assertions project for the requested target language. This is a separate contract from the legacy CardContent schema, which requires de then en: the counterpart array here carries only the requested target, and array position is rank — the served order, decided by the backend's ranking rule. schemaVersion is this contract's version; a shape change bumps it. Structural only: ranking, target filtering, and the stability of the ids live in the backend and its tests.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "senseId", "targetLanguage", "counterparts"],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "The version of this projection contract. Version 1 is the only shape this schema admits."
+    },
+    "senseId": {
+      "$ref": "#/$defs/uuid",
+      "description": "The stored sense the navigation started from, echoed back so a client can tie the projection to the request that produced it."
+    },
+    "targetLanguage": {
+      "type": "string",
+      "enum": ["de", "en"],
+      "description": "The requested target language. Every counterpart in the array is a sense of an expression in this language; candidates in other languages were filtered out before the projection was built."
+    },
+    "counterparts": {
+      "type": "array",
+      "maxItems": 5,
+      "description": "The ranked counterparts, best first: array position is rank. At most five — the ranking rule's maximum-variants ceiling. An empty array is a valid answer: the stored walk ran and found no approved counterpart in the requested language.",
+      "items": {"$ref": "#/$defs/counterpart"}
+    }
+  },
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "counterpart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["assertionId", "targetSenseId", "language", "displayText", "gloss"],
+      "description": "One projected counterpart. assertionId is the stable directed edge the projection was made through and targetSenseId the sense that edge points at: following the counterpart is a new request for targetSenseId, resolved against that sense's own outgoing assertions.",
+      "properties": {
+        "assertionId": {
+          "$ref": "#/$defs/uuid",
+          "description": "The stored directed assertion (edge) that projects this counterpart. A stable stored id: the same edge answers the same id on every request."
+        },
+        "targetSenseId": {
+          "$ref": "#/$defs/uuid",
+          "description": "The sense this edge points at — the sense id a following navigation request names."
+        },
+        "language": {
+          "type": "string",
+          "enum": ["de", "en"],
+          "description": "The language of the counterpart expression, always equal to the projection's targetLanguage."
+        },
+        "displayText": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "The counterpart expression's stored display text, verbatim."
+        },
+        "gloss": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "description": "The one-sentence meaning of the targeted sense."
+        }
+      }
+    }
+  }
+}
