@@ -31,8 +31,17 @@ import kotlin.test.assertTrue
  * out, no worker scheduling and no provider type crossing it. lookup's edge
  * towards storage is not new — it already carried the card-store ports — so the
  * two trees now reference each other, and the storage-to-lookup type list is held
- * to that seam and the values it is typed with. The identity tree's only outgoing
- * cross-tree edge is towards domain (GH-156: the principal-data value types
+ * to that seam and the values it is typed with. GH-158 adds one seam to that list,
+ * for the same reason: the transaction that commits a job's card, its one history
+ * row, its terminal event and its terminal status lives on the implementation side
+ * because it is one database transaction, while the seam and the outcome values it
+ * is typed with stay on the caller's side — so storage reaches JobResultCommit,
+ * ValidatedLookupResult and CommittedLookup and nothing else in lookup beyond the
+ * job-ledger types #153 already named. lookup's own edge towards storage still
+ * carries only the card-store ports, one of which (#4's validated-generation
+ * value) is what the completed case of that seam's input arrives as. The identity
+ * tree's only outgoing cross-tree edge is towards domain (GH-156: the
+ * principal-data value types
  * are typed with the contract's own domain types); it still may not import a
  * concrete storage or HTTP implementation. The root composition package
  * (`app.phrasematch` itself) sits outside the six-tree matrix: its
@@ -155,13 +164,19 @@ class ModuleDependenciesTest {
             // only the seam and the job, claim, event and result values it is
             // typed with — the same shape as storage-to-identity above. The job's
             // status, lease and event numbers are storage's own business, and no
-            // worker scheduling or provider type may enter through this edge. The
-            // list below is the whole edge and must not grow: lookup already
-            // depends on storage's card ports, so the two trees reference each
-            // other and this is the only thing keeping that cycle small. GH-154
+            // worker scheduling or provider type may enter through this edge. GH-154
             // extends it by exactly one seam: JooqGenerationQuota implements
             // GenerationQuota and touches only that seam and the typed
-            // QuotaDecision verdicts it answers with.
+            // QuotaDecision verdicts it answers with. GH-158 extends the same shape
+            // to the transaction that commits a claimed job's outcome:
+            // JooqJobResultCommit implements the lookup-side seam and reads back
+            // only what that seam defines, its claim, and the event values the
+            // ledger already named — the terminal status, the history row and the
+            // card row it writes are storage's own business, and a lost claim is
+            // that seam's verdict rather than a storage failure. The list below is
+            // the whole edge and must not grow: lookup already depends on storage's
+            // card ports, so the two trees reference each other and this is the
+            // only thing keeping that cycle small.
             ("storage" to "lookup") to listOf(
                 "app.phrasematch.lookup.LookupJobStore",
                 "app.phrasematch.lookup.LookupJob",
@@ -174,6 +189,12 @@ class ModuleDependenciesTest {
                 "app.phrasematch.lookup.AppendEventResult",
                 "app.phrasematch.lookup.GenerationQuota",
                 "app.phrasematch.lookup.QuotaDecision",
+                // GH-158: the terminal-result commit and the two outcome values it is
+                // typed with — the whole new edge, and no stream-side result type,
+                // service or sink with them.
+                "app.phrasematch.lookup.JobResultCommit",
+                "app.phrasematch.lookup.ValidatedLookupResult",
+                "app.phrasematch.lookup.CommittedLookup",
             ),
             // GH-160: the community service is typed with the identity tree's
             // session principal alone — how a credential resolves stays the
@@ -615,6 +636,57 @@ class ModuleDependenciesTest {
                     "its seam: community's outgoing edges are towards domain and identity only",
                 "app.phrasematch.community.ProposalService",
                 "app.phrasematch.storage.JooqProposalStore",
+                allowed = false,
+            ),
+            Example(
+                "GH-158: JooqJobResultCommit may depend on the JobResultCommit seam it implements",
+                "app.phrasematch.storage.JooqJobResultCommit",
+                "app.phrasematch.lookup.JobResultCommit",
+                allowed = true,
+            ),
+            Example(
+                "GH-158: JooqJobResultCommit may depend on the nested input value " +
+                    "ValidatedLookupResult\$Completed its commit takes",
+                "app.phrasematch.storage.JooqJobResultCommit",
+                "app.phrasematch.lookup.ValidatedLookupResult\$Completed",
+                allowed = true,
+            ),
+            Example(
+                "GH-158: JooqJobResultCommit may depend on the nested verdict " +
+                    "CommittedLookup\$ClaimLost its commit returns when the claim was lost",
+                "app.phrasematch.storage.JooqJobResultCommit",
+                "app.phrasematch.lookup.CommittedLookup\$ClaimLost",
+                allowed = true,
+            ),
+            Example(
+                "GH-158: JooqJobResultCommit may not depend on LookupResult: storage-to-lookup " +
+                    "stays restricted to the two seams and their values, so the stream-side " +
+                    "result a worker builds from a commit never enters storage",
+                "app.phrasematch.storage.JooqJobResultCommit",
+                "app.phrasematch.lookup.LookupResult",
+                allowed = false,
+            ),
+            Example(
+                "GH-158: JooqJobResultCommit may not depend on LookupMode: the commit stores the " +
+                    "outcome it is handed and never consults the serving-mode configuration, so " +
+                    "no lookup-tree type beyond the two seams and their values enters storage",
+                "app.phrasematch.storage.JooqJobResultCommit",
+                "app.phrasematch.lookup.LookupMode",
+                allowed = false,
+            ),
+            Example(
+                "GH-158: ValidatedLookupResult may depend on the GeneratedCard value a completed " +
+                    "generation arrives as: lookup-to-storage already carries the card-store ports",
+                "app.phrasematch.lookup.ValidatedLookupResult",
+                "app.phrasematch.storage.GeneratedCard",
+                allowed = true,
+            ),
+            Example(
+                "GH-158: ValidatedLookupResult may not depend on JdbcCardStore: lookup-to-storage " +
+                    "stays restricted to the two card ports, so no implementation reaches the " +
+                    "seam's input values",
+                "app.phrasematch.lookup.ValidatedLookupResult",
+                "app.phrasematch.storage.JdbcCardStore",
                 allowed = false,
             ),
         )

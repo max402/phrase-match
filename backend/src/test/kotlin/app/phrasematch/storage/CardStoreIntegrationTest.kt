@@ -202,6 +202,12 @@ class CardStoreIntegrationTest {
                 listOf("10", "community threads", true),
                 // #161: and the community-proposals migration.
                 listOf("11", "community proposals", true),
+                // GH-158: and the job-result history migration. Its number skips 9,
+                // 10 and 11 because #154, #160 and #161 took those on main and on the
+                // branches merging into it while this was open: a gap costs Flyway
+                // nothing, a claimed number claimed twice stops it, and a fresh
+                // database installs every shipped migration either way.
+                listOf("12", "lookup job result", true),
             ),
             history,
         ) { "a clean database must be migrated by every shipped migration, all successful" }
