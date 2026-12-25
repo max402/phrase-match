@@ -13,10 +13,17 @@ import kotlin.test.assertTrue
  *
  * The six package trees — http, domain, identity, lookup, provider, storage —
  * may depend on each other only along the edges in [ALLOWED_CROSS_TREE_EDGES];
- * same-tree dependencies are always allowed. Four of the edges are further
+ * same-tree dependencies are always allowed. Six of the edges are further
  * restricted to named types (including their nested types) in
  * [RESTRICTED_EDGES], and the http and lookup trees may not reach into the
- * live provider implementation at all. The identity tree's only outgoing
+ * live provider implementation at all. GH-153 adds two edges, each restricted to
+ * named types: lookup towards the identity owner identifier its job seam is typed
+ * with, and storage towards the lookup-job seam it implements the way it
+ * implements the session, principal-data and account seams — values in, values
+ * out, no worker scheduling and no provider type crossing it. lookup's edge
+ * towards storage is not new — it already carried the card-store ports — so the
+ * two trees now reference each other, and the storage-to-lookup type list is held
+ * to that seam and the values it is typed with. The identity tree's only outgoing
  * cross-tree edge is towards domain (GH-156: the principal-data value types
  * are typed with the contract's own domain types); it still may not import a
  * concrete storage or HTTP implementation. The root composition package
@@ -44,9 +51,17 @@ class ModuleDependenciesTest {
          */
         private val ALLOWED_CROSS_TREE_EDGES: Map<String, Set<String>> = mapOf(
             "http" to setOf("domain", "lookup", "storage", "identity"),
-            "lookup" to setOf("domain", "provider", "storage"),
+            // GH-153: lookup gains the identity owner identifier its job seam is
+            // typed with, restricted to that identifier alone. Its edge towards
+            // storage already carried the card-store ports; the seam declared here
+            // is what the storage edge below implements.
+            "lookup" to setOf("domain", "identity", "provider", "storage"),
             "provider" to setOf("domain"),
-            "storage" to setOf("domain", "identity"),
+            // GH-153: storage implements the lookup-job ledger seam the same way
+            // it implements the session, principal-data and account seams — the
+            // interface lives on the caller's side and the implementation reaches
+            // only it and the values it is typed with.
+            "storage" to setOf("domain", "identity", "lookup"),
             // GH-156: the identity tree's principal-data value types
             // (UserPreferences and the PrincipalDataStore seam) are typed
             // with the contract's own domain types; identity still has no
@@ -109,6 +124,32 @@ class ModuleDependenciesTest {
                 "app.phrasematch.identity.GoogleTokenRejectedException",
                 "app.phrasematch.identity.AccountDeletionStore",
                 "app.phrasematch.identity.AccountDeletionPendingException",
+            ),
+            // GH-153: the lookup-job seam is typed with the owner identifier this
+            // ticket names — how §4's device token becomes one is the route
+            // ticket's to settle; nothing else in the identity tree may enter the
+            // lookup tree.
+            ("lookup" to "identity") to listOf(
+                "app.phrasematch.identity.LookupOwnerId",
+            ),
+            // GH-153: JooqLookupJobStore implements LookupJobStore and touches
+            // only the seam and the job, claim, event and result values it is
+            // typed with — the same shape as storage-to-identity above. The job's
+            // status, lease and event numbers are storage's own business, and no
+            // worker scheduling or provider type may enter through this edge. The
+            // list below is the whole edge and must not grow: lookup already
+            // depends on storage's card ports, so the two trees reference each
+            // other and this is the only thing keeping that cycle small.
+            ("storage" to "lookup") to listOf(
+                "app.phrasematch.lookup.LookupJobStore",
+                "app.phrasematch.lookup.LookupJob",
+                "app.phrasematch.lookup.LookupJobStatus",
+                "app.phrasematch.lookup.JobClaim",
+                "app.phrasematch.lookup.LookupJobEvent",
+                "app.phrasematch.lookup.LookupJobEventData",
+                "app.phrasematch.lookup.LookupJobEventKind",
+                "app.phrasematch.lookup.SubmitJobResult",
+                "app.phrasematch.lookup.AppendEventResult",
             ),
         )
 
@@ -372,6 +413,65 @@ class ModuleDependenciesTest {
                 "app.phrasematch.storage.JooqSessionStore",
                 "app.phrasematch.identity.AccountDeletionPendingException",
                 allowed = true,
+            ),
+            Example(
+                "GH-153: JooqLookupJobStore may depend on the LookupJobStore seam it implements",
+                "app.phrasematch.storage.JooqLookupJobStore",
+                "app.phrasematch.lookup.LookupJobStore",
+                allowed = true,
+            ),
+            Example(
+                "GH-153: JooqLookupJobStore may depend on the nested result type " +
+                    "SubmitJobResult\$Created its submit returns",
+                "app.phrasematch.storage.JooqLookupJobStore",
+                "app.phrasematch.lookup.SubmitJobResult\$Created",
+                allowed = true,
+            ),
+            Example(
+                "GH-153: JooqLookupJobStore may depend on the nested " +
+                    "SubmitJobResult\$LookupInProgress its submit answers when the " +
+                    "canonical key already holds a live job",
+                "app.phrasematch.storage.JooqLookupJobStore",
+                "app.phrasematch.lookup.SubmitJobResult\$LookupInProgress",
+                allowed = true,
+            ),
+            Example(
+                "GH-153: JooqLookupJobStore may not depend on LookupService: storage-to-lookup " +
+                    "stays restricted to the job-store seam and its values, so no worker " +
+                    "scheduling or provider type enters storage through it",
+                "app.phrasematch.storage.JooqLookupJobStore",
+                "app.phrasematch.lookup.LookupService",
+                allowed = false,
+            ),
+            Example(
+                "GH-153: JooqLookupJobStore may not depend on LookupEventSink: the seam's four " +
+                    "operations carry event values, never a sink a caller could push to",
+                "app.phrasematch.storage.JooqLookupJobStore",
+                "app.phrasematch.lookup.LookupEventSink",
+                allowed = false,
+            ),
+            Example(
+                "GH-153: LookupJobStore may depend on the LookupOwnerId its submit is typed " +
+                    "with: the ticket's own typing, since §4 identifies these routes' callers " +
+                    "by a device-token digest and nothing here maps one to the other",
+                "app.phrasematch.lookup.LookupJobStore",
+                "app.phrasematch.identity.LookupOwnerId",
+                allowed = true,
+            ),
+            Example(
+                "GH-153: LookupJobStore may not depend on SessionPrincipal: lookup-to-identity " +
+                    "stays restricted to the owner identifier, so the job ledger never learns " +
+                    "how a caller authenticated",
+                "app.phrasematch.lookup.LookupJobStore",
+                "app.phrasematch.identity.SessionPrincipal",
+                allowed = false,
+            ),
+            Example(
+                "GH-153: the identity tree still may not reach the lookup job seam: its only " +
+                    "outgoing cross-tree edge is towards domain",
+                "app.phrasematch.identity.SessionService",
+                "app.phrasematch.lookup.LookupJobStore",
+                allowed = false,
             ),
         )
         for (example in examples) {

@@ -194,6 +194,8 @@ class CardStoreIntegrationTest {
                 listOf("6", "account soft delete", true),
                 // #150: and the directed-knowledge migration.
                 listOf("7", "directed knowledge", true),
+                // GH-153: and the lookup-job ledger migration.
+                listOf("8", "lookup jobs", true),
             ),
             history,
         ) { "a clean database must be migrated by every shipped migration, all successful" }
