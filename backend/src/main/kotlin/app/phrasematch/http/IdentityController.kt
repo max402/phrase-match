@@ -43,7 +43,7 @@ import org.springframework.web.bind.annotation.RestController
  *   account principal the verified subject belongs to. GH-290 adds one answer:
  *   an account still awaiting deletion inside its 30-day recovery window is
  *   the 409 `account_deletion_pending` restore offer, with nothing written.
- * - `POST /api/v2/sessions/google/restore` (#290) is the user's confirmation:
+ * - `POST /api/v1/sessions/google/restore` (#290) is the user's confirmation:
  *   the same headers, body, validation, and responses as the exchange route,
  *   calling the same exchange with `restore = true`. Inside the window it
  *   answers 201 like any sign-in and clears the pending deletion; once the

@@ -218,7 +218,7 @@ class AccountDeletionIntegrationTest {
         // session row survives, and it still resolves. The baselines are taken
         // after the installation exists, so they are the state the refused
         // delete has to leave behind.
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         val accountsBefore = rowCount("SELECT count(*) FROM google_accounts")
         val sessionsBefore = rowCount("SELECT count(*) FROM anonymous_sessions")
 
@@ -383,7 +383,7 @@ class AccountDeletionIntegrationTest {
      * account session.
      */
     private fun signedInAccount(app: StartedApp, subject: String, token: String = "gh171-token-" + UUID.randomUUID()): Issued {
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
         val account = issuedOf(exchange(app.port, installation.credential, token))
         assertEquals(201, account.status, "the sign-in issues the account session")
@@ -445,14 +445,14 @@ class AccountDeletionIntegrationTest {
      * verifies to [identity] carrying exactly that nonce.
      */
     private fun prepareSignIn(app: StartedApp, credential: String, token: String, identity: VerifiedGoogleIdentity) {
-        val issued = postBearer(app.port, "/api/v2/sessions/google/nonce", credential)
+        val issued = postBearer(app.port, "/api/v1/sessions/google/nonce", credential)
         assertEquals(201, issued.status.value(), "the nonce route issues a nonce for a current session, got: $issued")
         app.tokens[token] = identity.copy(nonce = issued.body.path("nonce").asText())
     }
 
-    /** `POST /api/v2/sessions/google` with a Bearer session credential. */
+    /** `POST /api/v1/sessions/google` with a Bearer session credential. */
     private fun exchange(port: Int, credential: String, idToken: String): HttpResult = send(
-        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/sessions/google"))
+        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/sessions/google"))
             .header("Authorization", "Bearer $credential")
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString("""{"idToken":"$idToken"}"""))
@@ -484,14 +484,14 @@ class AccountDeletionIntegrationTest {
     }
 
     private fun current(port: Int, credential: String): HttpResult = send(
-        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/sessions/current"))
+        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/sessions/current"))
             .header("Authorization", "Bearer $credential")
             .GET()
             .build(),
     )
 
     private fun putPreferences(port: Int, credential: String, json: String): HttpResult = send(
-        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/preferences"))
+        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/preferences"))
             .header("Authorization", "Bearer $credential")
             .header("Content-Type", "application/json")
             .PUT(HttpRequest.BodyPublishers.ofString(json))

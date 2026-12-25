@@ -138,7 +138,7 @@ class AccountRecoveryIntegrationTest {
         // A fresh installation signs in to the pending account, carrying a
         // different display profile so the unchanged `display_name` below
         // proves the offer wrote nothing.
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         val token = "gh290-offer-token-" + UUID.randomUUID()
         val nonce = prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, "rowan.new@example.com", "Rowan Newname"))
 
@@ -197,7 +197,7 @@ class AccountRecoveryIntegrationTest {
         val pending = STORED_NOW.minus(Duration.ofDays(29))
         assertEquals(1, setDeletionRequestedAt(subject, pending))
 
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         val token = "gh290-restore-token-" + UUID.randomUUID()
         val nonce = prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
 
@@ -252,7 +252,7 @@ class AccountRecoveryIntegrationTest {
         val openByOneMicro = STORED_NOW.minus(Duration.ofDays(30)).plus(1, ChronoUnit.MICROS)
         assertEquals(1, setDeletionRequestedAt(subject, openByOneMicro))
 
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         val token = "gh290-boundary-open-token-" + UUID.randomUUID()
         prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
 
@@ -269,7 +269,7 @@ class AccountRecoveryIntegrationTest {
         val exactlyClosed = STORED_NOW.minus(Duration.ofDays(30))
         assertEquals(1, setDeletionRequestedAt(subject, exactlyClosed))
 
-        val second = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val second = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         val closedToken = "gh290-boundary-closed-token-" + UUID.randomUUID()
         prepareSignIn(app, second.credential, closedToken, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
         val accountsBefore = rowCount("SELECT count(*) FROM google_accounts")
@@ -310,7 +310,7 @@ class AccountRecoveryIntegrationTest {
         val account = signedInAccount(app, subject)
         assertNull(deletionRequestedAt(subject), "the account is active before the restore")
 
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         val token = "gh290-active-token-" + UUID.randomUUID()
         prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
 
@@ -352,10 +352,10 @@ class AccountRecoveryIntegrationTest {
 
         // A token whose nonce was issued to another session: the exchange's
         // own nonce rule, unchanged by the restore route.
-        val issuedTo = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val issuedTo = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         val ownToken = "gh290-own-nonce-token-" + UUID.randomUUID()
         val ownNonce = prepareSignIn(app, issuedTo.credential, ownToken, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
-        val caller = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val caller = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         val foreignToken = "gh290-foreign-nonce-token-" + UUID.randomUUID()
         app.tokens[foreignToken] = VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer").copy(nonce = ownNonce)
 
@@ -408,7 +408,7 @@ class AccountRecoveryIntegrationTest {
         val app = startApp()
         val account = signedInAccount(app, subject)
 
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         val token = "gh290-race-token-" + UUID.randomUUID()
         val nonce = prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
         val pending = STORED_NOW.minus(Duration.ofDays(29))
@@ -491,7 +491,7 @@ class AccountRecoveryIntegrationTest {
      * account session.
      */
     private fun signedInAccount(app: StartedApp, subject: String, token: String = "gh290-token-" + UUID.randomUUID()): Issued {
-        val installation = issuedOf(post(app.port, "/api/v2/sessions/anonymous"))
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
         prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
         val account = issuedOf(exchange(app.port, installation.credential, token))
         assertEquals(201, account.status, "the sign-in issues the account session")
@@ -522,20 +522,20 @@ class AccountRecoveryIntegrationTest {
      * so a test can prove the refusal left it spendable.
      */
     private fun prepareSignIn(app: StartedApp, credential: String, token: String, identity: VerifiedGoogleIdentity): String {
-        val issued = postBearer(app.port, "/api/v2/sessions/google/nonce", credential)
+        val issued = postBearer(app.port, "/api/v1/sessions/google/nonce", credential)
         assertEquals(201, issued.status.value(), "the nonce route issues a nonce for a current session, got: $issued")
         val nonce = issued.body.path("nonce").asText()
         app.tokens[token] = identity.copy(nonce = nonce)
         return nonce
     }
 
-    /** `POST /api/v2/sessions/google` with a Bearer session credential. */
+    /** `POST /api/v1/sessions/google` with a Bearer session credential. */
     private fun exchange(port: Int, credential: String, idToken: String): HttpResult =
-        exchangeBody(port, credential, idToken, "/api/v2/sessions/google")
+        exchangeBody(port, credential, idToken, "/api/v1/sessions/google")
 
-    /** `POST /api/v2/sessions/google/restore` — GH-290's confirmation. */
+    /** `POST /api/v1/sessions/google/restore` — GH-290's confirmation. */
     private fun restore(port: Int, credential: String, idToken: String): HttpResult =
-        exchangeBody(port, credential, idToken, "/api/v2/sessions/google/restore")
+        exchangeBody(port, credential, idToken, "/api/v1/sessions/google/restore")
 
     private fun exchangeBody(port: Int, credential: String?, idToken: String, path: String): HttpResult {
         val builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port$path"))
@@ -547,7 +547,7 @@ class AccountRecoveryIntegrationTest {
 
     /** The restore route with a chosen Authorization header and raw body. */
     private fun restoreBody(port: Int, credential: String?, body: String): HttpResult {
-        val builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/sessions/google/restore"))
+        val builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/sessions/google/restore"))
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(body))
         credential?.let { builder.header("Authorization", "Bearer $it") }
@@ -580,7 +580,7 @@ class AccountRecoveryIntegrationTest {
     )
 
     private fun current(port: Int, credential: String): HttpResult = send(
-        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/sessions/current"))
+        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/sessions/current"))
             .header("Authorization", "Bearer $credential")
             .GET()
             .build(),
