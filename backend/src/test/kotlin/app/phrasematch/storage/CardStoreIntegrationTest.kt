@@ -198,6 +198,8 @@ class CardStoreIntegrationTest {
                 listOf("8", "lookup jobs", true),
                 // GH-154: and the generation-quota ledger migration.
                 listOf("9", "generation quota", true),
+                // #160: and the community-threads migration.
+                listOf("10", "community threads", true),
             ),
             history,
         ) { "a clean database must be migrated by every shipped migration, all successful" }

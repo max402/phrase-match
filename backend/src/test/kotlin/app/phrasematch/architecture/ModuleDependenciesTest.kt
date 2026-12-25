@@ -11,12 +11,17 @@ import kotlin.test.assertTrue
 /**
  * Enforces the package-boundary policy for the production code (#144).
  *
- * The six package trees — http, domain, identity, lookup, provider, storage —
- * may depend on each other only along the edges in [ALLOWED_CROSS_TREE_EDGES];
- * same-tree dependencies are always allowed. Six of the edges are further
- * restricted to named types (including their nested types) in
- * [RESTRICTED_EDGES], and the http and lookup trees may not reach into the
- * live provider implementation at all. GH-153 adds two edges, each restricted to
+ * The seven package trees — http, domain, identity, lookup, provider, storage,
+ * community — may depend on each other only along the edges in
+ * [ALLOWED_CROSS_TREE_EDGES]; same-tree dependencies are always allowed.
+ * Eight of the edges are further restricted to named types (including their
+ * nested types) in [RESTRICTED_EDGES], and the http and lookup trees may not
+ * reach into the live provider implementation at all. GH-160 adds the
+ * community tree: the http tree routes to the community service, the
+ * community tree reaches the domain text rules and the identity session
+ * principal its service methods are typed with, and the storage tree
+ * implements the community store seam and touches only the seam and the
+ * values it is typed with. GH-153 adds two edges, each restricted to
  * named types: lookup towards the identity owner identifier its job seam is typed
  * with, and storage towards the lookup-job seam it implements the way it
  * implements the session, principal-data and account seams — values in, values
@@ -43,14 +48,16 @@ class ModuleDependenciesTest {
             .withImportOption(DoNotIncludeTests())
             .importPackages(ROOT_PACKAGE)
 
-        private val TREES = listOf("http", "domain", "identity", "lookup", "provider", "storage")
+        private val TREES = listOf("http", "domain", "identity", "lookup", "provider", "storage", "community")
 
         /**
          * The allowed cross-tree edges. Any edge not listed here — including
          * every edge out of domain — is a violation.
          */
         private val ALLOWED_CROSS_TREE_EDGES: Map<String, Set<String>> = mapOf(
-            "http" to setOf("domain", "lookup", "storage", "identity"),
+            // GH-160: http routes to the community service the same way it
+            // routes to the identity services it already reaches.
+            "http" to setOf("domain", "lookup", "storage", "identity", "community"),
             // GH-153: lookup gains the identity owner identifier its job seam is
             // typed with, restricted to that identifier alone. Its edge towards
             // storage already carried the card-store ports; the seam declared here
@@ -61,12 +68,21 @@ class ModuleDependenciesTest {
             // it implements the session, principal-data and account seams — the
             // interface lives on the caller's side and the implementation reaches
             // only it and the values it is typed with.
-            "storage" to setOf("domain", "identity", "lookup"),
+            // GH-160: storage implements the community store seam the same way
+            // it implements the session, principal-data, account and job-store
+            // seams — the interface lives on the caller's side and the
+            // implementation reaches only it and the values it is typed with.
+            "storage" to setOf("domain", "identity", "lookup", "community"),
             // GH-156: the identity tree's principal-data value types
             // (UserPreferences and the PrincipalDataStore seam) are typed
             // with the contract's own domain types; identity still has no
             // edge towards storage or http.
             "identity" to setOf("domain"),
+            // GH-160: the community tree reaches the domain text rules (the
+            // comment bound is counted in code points) and the identity
+            // session principal its service methods are typed with; it has no
+            // edge towards http, lookup, provider, or storage.
+            "community" to setOf("domain", "identity"),
             "domain" to emptySet(),
         )
 
@@ -155,6 +171,23 @@ class ModuleDependenciesTest {
                 "app.phrasematch.lookup.AppendEventResult",
                 "app.phrasematch.lookup.GenerationQuota",
                 "app.phrasematch.lookup.QuotaDecision",
+            ),
+            // GH-160: the community service is typed with the identity tree's
+            // session principal alone — how a credential resolves stays the
+            // identity tree's, and no other identity type may enter community.
+            ("community" to "identity") to listOf(
+                "app.phrasematch.identity.SessionPrincipal",
+            ),
+            // GH-160: JooqCommunityStore implements the CommunityStore seam and
+            // touches only the seam and the stored values it is typed with —
+            // the same shape as storage-to-identity and storage-to-lookup above.
+            // The verdicts (401, 403, 404) are the community service's, and no
+            // controller or service type may enter storage through this edge.
+            ("storage" to "community") to listOf(
+                "app.phrasematch.community.CommunityStore",
+                "app.phrasematch.community.LikeState",
+                "app.phrasematch.community.Comment",
+                "app.phrasematch.community.CommentPage",
             ),
         )
 
@@ -476,6 +509,61 @@ class ModuleDependenciesTest {
                     "outgoing cross-tree edge is towards domain",
                 "app.phrasematch.identity.SessionService",
                 "app.phrasematch.lookup.LookupJobStore",
+                allowed = false,
+            ),
+            Example(
+                "GH-160: CommunityController may depend on the CommunityService it routes to",
+                "app.phrasematch.http.CommunityController",
+                "app.phrasematch.community.CommunityService",
+                allowed = true,
+            ),
+            Example(
+                "GH-160: CommunityService may depend on the SessionPrincipal its methods are typed with",
+                "app.phrasematch.community.CommunityService",
+                "app.phrasematch.identity.SessionPrincipal",
+                allowed = true,
+            ),
+            Example(
+                "GH-160: CommunityService may depend on the domain code-point rule its comment " +
+                    "bound is counted with",
+                "app.phrasematch.community.CommunityService",
+                "app.phrasematch.domain.PhraseNormalization",
+                allowed = true,
+            ),
+            Example(
+                "GH-160: JooqCommunityStore may depend on the CommunityStore seam it implements " +
+                    "and the values it is typed with",
+                "app.phrasematch.storage.JooqCommunityStore",
+                "app.phrasematch.community.CommunityStore",
+                allowed = true,
+            ),
+            Example(
+                "GH-160: JooqCommunityStore may not depend on CommunityService: storage-to-community " +
+                    "stays restricted to the seam and its values, so no verdict type enters storage",
+                "app.phrasematch.storage.JooqCommunityStore",
+                "app.phrasematch.community.CommunityService",
+                allowed = false,
+            ),
+            Example(
+                "GH-160: CommunityService may not depend on the JooqCommunityStore that implements " +
+                    "its seam: community's outgoing edges are towards domain and identity only",
+                "app.phrasematch.community.CommunityService",
+                "app.phrasematch.storage.JooqCommunityStore",
+                allowed = false,
+            ),
+            Example(
+                "GH-160: CommunityService may not depend on the CommunityController: community has " +
+                    "no edge towards http, so the policy tree cannot route back into itself",
+                "app.phrasematch.community.CommunityService",
+                "app.phrasematch.http.CommunityController",
+                allowed = false,
+            ),
+            Example(
+                "GH-160: CommunityService may not depend on SessionService: community-to-identity " +
+                    "stays restricted to the session principal, so the resolution stays the " +
+                    "identity tree's",
+                "app.phrasematch.community.CommunityService",
+                "app.phrasematch.identity.SessionService",
                 allowed = false,
             ),
         )
