@@ -11,10 +11,15 @@ import kotlin.test.assertTrue
 /**
  * Enforces the package-boundary policy for the production code (#144).
  *
- * The seven package trees — http, domain, identity, lookup, provider, storage,
- * community — may depend on each other only along the edges in
- * [ALLOWED_CROSS_TREE_EDGES]; same-tree dependencies are always allowed.
- * Eight of the edges are further restricted to named types (including their
+ * The nine package trees — http, domain, identity, lookup, provider, storage,
+ * community, moderation, audit — may depend on each other only along the
+ * edges in [ALLOWED_CROSS_TREE_EDGES]; same-tree dependencies are always
+ * allowed. GH-164 adds the moderation and audit trees: the administration
+ * controller routes to the moderation service, the moderation service is
+ * typed with the identity admin principal and the community proposal value,
+ * storage implements both new seams and touches only them and the values
+ * they are typed with, and the audit tree has no outgoing cross-tree edge.
+ * Twelve of the edges are further restricted to named types (including their
  * nested types) in [RESTRICTED_EDGES], and the http and lookup trees may not
  * reach into the live provider implementation at all. GH-160 adds the
  * community tree: the http tree routes to the community service, the
@@ -64,7 +69,8 @@ class ModuleDependenciesTest {
             .withImportOption(DoNotIncludeTests())
             .importPackages(ROOT_PACKAGE)
 
-        private val TREES = listOf("http", "domain", "identity", "lookup", "provider", "storage", "community")
+        private val TREES =
+            listOf("http", "domain", "identity", "lookup", "provider", "storage", "community", "moderation", "audit")
 
         /**
          * The allowed cross-tree edges. Any edge not listed here — including
@@ -72,8 +78,10 @@ class ModuleDependenciesTest {
          */
         private val ALLOWED_CROSS_TREE_EDGES: Map<String, Set<String>> = mapOf(
             // GH-160: http routes to the community service the same way it
-            // routes to the identity services it already reaches.
-            "http" to setOf("domain", "lookup", "storage", "identity", "community"),
+            // routes to the identity services it already reaches. GH-164:
+            // the administration controller routes to the moderation service
+            // the same way.
+            "http" to setOf("domain", "lookup", "storage", "identity", "community", "moderation"),
             // GH-153: lookup gains the identity owner identifier its job seam is
             // typed with, restricted to that identifier alone. Its edge towards
             // storage already carried the card-store ports; the seam declared here
@@ -88,7 +96,10 @@ class ModuleDependenciesTest {
             // it implements the session, principal-data, account and job-store
             // seams — the interface lives on the caller's side and the
             // implementation reaches only it and the values it is typed with.
-            "storage" to setOf("domain", "identity", "lookup", "community"),
+            // GH-164: storage implements the audit-write seam and the
+            // proposal-moderation seam the same way — JooqAuditStore writes
+            // the audit entry inside the decision's one transaction.
+            "storage" to setOf("domain", "identity", "lookup", "community", "moderation", "audit"),
             // GH-156: the identity tree's principal-data value types
             // (UserPreferences and the PrincipalDataStore seam) are typed
             // with the contract's own domain types; identity still has no
@@ -99,6 +110,15 @@ class ModuleDependenciesTest {
             // session principal its service methods are typed with; it has no
             // edge towards http, lookup, provider, or storage.
             "community" to setOf("domain", "identity"),
+            // GH-164: the moderation tree reaches the identity admin principal
+            // its service methods are typed with and the community proposal
+            // value its queue and verdicts carry; it has no edge towards
+            // http, lookup, provider, storage, or audit — the audit append
+            // happens inside the store's transaction, not the service's.
+            "moderation" to setOf("identity", "community"),
+            // GH-164: the audit tree is the seam's own types and JDK values;
+            // it has no outgoing cross-tree edge at all.
+            "audit" to emptySet(),
             "domain" to emptySet(),
         )
 
@@ -233,6 +253,39 @@ class ModuleDependenciesTest {
                 "app.phrasematch.community.ReportTarget",
                 "app.phrasematch.community.ReportTargetType",
                 "app.phrasematch.community.ReportReason",
+            ),
+            // GH-164: JooqAuditStore implements the audit-write seam and the
+            // proposal-moderation seam and touches only the seams and the
+            // values it is typed with — the decision input, the outcome
+            // verdicts, and the action vocabulary the audit action and the
+            // status transition are spelled with. The moderation service and
+            // its route verdicts (ModerationResult, ProposalDecision) never
+            // enter storage through this edge.
+            ("storage" to "moderation") to listOf(
+                "app.phrasematch.moderation.ProposalModerationStore",
+                "app.phrasematch.moderation.ModerationDecision",
+                "app.phrasematch.moderation.DecideProposalOutcome",
+                "app.phrasematch.moderation.ModerationAction",
+            ),
+            // GH-164: JooqAuditStore implements the audit-write seam and
+            // touches only the seam and the entry it is typed with.
+            ("storage" to "audit") to listOf(
+                "app.phrasematch.audit.AuditStore",
+                "app.phrasematch.audit.AuditEntry",
+            ),
+            // GH-164: the moderation service is typed with the identity
+            // tree's accepted admin principal and the session principal it
+            // wraps — the grant check and the session resolution stay the
+            // identity tree's, and no other identity type enters moderation.
+            ("moderation" to "identity") to listOf(
+                "app.phrasematch.identity.AdminPrincipal",
+                "app.phrasematch.identity.SessionPrincipal",
+            ),
+            // GH-164: the moderation tree is typed with the community tree's
+            // stored proposal value alone — the submission service and its
+            // seam never enter moderation.
+            ("moderation" to "community") to listOf(
+                "app.phrasematch.community.Proposal",
             ),
         )
 
@@ -742,6 +795,73 @@ class ModuleDependenciesTest {
                     "has no edge towards http, so the policy tree cannot route back into itself",
                 "app.phrasematch.community.ReportingService",
                 "app.phrasematch.http.CommunitySafetyController",
+                allowed = false,
+            ),
+            Example(
+                "GH-164: AdminProposalController may depend on the ProposalModerationService " +
+                    "it routes to",
+                "app.phrasematch.http.AdminProposalController",
+                "app.phrasematch.moderation.ProposalModerationService",
+                allowed = true,
+            ),
+            Example(
+                "GH-164: ProposalModerationService may depend on the AdminPrincipal its " +
+                    "methods are typed with, and on the SessionPrincipal it wraps — the " +
+                    "audited actor is the accepted principal's id",
+                "app.phrasematch.moderation.ProposalModerationService",
+                "app.phrasematch.identity.AdminPrincipal",
+                allowed = true,
+            ),
+            Example(
+                "GH-164: ProposalModerationService may depend on the SessionPrincipal the " +
+                    "accepted AdminPrincipal carries",
+                "app.phrasematch.moderation.ProposalModerationService",
+                "app.phrasematch.identity.SessionPrincipal",
+                allowed = true,
+            ),
+            Example(
+                "GH-164: ProposalModerationService may not depend on SessionService: " +
+                    "moderation-to-identity stays restricted to the accepted admin principal, " +
+                    "so the credential resolution stays the identity tree's",
+                "app.phrasematch.moderation.ProposalModerationService",
+                "app.phrasematch.identity.SessionService",
+                allowed = false,
+            ),
+            Example(
+                "GH-164: ProposalModerationService may not depend on the JooqAuditStore that " +
+                    "implements its seam: moderation's outgoing edges are towards identity " +
+                    "and community only",
+                "app.phrasematch.moderation.ProposalModerationService",
+                "app.phrasematch.storage.JooqAuditStore",
+                allowed = false,
+            ),
+            Example(
+                "GH-164: JooqAuditStore may depend on the AuditStore and ProposalModerationStore " +
+                    "seams it implements and the values it is typed with",
+                "app.phrasematch.storage.JooqAuditStore",
+                "app.phrasematch.audit.AuditEntry",
+                allowed = true,
+            ),
+            Example(
+                "GH-164: JooqAuditStore may not depend on ProposalModerationService: " +
+                    "storage-to-moderation stays restricted to the seam and its values, so no " +
+                    "route verdict type enters storage",
+                "app.phrasematch.storage.JooqAuditStore",
+                "app.phrasematch.moderation.ProposalModerationService",
+                allowed = false,
+            ),
+            Example(
+                "GH-164: JooqAuditStore may not depend on ModerationResult: the route verdict " +
+                    "is the service's, and storage answers the store's own outcomes",
+                "app.phrasematch.storage.JooqAuditStore",
+                "app.phrasematch.moderation.ModerationResult",
+                allowed = false,
+            ),
+            Example(
+                "GH-164: the audit tree may not depend on the community proposal value: " +
+                    "audit's outgoing cross-tree edges are none at all",
+                "app.phrasematch.audit.AuditStore",
+                "app.phrasematch.community.Proposal",
                 allowed = false,
             ),
         )

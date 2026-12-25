@@ -85,6 +85,15 @@ enum class ApiErrorCode(val wireValue: String, val status: Int, val retryable: B
     @JsonProperty("stale_base")
     STALE_BASE("stale_base", 409, false),
 
+    // GH-164: the repeated-decision conflict — the change proposal already
+    // carries a verdict, so a decision on it is a conflict that writes
+    // nothing and leaves the recorded verdict and its single audit entry
+    // untouched. Like `stale_base`, this 409 belongs to the authenticated
+    // surface and is not in §4's v1 table as the shared contract's
+    // `envelopeError` schema lists it.
+    @JsonProperty("proposal_already_decided")
+    PROPOSAL_ALREADY_DECIDED("proposal_already_decided", 409, false),
+
     @JsonProperty("stale_revision")
     STALE_REVISION("stale_revision", 412, false),
 
