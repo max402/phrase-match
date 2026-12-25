@@ -1,0 +1,56 @@
+{
+  "meaningKnots": [
+    {
+      "key": "synthetic:knot-guiding-along-a-path",
+      "label": "guiding someone or something along a physical path"
+    },
+    {
+      "key": "synthetic:knot-trivial-busywork",
+      "label": "keeping someone occupied with trivial tasks"
+    }
+  ],
+  "expressions": [
+    {
+      "key": "synthetic:walk-the-chain",
+      "language": "en",
+      "displayText": "Walk the Chain",
+      "senses": [
+        {
+          "key": "s1",
+          "gloss": "to lead someone along a physical chain or path",
+          "meaningKnot": "synthetic:knot-guiding-along-a-path"
+        },
+        {
+          "key": "s2",
+          "gloss": "to keep someone occupied with routine busywork",
+          "meaningKnot": "synthetic:knot-trivial-busywork"
+        }
+      ]
+    }
+  ],
+  "directedAssertions": [
+    {
+      "source": {
+        "expression": "synthetic:walk-the-chain",
+        "sense": "s1"
+      },
+      "target": {
+        "expression": "synthetic:walk-the-chain",
+        "sense": "s2"
+      },
+      "kind": "variant",
+      "reviewStatus": "unreviewed",
+      "rank": null,
+      "evidence": [
+        {
+          "source": "synthetic-corpus",
+          "locator": "synthetic-evidence:E1"
+        },
+        {
+          "source": "synthetic-corpus",
+          "locator": "synthetic-evidence:E2"
+        }
+      ]
+    }
+  ]
+}
