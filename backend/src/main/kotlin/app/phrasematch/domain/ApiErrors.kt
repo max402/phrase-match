@@ -76,6 +76,15 @@ enum class ApiErrorCode(val wireValue: String, val status: Int, val retryable: B
     @JsonProperty("account_deletion_pending")
     ACCOUNT_DELETION_PENDING("account_deletion_pending", 409, false),
 
+    // GH-161: the stale-proposal conflict — the base revision a change
+    // proposal names is not the sense's current revision, so nothing is
+    // stored and the writer may resubmit against the revision the sense
+    // actually holds. Like `account_deletion_pending`, this 409 belongs to
+    // the authenticated surface and is not in §4's v1 table as the shared
+    // contract's `envelopeError` schema lists it.
+    @JsonProperty("stale_base")
+    STALE_BASE("stale_base", 409, false),
+
     @JsonProperty("stale_revision")
     STALE_REVISION("stale_revision", 412, false),
 
