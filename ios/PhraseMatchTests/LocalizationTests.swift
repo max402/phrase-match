@@ -32,6 +32,11 @@ struct LocalizationTests {
     /// every key the app or the extension can resolve, including the
     /// interpolated format keys, whose placeholders stay in the key.
     private static let requiredKeys: [String] = [
+        "account.error",
+        "account.notConfigured",
+        "account.signIn",
+        "account.signedIn",
+        "account.title",
         "app.history",
         "app.settings",
         "app.title",

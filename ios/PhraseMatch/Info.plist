@@ -2,10 +2,18 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <!--
-  Only the keys this project cannot carry as INFOPLIST_KEY_ build settings: one usage
-  explanation and one development transport exception. Everything else — bundle keys, the
-  scene manifest, the launch screen — is generated (GENERATE_INFOPLIST_FILE = YES), so this
-  file adds to the generated Info.plist rather than replacing it.
+  Only the keys this project cannot carry as INFOPLIST_KEY_ build settings: the Google
+  client id, one usage explanation, and one development transport exception. Everything else
+  — bundle keys, the scene manifest, the launch screen — is generated
+  (GENERATE_INFOPLIST_FILE = YES), so this file adds to the generated Info.plist rather than
+  replacing it.
+
+  PMGoogleClientID is the Google OAuth client id the account section signs in with (GH-313).
+  It is empty by default, which is the "not configured" state the Settings screen shows; a
+  configured build fills it in here. It cannot be an INFOPLIST_KEY_ build setting because the
+  generator drops an unrecognised custom key (verified: a standard key such as
+  NSCameraUsageDescription injects, PMGoogleClientID does not), so this supplementary file —
+  which the generator merges verbatim — is the only reliable source for it.
 
   NSLocalNetworkUsageDescription is what iOS shows when a build connects to a host on the
   local network, which is what a simulator development build does when it is pointed at a
@@ -20,6 +28,8 @@
   localhost. A public host still needs https.
 -->
 <dict>
+	<key>PMGoogleClientID</key>
+	<string></string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Phrase Match asks for local network access so a development build on the iOS simulator can reach a backend running on your Mac. Traffic goes only to the backend address you enter in Settings.</string>
 	<key>NSAppTransportSecurity</key>
