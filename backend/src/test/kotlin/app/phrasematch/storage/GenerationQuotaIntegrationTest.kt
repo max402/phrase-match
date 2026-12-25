@@ -41,8 +41,9 @@ import org.testcontainers.junit.jupiter.Testcontainers
  * start its statement before every thread has arrived at the latch.
  *
  * Every case runs under the ticket's test policy: the seeded development
- * policy row is set to a limit of one reservation per 60-minute window, the
- * window the fixed clocks below sit inside or across.
+ * policy row is set to limits of one reservation per UTC day (Default A's
+ * window, with both development limits set to one for speed), the window the
+ * fixed clocks below sit inside or across.
  *
  * What it proves:
  *
@@ -56,19 +57,25 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *   charged instant, on the same connection and on another one, and the ledger
  *   holds one row;
  * - AC3 — the fixed-clock boundary test returns the approved next-window
- *   outcome: at the last microsecond of a full window the refusal still stands
- *   with that window's bounds, and at the window's first instant the same job
- *   reserves in the next window's fresh allowance;
+ *   outcome under Default A's UTC day: at the last microsecond of a full UTC
+ *   day the refusal still stands with that day's bounds, at the next UTC
+ *   midnight a new job reserves in the fresh day, and a job that already
+ *   reserved still returns its original reservation instead of charging a
+ *   second time;
  * - AC4 — the timeout test asserts the approved charge behavior: a job whose
  *   provider call timed out keeps its reservation charged — the next job in the
  *   window is refused, the timed-out job's own retry still answers the original
  *   reservation, and nothing was released — while the refusal itself wrote no
  *   row, so a rejected call consumed no allowance;
+ * - Default A's two development limits are distinct: an anonymous owner is
+ *   held to the anonymous limit while a principal `google_accounts` carries
+ *   still reserves under the signed-in limit;
  * - the allowance is scoped to one owner: an owner whose window is full does
  *   not spend another owner's, and each owner's reservation is its own row;
  * - the schema itself refuses a second reservation for one
- *   (owner, policy, window, job) key, a policy with a zero limit, and a
- *   reservation under a policy that was never seeded.
+ *   (owner, policy, job) key even across windows, a policy with a zero
+ *   anonymous or signed-in limit, and a reservation under a policy that was
+ *   never seeded.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
 @Testcontainers
@@ -82,17 +89,17 @@ class GenerationQuotaIntegrationTest {
         /** The port the postgres image listens on inside the container. */
         private const val POSTGRES_SERVICE_PORT = 5432
 
-        /** A fixed instant inside the 60-minute window that started at [WINDOW_START]. */
+        /** A fixed instant inside the UTC day that started at [WINDOW_START]. */
         private val BASE: Instant = Instant.parse("2026-12-25T10:30:00Z")
 
-        /** The start of the 60-minute epoch-anchored window [BASE] falls in. */
-        private val WINDOW_START: Instant = Instant.parse("2026-12-25T10:00:00Z")
+        /** The start of the UTC day [BASE] falls in: 1440 minutes is midnight-anchored. */
+        private val WINDOW_START: Instant = Instant.parse("2026-12-25T00:00:00Z")
 
-        /** The first instant of the next window: [BASE]'s window's exclusive end. */
-        private val WINDOW_END: Instant = Instant.parse("2026-12-25T11:00:00Z")
+        /** The first instant of the next UTC day: [BASE]'s day's exclusive end. */
+        private val WINDOW_END: Instant = Instant.parse("2026-12-26T00:00:00Z")
 
-        /** The last microsecond before [WINDOW_END], still inside [BASE]'s window. */
-        private val LAST_MICROSECOND: Instant = Instant.parse("2026-12-25T10:59:59.999999Z")
+        /** The last microsecond before [WINDOW_END], still inside [BASE]'s UTC day. */
+        private val LAST_MICROSECOND: Instant = Instant.parse("2026-12-25T23:59:59.999999Z")
 
         @JvmField
         @Container
@@ -113,15 +120,16 @@ class GenerationQuotaIntegrationTest {
     }
 
     /**
-     * The ticket's test policy: the seeded development policy carries a limit
-     * of one reservation per 60-minute window for every case, and the ledger
-     * starts empty so no case depends on another's reservations.
+     * The ticket's test policy: the seeded development policy carries limits of
+     * one reservation per UTC day — Default A's window with both development
+     * limits set to one for speed — for every case, and the ledger starts empty
+     * so no case depends on another's reservations.
      */
     @BeforeEach
     fun setTestPolicyAndClearLedger() {
         jdbc.execute("TRUNCATE TABLE generation_quota_reservations")
         jdbc.update(
-            "UPDATE generation_quota_policies SET reservation_limit = 1, window_minutes = 60 WHERE id = ?",
+            "UPDATE generation_quota_policies SET anonymous_limit = 1, signed_in_limit = 1, window_minutes = 1440 WHERE id = ?",
             GenerationQuota.POLICY_ID,
         )
     }
@@ -205,33 +213,42 @@ class GenerationQuotaIntegrationTest {
 
     /**
      * AC3: the fixed-clock boundary test returns the approved next-window
-     * outcome. The window is full and still full at its last microsecond — the
-     * refusal there names that window's bounds — and at the window's first
-     * instant the next window's allowance is fresh, so the same refused job
-     * reserves there instead.
+     * outcome under Default A's UTC day. The day is full and still full at its
+     * last microsecond — the refusal there names that day's bounds — and at the
+     * next UTC midnight the next day's allowance is fresh, so a new job
+     * reserves there. The job that reserved inside the first day does not
+     * reserve a second time: one job reserves once, even across midnight.
      */
     @Test
     fun fixedClockAtTheWindowBoundaryTakesTheApprovedNextWindowOutcome() {
         val owner = newOwner()
         val job = newJobId()
 
-        val insideWindow = quotaAt(BASE).reserve(owner, job)
-        assertEquals(QuotaDecision.Reserved(BASE), insideWindow)
+        val insideDay = quotaAt(BASE).reserve(owner, job)
+        assertEquals(QuotaDecision.Reserved(BASE), insideDay)
 
         val atTheLastMicrosecond = quotaAt(LAST_MICROSECOND).reserve(owner, newJobId())
         assertEquals(
             QuotaDecision.Exhausted(1, WINDOW_START, WINDOW_END),
             atTheLastMicrosecond,
-            "AC3: the last microsecond of a full window is still that window",
+            "AC3: the last microsecond of a full UTC day is still that day",
         )
 
-        val atTheNextWindow = quotaAt(WINDOW_END).reserve(owner, job)
+        val atTheNextDay = quotaAt(WINDOW_END).reserve(owner, newJobId())
         assertEquals(
             QuotaDecision.Reserved(WINDOW_END),
-            atTheNextWindow,
-            "AC3: the approved next-window outcome is a fresh reservation in the new window",
+            atTheNextDay,
+            "AC3: the approved next-window outcome is a fresh reservation in the next UTC day",
         )
-        assertEquals(2, countReservations()) { "one reservation per window, and nothing else" }
+
+        val retryOfTheFirstJob = quotaAt(WINDOW_END).reserve(owner, job)
+        assertEquals(
+            QuotaDecision.Reserved(BASE),
+            retryOfTheFirstJob,
+            "AC3: one job reserves once, even across the window boundary",
+        )
+        assertEquals(1, countReservationsWhere("job_id = ?", job)) { "the retry bought no second reservation for the first job" }
+        assertEquals(2, countReservations()) { "one reservation per day, and nothing else" }
     }
 
     // ------------------------------------------------------------------ AC4
@@ -279,6 +296,44 @@ class GenerationQuotaIntegrationTest {
     // ------------------------------------------------------------- dimensions
 
     /**
+     * Default A's two development limits are distinct: an anonymous owner is
+     * held to the anonymous limit, while a principal `google_accounts` carries
+     * — a signed-in development user — still reserves under the signed-in
+     * limit. The limits here are 1 and 2 for speed; the store picks between
+     * them from the policy row, exactly as it does with the seeded 20 and 100.
+     */
+    @Test
+    fun theAnonymousAndSignedInDevelopmentLimitsAreDistinct() {
+        jdbc.update(
+            "UPDATE generation_quota_policies SET anonymous_limit = 1, signed_in_limit = 2 WHERE id = ?",
+            GenerationQuota.POLICY_ID,
+        )
+        val anonymous = newOwner()
+        val signedIn = newOwner()
+        insertAccount(signedIn)
+
+        assertEquals(QuotaDecision.Reserved(BASE), quotaAt(BASE).reserve(anonymous, newJobId()))
+        assertEquals(
+            QuotaDecision.Exhausted(1, WINDOW_START, WINDOW_END),
+            quotaAt(BASE).reserve(anonymous, newJobId()),
+            "the anonymous owner is held to the anonymous limit of one",
+        )
+
+        assertEquals(QuotaDecision.Reserved(BASE), quotaAt(BASE).reserve(signedIn, newJobId()))
+        assertEquals(
+            QuotaDecision.Reserved(BASE),
+            quotaAt(BASE).reserve(signedIn, newJobId()),
+            "the signed-in owner is not held to the anonymous limit; the signed-in limit is two",
+        )
+        assertEquals(
+            QuotaDecision.Exhausted(2, WINDOW_START, WINDOW_END),
+            quotaAt(BASE).reserve(signedIn, newJobId()),
+            "the signed-in owner is held to the signed-in limit once it is spent",
+        )
+        assertEquals(3, countReservations()) { "one reservation per admitted job, and nothing else" }
+    }
+
+    /**
      * The owner is a quota dimension: an owner whose window is full does not
      * spend another owner's allowance, and each owner's reservation is its own
      * row under its own owner id.
@@ -305,21 +360,27 @@ class GenerationQuotaIntegrationTest {
 
     /**
      * The schema refuses what the store would otherwise have to defend against:
-     * a second reservation for one (owner, policy, window, job) key, a policy
-     * whose limit is not at least one, and a reservation under a policy that
-     * was never seeded.
+     * a second reservation for one (owner, policy, job) key — even in another
+     * window, because one job reserves once under Default A — a policy whose
+     * anonymous or signed-in limit is not at least one, and a reservation under
+     * a policy that was never seeded.
      */
     @Test
     fun theSchemaRefusesADuplicateReservationAnEmptyLimitAndAnUnknownPolicy() {
         val owner = newOwner()
         val jobId = newJobId()
         insertReservation(owner, jobId, WINDOW_START)
-        assertThrows<DataIntegrityViolationException>({ "the primary key holds one reservation per (owner, policy, window, job)" }) {
-            insertReservation(owner, jobId, WINDOW_START)
+        assertThrows<DataIntegrityViolationException>({ "the primary key holds one reservation per (owner, policy, job), across windows" }) {
+            insertReservation(owner, jobId, WINDOW_END)
         }
-        assertThrows<DataIntegrityViolationException>({ "a zero limit is not a policy" }) {
+        assertThrows<DataIntegrityViolationException>({ "a zero anonymous limit is not a policy" }) {
             jdbc.update(
-                "INSERT INTO generation_quota_policies (id, reservation_limit, window_minutes) VALUES ('gh154-zero', 0, 60)",
+                "INSERT INTO generation_quota_policies (id, anonymous_limit, signed_in_limit, window_minutes) VALUES ('gh154-zero-anonymous', 0, 100, 1440)",
+            )
+        }
+        assertThrows<DataIntegrityViolationException>({ "a zero signed-in limit is not a policy" }) {
+            jdbc.update(
+                "INSERT INTO generation_quota_policies (id, anonymous_limit, signed_in_limit, window_minutes) VALUES ('gh154-zero-signed-in', 20, 0, 1440)",
             )
         }
         assertThrows<DataIntegrityViolationException>({ "a reservation cannot be charged to a policy that was never seeded" }) {
@@ -390,6 +451,16 @@ class GenerationQuotaIntegrationTest {
 
     private fun countReservationsWhere(predicate: String, vararg args: Any?): Int =
         jdbc.queryForObject("SELECT count(*) FROM generation_quota_reservations WHERE $predicate", Int::class.java, *args)!!
+
+    /** Marks [owner] a signed-in development user with one `google_accounts` row. */
+    private fun insertAccount(owner: LookupOwnerId): Int =
+        jdbc.update(
+            "INSERT INTO google_accounts (principal_id, provider_subject, email, created_at) VALUES (?, ?, ?, ?)",
+            owner.value,
+            "gh154-${UUID.randomUUID()}",
+            "gh154@example.com",
+            BASE.atOffset(ZoneOffset.UTC),
+        )
 
     /** Writes one reservation row directly, for the schema-level refusals. */
     private fun insertReservation(owner: LookupOwnerId, jobId: UUID, windowStartedAt: Instant, policyId: String = GenerationQuota.POLICY_ID): Int =

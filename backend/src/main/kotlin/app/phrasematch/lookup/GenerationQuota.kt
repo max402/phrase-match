@@ -11,30 +11,30 @@ import java.util.UUID
  *
  * PoC admission is process-local, so one job can spend its allowance again on
  * every reconnect. This ledger makes the allowance durable and decides it in
- * one place: a reservation belongs to one owner, one policy window and one job
- * at a time, and the job id is what makes a reconnect safe. Re-reserving the
- * same job in the same window returns the original reservation instead of a
- * second one, which is the whole point of the user story — one job uses at most
- * one reservation.
+ * one place: a reservation belongs to one owner, one policy and one job at a
+ * time, and the job id is what makes a reconnect safe. A job reserves once —
+ * even across a window roll — so re-reserving the same job returns the
+ * original reservation instead of a second one, which is the whole point of
+ * the user story: one job uses at most one reservation.
  *
  * The quota dimensions and the settlement rule are the owner's "all defaults"
- * answer to this ticket's open questions, implemented as the written defaults:
+ * answer to this ticket's open questions, implemented as the written Default A:
  *
- * - **Dimensions and windows.** An allowance is scoped by owner, by policy and
- *   by a fixed window. The window is a whole number of minutes long, anchored
- *   at the Unix epoch, and computed from the clock the store injects — the same
- *   instant is in the same window on every connection, and crossing a window
- *   boundary starts the next window's allowance fresh.
- * - **Limits for anonymous and signed-in development users.** One seeded
- *   development policy, [POLICY_ID], carries one limit for every owner: the
- *   ledger tells owners apart by [LookupOwnerId] alone and draws no
- *   anonymous/account distinction of its own. Policies are rows, so a test
- *   policy — or any future per-principal policy — is data, not code.
- * - **Rejected and timed-out calls.** A refused call ([QuotaDecision.Exhausted])
- *   consumes nothing: no provider call follows it and it writes no row. A call
- *   that times out keeps its charge: the reservation is made at admission,
- *   before the provider call, and a timed-out call has already reached the
- *   provider, so nothing in this ticket releases it.
+ * - **Dimensions and windows.** An allowance is scoped by principal plus UTC
+ *   day. The window is a whole number of minutes long, anchored at the Unix
+ *   epoch, and computed from the clock the store injects — 1440 minutes is
+ *   exactly UTC midnight to midnight, so the same instant is in the same day
+ *   on every connection, and the next UTC day starts the allowance fresh.
+ * - **Limits for anonymous and signed-in development users.** The seeded
+ *   development policy [POLICY_ID] carries two limits per UTC day: an
+ *   anonymous owner gets 20 generation jobs, and a signed-in development user
+ *   — a principal `google_accounts` carries — gets 100. Policies are rows, so
+ *   a test policy — or any future per-principal policy — is data, not code.
+ * - **Rejected and timed-out calls.** A call that times out keeps its charge:
+ *   the reservation is made at admission, before the provider call, and a
+ *   timed-out call has already reached the provider, so nothing in this
+ *   ticket releases it. A refused call ([QuotaDecision.Exhausted]) writes no
+ *   row and consumes no allowance.
  *
  * Charging stored reads is out of scope: stored lookups never reach this seam
  * in mvp-job-generation. Live provider billing and HTTP rate limits are out of
@@ -44,10 +44,11 @@ interface GenerationQuota {
 
     companion object {
         /**
-         * The id of the one development policy V9 seeds: the same limit for
-         * anonymous and signed-in owners, ten reservations per fixed hour.
-         * [reserve] always spends this policy; a test that needs a different
-         * limit or window replaces the seeded row's values.
+         * The id of the one development policy V9 seeds under Default A: UTC-day
+         * windows, 20 generation jobs per UTC day for anonymous owners and 100
+         * for signed-in development users. [reserve] always spends this policy;
+         * a test that needs a different limit or window replaces the seeded
+         * row's values.
          */
         const val POLICY_ID: String = "mvp-generation"
     }
@@ -56,14 +57,17 @@ interface GenerationQuota {
      * Reserves one unit of [owner]'s allowance for [jobId] inside the owner's
      * current policy window, atomically: the limit check and the reservation
      * are one decision on one connection, and one owner's window is serialized
-     * against that owner's own concurrent reservations.
+     * against that owner's own concurrent reservations. The limit is the
+     * signed-in limit when `google_accounts` carries the owner, otherwise the
+     * anonymous limit.
      *
-     * - The job holds no reservation in this window and the allowance is not
-     *   full: a new reservation is written and [QuotaDecision.Reserved] answers
-     *   with the instant it was charged.
-     * - The job already holds a reservation in this window — a reconnect or a
-     *   retry: the original [QuotaDecision.Reserved] answers with the instant
-     *   the original reservation was charged, and nothing is written.
+     * - The job holds no reservation under this policy and the allowance is
+     *   not full: a new reservation is written and [QuotaDecision.Reserved]
+     *   answers with the instant it was charged.
+     * - The job already holds a reservation under this policy — a reconnect or
+     *   a retry, even after the window rolled: the original
+     *   [QuotaDecision.Reserved] answers with the instant the original
+     *   reservation was charged, and nothing is written.
      * - The job holds no reservation and the window is full:
      *   [QuotaDecision.Exhausted] answers with the policy's limit and the
      *   window's bounds, and nothing is written — a refused call consumes no
