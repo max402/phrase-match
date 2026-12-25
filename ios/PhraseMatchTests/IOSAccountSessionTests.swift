@@ -243,6 +243,30 @@ struct IOSAccountSessionTests {
         #expect(!account.isSignedIn, "the stored session here is anonymous")
     }
 
+    /// The writer closes the Google sheet without choosing an account: the
+    /// provider answers `.cancelled`, which is a cancellation and not a
+    /// failure — the stored session survives and Settings shows no error, the
+    /// way Android shows nothing for `GoogleSignInCancelled`.
+    @Test("A closed Google sheet is a cancellation, not a failure")
+    func closedGoogleSheetIsNotAFailure() async throws {
+        let store = InMemoryAccountSessionStore()
+        let seeded = seededAnonymousSession()
+        try store.write(backendKey: Self.backendKey, session: seeded)
+        IdentityStubProtocol.reset(answers: [
+            "/api/v1/sessions/google/nonce": (201, Self.json([
+                "nonce": "nonce-5", "expiresAt": Self.futureExpiry])),
+        ])
+        let account = try makeAccountSession(store: store)
+
+        await account.signIn(idTokenProvider: CancellingIdTokenProvider())
+
+        #expect(try store.read(backendKey: Self.backendKey) == seeded)
+        #expect(account.storedSession == seeded)
+        #expect(!account.hasFailed,
+                "a closed sheet shows nothing: no account.error after the writer dismisses Google")
+        #expect(!account.isSigningIn)
+    }
+
     // MARK: - The production construction and the Keychain store
 
     /// The production construction opens the owner over the backend's own
@@ -326,11 +350,39 @@ struct IOSAccountSessionTests {
         let items = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map {
             ($0.name, $0.value ?? "")
         })
-        #expect(items["client_id"] == "cid.apps.googleusercontent.com")
+        #expect(items["client_id"] == "cid.apps.googleusercontent.com",
+                "the OAuth client_id stays the full client id")
+        #expect(items["redirect_uri"] == "com.googleusercontent.apps.cid:/oauth2redirect",
+                "the redirect_uri listens on the reversed client-id scheme")
         #expect(items["nonce"] == "nonce-9")
         #expect(items["response_type"] == "id_token")
         #expect(items["state"] == "state-9")
         #expect(url.host == "accounts.google.com")
+    }
+
+    /// Google iOS OAuth redirects to the *reversed* client id: for
+    /// `123-abc.apps.googleusercontent.com` the callback scheme is
+    /// `com.googleusercontent.apps.123-abc`, and that is the scheme the
+    /// authentication session waits on and the redirect_uri registers. A
+    /// client id carrying no Google suffix is used verbatim.
+    @Test("The callback scheme uses the reversed client id")
+    func callbackSchemeUsesTheReversedClientId() {
+        #expect(GoogleIdTokenProvider.callbackScheme(
+            clientId: "123-abc.apps.googleusercontent.com")
+            == "com.googleusercontent.apps.123-abc")
+        #expect(GoogleIdTokenProvider.callbackScheme(clientId: "123-abc")
+            == "com.googleusercontent.apps.123-abc",
+            "a client id with no Google suffix is used verbatim")
+
+        let url = GoogleIdTokenProvider.authorizationURL(clientId: "123-abc.apps.googleusercontent.com",
+                                                         nonce: "nonce-10",
+                                                         state: "state-10")
+        let components = try? URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let items = Dictionary(uniqueKeysWithValues: (components?.queryItems ?? []).map {
+            ($0.name, $0.value ?? "")
+        })
+        #expect(items["client_id"] == "123-abc.apps.googleusercontent.com")
+        #expect(items["redirect_uri"] == "com.googleusercontent.apps.123-abc:/oauth2redirect")
     }
 
     /// The callback parsing: the ID token out of the fragment, the state must
@@ -545,6 +597,15 @@ private final class FakeIdTokenProvider: IOSIdTokenProviding, @unchecked Sendabl
         lock.lock()
         recordedNonces.append(nonce)
         lock.unlock()
+    }
+}
+
+/// The injected provider whose sheet the user closed: it throws the same
+/// `.cancelled` the production provider throws when the sign-in sheet is
+/// dismissed without an account.
+private final class CancellingIdTokenProvider: IOSIdTokenProviding, @unchecked Sendable {
+    func idToken(nonce: String) async throws -> String {
+        throw GoogleIdTokenProvider.ProviderError.cancelled
     }
 }
 

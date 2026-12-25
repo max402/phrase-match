@@ -119,7 +119,10 @@ struct KeychainAccountSessionStore: IOSAccountSessionStore {
         ]
         let attributes: [String: Any] = [
             kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+            // Device-only, as the store's documentation promises: an
+            // `AfterFirstUnlock` item is included in a backup, the
+            // `ThisDeviceOnly` variant is not.
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
         // An update of an existing item, or an add when there is none: the
         // Keychain has no upsert, and a plain add over an existing item
@@ -190,10 +193,17 @@ struct GoogleIdTokenProvider: IOSIdTokenProviding {
 
     static let authorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth"
 
-    /// The callback scheme Google's own client-id scheme names: the redirect
-    /// URI this flow registers with Google for an installed app.
+    /// The callback scheme for an installed iOS app: Google registers the
+    /// *reversed* client id — for `123-abc.apps.googleusercontent.com` the
+    /// scheme is `com.googleusercontent.apps.123-abc`. The client id without
+    /// its Google suffix travels verbatim after the prefix. The OAuth
+    /// `client_id` parameter keeps the full client id.
     static func callbackScheme(clientId: String) -> String {
-        "com.googleusercontent.apps.\(clientId)"
+        let suffix = ".apps.googleusercontent.com"
+        let reversedBase = clientId.hasSuffix(suffix)
+            ? String(clientId.dropLast(suffix.count))
+            : clientId
+        return "com.googleusercontent.apps.\(reversedBase)"
     }
 
     /// The authorization request URL: the implicit `id_token` flow, the raw
@@ -229,10 +239,16 @@ struct GoogleIdTokenProvider: IOSIdTokenProviding {
                 let sessionRetainer = ValueRetainer<ASWebAuthenticationSession?>(nil)
                 let anchorRetainer =
                     ValueRetainer<ASWebAuthenticationPresentationContextProviding?>(nil)
+                // Both the completion handler and the `start()` answer run on
+                // the main actor, so this flag is the single guard against
+                // resuming the continuation twice.
+                let resumed = ValueRetainer<Bool>(false)
                 let session = ASWebAuthenticationSession(
                     url: authorizationURL,
                     callbackURLScheme: Self.callbackScheme(clientId: clientId)
                 ) { callback, error in
+                    guard !resumed.value else { return }
+                    resumed.value = true
                     sessionRetainer.value = nil
                     anchorRetainer.value = nil
                     if let error {
@@ -253,7 +269,17 @@ struct GoogleIdTokenProvider: IOSIdTokenProviding {
                 sessionRetainer.value = session
                 anchorRetainer.value = anchor
                 session.presentationContextProvider = anchor
-                session.start()
+                if !session.start() {
+                    // The session never started, so its completion handler is
+                    // not coming: release the retainers and resume here rather
+                    // than suspending forever with the button disabled.
+                    sessionRetainer.value = nil
+                    anchorRetainer.value = nil
+                    if !resumed.value {
+                        resumed.value = true
+                        continuation.resume(throwing: ProviderError.missingIdToken)
+                    }
+                }
             }
         }
         return try Self.idToken(fromCallback: callbackURL, expectedState: state)
@@ -468,13 +494,21 @@ final class IOSAccountSession {
                                  store: store)
     }
 
+    /// The ticket's interface entry point: sign in over the production
+    /// Google provider for this build's client id. The injectable overload
+    /// below is the same exchange with a test-supplied provider.
+    func signIn() async {
+        await signIn(idTokenProvider: GoogleIdTokenProvider(clientId: GoogleClientId.current()))
+    }
+
     /// Turn this backend's session into the caller's account session, walking
     /// the backend's own route order over `idTokenProvider`.
     ///
     /// Any failure ends in ``hasFailed`` with the stored session untouched;
     /// the one exception is the nonce route's `401`, which clears the stored
     /// credential because the backend no longer recognizes it. A caller
-    /// cancellation is not a failure and sets nothing.
+    /// cancellation — the abandoned task or the user closing the Google
+    /// sheet — is not a failure and sets nothing.
     func signIn(idTokenProvider: any IOSIdTokenProviding) async {
         guard !isSigningIn else { return }
         isSigningIn = true
@@ -508,6 +542,11 @@ final class IOSAccountSession {
             storedSession = account
         } catch is CancellationError {
             // The task was abandoned: not a failure, nothing to show.
+        } catch let error as GoogleIdTokenProvider.ProviderError where error == .cancelled {
+            // The user closed the Google sheet: a cancellation, not a
+            // failure — the provider's documentation promises the caller
+            // shows nothing for it, the way Android shows nothing for
+            // `GoogleSignInCancelled`.
         } catch {
             hasFailed = true
         }
