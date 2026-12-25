@@ -38,6 +38,22 @@ sealed interface AccountState {
     data object SignedIn : AccountState
 }
 
+/** The request a confirmed restore replays (GH-299): the session credential
+ *  the sign-in ran on and the ID token the exchange refused with the
+ *  `account_deletion_pending` offer.
+ *
+ *  Deliberately not a data class — a generated `toString` would print the ID
+ *  token, and a pending restore is never logged. It lives in memory only: it
+ *  is never written to disk, and losing it with the process means the writer
+ *  simply signs in again. */
+class PendingRestore(val credential: String, val idToken: String)
+
+/** GH-299: the exchange answered the 409 `account_deletion_pending` restore
+ *  offer. Nothing was stored and nothing was retried; the caller asks the user
+ *  whether to restore, and [AccountSessionManager.restore] carries out the
+ *  answer. */
+class AccountDeletionPending(val restore: PendingRestore) : Exception()
+
 /** The one owner of this app's session on the backend named by [backendKey]
  *  (GH-255, part of #4).
  *
@@ -69,6 +85,12 @@ sealed interface AccountState {
  *  longer knows the credential this app holds, so that credential is cleared
  *  and the next [session] starts a new anonymous session. Nothing is retried
  *  automatically on any failure.
+ *
+ *  GH-299: an exchange that answers `409 account_deletion_pending` is the
+ *  backend's restore offer, not a failure to report. It surfaces as
+ *  [AccountDeletionPending] carrying the request a restore would replay, with
+ *  the stored session unchanged and no request retried; [restore] runs that
+ *  request once the user confirms.
  *
  *  ## State
  *
@@ -151,7 +173,18 @@ class AccountSessionManager(
             // A failure here — a 401 included — keeps the session the caller
             // already has: only the nonce route's 401 clears anything, and the
             // exchange is not retried.
-            val issued = client.exchangeGoogle(base.credential, token)
+            val issued = try {
+                client.exchangeGoogle(base.credential, token)
+            } catch (failure: ClientFailure.Http) {
+                if (failure.status == HTTP_CONFLICT && failure.error?.code == ACCOUNT_DELETION_PENDING) {
+                    // GH-299: the restore offer. The stored session is the
+                    // anonymous one the user still has, the exchange is not
+                    // retried, and the decision belongs to the user — the
+                    // caller asks and calls [restore] with the answer.
+                    throw AccountDeletionPending(PendingRestore(base.credential, token))
+                }
+                throw failure
+            }
 
             val account = StoredSession(
                 principalId = issued.principalId,
@@ -163,6 +196,31 @@ class AccountSessionManager(
             publish(account)
             account
         }
+
+    /** Carry out the user's confirmation of a pending deletion (GH-299).
+     *
+     *  Posts the refused exchange's own credential and ID token to the restore
+     *  route, once, under the [Mutex], and stores the account session the
+     *  backend answers with as `isAccount = true`, so [state] becomes
+     *  [AccountState.SignedIn].
+     *
+     *  Any failure is rethrown as it came and leaves the stored session alone,
+     *  never retried here: a failed restore is not tried again on its own.
+     *
+     *  @param pending the request the sign-in offered to restore. */
+    suspend fun restore(pending: PendingRestore): StoredSession = mutex.withLock {
+        val issued = client.restoreGoogle(pending.credential, pending.idToken)
+
+        val account = StoredSession(
+            principalId = issued.principalId,
+            credential = issued.credential,
+            expiresAt = issued.expiresAt,
+            isAccount = true,
+        )
+        store.write(backendKey, account)
+        publish(account)
+        account
+    }
 
     /** Drop the stored session, but only when [credential] is the one stored.
      *
@@ -234,5 +292,12 @@ class AccountSessionManager(
 
         /** The status that says the credential this app held is no longer known. */
         const val HTTP_UNAUTHORIZED = 401
+
+        /** GH-299: the status of the restore offer, which says the account
+         *  exists, is pending deletion, and waits for the user. */
+        const val HTTP_CONFLICT = 409
+
+        /** GH-299: the envelope code that names that offer. */
+        const val ACCOUNT_DELETION_PENDING = "account_deletion_pending"
     }
 }

@@ -2,6 +2,7 @@ package dev.phrasematch.android.account
 
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
@@ -22,6 +23,9 @@ import org.junit.runner.RunWith
  *   configured, and a click reaches nothing.
  * - AC5: with `signedIn` true the section shows `account.signedIn` and no
  *   `account.signIn` node exists at all.
+ * - GH-299 AC8: with `restoreOffered` true the section shows
+ *   `account.restore.dialog`, and tapping its confirm button calls only
+ *   `onRestore` once and its cancel button only `onDecline` once.
  */
 @RunWith(AndroidJUnit4::class)
 class AccountSectionTest {
@@ -65,6 +69,63 @@ class AccountSectionTest {
 
         composeRule.onNodeWithTag("account.signedIn").assertExists()
         composeRule.onNodeWithTag("account.signIn").assertDoesNotExist()
+    }
+
+    /** GH-299 AC8: the offer opens `account.restore.dialog`, and each of its
+     *  two buttons reaches only its own callback. */
+    @Test
+    fun restoreDialogConfirmAndCancel() {
+        var restores = 0
+        var declines = 0
+        // The offer as the view model publishes it: answering it removes it,
+        // exactly as `restoreOffered` turning false closes the dialog.
+        val offered = mutableStateOf(true)
+        composeRule.setContent {
+            AccountSection(
+                state = AccountUiState(configured = true, restoreOffered = offered.value),
+                onSignIn = { },
+                onRestore = {
+                    restores += 1
+                    offered.value = false
+                },
+                onDecline = {
+                    declines += 1
+                    offered.value = false
+                },
+            )
+        }
+
+        composeRule.onNodeWithTag("account.restore.dialog").assertExists()
+
+        // Cancelling reports a decline only, and the question is gone.
+        composeRule.onNodeWithTag("account.restore.cancel").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, declines)
+        assertEquals("cancelling restores nothing", 0, restores)
+        composeRule.onNodeWithTag("account.restore.dialog").assertDoesNotExist()
+
+        // The next offer is answered by the confirmation alone.
+        offered.value = true
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("account.restore.dialog").assertExists()
+        composeRule.onNodeWithTag("account.restore.confirm").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, restores)
+        assertEquals("confirming reports no decline", 1, declines)
+        composeRule.onNodeWithTag("account.restore.dialog").assertDoesNotExist()
+    }
+
+    /** GH-299: with no offer the section shows no dialog at all. */
+    @Test
+    fun noOfferShowsNoDialog() {
+        composeRule.setContent {
+            AccountSection(
+                state = AccountUiState(configured = true),
+                onSignIn = { },
+            )
+        }
+
+        composeRule.onNodeWithTag("account.restore.dialog").assertDoesNotExist()
     }
 
     /** The configured-but-signed-out state the exchange runs from: the button

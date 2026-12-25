@@ -65,6 +65,14 @@
     <string name="account_not_configured">Google sign-in is not configured for this build.</string>
     <string name="account_error">Sign-in failed. Nothing was changed.</string>
 
+    <!-- The restore offer (GH-299): a writer whose account is still inside
+         its 30-day recovery window is asked before anything is restored, so
+         only a confirmation ever reaches the restore route. -->
+    <string name="account_restore_title">Restore your account?</string>
+    <string name="account_restore_message">You deleted this account. You can restore it within 30 days of deleting it.</string>
+    <string name="account_restore_confirm">Restore</string>
+    <string name="account_restore_cancel">Not now</string>
+
     <string name="settings_confirm_title">Leave this backend?</string>
     <string name="settings_confirm_message">You have an unsaved draft. Switching backends cancels it. Switch anyway?</string>
     <string name="settings_confirm">Switch backend</string>

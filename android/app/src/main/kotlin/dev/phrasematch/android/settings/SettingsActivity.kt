@@ -103,6 +103,8 @@ fun SettingsRoute(viewModel: AppViewModel, onBack: () -> Unit) {
             AccountSection(
                 state = accountState,
                 onSignIn = { accountViewModel.startSignIn(activityContext) },
+                onRestore = accountViewModel::confirmRestore,
+                onDecline = accountViewModel::declineRestore,
             )
         }
 

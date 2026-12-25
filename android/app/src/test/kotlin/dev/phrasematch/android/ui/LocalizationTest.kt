@@ -98,6 +98,19 @@ class LocalizationTest {
         assertEquals("keys missing from values-ru: $onlyEnglish", emptySet<String>(), onlyEnglish)
         assertEquals("keys missing from values: $onlyRussian", emptySet<String>(), onlyRussian)
         assertTrue("the default resources are empty", english.isNotEmpty())
+
+        // GH-299: the four restore-offer strings the account section's dialog
+        // reads are among those keys in both locales — a key only one locale
+        // has, or one neither has, would leave the dialog unworded.
+        for (name in listOf(
+            "account_restore_title",
+            "account_restore_message",
+            "account_restore_confirm",
+            "account_restore_cancel",
+        )) {
+            assertNotNull("English resources miss $name", english[name])
+            assertNotNull("Russian resources miss $name", russian[name])
+        }
     }
 
     @Test
