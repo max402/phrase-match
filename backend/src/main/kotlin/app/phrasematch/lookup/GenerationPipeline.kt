@@ -263,10 +263,9 @@ class GenerationPipeline internal constructor(
                 ValidatedLookupResult.Failed(streamError(LookupStreamErrorCode.PROVIDER_UNAVAILABLE)),
             )
         }
-        // Whether §5's stage log is still open for this claim: the generating
-        // append above was refused, claimed-lost or terminal, or appended —
-        // only the appended case reaches here, and a later refused append
-        // closes the log for the stages after it.
+        // Whether §5's stage log is still open for this claim. The two guards
+        // above returned for every answer but Appended, so it starts open; the
+        // first later append that is not stored closes it.
         var stagesOpen = true
         val startedAt = nanoTime()
         val result: KnowledgeGenerationResult? = try {
@@ -536,13 +535,14 @@ data class JobWork(
  * event, the history row and the settled status are stored, not merely reported.
  *
  * [StorageFailure] is the one outcome with no durable trace: the probe, the
- * reservation, or the commit was refused by storage, nothing was written, and
- * the claim is still live — §7's sweep, worker scheduling outside this ticket,
- * decides whether the job is re-queued or driven terminal. A re-run is not
- * free, though: a storage failure *after* the provider answered would reserve
- * idempotently again and pay for a second provider call, so it must not be
- * re-run until §7's dispatch and outcome records exist (a separate ticket, to
- * land before any lease sweep or live provider adapter).
+ * reservation, the `generating` stage append, or the commit was refused by
+ * storage, nothing was written, and the claim is still live — §7's sweep,
+ * worker scheduling outside this ticket, decides whether the job is re-queued
+ * or driven terminal. A re-run is not free, though: a storage failure *after*
+ * the provider answered would reserve idempotently again and pay for a second
+ * provider call, so it must not be re-run until §7's dispatch and outcome
+ * records exist (a separate ticket, to land before any lease sweep or live
+ * provider adapter).
  */
 sealed interface JobExecutionOutcome {
 
