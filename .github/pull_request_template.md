@@ -1,1 +1,1 @@
-- [ ] Filed settled decisions in the private wiki and listed the updated page names below, if applicable.
+- [ ] Settled decisions, if any: coding workers list them with reasons under `## Decisions`; architects file them in the private wiki and list the updated page names below.
