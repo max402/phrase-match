@@ -42,7 +42,17 @@ data class CommentThread(val items: List<Comment>, val nextBefore: Long?)
  *  surface as [dev.phrasematch.android.network.ClientFailure] — a
  *  non-success status as [dev.phrasematch.android.network.ClientFailure.Http],
  *  a success that does not carry the route's exact shape as
- *  [dev.phrasematch.android.network.ClientFailure.InvalidResponse]. */
+ *  [dev.phrasematch.android.network.ClientFailure.InvalidResponse].
+ *
+ *  Precondition for acceptTerms, setLike and addComment: the caller is
+ *  signed in ([dev.phrasematch.android.account.AccountSessionManager.state]
+ *  is [dev.phrasematch.android.account.AccountState.SignedIn], after
+ *  [dev.phrasematch.android.account.AccountSessionManager.refresh]). Callers
+ *  must offer sign-in instead of calling these methods while the state is
+ *  [dev.phrasematch.android.account.AccountState.Anonymous], because
+ *  [dev.phrasematch.android.account.AccountSessionManager.session] would
+ *  otherwise create an anonymous session that an account-only route refuses
+ *  with 401. */
 interface CommunityClient {
 
     /** POST /api/v1/terms/acceptance: files the caller's acceptance of the
