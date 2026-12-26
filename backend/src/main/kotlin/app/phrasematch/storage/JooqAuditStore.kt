@@ -174,7 +174,11 @@ class JooqAuditStore(dataSource: DataSource) : AuditStore, ProposalModerationSto
             .set(audits.ACTOR_PRINCIPAL_ID, entry.actorPrincipalId)
             .set(audits.ACTION, entry.action)
             .set(audits.TARGET_KIND, entry.targetKind)
+            // GH-165: exactly one of the two target names is set — the
+            // bigint identity a comment or report carries, or the dashed
+            // UUID a sense carries — and V15's shape CHECK pins it.
             .set(audits.TARGET_ID, entry.targetId)
+            .set(audits.TARGET_UUID, entry.targetUuid)
             .set(audits.REASON, entry.reason)
             .set(audits.CREATED_AT, entry.createdAt.atOffset(ZoneOffset.UTC))
             .execute()

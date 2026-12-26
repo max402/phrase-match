@@ -1,5 +1,6 @@
 package app.phrasematch.storage
 
+import app.phrasematch.audit.AuditEntry
 import app.phrasematch.community.Comment
 import app.phrasematch.community.CommentPage
 import app.phrasematch.community.CommunityStore
@@ -10,8 +11,19 @@ import app.phrasematch.community.ReportResult
 import app.phrasematch.community.ReportTarget
 import app.phrasematch.community.ReportTargetType
 import app.phrasematch.community.ReportingStore
+import app.phrasematch.moderation.CommentModerationCommand
+import app.phrasematch.moderation.CommentModerationStore
+import app.phrasematch.moderation.ContentActionKind
+import app.phrasematch.moderation.ContentDecision
+import app.phrasematch.moderation.DecideReportOutcome
+import app.phrasematch.moderation.ModerateCommentOutcome
+import app.phrasematch.moderation.ModerationTargetType
+import app.phrasematch.moderation.ReportDecisionCommand
+import app.phrasematch.moderation.ReportDecisionKind
+import app.phrasematch.moderation.ReportModerationStore
 import app.phrasematch.storage.jooq.tables.DirectedAssertions
 import app.phrasematch.storage.jooq.tables.GoogleAccounts
+import app.phrasematch.storage.jooq.tables.ModerationAudit
 import app.phrasematch.storage.jooq.tables.Reports
 import app.phrasematch.storage.jooq.tables.SenseComments
 import app.phrasematch.storage.jooq.tables.Senses
@@ -22,6 +34,7 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.util.UUID
 import javax.sql.DataSource
+import org.jooq.DSLContext
 import org.jooq.Record
 import org.jooq.SQLDialect
 import org.jooq.impl.DSL
@@ -63,9 +76,26 @@ import org.springframework.stereotype.Repository
  * a comment cursor, the dashed lowercase UUID of a sense — so every
  * spelling of one target ("07" and "7", an uppercase and a lowercase
  * UUID) conflicts on the same row rather than storing its own.
+ *
+ * #165 adds the [ReportModerationStore] and [CommentModerationStore] seams
+ * to this class, implemented in the same style: the queue is the
+ * still-pending reports oldest first; one report decision is one jOOQ-managed
+ * transaction — the report row lock, the state check, the actioned
+ * decision's content action on the comment or sense table, the status
+ * transition into V15's review vocabulary, and the audit insert on the same
+ * transaction DSL — so a failed audit insert rolls the content change and
+ * the status back with it; and one standalone comment moderation is the same
+ * shape without the report. A removal is a tombstone: the row survives with
+ * a stored `removed_at` (V15), a repeat removal appends no duplicate audit
+ * entry, and the thread read below hides tombstoned comments — the public
+ * read path's half of the owner's approved visibility.
  */
 @Repository
-class JooqCommunityStore(dataSource: DataSource) : CommunityStore, ReportingStore {
+class JooqCommunityStore(dataSource: DataSource) :
+    CommunityStore,
+    ReportingStore,
+    ReportModerationStore,
+    CommentModerationStore {
 
     private val dsl = DSL.using(dataSource, SQLDialect.POSTGRES)
 
@@ -82,6 +112,8 @@ class JooqCommunityStore(dataSource: DataSource) : CommunityStore, ReportingStor
     private val comments = SenseComments.SENSE_COMMENTS
 
     private val reports = Reports.REPORTS
+
+    private val audits = ModerationAudit.MODERATION_AUDIT
 
     override fun isAccount(principalId: UUID): Boolean =
         translatingFailures("the account check failed") {
@@ -174,12 +206,18 @@ class JooqCommunityStore(dataSource: DataSource) : CommunityStore, ReportingStor
 
     override fun readThread(senseId: UUID, before: Long?): CommentPage? =
         translatingFailures("the comment thread could not be read") {
-            val senseStored = dsl.fetchCount(senses.where(senses.ID.eq(senseId))) > 0
+            // GH-165: a removed sense is hidden like any removed content —
+            // its whole thread leaves the public read path with it.
+            val senseStored = dsl.fetchCount(
+                senses.where(senses.ID.eq(senseId).and(senses.REMOVED_AT.isNull)),
+            ) > 0
             if (!senseStored) return@translatingFailures null
 
             // Newest first under the exclusive cursor; one row past the page
             // size tells whether a next page exists, so nextBefore is null
-            // exactly at the end of the thread.
+            // exactly at the end of the thread. GH-165: tombstoned comments
+            // are hidden — the public read path omits removed content, and
+            // the audit entry is what records the removal.
             val cursor = if (before == null) DSL.trueCondition() else comments.ID.lt(before)
             val rows = dsl.select(
                 comments.ID,
@@ -189,7 +227,7 @@ class JooqCommunityStore(dataSource: DataSource) : CommunityStore, ReportingStor
                 comments.CREATED_AT,
             )
                 .from(comments)
-                .where(comments.SENSE_ID.eq(senseId).and(cursor))
+                .where(comments.SENSE_ID.eq(senseId).and(comments.REMOVED_AT.isNull).and(cursor))
                 .orderBy(comments.ID.desc())
                 .limit(CommentPage.PAGE_SIZE + 1)
                 .fetch { record ->
@@ -274,6 +312,225 @@ class JooqCommunityStore(dataSource: DataSource) : CommunityStore, ReportingStor
                 if (inserted) ReportResult.Created(readReport(row)) else ReportResult.Existing(readReport(row))
             }
         }
+
+    // ── #165: report decisions and comment moderation ────────────────────────
+
+    override fun pendingReports(): List<Report> =
+        translatingFailures("the report queue could not be read") {
+            // The owner's queue rule, #164's for proposals applied to
+            // reports: the still-pending rows, oldest first under the
+            // identity the store assigned.
+            dsl.selectFrom(reports)
+                .where(reports.STATUS.eq(Report.STATUS_PENDING))
+                .orderBy(reports.ID.asc())
+                .fetch { record -> readReport(record) }
+        }
+
+    override fun decide(command: ReportDecisionCommand): DecideReportOutcome =
+        translatingFailures("the report decision was not stored") {
+            dsl.transactionResult { configuration ->
+                val tx = DSL.using(configuration)
+
+                // The state check: the report row is locked for the whole
+                // transaction, so two overlapping decisions serialize — the
+                // second waits, then sees the first's verdict and answers
+                // the repeat-decision conflict instead of deciding again.
+                val reportRow = tx
+                    .selectFrom(reports)
+                    .where(reports.ID.eq(command.reportId))
+                    .forUpdate()
+                    .fetchOne()
+                    ?: return@transactionResult DecideReportOutcome.ReportMissing
+                val report = readReport(reportRow)
+                if (report.status != Report.STATUS_PENDING) {
+                    return@transactionResult DecideReportOutcome.AlreadyDecided(report.status)
+                }
+
+                // The decision's audit entry. A dismissal names the report;
+                // an actioned decision names the content action it applied —
+                // the ticket's "one audit event records the removal".
+                val audit = if (command.kind == ReportDecisionKind.ACTIONED) {
+                    val content = command.content
+                        ?: error("an actioned decision carries no content decision")
+                    applyContentDecision(tx, content, command)
+                        ?: return@transactionResult DecideReportOutcome.UnknownContentTarget(content.target)
+                } else {
+                    AuditEntry(
+                        actorPrincipalId = command.actorPrincipalId,
+                        action = AuditEntry.ACTION_DISMISS,
+                        targetKind = AuditEntry.TARGET_KIND_REPORT,
+                        targetId = report.id,
+                        reason = command.reason,
+                        createdAt = command.decidedAt,
+                    )
+                }
+
+                // The status transition, into the review vocabulary V15's
+                // CHECK admits, and the audit insert inside this same
+                // transaction: the failed insert rolls the content change
+                // and the status back with it.
+                tx.update(reports)
+                    .set(reports.STATUS, command.kind.statusValue)
+                    .where(reports.ID.eq(command.reportId))
+                    .execute()
+                insertAudit(tx, audit)
+
+                DecideReportOutcome.Decided(report.copy(status = command.kind.statusValue))
+            }
+        }
+
+    /**
+     * Applies one actioned decision's [content] inside the decision's
+     * transaction and answers the audit entry that names it, or `null` when
+     * the content names a target no stored comment or sense carries — the
+     * id the route's 404 is made from. An edit replaces the published text
+     * (a sense edit advances its revision by one, the way #164's approval
+     * does); a removal writes the V15 tombstone, and a row that already
+     * carries one keeps its first tombstone instant.
+     */
+    private fun applyContentDecision(
+        tx: DSLContext,
+        content: ContentDecision,
+        command: ReportDecisionCommand,
+    ): AuditEntry? = run {
+        when (content.target.type) {
+            ModerationTargetType.COMMENT -> {
+                val commentId = content.target.id.toLongOrNull() ?: return null
+                val stored = tx.fetchCount(comments.where(comments.ID.eq(commentId))) > 0
+                if (!stored) return null
+                when (content.action.kind) {
+                    ContentActionKind.EDIT -> tx.update(comments)
+                        .set(comments.BODY, content.action.text)
+                        .where(comments.ID.eq(commentId))
+                        .execute()
+                    ContentActionKind.REMOVE -> tx.update(comments)
+                        .set(comments.REMOVED_AT, command.decidedAt.atOffset(ZoneOffset.UTC))
+                        .where(comments.ID.eq(commentId).and(comments.REMOVED_AT.isNull))
+                        .execute()
+                }
+                AuditEntry(
+                    actorPrincipalId = command.actorPrincipalId,
+                    action = content.action.kind.wireValue,
+                    targetKind = AuditEntry.TARGET_KIND_COMMENT,
+                    targetId = commentId,
+                    reason = command.reason,
+                    createdAt = command.decidedAt,
+                )
+            }
+            ModerationTargetType.SENSE -> {
+                val senseId = runCatching { UUID.fromString(content.target.id) }.getOrNull() ?: return null
+                val senseRow = tx
+                    .select(senses.REVISION, senses.REMOVED_AT)
+                    .from(senses)
+                    .where(senses.ID.eq(senseId))
+                    .forUpdate()
+                    .fetchOne()
+                    ?: return null
+                when (content.action.kind) {
+                    ContentActionKind.EDIT -> {
+                        tx.update(senses)
+                            .set(senses.GLOSS, content.action.text)
+                            .set(senses.REVISION, senseRow.get(senses.REVISION) + 1)
+                            .where(senses.ID.eq(senseId))
+                            .execute()
+                    }
+                    ContentActionKind.REMOVE -> tx.update(senses)
+                        .set(senses.REMOVED_AT, command.decidedAt.atOffset(ZoneOffset.UTC))
+                        .where(senses.ID.eq(senseId).and(senses.REMOVED_AT.isNull))
+                        .execute()
+                }
+                AuditEntry(
+                    actorPrincipalId = command.actorPrincipalId,
+                    action = content.action.kind.wireValue,
+                    targetKind = AuditEntry.TARGET_KIND_SENSE,
+                    targetUuid = senseId,
+                    reason = command.reason,
+                    createdAt = command.decidedAt,
+                )
+            }
+        }
+    }
+
+    override fun moderate(command: CommentModerationCommand): ModerateCommentOutcome =
+        translatingFailures("the comment moderation was not stored") {
+            dsl.transactionResult { configuration ->
+                val tx = DSL.using(configuration)
+
+                // The row lock and the tombstone read in one locked select,
+                // so two overlapping moderations serialize.
+                val row = tx
+                    .select(comments.ID, comments.REMOVED_AT)
+                    .from(comments)
+                    .where(comments.ID.eq(command.commentId))
+                    .forUpdate()
+                    .fetchOne()
+                    ?: return@transactionResult ModerateCommentOutcome.CommentMissing
+
+                when (command.action.kind) {
+                    ContentActionKind.EDIT -> {
+                        val body = command.action.text ?: error("an edit carries no text")
+                        tx.update(comments)
+                            .set(comments.BODY, body)
+                            .where(comments.ID.eq(command.commentId))
+                            .execute()
+                        insertAudit(
+                            tx,
+                            AuditEntry(
+                                actorPrincipalId = command.actorPrincipalId,
+                                action = AuditEntry.ACTION_EDIT,
+                                targetKind = AuditEntry.TARGET_KIND_COMMENT,
+                                targetId = command.commentId,
+                                reason = null,
+                                createdAt = command.actedAt,
+                            ),
+                        )
+                        ModerateCommentOutcome.Edited(body)
+                    }
+                    ContentActionKind.REMOVE -> {
+                        if (row.get(comments.REMOVED_AT) != null) {
+                            // The recorded status the repeat answers: the
+                            // row already carries a tombstone, so nothing is
+                            // written and no duplicate audit entry joins.
+                            ModerateCommentOutcome.Removed(alreadyRemoved = true)
+                        } else {
+                            tx.update(comments)
+                                .set(comments.REMOVED_AT, command.actedAt.atOffset(ZoneOffset.UTC))
+                                .where(comments.ID.eq(command.commentId))
+                                .execute()
+                            insertAudit(
+                                tx,
+                                AuditEntry(
+                                    actorPrincipalId = command.actorPrincipalId,
+                                    action = AuditEntry.ACTION_REMOVE,
+                                    targetKind = AuditEntry.TARGET_KIND_COMMENT,
+                                    targetId = command.commentId,
+                                    reason = null,
+                                    createdAt = command.actedAt,
+                                ),
+                            )
+                            ModerateCommentOutcome.Removed(alreadyRemoved = false)
+                        }
+                    }
+                }
+            }
+        }
+
+    /**
+     * One audit row on [context], the V14 shape's writer this class shares
+     * with `JooqAuditStore`: exactly one of the bigint and uuid target
+     * names is set, and V15's shape CHECK pins it.
+     */
+    private fun insertAudit(context: DSLContext, entry: AuditEntry) {
+        context.insertInto(audits)
+            .set(audits.ACTOR_PRINCIPAL_ID, entry.actorPrincipalId)
+            .set(audits.ACTION, entry.action)
+            .set(audits.TARGET_KIND, entry.targetKind)
+            .set(audits.TARGET_ID, entry.targetId)
+            .set(audits.TARGET_UUID, entry.targetUuid)
+            .set(audits.REASON, entry.reason)
+            .set(audits.CREATED_AT, entry.createdAt.atOffset(ZoneOffset.UTC))
+            .execute()
+    }
 
     /** One stored row as the [Report] value, the stored instant as it is. */
     private fun readReport(row: Record): Report =
