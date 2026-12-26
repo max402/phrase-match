@@ -5,7 +5,6 @@ import dev.phrasematch.android.network.ClientFailure
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -209,10 +208,7 @@ class SenseViewModelTest {
 
     /** Run [body] against a [Harness] whose main dispatcher is the test
      *  dispatcher, so the view model's work runs where the test can drive it and
-     *  has settled by the time the test looks at it.
-     *
-     *  The collector is let attach before the body runs, so the first state an
-     *  opening publishes is recorded and never skipped over by the next one. */
+     *  has settled by the time the test looks at it. */
     private fun senseTest(
         dispatcher: TestDispatcher = UnconfinedTestDispatcher(),
         body: suspend TestScope.(Harness) -> Unit,
@@ -220,8 +216,7 @@ class SenseViewModelTest {
         Dispatchers.setMain(dispatcher)
         try {
             runTest(dispatcher) {
-                val harness = Harness(this)
-                advanceUntilIdle()
+                val harness = Harness()
                 try {
                     body(harness)
                 } finally {
@@ -233,28 +228,17 @@ class SenseViewModelTest {
         }
     }
 
-    /** One sense screen under test: a client the test feeds, a log sink, and a
-     *  collector that records every screen state the flow publishes.
+    /** One sense screen under test: a client the test feeds and a log sink.
      *
      *  The opened pair is the one the sense route carries in the app: the #151
      *  fixture's source sense, read towards the language of a Russian input. */
-    private class Harness(testScope: TestScope) {
+    private class Harness {
         val client = FakeSenseClient()
         val log = CopyOnWriteArrayList<String>()
         val viewModel = SenseViewModel(client, REQUESTED_SENSE, INPUT_LANGUAGE, log::add)
 
         /** The state on screen right now, as the flow itself holds it. */
         val state: SenseScreenState get() = viewModel.state.value
-
-        /** Every screen state a subscriber received, in order, including the
-         *  initial one. */
-        val states = CopyOnWriteArrayList<SenseScreenState>()
-
-        init {
-            testScope.backgroundScope.launch {
-                viewModel.state.collect { states += it }
-            }
-        }
 
         /** Retire everything this harness started. */
         fun close() {

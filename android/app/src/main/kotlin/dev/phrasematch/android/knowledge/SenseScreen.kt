@@ -106,7 +106,6 @@ fun SenseScreen(
                     // Every tap opens the sense this counterpart points at, asked
                     // for in the language the writer reached this screen from: the
                     // way back, not another step away.
-                    val openTowards = onOpen
                     counterparts.forEachIndexed { index, counterpart ->
                         VariantCard(
                             counterpart = OpenableCounterpart(
@@ -117,7 +116,7 @@ fun SenseScreen(
                                 gloss = counterpart.gloss,
                             ),
                             onOpen = {
-                                openTowards(counterpart.targetSenseId, state.targetLanguage)
+                                onOpen(counterpart.targetSenseId, state.targetLanguage)
                             },
                         )
                     }
