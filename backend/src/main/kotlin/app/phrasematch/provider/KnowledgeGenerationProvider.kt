@@ -30,12 +30,14 @@ data class KnowledgeGenerationRequest(
  * failure, not of the caller — the same shape [ProviderFailure] gives the
  * synchronous lookup port, for the durable job path.
  *
- * The pipeline itself adds the two verdicts that are not the adapter's to
- * report: quota exhaustion (an [Unavailable] answer from the allowance, not
- * from the model) surfaces as [LookupStreamErrorCode.PROVIDER_UNAVAILABLE],
- * and output that fails the agreed knowledge schema surfaces as
- * [LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT] — an invalid answer is a
- * typed failure of the job, never a stored card.
+ * The pipeline itself adds two verdicts of its own: quota exhaustion (an
+ * [Unavailable] answer from the allowance, not from the model) surfaces as
+ * [LookupStreamErrorCode.PROVIDER_UNAVAILABLE], and a
+ * [KnowledgeGenerationResult.Generated] that fails the agreed knowledge
+ * schema surfaces as [LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT], the
+ * code [InvalidOutput] gives an answer the adapter could not read as card
+ * content at all — an invalid answer is a typed failure of the job, never a
+ * stored card.
  */
 sealed interface KnowledgeGenerationFailure {
 
@@ -55,6 +57,11 @@ sealed interface KnowledgeGenerationFailure {
     /** The provider could not be reached or is not accepting work. */
     data object Unavailable : KnowledgeGenerationFailure {
         override val streamCode: LookupStreamErrorCode = LookupStreamErrorCode.PROVIDER_UNAVAILABLE
+    }
+
+    /** The provider answered, but the answer cannot be read as card content. */
+    data object InvalidOutput : KnowledgeGenerationFailure {
+        override val streamCode: LookupStreamErrorCode = LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT
     }
 }
 
