@@ -41,12 +41,14 @@ import org.springframework.stereotype.Repository
  *    decided.
  * 2. The window is computed from the injected [clock] — an epoch-anchored
  *    whole number of `window_minutes`, a UTC day under the seeded policy — and
- *    the transaction takes a PostgreSQL advisory lock keyed by that owner, that
- *    policy and that window. Every reservation of one owner's window, from
- *    every connection, serializes on that one lock, so the count and the insert
- *    below cannot be separated by a concurrent reservation of the same owner.
- *    The lock is transaction-scoped: PostgreSQL drops it when this transaction
- *    ends, and a crashed holder costs nothing.
+ *    the transaction takes a PostgreSQL advisory lock keyed by that owner and
+ *    that policy (GH-348: not by the window, so two attempts of one job on
+ *    either side of a window boundary take the same lock). Every reservation of
+ *    one owner under this policy, from every connection, serializes on that one
+ *    lock, so the count and the insert below cannot be separated by a
+ *    concurrent reservation of the same owner. The lock is transaction-scoped:
+ *    PostgreSQL drops it when this transaction ends, and a crashed holder
+ *    costs nothing.
  * 3. Under the lock, this job's reservation under this policy is read first,
  *    with no window filter: the primary key holds one reservation per
  *    (owner, policy, job), so a row there is the job's own — a lookup started
@@ -109,11 +111,14 @@ class JooqGenerationQuota(
                 val now = clock.instant()
                 val window = PolicyWindow.of(now, policy[policies.WINDOW_MINUTES].toLong() * 60)
 
-                // One owner's whole window, every connection: the count below
-                // and the insert under it are one decision inside this lock.
+                // GH-348: one owner's whole allowance under this policy, every
+                // connection — the lock is keyed by owner and policy, not by
+                // the window, so two attempts of one job on either side of a
+                // window boundary take the same lock. The count below and the
+                // insert under it are one decision inside this lock.
                 tx.execute(
                     "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
-                    "${owner.value}:${GenerationQuota.POLICY_ID}:${window.startedAt}",
+                    "${owner.value}:${GenerationQuota.POLICY_ID}",
                 )
 
                 // The job's own reservation under this policy, whatever window

@@ -37,6 +37,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.dao.DataAccessResourceFailureException
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.jdbc.core.RowMapper
 import org.springframework.test.context.DynamicPropertyRegistry
@@ -83,7 +84,11 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *   approved validation failure (`invalid_provider_output`, non-retryable),
  *   with the reservation's charge standing per #154's settlement rule;
  * - and the unavailable-generation failure: an adapter that never answers ends
- *   the job in retryable `provider_unavailable` with no card.
+ *   the job in retryable `provider_unavailable` with no card;
+ * - GH-348 — a `generating` append storage refuses (a real
+ *   `DataAccessResourceFailureException` from the wrapped ledger) stops the
+ *   job before the dispatch: StorageFailure, zero provider calls, job
+ *   `running`.
  *
  * Every case also locks in §5's stage log as the pipeline writes it through
  * the ledger's fenced append — the stored hit's `accepted`, `progress
@@ -637,6 +642,44 @@ class GenerationPipelineIntegrationTest {
         assertEquals("running", jobRow(attempt.jobId).status) { "the other claim still owns the row" }
     }
 
+    // ---------------------------------------------------- GH-348: refused generating append
+
+    /**
+     * GH-348's AC and example: when storage itself refuses the `generating`
+     * append — Spring's translated `DataAccessException` on the real ledger's
+     * fenced `append` — the job stops before the dispatch: `process` answers
+     * [JobExecutionOutcome.StorageFailure], the provider is called zero times,
+     * and the job stays `running` with the claim live, so §7's sweep can
+     * re-drive it and a paid answer is never lost to a storage that cannot
+     * keep it.
+     */
+    @Test
+    fun refusedGeneratingAppendSpendsNoProviderCall() {
+        val content = contentOf(GENERATED_FIXTURE)
+        val owner = LookupOwnerId(UUID.randomUUID())
+        val request = LookupRequest(content.source.phrase, SourceLanguage.RU, listOf(TargetLanguage.DE, TargetLanguage.EN))
+        val attempt = admittedAndClaimed(owner, request)
+        val store = RefusingAppendJobStore(jobStore)
+        val provider = RecordingKnowledgeProvider(FixtureKnowledgeGenerationProvider())
+        val registry = SimpleMeterRegistry()
+
+        val outcome = pipelineUnder(provider, registry, jobStore = store).process(attempt.claim, JobWork(owner, request))
+
+        assertInstanceOf(JobExecutionOutcome.StorageFailure::class.java, outcome) {
+            "GH-348: a refused generating append answers StorageFailure, not a committed failure"
+        }
+        assertEquals(1, store.appends) { "the refusal happened at the generating append" }
+        assertEquals(0, provider.calls) { "GH-348: the provider is not spent on storage that cannot keep the result" }
+        assertEquals("running", jobRow(attempt.jobId).status) { "GH-348: the storage failure leaves the claim live" }
+        assertEquals(listOf("accepted"), rawEvents(attempt.jobId).map { it.eventType }) {
+            "the refused generating append stored nothing, so the log holds admission alone"
+        }
+        assertEquals(0, countRows("card_documents")) { "nothing was generated or filed" }
+        assertTrue(registry.find(LookupTelemetry.PROVIDER_METRIC_NAME).timers().isEmpty()) {
+            "no provider measurement — the dispatch never happened"
+        }
+    }
+
     // ---------------------------------------------------------------------- helpers
 
     /**
@@ -649,6 +692,7 @@ class GenerationPipelineIntegrationTest {
         provider: KnowledgeGenerationProvider,
         registry: SimpleMeterRegistry,
         cardStore: CardStore = cards,
+        jobStore: LookupJobStore = this.jobStore,
     ): GenerationPipeline =
         GenerationPipeline(
             cardStore,
@@ -833,6 +877,34 @@ class GenerationPipelineIntegrationTest {
     /** The provenance the scripted fakes' generations carry. */
     private object GenerationProvenanceFixture {
         val PROVENANCE = GeneratedProvenance("fixture", "deterministic-fake-1", "prompt-v1")
+    }
+
+    /**
+     * GH-348: the real ledger wrapped so every fenced `append` is refused by
+     * storage with Spring's `DataAccessResourceFailureException` — the shape
+     * [GenerationPipeline] catches as a refused stage append — while every
+     * other ledger method delegates untouched.
+     */
+    private class RefusingAppendJobStore(
+        private val delegate: LookupJobStore,
+    ) : LookupJobStore {
+
+        var appends: Int = 0
+            private set
+
+        override fun submit(owner: LookupOwnerId, key: String, request: LookupRequest): SubmitJobResult =
+            delegate.submit(owner, key, request)
+
+        override fun claimNext(now: Instant): JobClaim? =
+            delegate.claimNext(now)
+
+        override fun append(claim: JobClaim, event: LookupJobEventData): AppendEventResult {
+            appends += 1
+            throw DataAccessResourceFailureException("storage refused the append")
+        }
+
+        override fun readEvents(jobId: UUID, after: Long): List<LookupJobEvent> =
+            delegate.readEvents(jobId, after)
     }
 
     /**
