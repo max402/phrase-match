@@ -125,8 +125,8 @@ The history item — the poc-plan §4 history item plus `outcome`, with a nullab
   as sent (the submitted spelling, the submitted time), exactly as in poc-plan §4. `sourceLanguage`
   is the submitted string when the body carried a string, even an unsupported one, and `null` when
   it was missing or not a string. `null` is possible only with `outcome` `invalid_request`,
-  `missing_idempotency_key` or `job_unauthorized`. Clients must accept a `null` or unknown
-  `sourceLanguage`.
+  `missing_idempotency_key` or `job_unauthorized`. Body validation therefore runs before the
+  `409`, `429` and `503` checks. Clients must accept a `null` or unknown `sourceLanguage`.
 - `outcome` is `completed` or the attempt's error code. The vocabulary is fixed: `completed`,
   `invalid_request`, `missing_idempotency_key`, `unauthorized`, `job_unauthorized`,
   `lookup_in_progress`, `idempotency_conflict`, `rate_limited`, `busy`, `storage_failure`,
@@ -386,7 +386,8 @@ count from.
 | 5 | After the database commit | Job already `completed`/`failed` with its terminal event: the commit wrote card, history, terminal event, and status as one unit. | Nothing to repair. The worker may have died before acking; the sweep sees a terminal job and does nothing. Connected subscribers reconnect with their cursor and read the terminal frame from the log. | 0. | No. |
 
 Exactly one `lookup_history` row is written per submit that passed the guard and is not one of
-§3 History's no-row cases: a refused submit writes its row in its own refusal transaction, and an
+§3 History's no-row cases (or a refusal whose history write failed, §3 History): a refused submit
+writes its row in its own refusal transaction, and an
 admitted job's row rides inside the transaction that commits its terminal event — the stored-match
 transaction, the persistence transaction, or the terminal `lookup_error` append — so history rides
 inside those transactions and recovery replays transactions, not submits. A crashed attempt that
