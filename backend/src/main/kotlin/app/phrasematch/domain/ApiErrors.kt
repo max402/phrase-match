@@ -104,6 +104,15 @@ enum class ApiErrorCode(val wireValue: String, val status: Int, val retryable: B
     @JsonProperty("report_already_decided")
     REPORT_ALREADY_DECIDED("report_already_decided", 409, false),
 
+    // GH-165: the removed-sense conflict — a proposal's sense already
+    // carries a tombstone, so an approval would publish to content every
+    // read path hides: the conflict writes nothing and the proposal remains
+    // pending, while a rejection stays available. Like `stale_base` above,
+    // this 409 belongs to the authenticated surface and is not in §4's v1
+    // table as the shared contract's `envelopeError` schema lists it.
+    @JsonProperty("sense_removed")
+    SENSE_REMOVED("sense_removed", 409, false),
+
     @JsonProperty("stale_revision")
     STALE_REVISION("stale_revision", 412, false),
 

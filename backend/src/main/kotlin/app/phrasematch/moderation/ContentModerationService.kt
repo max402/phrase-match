@@ -38,11 +38,15 @@ import org.springframework.stereotype.Service
  *   the row survives with a stored `removed_at` instant, public reads hide
  *   removed content, and the audit entry is what shows the item was removed
  *   — a repeated removal answers the recorded `removed` status without
- *   appending a duplicate audit entry.
+ *   appending a duplicate content-removal event.
  * - The audit keeps #164's field set — actor, action, target, reason and
  *   timestamp — one entry per decision: a dismissed report's entry names
  *   the report, and an actioned decision's entry names the content action
- *   it applied.
+ *   it applied. A decision whose removal found its content already
+ *   tombstoned — a second report of one comment — appends no second
+ *   content-removal event, but its own entry names the report with the
+ *   `actioned` action, so the decision keeps its moderator, reason and
+ *   timestamp.
  * - An edit is bounded by the same rule the content it edits was written
  *   with: a comment body 1–2000 code points and a sense's published label
  *   (its stored gloss) 1–200 code points after trimming, counted with
@@ -323,7 +327,8 @@ interface ReportModerationStore {
      * with nothing written; otherwise the writes land and
      * [DecideReportOutcome.Decided] answers. A removal that finds its content
      * already tombstoned — a second report of one comment — still transitions
-     * the report, appending no duplicate audit entry.
+     * the report and records its own `actioned` audit entry naming the
+     * report, appending no duplicate content-removal event.
      */
     fun decide(command: ReportDecisionCommand): DecideReportOutcome
 }

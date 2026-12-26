@@ -89,7 +89,10 @@ import org.springframework.stereotype.Repository
  * back with it; and one standalone comment moderation is the same shape
  * without the report. A removal is a tombstone: the row survives with a
  * stored `removed_at` (V15), a repeat removal — through a second report of
- * one comment included — appends no duplicate audit entry, and the thread
+ * one comment included — appends no duplicate content-removal event, though
+ * a report decision that lands with an already-tombstoned removal still
+ * records its own `actioned` audit entry naming the report, so the second
+ * decision keeps its moderator, reason and instant; and the thread
  * read below hides tombstoned comments — the public read path's half of the
  * owner's approved visibility.
  */
@@ -356,7 +359,7 @@ class JooqCommunityStore(dataSource: DataSource) :
                     return@transactionResult DecideReportOutcome.AlreadyDecided(report.status)
                 }
 
-                val audit: AuditEntry? = if (command.kind == ReportDecisionKind.ACTIONED) {
+                val audit: AuditEntry = if (command.kind == ReportDecisionKind.ACTIONED) {
                     val content = command.content
                         ?: error("an actioned decision carries no content decision")
 
@@ -372,13 +375,22 @@ class JooqCommunityStore(dataSource: DataSource) :
 
                     // The decision's audit entry names the content action it
                     // applied — the ticket's "one audit event records the
-                    // removal" — or is absent when a removal found the row
-                    // already tombstoned: a second report of one comment
-                    // changes nothing the first removal did not, records no
-                    // duplicate entry, and the report still transitions.
+                    // removal". A removal that found the row already
+                    // tombstoned — a second report of one comment —
+                    // appends no second content-removal event, but the
+                    // decision is not unrecorded: its own `actioned` entry
+                    // names the report, so the second moderator, the reason
+                    // and the decision time are kept.
                     when (val applied = applyContentDecision(tx, content, command)) {
                         is AppliedContentDecision.Applied -> applied.audit
-                        AppliedContentDecision.AlreadyRemoved -> null
+                        AppliedContentDecision.AlreadyRemoved -> AuditEntry(
+                            actorPrincipalId = command.actorPrincipalId,
+                            action = AuditEntry.ACTION_ACTIONED,
+                            targetKind = AuditEntry.TARGET_KIND_REPORT,
+                            targetId = report.id,
+                            reason = command.reason,
+                            createdAt = command.decidedAt,
+                        )
                         AppliedContentDecision.UnknownTarget ->
                             return@transactionResult DecideReportOutcome.UnknownContentTarget(content.target)
                     }
@@ -402,7 +414,7 @@ class JooqCommunityStore(dataSource: DataSource) :
                     .set(reports.STATUS, command.kind.statusValue)
                     .where(reports.ID.eq(command.reportId))
                     .execute()
-                audit?.let { insertAudit(tx, it) }
+                insertAudit(tx, audit)
 
                 DecideReportOutcome.Decided(report.copy(status = command.kind.statusValue))
             }
@@ -427,15 +439,17 @@ class JooqCommunityStore(dataSource: DataSource) :
      * What applying one actioned decision's content decision wrote:
      * [Applied] carries the audit entry that names the change;
      * [AlreadyRemoved] is a removal that found the row already tombstoned —
-     * the row keeps its first tombstone instant and no duplicate audit entry
-     * joins; [UnknownTarget] is a target no stored comment or sense carries,
+     * the row keeps its first tombstone instant and no duplicate
+     * content-removal event joins, and the caller records the decision
+     * itself with an `actioned` audit entry naming the report;
+     * [UnknownTarget] is a target no stored comment or sense carries,
      * the id the route's 404 is made from.
      */
     private sealed interface AppliedContentDecision {
         /** The content row changed and [audit] names the change. */
         data class Applied(val audit: AuditEntry) : AppliedContentDecision
 
-        /** The row already carried the tombstone: nothing written, no audit entry. */
+        /** The row already carried the tombstone: no content write, no content-removal event. */
         data object AlreadyRemoved : AppliedContentDecision
 
         /** No stored comment or sense is filed under the target: nothing written. */
@@ -449,8 +463,11 @@ class JooqCommunityStore(dataSource: DataSource) :
      * audit entry names the change; a removal writes the V15 tombstone only
      * while the row is live — a row that already carries one keeps its first
      * tombstone instant and answers [AppliedContentDecision.AlreadyRemoved]
-     * with no duplicate audit entry — and a target no stored comment or
-     * sense carries answers [AppliedContentDecision.UnknownTarget].
+     * with no duplicate content-removal event — and a target no stored
+     * comment or sense carries answers
+     * [AppliedContentDecision.UnknownTarget]. An [AppliedContentDecision.AlreadyRemoved]
+     * answer suppresses only the content-removal event: the decision itself
+     * is still audited, by the caller's `actioned` entry naming the report.
      */
     private fun applyContentDecision(
         tx: DSLContext,
@@ -469,7 +486,9 @@ class JooqCommunityStore(dataSource: DataSource) :
                         .execute() == 0
                 ) {
                     // The row already carries the first decision's tombstone:
-                    // nothing is written and no duplicate audit entry joins.
+                    // nothing is written and no duplicate content-removal
+                    // event joins; the decision itself is audited by the
+                    // caller's actioned entry naming the report.
                     return AppliedContentDecision.AlreadyRemoved
                 }
                 if (content.action.kind == ContentActionKind.EDIT) {
@@ -511,7 +530,9 @@ class JooqCommunityStore(dataSource: DataSource) :
                         if (senseRow.get(senses.REMOVED_AT) != null) {
                             // The row already carries the first decision's
                             // tombstone: nothing is written and no duplicate
-                            // audit entry joins.
+                            // content-removal event joins; the decision
+                            // itself is audited by the caller's actioned
+                            // entry naming the report.
                             return AppliedContentDecision.AlreadyRemoved
                         }
                         tx.update(senses)

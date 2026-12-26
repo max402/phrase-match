@@ -63,6 +63,16 @@ data class AuditEntry(
         /** The removal verdict, as the audit spells a tombstoned comment or sense (#165). */
         const val ACTION_REMOVE = "remove"
 
+        /**
+         * The actioned-decision verdict, as the audit spells a report's own
+         * transition when the decision it lands with applied no new content
+         * change — a second report of one comment whose removal found the row
+         * already tombstoned (#165). The content keeps its single removal
+         * event; this entry records the moderator, the report, the reason and
+         * the instant of the decision that closed it.
+         */
+        const val ACTION_ACTIONED = "actioned"
+
         /** The target kind #164's audit writer records: a change proposal. */
         const val TARGET_KIND_PROPOSAL = "proposal"
 

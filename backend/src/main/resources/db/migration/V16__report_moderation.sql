@@ -31,7 +31,10 @@
 --                     the first audit writer beyond proposals extends the
 --                     vocabulary the same way V14 extended V11's pin: the
 --                     `action` CHECK grows the report-decision and content
---                     verdicts (`dismiss`, `edit`, `remove`), and the
+--                     verdicts (`dismiss`, `edit`, `remove`, `actioned` —
+--                     the last records a report's actioned transition when
+--                     the decision's content change found the row already
+--                     tombstoned), and the
 --                     `target_kind` CHECK grows the three kinds a moderator
 --                     acts on (`report`, `comment`, `sense`). A comment and
 --                     a report are named by the bigint identity their own
@@ -57,7 +60,7 @@ ALTER TABLE moderation_audit
 
 ALTER TABLE moderation_audit
     ADD CONSTRAINT moderation_audit_action CHECK (
-        action IN ('approve', 'reject', 'dismiss', 'edit', 'remove')
+        action IN ('approve', 'reject', 'dismiss', 'edit', 'remove', 'actioned')
     );
 
 ALTER TABLE moderation_audit

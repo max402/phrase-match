@@ -103,10 +103,11 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *   (`actionedDecisionOnOtherContentIsRefusedAndWritesNothing`): a
  *   decision whose content names another row is refused with nothing
  *   written — 404, both reports pending, both comments live, no audit —
- *   and two reports of one comment record one removal audit event
+ *   and two reports of one comment record one content-removal event
  *   (`twoReportsOfOneCommentRecordOneRemovalAuditEvent`): the second
- *   report still becomes actioned, but the removal it finds already
- *   tombstoned appends no duplicate entry;
+ *   report still becomes actioned with its own `actioned` audit entry
+ *   naming it — actor, reason and instant kept — and a failed audit
+ *   append leaves that report pending until the retry closes it once;
  * - the write paths refuse removed senses
  *   (`aRemovedSenseRefusesNewCommentsAndProposals`): a removed sense takes
  *   no new comment and no new proposal — the same 404 an unknown sense
@@ -651,9 +652,35 @@ class ReportModerationIntegrationTest {
         )
         assertEquals(200, firstDecision.status, "the first removal is accepted: ${firstDecision.raw}")
 
-        // The second report's removal finds the row already tombstoned: the
-        // report still becomes "actioned", but the content UPDATE changes no
-        // row and appends no duplicate audit entry.
+        // A failed audit append on the second decision: its own `actioned`
+        // entry is inside the same transaction as the report transition, so
+        // the 503 leaves the second report pending and the content audit
+        // untouched — the retry then closes the report once.
+        jdbc.execute("ALTER TABLE moderation_audit RENAME TO moderation_audit_away")
+        try {
+            val failed = decide(
+                moderator.credential,
+                secondReport,
+                "actioned",
+                content = """{"targetType":"comment","targetId":"$commentId","action":"remove"}""",
+                reason = "abuse",
+            )
+            assertEquals(503, failed.status, "the failed audit write is the retryable storage failure")
+            assertEquals("storage_failure", failed.body.path("code").asText())
+        } finally {
+            jdbc.execute("ALTER TABLE moderation_audit_away RENAME TO moderation_audit")
+        }
+        assertEquals(
+            "pending",
+            jdbc.queryForObject("SELECT status FROM reports WHERE id = ?", String::class.java, secondReport),
+            "the failed audit append left the second report pending",
+        )
+        assertEquals(1, countRows("moderation_audit"), "the failed decision recorded nothing beside the removal")
+
+        // The retry: the second report's removal finds the row already
+        // tombstoned, so the content UPDATE changes no row and appends no
+        // second content-removal event — but the decision records its own
+        // `actioned` audit entry naming the report.
         val secondDecision = decide(
             moderator.credential,
             secondReport,
@@ -668,10 +695,36 @@ class ReportModerationIntegrationTest {
             "actioned",
             jdbc.queryForObject("SELECT status FROM reports WHERE id = ?", String::class.java, secondReport),
         )
-        assertEquals(1, countRows("moderation_audit"), "one removal records one audit event, not one per report")
-        val audit = jdbc.queryForMap("SELECT * FROM moderation_audit")
-        assertEquals("remove", audit["action"])
-        assertEquals(commentId, (audit["target_id"] as Number).toLong())
+        val audits = jdbc.queryForList("SELECT * FROM moderation_audit ORDER BY id")
+        assertEquals(
+            2,
+            audits.size,
+            "exactly one content-removal event for the comment and one actioned entry for the second report",
+        )
+        val removal = audits[0]
+        assertEquals("remove", removal["action"])
+        assertEquals("comment", removal["target_kind"])
+        assertEquals(commentId, (removal["target_id"] as Number).toLong())
+        assertEquals("spam", removal["reason"])
+        val actioned = audits[1]
+        assertEquals("actioned", actioned["action"])
+        assertEquals("report", actioned["target_kind"])
+        assertEquals(secondReport, (actioned["target_id"] as Number).toLong())
+        assertNull(actioned["target_uuid"], "a report is named by its bigint id, not a uuid")
+        assertEquals(
+            UUID.fromString(MODERATOR_PRINCIPAL_ID),
+            actioned["actor_principal_id"],
+            "the actioned entry keeps the second decision's moderator",
+        )
+        assertEquals("abuse", actioned["reason"], "the actioned entry keeps the decision's reason")
+        assertEquals(
+            FIXED_INSTANT.truncatedTo(ChronoUnit.MICROS),
+            jdbc.queryForObject(
+                "SELECT created_at FROM moderation_audit WHERE action = 'actioned'",
+                OffsetDateTime::class.java,
+            )!!.toInstant(),
+            "the actioned entry keeps the decision's timestamp",
+        )
 
         val thread = request("GET", "/api/v1/senses/$englishSense/comments", null, null)
         assertEquals(0, thread.body.path("items").size(), "the comment is hidden from the public thread")
