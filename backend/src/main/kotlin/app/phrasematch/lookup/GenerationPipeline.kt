@@ -75,7 +75,11 @@ import org.springframework.stereotype.Component
  * stays [JobResultCommit]'s: the commit's own fenced transaction answers a lost
  * claim by writing nothing and a terminal log by reading its stored result back.
  * When that answer meets the `generating` append, the provider is not
- * dispatched at all.
+ * dispatched at all. So is a `generating` append storage itself refuses
+ * (GH-348): the job answers [JobExecutionOutcome.StorageFailure] before the
+ * dispatch, so a paid provider call is not spent on storage that cannot keep
+ * the result. A *later* append the storage refuses only closes the stage log;
+ * the commit's own fenced transaction still answers the outcome.
  *
  * Every boundary is measured under #149's telemetry policy — the fixed, closed
  * outcome-label sets [LookupTelemetry] documents for the job, queue, provider
@@ -84,9 +88,10 @@ import org.springframework.stereotype.Component
  * Failures answer as outcomes; none escapes as an exception the caller must
  * know about, except the commit's own `IllegalArgumentException` for a
  * submission under another phrase's key, which is a pipeline bug rather than a
- * state, and propagates. A storage failure at the probe, the reservation, or
- * the commit — Spring's translated [DataAccessException], or the unchecked and
- * checked shapes a JDBC store raises — leaves the job uncommitted and answers
+ * state, and propagates. A storage failure at the probe, the reservation, the
+ * `generating` stage append, or the commit — Spring's translated
+ * [DataAccessException], or the unchecked and checked shapes a JDBC store
+ * raises — leaves the job uncommitted and answers
  * [JobExecutionOutcome.StorageFailure]: the claim stays live, and §7's sweep,
  * which is worker scheduling outside this ticket, decides what happens next.
  * Messages on terminal failures are §4's fixed, user-safe strings — no SQL,
@@ -241,6 +246,13 @@ class GenerationPipeline internal constructor(
         // The generating frame precedes the dispatch — §5 puts the preview
         // never before it.
         val generating = appendStage(claim, LookupJobEventKind.PROGRESS, progressPayload(GENERATING_PHASE, claim.attempt))
+        // GH-348: storage that refuses the generating append cannot keep the
+        // result, so the job stops here before the dispatch — a paid provider
+        // call is not spent on storage that cannot store it, and the claim
+        // stays live for §7's sweep.
+        if (generating == null) {
+            return JobExecutionOutcome.StorageFailure
+        }
         // §7: a worker the fence refuses cannot dispatch. The fence that
         // refused the append refuses this commit too, so the placeholder
         // failure is never written: the commit only answers the lost claim or
@@ -251,10 +263,11 @@ class GenerationPipeline internal constructor(
                 ValidatedLookupResult.Failed(streamError(LookupStreamErrorCode.PROVIDER_UNAVAILABLE)),
             )
         }
-        // Whether §5's stage log is still open for this claim: the first stage
-        // that is not appended closes it, later stages append nothing, and the
-        // commit's own fence answers the outcome.
-        var stagesOpen = generating is AppendEventResult.Appended
+        // Whether §5's stage log is still open for this claim: the generating
+        // append above was refused, claimed-lost or terminal, or appended —
+        // only the appended case reaches here, and a later refused append
+        // closes the log for the stages after it.
+        var stagesOpen = true
         val startedAt = nanoTime()
         val result: KnowledgeGenerationResult? = try {
             provider.generate(KnowledgeGenerationRequest(key, job.request.targetLanguages)) { preview ->
@@ -344,14 +357,21 @@ class GenerationPipeline internal constructor(
      * Answers whether the stage log is still open for this claim: `false` when
      * the fence answers [AppendEventResult.ClaimLost] or
      * [AppendEventResult.AlreadyTerminal], and so also when storage refuses the
-     * append — a refused observability write does not decide the job's fate,
-     * the commit's own fenced transaction does, and it answers
+     * append. A refused append here does not decide the job's fate — the
+     * commit's own fenced transaction does, and it answers
      * [JobExecutionOutcome.StorageFailure] itself if storage is still down.
+     * The `generating` append is the one exception (GH-348): a refusal there
+     * stops the job in [generateAndCommit] before the dispatch.
      */
     private fun emitStage(claim: JobClaim, kind: LookupJobEventKind, payload: String): Boolean =
         appendStage(claim, kind, payload) is AppendEventResult.Appended
 
-    /** [emitStage]'s append with the fence's own answer; `null` when storage refused it. */
+    /**
+     * [emitStage]'s append with the fence's own answer; `null` when storage
+     * refused it. At the `generating` boundary the caller treats that `null` as
+     * [JobExecutionOutcome.StorageFailure] before the dispatch (GH-348); at
+     * every later boundary the `null` only closes the stage log.
+     */
     private fun appendStage(claim: JobClaim, kind: LookupJobEventKind, payload: String): AppendEventResult? =
         try {
             jobStore.append(claim, LookupJobEventData(kind, payload))

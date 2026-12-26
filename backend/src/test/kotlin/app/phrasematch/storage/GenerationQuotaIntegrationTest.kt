@@ -55,7 +55,10 @@ import org.testcontainers.junit.jupiter.Testcontainers
  * - AC2 — a same-job retry returns the original reservation: the second call
  *   answers the first call's [QuotaDecision.Reserved] with the original
  *   charged instant, on the same connection and on another one, and the ledger
- *   holds one row;
+ *   holds one row; and GH-348's boundary race — one job's two attempts on two
+ *   connections at the last microsecond of a UTC day and at the next midnight
+ *   both answer equal [QuotaDecision.Reserved] values and store one row,
+ *   because the advisory lock is keyed by owner and policy, not by the window;
  * - AC3 — the fixed-clock boundary test returns the approved next-window
  *   outcome under Default A's UTC day: at the last microsecond of a full UTC
  *   day the refusal still stands with that day's bounds, at the next UTC
@@ -207,6 +210,40 @@ class GenerationQuotaIntegrationTest {
         assertEquals(first, retry) { "AC2: the same-job retry returns the original reservation, got $retry" }
         assertEquals(first, retryOnAnotherConnection) { "AC2: the retry answers the same way on another connection, got $retryOnAnotherConnection" }
         assertEquals(1, countReservations()) { "the retry bought no second reservation" }
+    }
+
+    /**
+     * GH-348's AC2 and example: one job's two attempts straddling the window
+     * boundary — one at the last microsecond of the UTC day, one at the next
+     * midnight, on two real connections in flight at once. The advisory lock
+     * is keyed by owner and policy, not by the window (GH-348), so both
+     * attempts serialize on the same lock: the loser reads the winner's row
+     * and both answer equal [QuotaDecision.Reserved] values with the same
+     * charged instant, and the ledger holds one reservation — the second
+     * insert can never reach the primary key as a duplicate.
+     */
+    @Test
+    @Timeout(value = 120, unit = TimeUnit.SECONDS)
+    fun sameJobRacingAcrossTheWindowBoundaryReservesOnce() {
+        val owner = newOwner()
+        val jobId = newJobId()
+        val beforeMidnight = quotaOnOwnConnection(LAST_MICROSECOND)
+        val afterMidnight = quotaOnOwnConnection(WINDOW_END)
+
+        val decisions = racing(
+            listOf(
+                { beforeMidnight.reserve(owner, jobId) },
+                { afterMidnight.reserve(owner, jobId) },
+            ),
+        )
+
+        val reserved = decisions.filterIsInstance<QuotaDecision.Reserved>()
+        assertEquals(2, reserved.size) { "GH-348: both attempts of one job answer Reserved, got $decisions" }
+        assertEquals(reserved[0], reserved[1]) { "GH-348: both answer the same original reservation, got $decisions" }
+        assertEquals(1, countReservationsWhere("job_id = ?", jobId)) {
+            "GH-348: one job reserves once, even across the window boundary"
+        }
+        assertEquals(1, countReservations()) { "and nothing else was charged" }
     }
 
     // ------------------------------------------------------------------ AC3
@@ -399,13 +436,14 @@ class GenerationQuotaIntegrationTest {
         JooqGenerationQuota(dataSource, Clock.fixed(instant, ZoneOffset.UTC))
 
     /**
-     * A quota store on its own JDBC connection source at [BASE]'s instant:
-     * every statement it runs opens its own connection, which is what makes two
-     * of these stores two PostgreSQL connections in the race above.
+     * A quota store on its own JDBC connection source at [instant] (by default
+     * [BASE]'s): every statement it runs opens its own connection, which is
+     * what makes two of these stores two PostgreSQL connections in the races
+     * above.
      */
-    private fun quotaOnOwnConnection(): JooqGenerationQuota {
+    private fun quotaOnOwnConnection(instant: Instant = BASE): JooqGenerationQuota {
         val url = "jdbc:postgresql://${postgres.host}:${postgres.getMappedPort(POSTGRES_SERVICE_PORT)}/${postgres.databaseName}"
-        return JooqGenerationQuota(DriverManagerDataSource(url, postgres.username, postgres.password), Clock.fixed(BASE, ZoneOffset.UTC))
+        return JooqGenerationQuota(DriverManagerDataSource(url, postgres.username, postgres.password), Clock.fixed(instant, ZoneOffset.UTC))
     }
 
     /**
