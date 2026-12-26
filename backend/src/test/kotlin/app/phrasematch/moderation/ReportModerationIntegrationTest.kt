@@ -99,6 +99,19 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *   (`removingASenseHidesItFromTheNavigationAndThreadReads`): a removed
  *   sense leaves its navigation read as NotFound, its counterpart
  *   projection, and its whole comment thread;
+ * - the decision acts on the content the report was filed against
+ *   (`actionedDecisionOnOtherContentIsRefusedAndWritesNothing`): a
+ *   decision whose content names another row is refused with nothing
+ *   written — 404, both reports pending, both comments live, no audit —
+ *   and two reports of one comment record one removal audit event
+ *   (`twoReportsOfOneCommentRecordOneRemovalAuditEvent`): the second
+ *   report still becomes actioned, but the removal it finds already
+ *   tombstoned appends no duplicate entry;
+ * - the write paths refuse removed senses
+ *   (`aRemovedSenseRefusesNewCommentsAndProposals`): a removed sense takes
+ *   no new comment and no new proposal — the same 404 an unknown sense
+ *   answers — so nothing is stored that the hidden content could never
+ *   show;
  * - the refusals (`ordinaryAccountIsRefusedByTheBoundary`,
  *   `unknownIdsAreNotFound`, `invalidDecisionBodiesAreRefusedBeforeAnyWrite`):
  *   the boundary's 403/401, the ids no row carries are the 404s, and the
@@ -545,6 +558,125 @@ class ReportModerationIntegrationTest {
         assertEquals(FIXED_INSTANT.truncatedTo(ChronoUnit.MICROS), removedAt!!.toInstant())
     }
 
+    // ── the decision acts on the content the report was filed against ───────
+
+    @Test
+    fun actionedDecisionOnOtherContentIsRefusedAndWritesNothing() {
+        val writer = signInAccount("synthetic:writer-moderation-target")
+        acceptTerms(writer.credential)
+        val moderator = signInModerator()
+
+        // The queue's two pending comment reports, oldest first.
+        val firstId = postComment(writer.credential, englishSense, "the first reported comment")
+        val secondId = postComment(writer.credential, englishSense, "the second reported comment")
+        val firstReport = fileReport(writer.credential, "comment", firstId.toString(), "spam")
+        val secondReport = fileReport(writer.credential, "comment", secondId.toString(), "abuse")
+
+        val queue = getQueue(moderator.credential)
+        assertEquals(200, queue.status)
+        assertEquals(firstReport, queue.body.path("items")[0].path("id").asLong())
+        assertEquals(secondReport, queue.body.path("items")[1].path("id").asLong())
+
+        // Deciding the first report but naming the second's comment: the
+        // content is not the content the report was filed against, so the
+        // decision is refused — 404 — before any write.
+        val mismatched = decide(
+            moderator.credential,
+            firstReport,
+            "actioned",
+            content = """{"targetType":"comment","targetId":"$secondId","action":"remove"}""",
+            reason = "spam",
+        )
+        assertEquals(404, mismatched.status, "the mismatched content target is refused: ${mismatched.raw}")
+        assertEquals("not_found", mismatched.body.path("code").asText())
+
+        // Nothing was written: both reports are still pending, both comments
+        // are live on the public thread, and the refusal recorded nothing.
+        assertEquals(
+            "pending",
+            jdbc.queryForObject("SELECT status FROM reports WHERE id = ?", String::class.java, firstReport),
+            "the mismatched decision left the first report pending",
+        )
+        assertEquals(
+            "pending",
+            jdbc.queryForObject("SELECT status FROM reports WHERE id = ?", String::class.java, secondReport),
+        )
+        val thread = request("GET", "/api/v1/senses/$englishSense/comments", null, null)
+        assertEquals(200, thread.status)
+        assertEquals(2, thread.body.path("items").size(), "both comments are still live")
+        assertEquals(0, countRows("moderation_audit"), "the refusal recorded no audit entry")
+
+        // The first report's own content decides cleanly: the refusal left
+        // no half-state behind.
+        val decided = decide(
+            moderator.credential,
+            firstReport,
+            "actioned",
+            content = """{"targetType":"comment","targetId":"$firstId","action":"remove"}""",
+            reason = "spam",
+        )
+        assertEquals(200, decided.status, "the decision on the reported content is accepted: ${decided.raw}")
+        assertEquals("actioned", decided.body.path("status").asText())
+        assertEquals(
+            "pending",
+            jdbc.queryForObject("SELECT status FROM reports WHERE id = ?", String::class.java, secondReport),
+            "the second report still waits for its own decision",
+        )
+        assertEquals(1, countRows("moderation_audit"))
+        val audit = jdbc.queryForMap("SELECT * FROM moderation_audit")
+        assertEquals("remove", audit["action"])
+        assertEquals(firstId, (audit["target_id"] as Number).toLong())
+    }
+
+    @Test
+    fun twoReportsOfOneCommentRecordOneRemovalAuditEvent() {
+        // Two accounts report the same comment: both reports are pending,
+        // and actioning each with "remove" is one removal, not two.
+        val first = signInAccount("synthetic:writer-moderation-two-reports-a")
+        acceptTerms(first.credential)
+        val second = signInAccount("synthetic:writer-moderation-two-reports-b")
+        acceptTerms(second.credential)
+        val moderator = signInModerator()
+
+        val commentId = postComment(first.credential, englishSense, "the doubly reported comment")
+        val firstReport = fileReport(first.credential, "comment", commentId.toString(), "spam")
+        val secondReport = fileReport(second.credential, "comment", commentId.toString(), "abuse")
+
+        val firstDecision = decide(
+            moderator.credential,
+            firstReport,
+            "actioned",
+            content = """{"targetType":"comment","targetId":"$commentId","action":"remove"}""",
+            reason = "spam",
+        )
+        assertEquals(200, firstDecision.status, "the first removal is accepted: ${firstDecision.raw}")
+
+        // The second report's removal finds the row already tombstoned: the
+        // report still becomes "actioned", but the content UPDATE changes no
+        // row and appends no duplicate audit entry.
+        val secondDecision = decide(
+            moderator.credential,
+            secondReport,
+            "actioned",
+            content = """{"targetType":"comment","targetId":"$commentId","action":"remove"}""",
+            reason = "abuse",
+        )
+        assertEquals(200, secondDecision.status, "the second report is still actioned: ${secondDecision.raw}")
+        assertEquals("actioned", secondDecision.body.path("status").asText())
+
+        assertEquals(
+            "actioned",
+            jdbc.queryForObject("SELECT status FROM reports WHERE id = ?", String::class.java, secondReport),
+        )
+        assertEquals(1, countRows("moderation_audit"), "one removal records one audit event, not one per report")
+        val audit = jdbc.queryForMap("SELECT * FROM moderation_audit")
+        assertEquals("remove", audit["action"])
+        assertEquals(commentId, (audit["target_id"] as Number).toLong())
+
+        val thread = request("GET", "/api/v1/senses/$englishSense/comments", null, null)
+        assertEquals(0, thread.body.path("items").size(), "the comment is hidden from the public thread")
+    }
+
     // ── the one transaction: action, transition and audit land together ──────
 
     @Test
@@ -643,6 +775,42 @@ class ReportModerationIntegrationTest {
         assertEquals("remove", audit["action"])
         assertEquals("sense", audit["target_kind"])
         assertEquals(germanSense, audit["target_uuid"])
+    }
+
+    @Test
+    fun aRemovedSenseRefusesNewCommentsAndProposals() {
+        val writer = signInAccount("synthetic:writer-moderation-removed-writes")
+        acceptTerms(writer.credential)
+        val moderator = signInModerator()
+
+        val removed = moderate(
+            moderator.credential,
+            """{"targetType":"sense","targetId":"$germanSense","action":"remove"}""",
+        )
+        assertEquals(200, removed.status)
+        assertEquals("removed", removed.body.path("status").asText())
+
+        // A comment on the removed sense answers the 404 an unknown sense
+        // answers: the thread read hides the sense's thread with it, so a
+        // comment stored here would be stored and never visible.
+        val comment = request(
+            "POST", "/api/v1/senses/$germanSense/comments", writer.credential,
+            """{"body":"a comment after the removal"}""",
+        )
+        assertEquals(404, comment.status, "the removed sense takes no new comment: ${comment.raw}")
+        assertEquals("not_found", comment.body.path("code").asText())
+
+        // Nor does the proposal queue take changes to hidden content.
+        val proposal = request(
+            "POST", "/api/v1/proposals", writer.credential,
+            """{"senseId":"$germanSense","baseRevision":1,"label":"a proposal after the removal"}""",
+        )
+        assertEquals(404, proposal.status, "the removed sense takes no new proposal: ${proposal.raw}")
+        assertEquals("not_found", proposal.body.path("code").asText())
+
+        // Nothing was stored by either refusal.
+        assertEquals(0, countRows("sense_comments"))
+        assertEquals(0, countRows("community_proposals"))
     }
 
     // ── the refusals ─────────────────────────────────────────────────────────

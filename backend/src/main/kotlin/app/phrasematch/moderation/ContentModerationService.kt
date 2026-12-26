@@ -28,7 +28,9 @@ import org.springframework.stereotype.Service
  * - **Dismiss closes a report and changes nothing**: the reported content
  *   stays readable exactly as it was.
  * - **Actioned applies a content action**: the decision carries the edit or
- *   removal it acted on, and the action, the report transition and the
+ *   removal it acted on — and the content acted on is **the content the
+ *   report was filed against**; a decision naming another row is refused
+ *   with nothing written — and the action, the report transition and the
  *   audit append land in **one transaction** — a failed audit write rolls
  *   the content change and the report status back with it.
  * - The approved target types are **comments and senses**, and the approved
@@ -120,8 +122,10 @@ data class ContentAction(
 
 /**
  * The content an actioned report decision acted on: the [target] the action
- * was applied to and the [action] itself. The decision's content target is
- * carried as given; the store applies it whatever report it decided.
+ * was applied to and the [action] itself. The store applies it only when it
+ * is the content the report was filed against — a decision whose content
+ * names another row is refused with nothing written, and the reported
+ * content stays public until its own report is decided.
  */
 data class ContentDecision(
     val target: ModerationTarget,
@@ -163,8 +167,9 @@ data class ReportDecisionCommand(
  * transition and the audit append. [ReportMissing] is an id no report row
  * carries; [AlreadyDecided] carries the status the row already holds;
  * [UnknownContentTarget] carries the decision's content target when no
- * stored comment or sense is filed under it; [Decided] carries the report as
- * it is stored after the transition.
+ * stored comment or sense is filed under it, or when the content is not the
+ * content the report was filed against; [Decided] carries the report as it
+ * is stored after the transition.
  */
 sealed interface DecideReportOutcome {
     /** No report is filed under the id. Nothing was written. */
@@ -173,7 +178,10 @@ sealed interface DecideReportOutcome {
     /** The report is not pending: its stored [status], no transition made. */
     data class AlreadyDecided(val status: String) : DecideReportOutcome
 
-    /** The decision's content names a target no row carries. Nothing was written. */
+    /**
+     * The decision's content names a target no row carries, or is not the
+     * content the report was filed against. Nothing was written.
+     */
     data class UnknownContentTarget(val target: ModerationTarget) : DecideReportOutcome
 
     /** The decision was stored: [report] as stored after the transition. */
@@ -262,7 +270,10 @@ sealed interface ReportModerationResult {
     /** No report is filed under the id: the route's 404. */
     data class UnknownReport(val reportId: Long) : ReportModerationResult
 
-    /** The decision's content names no stored comment or sense: the route's 404. */
+    /**
+     * The decision's content names no stored comment or sense, or is not the
+     * content the report was filed against: the route's 404.
+     */
     data class UnknownContentTarget(val target: ModerationTarget) : ReportModerationResult
 }
 
@@ -307,9 +318,12 @@ interface ReportModerationStore {
      * Decides [command]: `null` never arises — an id no report carries is
      * [DecideReportOutcome.ReportMissing], a row that is not pending is
      * [DecideReportOutcome.AlreadyDecided], and an actioned decision whose
-     * content names a target no row carries is
-     * [DecideReportOutcome.UnknownContentTarget] with nothing written;
-     * otherwise the writes land and [DecideReportOutcome.Decided] answers.
+     * content names a target no row carries — or is not the content the
+     * report was filed against — is [DecideReportOutcome.UnknownContentTarget]
+     * with nothing written; otherwise the writes land and
+     * [DecideReportOutcome.Decided] answers. A removal that finds its content
+     * already tombstoned — a second report of one comment — still transitions
+     * the report, appending no duplicate audit entry.
      */
     fun decide(command: ReportDecisionCommand): DecideReportOutcome
 }

@@ -168,7 +168,8 @@ class AdminReportController(
                 "no report is filed under the id ${result.reportId}",
             )
             is ReportModerationResult.UnknownContentTarget -> notFound(
-                "no stored ${result.target.type.wireValue} is filed under the id \"${result.target.id}\"",
+                "no stored ${result.target.type.wireValue} filed under the id \"${result.target.id}\" " +
+                    "is the content this report was filed against",
             )
         }
     }

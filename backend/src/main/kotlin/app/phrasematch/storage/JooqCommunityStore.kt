@@ -17,6 +17,7 @@ import app.phrasematch.moderation.ContentActionKind
 import app.phrasematch.moderation.ContentDecision
 import app.phrasematch.moderation.DecideReportOutcome
 import app.phrasematch.moderation.ModerateCommentOutcome
+import app.phrasematch.moderation.ModerationTarget
 import app.phrasematch.moderation.ModerationTargetType
 import app.phrasematch.moderation.ReportDecisionCommand
 import app.phrasematch.moderation.ReportDecisionKind
@@ -80,15 +81,17 @@ import org.springframework.stereotype.Repository
  * #165 adds the [ReportModerationStore] and [CommentModerationStore] seams
  * to this class, implemented in the same style: the queue is the
  * still-pending reports oldest first; one report decision is one jOOQ-managed
- * transaction — the report row lock, the state check, the actioned
- * decision's content action on the comment or sense table, the status
- * transition into V15's review vocabulary, and the audit insert on the same
- * transaction DSL — so a failed audit insert rolls the content change and
- * the status back with it; and one standalone comment moderation is the same
- * shape without the report. A removal is a tombstone: the row survives with
- * a stored `removed_at` (V15), a repeat removal appends no duplicate audit
- * entry, and the thread read below hides tombstoned comments — the public
- * read path's half of the owner's approved visibility.
+ * transaction — the report row lock, the state check, the check that an
+ * actioned decision's content is the content the report was filed against,
+ * the content action on the comment or sense table, the status transition
+ * into V15's review vocabulary, and the audit insert on the same transaction
+ * DSL — so a failed audit insert rolls the content change and the status
+ * back with it; and one standalone comment moderation is the same shape
+ * without the report. A removal is a tombstone: the row survives with a
+ * stored `removed_at` (V15), a repeat removal — through a second report of
+ * one comment included — appends no duplicate audit entry, and the thread
+ * read below hides tombstoned comments — the public read path's half of the
+ * owner's approved visibility.
  */
 @Repository
 class JooqCommunityStore(dataSource: DataSource) :
@@ -179,7 +182,14 @@ class JooqCommunityStore(dataSource: DataSource) :
             dsl.transactionResult { configuration ->
                 val tx = DSL.using(configuration)
 
-                val senseStored = tx.fetchCount(senses.where(senses.ID.eq(senseId))) > 0
+                // A removed sense is no longer commentable: its whole thread
+                // leaves the public read path with the sense, so a comment
+                // filed here would be stored and never visible — the store's
+                // null is the route's 404, the same one an unknown sense
+                // answers.
+                val senseStored = tx.fetchCount(
+                    senses.where(senses.ID.eq(senseId).and(senses.REMOVED_AT.isNull)),
+                ) > 0
                 if (!senseStored) return@transactionResult null
 
                 // The cursor id is the table's generated identity, read back
@@ -346,15 +356,34 @@ class JooqCommunityStore(dataSource: DataSource) :
                     return@transactionResult DecideReportOutcome.AlreadyDecided(report.status)
                 }
 
-                // The decision's audit entry. A dismissal names the report;
-                // an actioned decision names the content action it applied —
-                // the ticket's "one audit event records the removal".
-                val audit = if (command.kind == ReportDecisionKind.ACTIONED) {
+                val audit: AuditEntry? = if (command.kind == ReportDecisionKind.ACTIONED) {
                     val content = command.content
                         ?: error("an actioned decision carries no content decision")
-                    applyContentDecision(tx, content, command)
-                        ?: return@transactionResult DecideReportOutcome.UnknownContentTarget(content.target)
+
+                    // The decision acts on the content the report was filed
+                    // against: a decision whose content names another row —
+                    // the reported content's own report is still pending —
+                    // is refused here, before any write, and the route
+                    // answers its 404. The reported content stays public
+                    // until its own report is decided.
+                    if (!isReportedTarget(content.target, report.target)) {
+                        return@transactionResult DecideReportOutcome.UnknownContentTarget(content.target)
+                    }
+
+                    // The decision's audit entry names the content action it
+                    // applied — the ticket's "one audit event records the
+                    // removal" — or is absent when a removal found the row
+                    // already tombstoned: a second report of one comment
+                    // changes nothing the first removal did not, records no
+                    // duplicate entry, and the report still transitions.
+                    when (val applied = applyContentDecision(tx, content, command)) {
+                        is AppliedContentDecision.Applied -> applied.audit
+                        AppliedContentDecision.AlreadyRemoved -> null
+                        AppliedContentDecision.UnknownTarget ->
+                            return@transactionResult DecideReportOutcome.UnknownContentTarget(content.target)
+                    }
                 } else {
+                    // A dismissal's audit entry names the report.
                     AuditEntry(
                         actorPrincipalId = command.actorPrincipalId,
                         action = AuditEntry.ACTION_DISMISS,
@@ -373,59 +402,103 @@ class JooqCommunityStore(dataSource: DataSource) :
                     .set(reports.STATUS, command.kind.statusValue)
                     .where(reports.ID.eq(command.reportId))
                     .execute()
-                insertAudit(tx, audit)
+                audit?.let { insertAudit(tx, it) }
 
                 DecideReportOutcome.Decided(report.copy(status = command.kind.statusValue))
             }
         }
 
     /**
+     * Whether the actioned decision's [content] target is the row [reported]
+     * was filed against: the same target kind, and the same stored row under
+     * either spelling of its id — the report's stored `target_id` is the
+     * canonical spelling #162 filed, and the decision's content id arrives
+     * as request text the way a report target does.
+     */
+    private fun isReportedTarget(content: ModerationTarget, reported: ReportTarget): Boolean =
+        content.type.wireValue == reported.type.wireValue &&
+            when (content.type) {
+                ModerationTargetType.COMMENT -> content.id.toLongOrNull()?.toString() == reported.id
+                ModerationTargetType.SENSE ->
+                    runCatching { UUID.fromString(content.id) }.getOrNull()?.toString() == reported.id
+            }
+
+    /**
+     * What applying one actioned decision's content decision wrote:
+     * [Applied] carries the audit entry that names the change;
+     * [AlreadyRemoved] is a removal that found the row already tombstoned —
+     * the row keeps its first tombstone instant and no duplicate audit entry
+     * joins; [UnknownTarget] is a target no stored comment or sense carries,
+     * the id the route's 404 is made from.
+     */
+    private sealed interface AppliedContentDecision {
+        /** The content row changed and [audit] names the change. */
+        data class Applied(val audit: AuditEntry) : AppliedContentDecision
+
+        /** The row already carried the tombstone: nothing written, no audit entry. */
+        data object AlreadyRemoved : AppliedContentDecision
+
+        /** No stored comment or sense is filed under the target: nothing written. */
+        data object UnknownTarget : AppliedContentDecision
+    }
+
+    /**
      * Applies one actioned decision's [content] inside the decision's
-     * transaction and answers the audit entry that names it, or `null` when
-     * the content names a target no stored comment or sense carries — the
-     * id the route's 404 is made from. An edit replaces the published text
-     * (a sense edit advances its revision by one, the way #164's approval
-     * does); a removal writes the V15 tombstone, and a row that already
-     * carries one keeps its first tombstone instant.
+     * transaction. An edit replaces the published text (a sense edit
+     * advances its revision by one, the way #164's approval does) and its
+     * audit entry names the change; a removal writes the V15 tombstone only
+     * while the row is live — a row that already carries one keeps its first
+     * tombstone instant and answers [AppliedContentDecision.AlreadyRemoved]
+     * with no duplicate audit entry — and a target no stored comment or
+     * sense carries answers [AppliedContentDecision.UnknownTarget].
      */
     private fun applyContentDecision(
         tx: DSLContext,
         content: ContentDecision,
         command: ReportDecisionCommand,
-    ): AuditEntry? = run {
+    ): AppliedContentDecision = run {
         when (content.target.type) {
             ModerationTargetType.COMMENT -> {
-                val commentId = content.target.id.toLongOrNull() ?: return null
+                val commentId = content.target.id.toLongOrNull() ?: return AppliedContentDecision.UnknownTarget
                 val stored = tx.fetchCount(comments.where(comments.ID.eq(commentId))) > 0
-                if (!stored) return null
-                when (content.action.kind) {
-                    ContentActionKind.EDIT -> tx.update(comments)
+                if (!stored) return AppliedContentDecision.UnknownTarget
+                if (content.action.kind == ContentActionKind.REMOVE &&
+                    tx.update(comments)
+                        .set(comments.REMOVED_AT, command.decidedAt.atOffset(ZoneOffset.UTC))
+                        .where(comments.ID.eq(commentId).and(comments.REMOVED_AT.isNull))
+                        .execute() == 0
+                ) {
+                    // The row already carries the first decision's tombstone:
+                    // nothing is written and no duplicate audit entry joins.
+                    return AppliedContentDecision.AlreadyRemoved
+                }
+                if (content.action.kind == ContentActionKind.EDIT) {
+                    tx.update(comments)
                         .set(comments.BODY, content.action.text)
                         .where(comments.ID.eq(commentId))
                         .execute()
-                    ContentActionKind.REMOVE -> tx.update(comments)
-                        .set(comments.REMOVED_AT, command.decidedAt.atOffset(ZoneOffset.UTC))
-                        .where(comments.ID.eq(commentId).and(comments.REMOVED_AT.isNull))
-                        .execute()
                 }
-                AuditEntry(
-                    actorPrincipalId = command.actorPrincipalId,
-                    action = content.action.kind.wireValue,
-                    targetKind = AuditEntry.TARGET_KIND_COMMENT,
-                    targetId = commentId,
-                    reason = command.reason,
-                    createdAt = command.decidedAt,
+                AppliedContentDecision.Applied(
+                    AuditEntry(
+                        actorPrincipalId = command.actorPrincipalId,
+                        action = content.action.kind.wireValue,
+                        targetKind = AuditEntry.TARGET_KIND_COMMENT,
+                        targetId = commentId,
+                        reason = command.reason,
+                        createdAt = command.decidedAt,
+                    ),
                 )
             }
             ModerationTargetType.SENSE -> {
-                val senseId = runCatching { UUID.fromString(content.target.id) }.getOrNull() ?: return null
+                val senseId = runCatching { UUID.fromString(content.target.id) }.getOrNull()
+                    ?: return AppliedContentDecision.UnknownTarget
                 val senseRow = tx
                     .select(senses.REVISION, senses.REMOVED_AT)
                     .from(senses)
                     .where(senses.ID.eq(senseId))
                     .forUpdate()
                     .fetchOne()
-                    ?: return null
+                    ?: return AppliedContentDecision.UnknownTarget
                 when (content.action.kind) {
                     ContentActionKind.EDIT -> {
                         tx.update(senses)
@@ -434,18 +507,28 @@ class JooqCommunityStore(dataSource: DataSource) :
                             .where(senses.ID.eq(senseId))
                             .execute()
                     }
-                    ContentActionKind.REMOVE -> tx.update(senses)
-                        .set(senses.REMOVED_AT, command.decidedAt.atOffset(ZoneOffset.UTC))
-                        .where(senses.ID.eq(senseId).and(senses.REMOVED_AT.isNull))
-                        .execute()
+                    ContentActionKind.REMOVE -> {
+                        if (senseRow.get(senses.REMOVED_AT) != null) {
+                            // The row already carries the first decision's
+                            // tombstone: nothing is written and no duplicate
+                            // audit entry joins.
+                            return AppliedContentDecision.AlreadyRemoved
+                        }
+                        tx.update(senses)
+                            .set(senses.REMOVED_AT, command.decidedAt.atOffset(ZoneOffset.UTC))
+                            .where(senses.ID.eq(senseId))
+                            .execute()
+                    }
                 }
-                AuditEntry(
-                    actorPrincipalId = command.actorPrincipalId,
-                    action = content.action.kind.wireValue,
-                    targetKind = AuditEntry.TARGET_KIND_SENSE,
-                    targetUuid = senseId,
-                    reason = command.reason,
-                    createdAt = command.decidedAt,
+                AppliedContentDecision.Applied(
+                    AuditEntry(
+                        actorPrincipalId = command.actorPrincipalId,
+                        action = content.action.kind.wireValue,
+                        targetKind = AuditEntry.TARGET_KIND_SENSE,
+                        targetUuid = senseId,
+                        reason = command.reason,
+                        createdAt = command.decidedAt,
+                    ),
                 )
             }
         }
