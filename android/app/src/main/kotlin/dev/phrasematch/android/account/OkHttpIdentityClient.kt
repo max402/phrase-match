@@ -1,44 +1,24 @@
 package dev.phrasematch.android.account
 
-import dev.phrasematch.android.contract.ApiError
-import dev.phrasematch.android.contract.WireJson
 import dev.phrasematch.android.network.ClientConfiguration
 import dev.phrasematch.android.network.ClientFailure
+import dev.phrasematch.android.network.EmptyOneShotBody
+import dev.phrasematch.android.network.JsonExchange
 import dev.phrasematch.android.network.OneShotJsonBody
 import dev.phrasematch.android.network.newHttpClient
-import java.io.IOException
-import java.io.InterruptedIOException
-import java.net.ConnectException
-import java.net.NoRouteToHostException
-import java.net.PortUnreachableException
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
-import kotlin.coroutines.coroutineContext
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeout
-import kotlinx.serialization.SerializationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import okhttp3.Call
-import okhttp3.Callback
-import okhttp3.MediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody
-import okhttp3.Response
-import okio.BufferedSink
 
 // The OkHttp implementation of [IdentityClient] (GH-254; the four identity
 // routes moved to /api/v1 in #288; the account deletion route of GH-258
-// joined them), following
-// network/JsonCardTransport.kt's delivery rules: the shared client built by
-// [newHttpClient], path segments appended with `addEncodedPathSegments` under
-// the endpoint's path prefix (never `resolve`), a one-shot body for the
-// exchange POST and the deletion confirmation, the operation under
+// joined them), over the shared [JsonExchange] exchange (GH-354): the shared
+// client built by [newHttpClient], path segments appended under the endpoint's
+// path prefix (never `resolve`), a one-shot body for the exchange POST and
+// the deletion confirmation, the operation under
 // [ClientConfiguration.requestDeadline], and coroutine cancellation tied to
-// `Call.cancel`.
+// `Call.cancel` — all in the exchange, not restated here.
 //
 // Verdicts:
 // - a non-success status (4xx, 5xx, or a 3xx the shared client never follows)
@@ -61,19 +41,23 @@ import okio.BufferedSink
  *  off (unknown properties are refusals, not forward-compatible extras), and
  *  every failure typed as a [ClientFailure]. */
 class OkHttpIdentityClient(
-    private val configuration: ClientConfiguration,
-    private val httpClient: OkHttpClient = newHttpClient(configuration),
+    configuration: ClientConfiguration,
+    httpClient: OkHttpClient = newHttpClient(configuration),
 ) : IdentityClient {
+
+    // The deadline, cancellation tie, failure ladder and response
+    // verification live in the shared exchange (GH-354).
+    private val exchange = JsonExchange(configuration, httpClient)
 
     override suspend fun createAnonymous(): IssuedSession {
         val request = Request.Builder()
-            .url(pathUrl(ANONYMOUS_PATH))
+            .url(exchange.pathUrl(ANONYMOUS_PATH))
             .header("Accept", "application/json")
-            .post(EMPTY_BODY)
+            .post(EmptyOneShotBody)
             .build()
-        return send(request) { response ->
+        return exchange.send(request) { response ->
             response.use {
-                val body = successBody(it, HTTP_CREATED)
+                val body = exchange.successBody(it, HTTP_CREATED)
                 val wire = WIRE_JSON.decodeFromString(IssuedSessionWire.serializer(), body)
                 IssuedSession(wire.principalId, wire.credential, wire.expiresAt)
             }
@@ -82,14 +66,14 @@ class OkHttpIdentityClient(
 
     override suspend fun current(credential: String): CurrentSession {
         val request = Request.Builder()
-            .url(pathUrl(CURRENT_PATH))
+            .url(exchange.pathUrl(CURRENT_PATH))
             .header("Accept", "application/json")
             .header("Authorization", bearer(credential))
             .get()
             .build()
-        return send(request) { response ->
+        return exchange.send(request) { response ->
             response.use {
-                val body = successBody(it, HTTP_OK)
+                val body = exchange.successBody(it, HTTP_OK)
                 val wire = WIRE_JSON.decodeFromString(CurrentSessionWire.serializer(), body)
                 CurrentSession(wire.principalId, wire.expiresAt)
             }
@@ -98,14 +82,14 @@ class OkHttpIdentityClient(
 
     override suspend fun googleNonce(credential: String): IssuedNonce {
         val request = Request.Builder()
-            .url(pathUrl(GOOGLE_NONCE_PATH))
+            .url(exchange.pathUrl(GOOGLE_NONCE_PATH))
             .header("Accept", "application/json")
             .header("Authorization", bearer(credential))
-            .post(EMPTY_BODY)
+            .post(EmptyOneShotBody)
             .build()
-        return send(request) { response ->
+        return exchange.send(request) { response ->
             response.use {
-                val body = successBody(it, HTTP_CREATED)
+                val body = exchange.successBody(it, HTTP_CREATED)
                 val wire = WIRE_JSON.decodeFromString(IssuedNonceWire.serializer(), body)
                 IssuedNonce(wire.nonce, wire.expiresAt)
             }
@@ -130,14 +114,14 @@ class OkHttpIdentityClient(
             .encodeToString(ExchangeBody.serializer(), ExchangeBody(idToken))
             .toByteArray(Charsets.UTF_8)
         val request = Request.Builder()
-            .url(pathUrl(path))
+            .url(exchange.pathUrl(path))
             .header("Accept", "application/json")
             .header("Authorization", bearer(credential))
             .post(OneShotJsonBody(bytes))
             .build()
-        return send(request) { response ->
+        return exchange.send(request) { response ->
             response.use {
-                val body = successBody(it, HTTP_CREATED)
+                val body = exchange.successBody(it, HTTP_CREATED)
                 val wire = WIRE_JSON.decodeFromString(IssuedSessionWire.serializer(), body)
                 IssuedSession(wire.principalId, wire.credential, wire.expiresAt)
             }
@@ -152,142 +136,25 @@ class OkHttpIdentityClient(
             .encodeToString(ConfirmBody.serializer(), ConfirmBody(CONFIRM_DELETE))
             .toByteArray(Charsets.UTF_8)
         val request = Request.Builder()
-            .url(pathUrl(ACCOUNT_PATH))
+            .url(exchange.pathUrl(ACCOUNT_PATH))
             .header("Accept", "application/json")
             .header("Authorization", bearer(credential))
             .delete(OneShotJsonBody(bytes))
             .build()
-        send(request) { response ->
+        exchange.send(request) { response ->
             response.use {
                 // The route answers 204 with no body; any other status — the
                 // 401 of a credential the backend no longer knows included —
                 // is a ClientFailure.Http verdict, and a 2xx that is not 204
                 // is an invalid response.
-                successBody(it, HTTP_NO_CONTENT)
+                exchange.successBody(it, HTTP_NO_CONTENT)
             }
         }
-    }
-
-    // ---- exchange ----------------------------------------------------------
-
-    /** Runs one request under the operation deadline and hands the response
-     *  to [handle], which owns closing it (`response.use`). The call is
-     *  cancelled when the calling coroutine is cancelled, and every response
-     *  is closed on every path — the delivery rules of
-     *  network/JsonCardTransport.kt, applied to the identity routes. */
-    private suspend fun <T> send(request: Request, handle: (Response) -> T): T =
-        try {
-            withTimeout(configuration.requestDeadline) {
-                suspendCancellableCoroutine { continuation ->
-                    val call = httpClient.newCall(request)
-                    // Coroutine cancellation is tied to Call.cancel —
-                    // cancelling the caller closes the active operation.
-                    continuation.invokeOnCancellation { call.cancel() }
-                    call.enqueue(object : Callback {
-                        override fun onFailure(call: Call, failure: IOException) {
-                            if (continuation.isActive) {
-                                continuation.resumeWith(Result.failure(classify(failure)))
-                            }
-                        }
-
-                        override fun onResponse(call: Call, response: Response) {
-                            if (!continuation.isActive) {
-                                response.close()
-                                return
-                            }
-                            val result = try {
-                                Result.success(handle(response))
-                            } catch (failure: ClientFailure) {
-                                Result.failure(failure)
-                            } catch (failure: SerializationException) {
-                                Result.failure(ClientFailure.InvalidResponse)
-                            } catch (failure: IOException) {
-                                Result.failure(classify(failure))
-                            }
-                            continuation.resumeWith(result)
-                        }
-                    })
-                }
-            }
-        } catch (timeout: TimeoutCancellationException) {
-            // This operation's own deadline expired. An outer cancellation of
-            // the calling coroutine (which also surfaces as a timeout-shaped
-            // cancellation here) propagates unchanged instead.
-            if (!coroutineContext.isActive) throw timeout else throw ClientFailure.Timeout
-        }
-
-    /** Maps an OkHttp I/O failure onto the typed failure surface, with the
-     *  same ladder as the card transport: timeouts, unreachable hosts, and a
-     *  broken socket stay distinct. */
-    private fun classify(failure: IOException): ClientFailure = when (failure) {
-        is SocketTimeoutException -> ClientFailure.Timeout
-        is InterruptedIOException ->
-            if (failure.message?.contains("timeout", ignoreCase = true) == true) {
-                ClientFailure.Timeout
-            } else {
-                ClientFailure.Interrupted
-            }
-
-        is UnknownHostException,
-        is ConnectException,
-        is NoRouteToHostException,
-        is PortUnreachableException,
-        -> ClientFailure.Unreachable
-
-        else -> ClientFailure.Disconnected
-    }
-
-    // ---- response verification ---------------------------------------------
-
-    /** Returns the response body's text when the response is the exact
-     *  [expectedStatus] this route answers 2xx with. Any other non-success
-     *  status is [ClientFailure.Http] (the status is the verdict; the
-     *  envelope error rides along when the body carries a recognized code);
-     *  a 2xx with the wrong status is [ClientFailure.InvalidResponse]. */
-    private fun successBody(response: Response, expectedStatus: Int): String {
-        if (!response.isSuccessful) {
-            throw ClientFailure.Http(response.code, readError(response))
-        }
-        if (response.code != expectedStatus) throw ClientFailure.InvalidResponse
-        return response.body.string()
-    }
-
-    /** The failure body's envelope error. A body that cannot be read carries
-     *  none, so the status already received is still reported. */
-    private fun readError(response: Response): ApiError? = try {
-        decodeError(response.body.string())
-    } catch (failure: IOException) {
-        null
-    }
-
-    /** The envelope error when the failure body carries one this contract
-     *  recognizes. A redirect, an empty body, or — as for the 401 routes — a
-     *  code outside the envelopeError set (such as `unauthorized`) carries no
-     *  decodable error; the status alone is the verdict. */
-    private fun decodeError(text: String): ApiError? = try {
-        WireJson.decodeError(text)
-    } catch (failure: Exception) {
-        null
     }
 
     // ---- request building ----------------------------------------------------
 
-    private fun pathUrl(path: String) = configuration.endpoint.baseUrl.newBuilder()
-        .addEncodedPathSegments(path)
-        .build()
-
     private fun bearer(credential: String): String = "Bearer $credential"
-
-    /** The POST body of the two no-body creation routes: zero bytes, sent
-     *  once. */
-    private object EMPTY_BODY : RequestBody() {
-        override fun contentType(): MediaType? = null
-        override fun contentLength(): Long = 0L
-
-        override fun isOneShot(): Boolean = true
-
-        override fun writeTo(sink: BufferedSink) = Unit
-    }
 
     // ---- wire models ---------------------------------------------------------
 

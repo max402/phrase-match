@@ -7,6 +7,7 @@ import dev.phrasematch.android.network.ClientFailure
 import dev.phrasematch.android.network.newHttpClient
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.SerializationException
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
@@ -14,6 +15,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -188,6 +190,18 @@ class OkHttpSenseClientTest {
         val failure = runCatching { client().sense(sourceSense, "de") }.exceptionOrNull()
         assertSame(ClientFailure.InvalidResponse, failure)
         assertNotNull(takeRequest())
+    }
+
+    // ---- GH-354: a malformed sense id never reaches the server ----------------------
+
+    /** The id the path rule guards against: unchecked, `../history` would
+     *  change the route. The precondition refuses it before the request —
+     *  SerializationException, and the server receives 0 requests. */
+    @Test
+    fun malformedSenseIdSendsNoRequest() = runBlocking {
+        val failure = runCatching { client().sense("../history", "de") }.exceptionOrNull()
+        assertTrue("expected a SerializationException, was: $failure", failure is SerializationException)
+        assertEquals(0, server.requestCount)
     }
 
     // ---- AC3: a 404 is ClientFailure.Http with status 404 --------------------------
