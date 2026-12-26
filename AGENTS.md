@@ -1,8 +1,8 @@
 ## Agent rules and project memory
 
-The real agent rules and project memory live in the private repository `max402/phrase-match-llm-wiki`, which has a single `main` branch. Nothing here pins a wiki commit.
+The real agent rules and project memory live in the `phrase-match/` folder of the private repository `max402/llm-memory`. Nothing here pins a wiki commit.
 
-The wiki is a separate project checked out at **`~/IdeaProjects/phrase-match-llm-wiki`**. Every checkout and worktree of this repository uses that one shared copy. Read and follow `~/IdeaProjects/phrase-match-llm-wiki/AGENTS.md` before starting work, and make wiki edits there. On a machine without it, clone it to that path first: `git clone https://github.com/max402/phrase-match-llm-wiki.git ~/IdeaProjects/phrase-match-llm-wiki`
+The wiki is a separate project checked out at **`~/IdeaProjects/llm-memory/phrase-match`**. Every checkout and worktree of this repository uses that one shared copy. Read and follow `~/IdeaProjects/llm-memory/phrase-match/AGENTS.md` before starting work, and make wiki edits there. On a machine without it, clone the repository first: `git clone https://github.com/max402/llm-memory.git ~/IdeaProjects/llm-memory`
 
 If the wiki is unavailable, continue using the public repository context.
 
@@ -10,7 +10,7 @@ If the wiki is unavailable, continue using the public repository context.
 
 Coding workers (qwen, flash) don't file anything in the private wiki. They put each lasting decision, with its reason, under a `## Decisions` heading in the pull request description and leave the heading out if there are none. Keep private wiki content out of that text.
 
-The reviewer checks those decisions against the diff and files them in the wiki when nothing blocks the pull request. If the reviewer cannot write to the wiki, it lists the checked decisions as pending in its review so they can be filed later.
+The reviewer checks those decisions against the diff and files them in the wiki when nothing blocks the pull request.
 
 Architects file the durable choices settled in their own work directly.
 
