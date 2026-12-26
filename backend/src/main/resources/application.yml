@@ -30,6 +30,26 @@ phrasematch:
   # caller that asks.
   admin:
     principal-ids: ${PHRASEMATCH_ADMIN_PRINCIPAL_IDS:}
+  # The ordinary live generation configuration (#168): the approved D1 vendor
+  # runtime for the durable job path's knowledge-generation provider — the
+  # endpoint base URL, the model name, the external prompt file, the prompt
+  # version, and the bearer key, validated exactly like the draft path's five
+  # PHRASEMATCH_DRAFT_* settings. Bound through
+  # `phrasematch.provider.live.*`; the environment settings are
+  # `PHRASEMATCH_LIVE_*`, and they are read once at context startup — a change
+  # takes effect at the next restart, never per request. All five unset (the
+  # shipped default) selects the deterministic fixture provider and keeps
+  # ordinary live calls off; any one set selects the live adapter, and a
+  # partial or invalid set fails the start with the draft path's fixed
+  # configuration error. The endpoint, the key, and the prompt text stay out
+  # of this repository, like the draft path's.
+  provider:
+    live:
+      base-url: ${PHRASEMATCH_LIVE_BASE_URL:}
+      model: ${PHRASEMATCH_LIVE_MODEL:}
+      prompt-file: ${PHRASEMATCH_LIVE_PROMPT_FILE:}
+      prompt-version: ${PHRASEMATCH_LIVE_PROMPT_VERSION:}
+      api-key: ${PHRASEMATCH_LIVE_API_KEY:}
 
 spring:
   # The compose database (compose.yaml, loopback 127.0.0.1:55432). Only the URL
