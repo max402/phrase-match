@@ -405,6 +405,11 @@ class OkHttpCommunityClientTest {
             trace += "client restoreGoogle $credential"
             throw UnsupportedOperationException("the community client restores no session")
         }
+
+        override suspend fun deleteAccount(credential: String) {
+            trace += "client deleteAccount $credential"
+            throw UnsupportedOperationException("the community client deletes no account")
+        }
     }
 
     /** The session store, recording every read and clear into the same
