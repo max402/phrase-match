@@ -1,6 +1,7 @@
 package app.phrasematch.storage
 
 import app.phrasematch.knowledge.APPROVED_CANDIDATE_LANGUAGES
+import app.phrasematch.knowledge.CANDIDATE_LIMIT
 import app.phrasematch.knowledge.EmbeddingVector
 import app.phrasematch.knowledge.SIMILARITY_CUTOFF
 import app.phrasematch.knowledge.SenseCandidate
@@ -92,11 +93,13 @@ class JooqSenseCandidateSearch(dataSource: DataSource) : SenseCandidateSearch {
     /**
      * The retrieval: compatible-model, approved-scope, above-cutoff senses
      * ordered by similarity descending with the stable sense-id tie-break,
-     * truncated to [limit]. One statement, no ranking, no projection.
+     * truncated to [limit], which must be within `1..CANDIDATE_LIMIT`. One
+     * statement, no ranking, no projection.
      */
-    override fun findCandidates(query: EmbeddingVector, limit: Int): List<SenseCandidate> =
-        translatingFailures("sense candidate retrieval") {
-            val queryText = query.values.joinToString(prefix = "[", postfix = "]")
+    override fun findCandidates(query: EmbeddingVector, limit: Int): List<SenseCandidate> {
+        require(limit in 1..CANDIDATE_LIMIT) { "candidate limit $limit is outside 1..$CANDIDATE_LIMIT" }
+        return translatingFailures("sense candidate retrieval") {
+            val queryText = vectorText(query)
             // Cosine similarity: 1 minus pgvector's cosine distance. The
             // binding is pgvector's text form, cast to the column's type.
             // The explicit Kotlin type keeps the platform-typed jOOQ return
@@ -123,18 +126,19 @@ class JooqSenseCandidateSearch(dataSource: DataSource) : SenseCandidateSearch {
                     )
                 }
         }
+    }
+
+    /** One vector in pgvector's text form, `[v1,v2,...]`. */
+    private fun vectorText(vector: EmbeddingVector): String =
+        vector.values.joinToString(prefix = "[", postfix = "]")
 
     /**
      * One vector as a bound `vector` expression: pgvector parses its text
-     * form `[v1,v2,...]`, and the CAST is what lets PostgreSQL bind the
-     * parameter as the column's own type.
+     * form, and the CAST is what lets PostgreSQL bind the parameter as the
+     * column's own type.
      */
     private fun vectorLiteral(vector: EmbeddingVector): Field<String> =
-        DSL.field(
-            "CAST({0} AS vector)",
-            String::class.java,
-            vector.values.joinToString(prefix = "[", postfix = "]"),
-        )
+        DSL.field("CAST({0} AS vector)", String::class.java, vectorText(vector))
 
     /**
      * The same jOOQ-to-Spring failure translation [JooqKnowledgeStore] makes:

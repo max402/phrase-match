@@ -98,5 +98,11 @@ data class SenseCandidate(
  * directed assertions cannot answer.
  */
 interface SenseCandidateSearch {
+    /**
+     * The nearest candidates, at most [limit] of them (`1..CANDIDATE_LIMIT`).
+     * Results cover all approved languages and may include the queried sense
+     * itself, so a caller serving one target language needs a target-language
+     * filter inside the query, before the limit is applied.
+     */
     fun findCandidates(query: EmbeddingVector, limit: Int): List<SenseCandidate>
 }

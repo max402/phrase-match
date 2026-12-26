@@ -382,9 +382,10 @@ class SenseCandidateSearchIntegrationTest {
                 return candidateSearch.findCandidates(query, limit)
             }
         }
-        // The navigation-flow embedder over the new seam: on a stored miss it
-        // embeds the request's expression text and retrieves vector
-        // candidates, the shape the retrieval work arrives through.
+        // A test-only call counter over the new seam, not the production
+        // wiring: the expression text is fixed because StoredLookupRequest
+        // carries none, and the assertion ids are placeholders for edges that
+        // are not stored.
         val navigationEmbedder = CounterpartEmbeddingProvider { request ->
             val query = countedEmbeddings.embed(
                 EmbeddingRequest(PhraseNormalization.normalize("Walk the Chain")),
@@ -443,6 +444,18 @@ class SenseCandidateSearchIntegrationTest {
             candidates.any { it.senseId == belowCutoffSenseId },
             "the below-cutoff row is not a candidate",
         )
+    }
+
+    /** The approved maximum is enforced: a limit outside `1..CANDIDATE_LIMIT` is refused. */
+    @Test
+    fun limitOutsideTheApprovedRangeIsRefused() {
+        val query = EmbeddingVector(FixtureEmbeddingProvider.FIXTURE_MODEL_ID, queryVector())
+
+        listOf(-1, 0, CANDIDATE_LIMIT + 1).forEach { limit ->
+            assertThrows(IllegalArgumentException::class.java) {
+                candidateSearch.findCandidates(query, limit)
+            }
+        }
     }
 
     /**
