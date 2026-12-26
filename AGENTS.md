@@ -10,9 +10,11 @@ If the wiki is unavailable, continue using the public repository context.
 
 Coding workers (qwen, flash) don't file anything in the private wiki. They put each lasting decision, with its reason, under a `## Decisions` heading in the pull request description and leave the heading out if there are none. Keep private wiki content out of that text.
 
-The reviewer checks those decisions against the diff and files them in the wiki when nothing blocks the pull request.
+The reviewer checks those decisions against the diff and files them in the wiki when nothing blocks the pull request. If the reviewer cannot write to the wiki, it lists the checked decisions as pending in its review so they can be filed later.
 
-Architects file the durable choices settled in their own work directly. Record them on the existing relevant wiki topic, or create a new topic page when no topic fits. For each decision record:
+Architects file the durable choices settled in their own work directly.
+
+Whoever files records each decision on the existing relevant wiki topic, or creates a new topic page when no topic fits. For each decision record:
 
 - The date.
 - The rationale, including what was chosen and why.
