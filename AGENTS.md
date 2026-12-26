@@ -2,7 +2,7 @@
 
 The real agent rules and project memory live in the `phrase-match/` folder of the private repository `max402/llm-memory`. Nothing here pins a wiki commit.
 
-The wiki is a separate project checked out at **`~/IdeaProjects/llm-memory/phrase-match`**. Every checkout and worktree of this repository uses that one shared copy. Read and follow `~/IdeaProjects/llm-memory/phrase-match/AGENTS.md` before starting work, and make wiki edits there. On a machine without it, clone the repository first: `git clone https://github.com/max402/llm-memory.git ~/IdeaProjects/llm-memory`
+The wiki is a separate project checked out at **`~/code/llm-memory/phrase-match`**. Every checkout and worktree of this repository uses that one shared copy. Read and follow `~/code/llm-memory/phrase-match/AGENTS.md` before starting work, and make wiki edits there. On a machine without it, clone the repository first: `git clone https://github.com/max402/llm-memory.git ~/code/llm-memory`
 
 If the wiki is unavailable, continue using the public repository context.
 
