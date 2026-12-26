@@ -66,9 +66,10 @@ import java.util.concurrent.TimeUnit
  *   (`Timeout` → `provider_timeout`) with the pinned single-attempt call count;
  * - the provider refusal — a non-2xx endpoint — answers one outbound attempt
  *   and the approved typed failure (`Unavailable` → `provider_unavailable`),
- *   and so does the model's clean unsupported verdict
+ *   and the model's clean unsupported verdict
  *   (`UnsupportedPhrase` → `unsupported_phrase`) and an answer that cannot
- *   become card content;
+ *   become card content (`InvalidOutput` → `invalid_provider_output`) are
+ *   typed failures after one attempt too;
  * - the bounded response — a body one byte past the 1 MiB cap is refused
  *   without being buffered whole, and a redirect is an outcome, never a
  *   second POST;
@@ -333,7 +334,7 @@ class LiveKnowledgeGenerationProviderTest {
     fun `the timeout case returns the typed timeout failure with one outbound attempt`() {
         LoopbackEndpoint { exchange, released -> stallBody(exchange, released) }.use { endpoint ->
             val previews = mutableListOf<LookupPreview>()
-            val result = adapter(endpoint, timeout = Duration.ofMillis(500)).generate(generationRequest()) { previews += it }
+            val result = adapter(endpoint, timeout = Duration.ofSeconds(3)).generate(generationRequest()) { previews += it }
 
             val failed = assertInstanceOf(KnowledgeGenerationResult.Failed::class.java, result)
             assertInstanceOf(KnowledgeGenerationFailure.Timeout::class.java, failed.failure)
@@ -394,24 +395,23 @@ class LiveKnowledgeGenerationProviderTest {
 
     @Test
     @Timeout(60)
-    fun `an answer that cannot become card content is the typed unavailable failure`() {
-        // Content that is not the card contract's JSON at all …
-        LoopbackEndpoint { exchange, _ ->
-            respond(exchange, 200, envelopeBytes("это не json"))
-        }.use { endpoint ->
-            val result = adapter(endpoint).generate(generationRequest()) {}
-            val failed = assertInstanceOf(KnowledgeGenerationResult.Failed::class.java, result)
-            assertInstanceOf(KnowledgeGenerationFailure.Unavailable::class.java, failed.failure)
-            assertEquals(1, endpoint.requests.size)
-        }
-        // … and a truncated run, whose finish_reason is the cap's "length".
-        LoopbackEndpoint { exchange, _ ->
-            respond(exchange, 200, envelopeBytes(fixtureDocument, finish = "length"))
-        }.use { endpoint ->
-            val result = adapter(endpoint).generate(generationRequest()) {}
-            val failed = assertInstanceOf(KnowledgeGenerationResult.Failed::class.java, result)
-            assertInstanceOf(KnowledgeGenerationFailure.Unavailable::class.java, failed.failure)
-            assertEquals(1, endpoint.requests.size)
+    fun `an answer that cannot become card content is the typed invalid output failure`() {
+        val answers = mapOf(
+            "content that is not JSON" to envelopeBytes("это не json"),
+            "JSON that is not the card contract" to envelopeBytes("""{"meaning":"только значение"}"""),
+            "a run truncated at the token cap" to envelopeBytes(fixtureDocument, finish = "length"),
+        )
+        for ((name, answer) in answers) {
+            LoopbackEndpoint { exchange, _ -> respond(exchange, 200, answer) }.use { endpoint ->
+                val previews = mutableListOf<LookupPreview>()
+                val result = adapter(endpoint).generate(generationRequest()) { previews += it }
+
+                val failed = assertInstanceOf(KnowledgeGenerationResult.Failed::class.java, result, name)
+                assertInstanceOf(KnowledgeGenerationFailure.InvalidOutput::class.java, failed.failure, name)
+                assertEquals(LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT, failed.failure.streamCode, name)
+                assertTrue(previews.isEmpty(), "$name: an unreadable answer publishes no preview")
+                assertEquals(1, endpoint.requests.size, "$name: one outbound attempt, pinned")
+            }
         }
     }
 

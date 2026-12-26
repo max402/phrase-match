@@ -10,7 +10,6 @@ import app.phrasematch.domain.TargetLanguage
 import app.phrasematch.provider.live.BoundedDraftResponseSubscriber
 import app.phrasematch.provider.live.DraftConfig
 import app.phrasematch.provider.live.DraftRequestEncoder
-import app.phrasematch.provider.live.DraftResponseTooLargeException
 import com.fasterxml.jackson.core.JacksonException
 import com.fasterxml.jackson.databind.JsonNode
 import java.net.ProxySelector
@@ -23,18 +22,19 @@ import java.nio.charset.CodingErrorAction
 import java.time.Duration
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.CompletionException
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
 /**
  * GH-168: the ordinary live knowledge-generation adapter — the durable job
- * path's [KnowledgeGenerationProvider] for the approved vendor runtime, the
- * D1 Flash Next deployment behind an OpenAI-compatible chat-completions
- * endpoint (`docs/plan/decisions-for-maxim.md`, decision 2026-12-13).
+ * path's [KnowledgeGenerationProvider], reusing the runtime, payload and
+ * limits of the D1 Flash Next deployment behind an OpenAI-compatible
+ * chat-completions endpoint (`docs/plan/decisions-for-maxim.md`, decision
+ * 2026-12-13). D1 itself authorizes only owner drafts; ordinary live calls
+ * stay off by default under the owner's 2026-12-20 answer on GH-168.
  *
- * ## What is approved, and where it is enforced
+ * ## What is reused from D1, and where it is enforced
  *
  * - **Request fields.** The body is [DraftRequestEncoder]'s exact D1 payload
  *   — `model`, the two `messages` (the configured system prompt with the
@@ -64,22 +64,16 @@ import java.util.concurrent.TimeoutException
  *
  * ## Typed failures
  *
- * The port's failure vocabulary is closed at three verdicts, so the mapping
- * is: the model's clean `{"unsupported":true,…}` answer is
+ * The model's clean `{"unsupported":true,…}` answer is
  * [KnowledgeGenerationFailure.UnsupportedPhrase]; a spent budget or an
- * interrupted wait is [KnowledgeGenerationFailure.Timeout]; and everything
- * that produced no readable answer — an unreachable endpoint, a non-2xx or
- * redirect status, an oversized body, an answer that is not the card
- * contract — is [KnowledgeGenerationFailure.Unavailable]. The last mapping
- * is the simplest reading of the port: #166 gives
- * [LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT] to the *pipeline*, for a
- * [KnowledgeGenerationResult.Generated] whose content fails the card
- * contract's schema validation, and an answer this adapter cannot even read
- * never becomes a `Generated`. Reporting it as the retryable "no usable
- * generation arrived" verdict keeps §7's two-attempt budget the bound on its
- * cost; schema-valid content with a wrong phrase, ordering or duplicate
- * still reaches the pipeline as a `Generated` and dies there as invalid
- * output, which is the pipeline's verdict to give.
+ * interrupted wait is [KnowledgeGenerationFailure.Timeout]; an attempt that
+ * got no complete 2xx answer — an unreachable endpoint, a non-2xx or redirect
+ * status, an oversized body — is [KnowledgeGenerationFailure.Unavailable];
+ * and a complete 2xx answer that is malformed, truncated by the token cap, or
+ * not the card contract is [KnowledgeGenerationFailure.InvalidOutput], §8's
+ * non-retryable [LookupStreamErrorCode.INVALID_PROVIDER_OUTPUT]. Content that
+ * parses but breaks a card rule, such as a wrong phrase, reaches the pipeline
+ * as a [KnowledgeGenerationResult.Generated] and gets the same code there.
  *
  * ## Selection
  *
@@ -123,10 +117,9 @@ internal class LiveKnowledgeGenerationProvider(
         val startNanos = nanoTime()
         // A null body means the encoded request passed the D1 64 KiB cap.
         // The port has no request-size verdict; the attempt simply never
-        // leaves, and the retryable unavailable failure is what §7's
-        // budget can bound.
+        // leaves, and is reported as unavailable.
         val body = DraftRequestEncoder.encode(config, lookupRequest)
-            ?: return settle(startNanos, KnowledgeGenerationResult.Failed(KnowledgeGenerationFailure.Unavailable))
+            ?: return settle(startNanos, UNAVAILABLE)
 
         val subscriber = BoundedDraftResponseSubscriber(MAX_RESPONSE_BYTES)
         // A fresh client per attempt: no pooled exchange or connection is
@@ -146,7 +139,7 @@ internal class LiveKnowledgeGenerationProvider(
             }
             val future = client.sendAsync(post, bodyHandler(subscriber))
             exchange = future
-            settle(startNanos, await(future, subscriber, startNanos, onPreview))
+            settle(startNanos, await(future, startNanos, onPreview))
         } finally {
             // Cleanup runs whatever the outcome was: cancel the body
             // (releasing buffered bytes and a subscription that registers
@@ -198,12 +191,12 @@ internal class LiveKnowledgeGenerationProvider(
      * endpoint's answer means. A budget that is already spent never starts a
      * wait; a wait that ends because its own timeout fired reports
      * [KnowledgeGenerationFailure.Timeout], and an interrupt is put back on
-     * the caller before it is reported. Every value here is only a candidate:
-     * [settle] has the last word.
+     * the caller before it is reported. A failed exchange, which includes a
+     * body past the response cap, is [KnowledgeGenerationFailure.Unavailable].
+     * Every value here is only a candidate: [settle] has the last word.
      */
     private fun await(
         future: CompletableFuture<HttpResponse<ByteArray>>,
-        subscriber: BoundedDraftResponseSubscriber,
         startNanos: Long,
         onPreview: (LookupPreview) -> Unit,
     ): KnowledgeGenerationResult {
@@ -212,7 +205,7 @@ internal class LiveKnowledgeGenerationProvider(
             return TIMEOUT
         }
         return try {
-            verdictFor(future.get(remainingNanos, TimeUnit.NANOSECONDS), subscriber, onPreview)
+            verdictFor(future.get(remainingNanos, TimeUnit.NANOSECONDS), onPreview)
         } catch (@Suppress("SwallowedException") expired: TimeoutException) {
             TIMEOUT
         } catch (@Suppress("SwallowedException") interrupted: InterruptedException) {
@@ -226,21 +219,18 @@ internal class LiveKnowledgeGenerationProvider(
     }
 
     /**
-     * What a completed exchange means: an oversized 2xx body the subscriber
-     * published on its own future first (the cap refusal outranks the
-     * transport error the JDK surfaces alongside it), any non-2xx — a
-     * redirect included — is an endpoint that did not serve the attempt, and
-     * a 2xx body that fit is the answer to decode.
+     * What a completed exchange means: any non-2xx — a redirect included — is
+     * an endpoint that did not serve the attempt, and a 2xx body is the
+     * answer to decode.
      */
     private fun verdictFor(
         response: HttpResponse<ByteArray>,
-        subscriber: BoundedDraftResponseSubscriber,
         onPreview: (LookupPreview) -> Unit,
     ): KnowledgeGenerationResult =
-        when {
-            responseOverflowed(subscriber) -> UNAVAILABLE
-            response.statusCode() !in 200..299 -> UNAVAILABLE
-            else -> decode(response.body(), onPreview)
+        if (response.statusCode() in 200..299) {
+            decode(response.body(), onPreview)
+        } else {
+            UNAVAILABLE
         }
 
     /**
@@ -255,24 +245,24 @@ internal class LiveKnowledgeGenerationProvider(
      * unsupported verdict is [KnowledgeGenerationFailure.UnsupportedPhrase];
      * content that parses as the card contract becomes the generated result,
      * with one preview from its first German variant when it carries one;
-     * anything else is an answer that did not hold its shape, and per the
-     * class contract it is the typed unavailable failure.
+     * anything else is an answer that did not hold its shape,
+     * [KnowledgeGenerationFailure.InvalidOutput].
      */
     private fun decode(body: ByteArray, onPreview: (LookupPreview) -> Unit): KnowledgeGenerationResult {
-        val text = decodeUtf8OrNull(body) ?: return UNAVAILABLE
+        val text = decodeUtf8OrNull(body) ?: return INVALID_OUTPUT
         val envelope = try {
             DomainJson.readDocument(text)
         } catch (@Suppress("SwallowedException") notOneDocument: JacksonException) {
-            return UNAVAILABLE
+            return INVALID_OUTPUT
         }
-        val choice = envelope.path("choices").firstOrNull() ?: return UNAVAILABLE
-        if (choice.path("finish_reason").textValueOrNull() != FINISH_STOP) return UNAVAILABLE
-        val content = choice.path("message").path("content").textValueOrNull() ?: return UNAVAILABLE
+        val choice = envelope.path("choices").firstOrNull() ?: return INVALID_OUTPUT
+        if (choice.path("finish_reason").textValueOrNull() != FINISH_STOP) return INVALID_OUTPUT
+        val content = choice.path("message").path("content").textValueOrNull() ?: return INVALID_OUTPUT
 
         val answer = try {
             DomainJson.readDocument(content)
         } catch (@Suppress("SwallowedException") notOneDocument: JacksonException) {
-            return UNAVAILABLE
+            return INVALID_OUTPUT
         }
         // The model's clean "this is not a set phrase" verdict, in the shape
         // the pinned suffix in the system prompt names. The reason is
@@ -285,7 +275,7 @@ internal class LiveKnowledgeGenerationProvider(
         val generated = try {
             DomainJson.mapper.readValue(content, CardContent::class.java)
         } catch (@Suppress("SwallowedException") notCardContract: JacksonException) {
-            return UNAVAILABLE
+            return INVALID_OUTPUT
         }
 
         // One preview, built from the answer's first German variant when it
@@ -306,23 +296,6 @@ internal class LiveKnowledgeGenerationProvider(
         }
         return KnowledgeGenerationResult.Generated(generated, provenance())
     }
-
-    /**
-     * Whether the body future's own outcome is the cap refusal: `getNow`
-     * reports a failed future as a [CompletionException], and the
-     * subscriber's refusal is what it publishes before it cancels its own
-     * subscription, so the cause chain is where the verdict lives.
-     */
-    private fun responseOverflowed(subscriber: BoundedDraftResponseSubscriber): Boolean =
-        try {
-            subscriber.getBody().toCompletableFuture().getNow(EMPTY_BODY)
-            false
-        } catch (@Suppress("SwallowedException") failed: CompletionException) {
-            generateSequence<Throwable>(failed.cause ?: failed) { it.cause }
-                .any { it is DraftResponseTooLargeException }
-        } catch (@Suppress("SwallowedException") cancelled: CancellationException) {
-            false
-        }
 
     /**
      * The last word on every outcome: interruption first, then expiry, and
@@ -377,5 +350,6 @@ internal class LiveKnowledgeGenerationProvider(
 
         private val TIMEOUT = KnowledgeGenerationResult.Failed(KnowledgeGenerationFailure.Timeout)
         private val UNAVAILABLE = KnowledgeGenerationResult.Failed(KnowledgeGenerationFailure.Unavailable)
+        private val INVALID_OUTPUT = KnowledgeGenerationResult.Failed(KnowledgeGenerationFailure.InvalidOutput)
     }
 }

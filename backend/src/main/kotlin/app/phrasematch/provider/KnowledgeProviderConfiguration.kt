@@ -36,6 +36,11 @@ import org.springframework.core.type.AnnotatedTypeMetadata
  * The settings are read from the environment at context startup and bound
  * once: changing one takes effect at the next restart, never per request —
  * the same rule every other `phrasematch.*` setting here follows.
+ *
+ * Do not set these with a running job worker until the §7 dispatch/outcome
+ * records and lease renewal exist: a re-run after a storage failure would pay
+ * for a second call, and a call longer than the 60-second lease loses its
+ * claim.
  */
 @Configuration(proxyBeanMethods = false)
 class KnowledgeProviderConfiguration {
